@@ -15,6 +15,7 @@ fn main() {
         eprintln!("morpheus-gui: logging disabled: {error}");
     }
     Application::new().run(|cx| {
+        cx.set_global(theme::morpheus());
         keymap::bind(cx);
         cx.on_window_closed(|cx| {
             // GPUI's X11 backend still holds its platform state here.

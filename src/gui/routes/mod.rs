@@ -3,9 +3,9 @@ pub(crate) mod providers;
 pub(crate) mod router;
 pub(crate) mod session;
 
-use gpui::{Div, Stateful, div, prelude::*, px, rgb};
+use gpui::{Div, Stateful, div, prelude::*, px};
 
-use crate::{theme, ui::button};
+use crate::{theme::Theme, ui::button};
 
 pub(crate) struct Saved;
 
@@ -30,7 +30,7 @@ pub(super) fn section() -> Div {
         .p(px(20.))
 }
 
-pub(super) fn row(label: impl Into<gpui::SharedString>) -> Div {
+pub(super) fn row(theme: &Theme, label: impl Into<gpui::SharedString>) -> Div {
     div()
         .flex()
         .items_center()
@@ -39,7 +39,7 @@ pub(super) fn row(label: impl Into<gpui::SharedString>) -> Div {
         .p(px(9.))
         .rounded(px(8.))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(theme.border)
         .child(
             div()
                 .flex_1()
@@ -49,9 +49,9 @@ pub(super) fn row(label: impl Into<gpui::SharedString>) -> Div {
         )
 }
 
-pub(super) fn message(text: impl Into<gpui::SharedString>) -> Div {
+pub(super) fn message(theme: &Theme, text: impl Into<gpui::SharedString>) -> Div {
     div()
         .text_size(px(13.))
-        .text_color(rgb(theme::MUTED))
+        .text_color(theme.muted)
         .child(text.into())
 }

@@ -1,8 +1,8 @@
-use gpui::{App, ClickEvent, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px, rgb};
+use gpui::{App, ClickEvent, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px};
 
 pub(crate) use morpheus::commands::Command;
 
-use crate::theme;
+use crate::theme::Theme;
 
 pub(crate) fn invocation(text: &str) -> Option<(Command, &str)> {
     let command = text.trim().strip_prefix('/')?;
@@ -104,6 +104,7 @@ impl Menu {
 
     pub(crate) fn render<F>(
         &self,
+        theme: Theme,
         text: &str,
         height: Pixels,
         on_pick: F,
@@ -126,8 +127,8 @@ impl Menu {
                 .mb(px(8.))
                 .rounded(px(14.))
                 .border_1()
-                .border_color(rgb(theme::HOVER))
-                .bg(rgb(theme::CHROME))
+                .border_color(theme.menu_border)
+                .bg(theme.menu)
                 .shadow_md()
                 .block_mouse_except_scroll()
                 .child(
@@ -156,8 +157,8 @@ impl Menu {
                                 .py(px(6.))
                                 .rounded(px(8.))
                                 .cursor_pointer()
-                                .when(index == self.selected, |row| row.bg(rgb(theme::ACTIVE)))
-                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                .when(index == self.selected, |row| row.bg(theme.selected))
+                                .hover(move |style| style.bg(theme.hover))
                                 .child(
                                     div()
                                         .flex_1()
@@ -167,14 +168,14 @@ impl Menu {
                                                 .text_size(px(14.))
                                                 .line_height(px(19.))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(theme::TEXT))
+                                                .text_color(theme.text)
                                                 .child(format!("/{name}")),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(12.))
                                                 .line_height(px(16.))
-                                                .text_color(rgb(theme::MUTED))
+                                                .text_color(theme.muted)
                                                 .child(description),
                                         ),
                                 )
@@ -185,9 +186,9 @@ impl Menu {
                                         .py(px(2.))
                                         .rounded(px(5.))
                                         .border_1()
-                                        .border_color(rgb(theme::FOCUS))
+                                        .border_color(theme.focus)
                                         .text_size(px(11.))
-                                        .text_color(rgb(theme::TEXT))
+                                        .text_color(theme.text)
                                         .child(shortcut)
                                 }))
                                 .on_click(move |event, window, cx| {

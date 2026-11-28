@@ -18,6 +18,18 @@ impl Prompt {
     ) {
         let key = &event.keystroke;
         let modifiers = key.modifiers;
+        if key.key == "tab"
+            && modifiers == Modifiers::none()
+            && self.marked.is_none()
+            && !self.single_line()
+            && self.menu.options(&self.text).is_empty()
+        {
+            if !event.is_held {
+                self.cycle_mode_preview(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if modifiers == Modifiers::none()
             && matches!(key.key.as_str(), "up" | "down")
             && self.marked.is_none()

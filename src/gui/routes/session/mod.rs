@@ -256,6 +256,7 @@ fn text_message(id: String, role: MessageRole, text: String) -> Message {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *theme::current(cx);
         let approval = self.turn.as_ref().and_then(|turn| turn.approval.as_ref());
         let status = self
             .turn
@@ -288,7 +289,11 @@ impl Render for Chat {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(transcript::render(&self.messages, &self.transcript_scroll))
+            .child(transcript::render(
+                &theme,
+                &self.messages,
+                &self.transcript_scroll,
+            ))
             .child(
                 div()
                     .flex()
@@ -307,7 +312,7 @@ impl Render for Chat {
                             .children(approval.map(|approval| {
                                 let id = approval.id;
                                 let view = cx.entity().downgrade();
-                                permission::render(approval, move |action, _, _, cx| {
+                                permission::render(theme, approval, move |action, _, _, cx| {
                                     let _ =
                                         view.update(cx, |chat, cx| chat.approve(id, action, cx));
                                 })
@@ -318,7 +323,7 @@ impl Render for Chat {
                                     .mb(px(8.))
                                     .line_height(px(16.))
                                     .text_size(px(12.))
-                                    .text_color(gpui::rgb(theme::MUTED))
+                                    .text_color(theme.muted)
                                     .child(status)
                             }))
                             .child(self.prompt.clone()),
@@ -333,7 +338,7 @@ impl Render for Chat {
             .child(column)
             .when(
                 self.right_panel_visible && right_panel::fits(window),
-                |chat| chat.child(right_panel::render()),
+                |chat| chat.child(right_panel::render(&theme)),
             )
     }
 }

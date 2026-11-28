@@ -1,10 +1,10 @@
 use gpui::{
     App, ClickEvent, FontWeight, Pixels, ScrollStrategy, UniformListScrollHandle, Window, div,
-    prelude::*, px, rgb, uniform_list,
+    prelude::*, px, uniform_list,
 };
 use morpheus::{ModelEntry, models::matches_filter};
 
-use crate::theme;
+use crate::theme::Theme;
 
 const ROW_HEIGHT: Pixels = px(44.);
 
@@ -89,6 +89,7 @@ impl ModelPicker {
 
     pub(crate) fn render<F>(
         &self,
+        theme: Theme,
         query: &str,
         input: impl IntoElement,
         height: Pixels,
@@ -120,9 +121,9 @@ impl ModelPicker {
             .min_w_0()
             .p(px(10.))
             .rounded(px(14.))
-            .bg(rgb(theme::CHROME))
+            .bg(theme.menu)
             .border_1()
-            .border_color(rgb(theme::HOVER))
+            .border_color(theme.menu_border)
             .shadow_md()
             .block_mouse_except_scroll()
             .child(
@@ -133,14 +134,14 @@ impl ModelPicker {
                     .items_center()
                     .px(px(3.))
                     .mb(px(8.))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(theme.text)
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Choose a model")
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(theme.muted)
                             .child("Esc"),
                     ),
             )
@@ -170,8 +171,8 @@ impl ModelPicker {
                                     .gap(px(10.))
                                     .cursor_pointer()
                                     .rounded(px(7.))
-                                    .hover(|style| style.bg(rgb(theme::HOVER)))
-                                    .when(index == selected, |row| row.bg(rgb(theme::ACTIVE)))
+                                    .hover(move |style| style.bg(theme.hover))
+                                    .when(index == selected, |row| row.bg(theme.selected))
                                     .child(
                                         div()
                                             .min_w_0()
@@ -181,7 +182,7 @@ impl ModelPicker {
                                                     .truncate()
                                                     .text_size(px(13.))
                                                     .line_height(px(18.))
-                                                    .text_color(rgb(theme::TEXT))
+                                                    .text_color(theme.text)
                                                     .child(entry.model.clone()),
                                             )
                                             .child(
@@ -189,7 +190,7 @@ impl ModelPicker {
                                                     .truncate()
                                                     .text_size(px(11.))
                                                     .line_height(px(15.))
-                                                    .text_color(rgb(theme::MUTED))
+                                                    .text_color(theme.muted)
                                                     .child(provider),
                                             ),
                                     )
@@ -198,7 +199,7 @@ impl ModelPicker {
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(px(11.))
-                                                .text_color(rgb(theme::MUTED))
+                                                .text_color(theme.muted)
                                                 .child("Current"),
                                         )
                                     })
@@ -221,7 +222,7 @@ impl ModelPicker {
                     .pt(px(8.))
                     .px(px(3.))
                     .text_size(px(11.))
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(theme.muted)
                     .child(status),
             )
     }

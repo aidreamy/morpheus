@@ -1,10 +1,10 @@
-use gpui::{ScrollHandle, SharedString, div, prelude::*, px, relative, rgb};
+use gpui::{Div, ScrollHandle, SharedString, Stateful, div, prelude::*, px, relative};
 use morpheus::types::{Message, MessageRole, Part};
 
 use super::{CONTENT_PADDING, CONTENT_WIDTH};
-use crate::{theme, util::markdown};
+use crate::{theme::Theme, util::markdown};
 
-pub(super) fn render(messages: &[Message], scroll: &ScrollHandle) -> impl IntoElement {
+pub(super) fn render(theme: &Theme, messages: &[Message], scroll: &ScrollHandle) -> Stateful<Div> {
     // Use the previous layout to tell whether the reader is following the end.
     // GPUI then resolves the new bottom after laying out the text and footer.
     if scroll.offset().y + scroll.max_offset().height <= px(1.) {
@@ -29,13 +29,13 @@ pub(super) fn render(messages: &[Message], scroll: &ScrollHandle) -> impl IntoEl
                     .min_w_0()
                     .text_size(px(15.))
                     .line_height(px(23.))
-                    .text_color(rgb(theme::TEXT))
-                    .children(messages.iter().filter_map(message)),
+                    .text_color(theme.text)
+                    .children(messages.iter().filter_map(|entry| message(theme, entry))),
             ),
         )
 }
 
-fn message(message: &Message) -> Option<impl IntoElement> {
+fn message(theme: &Theme, message: &Message) -> Option<Stateful<Div>> {
     let mut parts = message.parts.iter().filter_map(|part| match part {
         Part::Text(part) if !part.synthetic && !part.text.trim().is_empty() => Some(&part.text),
         _ => None,
@@ -48,12 +48,12 @@ fn message(message: &Message) -> Option<impl IntoElement> {
     }
 
     let body = match message.role {
-        MessageRole::User => sent(text).into_any_element(),
+        MessageRole::User => sent(theme, text).into_any_element(),
         // Stored sessions represent errors as assistant messages with this ID prefix.
         MessageRole::Assistant if message.id.starts_with("msg-err-") => {
-            error(text).into_any_element()
+            error(theme, text).into_any_element()
         }
-        MessageRole::Assistant => markdown::render(&text),
+        MessageRole::Assistant => markdown::render(theme, &text),
     };
     Some(
         div()
@@ -63,7 +63,7 @@ fn message(message: &Message) -> Option<impl IntoElement> {
     )
 }
 
-fn sent(text: String) -> impl IntoElement {
+fn sent(theme: &Theme, text: String) -> Div {
     div().flex().justify_end().child(
         div()
             .min_w_0()
@@ -72,13 +72,13 @@ fn sent(text: String) -> impl IntoElement {
             .py(px(10.))
             .rounded(px(12.))
             .border_1()
-            .border_color(rgb(theme::HOVER))
-            .bg(rgb(theme::SURFACE))
+            .border_color(theme.border)
+            .bg(theme.surface)
             .child(text),
     )
 }
 
-fn error(text: String) -> impl IntoElement {
+fn error(theme: &Theme, text: String) -> Div {
     div()
         .min_w_0()
         .px(px(14.))
@@ -86,8 +86,8 @@ fn error(text: String) -> impl IntoElement {
         .rounded(px(9.))
         .border_1()
         .border_l_2()
-        .border_color(rgb(0x845050))
-        .bg(rgb(0x2b2020))
-        .text_color(rgb(0xe7b4b4))
+        .border_color(theme.error)
+        .bg(theme.error_surface)
+        .text_color(theme.error)
         .child(text)
 }

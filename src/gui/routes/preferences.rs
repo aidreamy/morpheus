@@ -7,6 +7,7 @@ use morpheus::{
 };
 
 use super::{Saved, button, content, message, row, section};
+use crate::theme;
 
 pub(crate) enum Page {
     Settings,
@@ -144,7 +145,8 @@ impl Preferences {
 
 impl Render for Preferences {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = section().children(self.feedback.clone().map(message));
+        let theme = *theme::current(cx);
+        let body = section().children(self.feedback.clone().map(|text| message(&theme, text)));
         let body = match &self.view {
             View::Settings(setup) => {
                 type Setting = (&'static str, &'static str, bool, fn(&mut Setup));
@@ -166,17 +168,20 @@ impl Render for Preferences {
                     ),
                 ];
                 body.children(settings.into_iter().map(|(id, label, enabled, toggle)| {
-                    row(label).child(button(id, if enabled { "On" } else { "Off" }).on_click(
-                        cx.listener(move |this, _, _, cx| this.change_setting(toggle, cx)),
-                    ))
+                    row(&theme, label).child(
+                        button(&theme, id, if enabled { "On" } else { "Off" }).on_click(
+                            cx.listener(move |this, _, _, cx| this.change_setting(toggle, cx)),
+                        ),
+                    )
                 }))
             }
             View::Tools {
                 setup, disabled, ..
             } => body
                 .child(
-                    row("Tool scope").child(
+                    row(&theme, "Tool scope").child(
                         button(
+                            &theme,
                             "tool-scope",
                             if setup.tools.is_global() {
                                 "Global"
@@ -191,11 +196,18 @@ impl Render for Preferences {
                     if super::session::UNAVAILABLE_TOOLS.contains(&name) {
                         return None;
                     }
-                    Some(row(format!("{name} · {details}")).child(
-                        button(name, if disabled.contains(name) { "Off" } else { "On" }).on_click(
-                            cx.listener(move |this, _, _, cx| this.toggle_tool(name, cx)),
+                    Some(
+                        row(&theme, format!("{name} · {details}")).child(
+                            button(
+                                &theme,
+                                name,
+                                if disabled.contains(name) { "Off" } else { "On" },
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_tool(name, cx)),
+                            ),
                         ),
-                    ))
+                    )
                 })),
         };
 

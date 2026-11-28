@@ -3,7 +3,7 @@ use std::ops::Range;
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, ElementInputHandler, Entity, GlobalElementId,
     InspectorElementId, LayoutId, Pixels, Point, SharedString, Size, Style, TextAlign, TextRun,
-    TextStyle, Window, WrappedLine, fill, point, prelude::*, px, relative, rgb, size,
+    TextStyle, Window, WrappedLine, fill, point, prelude::*, px, relative, size,
 };
 
 use super::Prompt;
@@ -288,11 +288,12 @@ impl Element for Editor {
         let focus = prompt.focus.clone();
         let selection = prompt.selection();
         let marked = prompt.marked.clone();
+        let theme = *theme::current(cx);
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if focus.is_focused(window) && !selection.is_empty() {
                 for row in layout.selection_rows(selection.clone()) {
-                    window.paint_quad(fill(row, rgb(theme::FOCUS)));
+                    window.paint_quad(fill(row, theme.selection));
                 }
             }
             for line in &layout.lines {
@@ -311,11 +312,11 @@ impl Element for Editor {
                         point(row.left(), row.bottom() - px(2.)),
                         size(row.size.width, px(1.)),
                     );
-                    window.paint_quad(fill(line, rgb(theme::MUTED)));
+                    window.paint_quad(fill(line, theme.muted));
                 }
             }
             if focus.is_focused(window) && selection.is_empty() {
-                window.paint_quad(fill(layout.range_bounds(selection), rgb(theme::TEXT)));
+                window.paint_quad(fill(layout.range_bounds(selection), theme.text));
             }
         });
         self.0.update(cx, |prompt, _| prompt.layout = Some(layout));

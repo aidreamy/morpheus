@@ -8,6 +8,7 @@ use morpheus::{
 
 use super::{Saved, button, content, message, row, section};
 use crate::component::prompt::{Prompt, Submitted};
+use crate::theme;
 
 pub(crate) struct Providers {
     filter: Entity<Prompt>,
@@ -168,19 +169,24 @@ impl Providers {
 
 impl Render for Providers {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *theme::current(cx);
         let mut body = section().child(self.filter.clone());
         if let Some((name, field)) = &self.editing {
             let field = field.clone();
             let input = field.clone();
             body = body
                 .child(
-                    row(if is_local_provider(name) {
-                        format!("{name} · Server URL")
-                    } else {
-                        format!("{name} · {}", provider_env_var_name(name))
-                    })
+                    row(
+                        &theme,
+                        if is_local_provider(name) {
+                            format!("{name} · Server URL")
+                        } else {
+                            format!("{name} · {}", provider_env_var_name(name))
+                        },
+                    )
                     .child(
                         button(
+                            &theme,
                             "save-provider",
                             if self.saving { "Saving…" } else { "Save" },
                         )
@@ -193,30 +199,32 @@ impl Render for Providers {
                 .child(field);
         }
         content().track_scroll(&self.scroll).child(
-            body.children(self.feedback.clone().map(message)).child(
-                div().flex().flex_col().gap(px(6.)).children(
-                    self.matching_names(self.filter.read(cx).value())
-                        .map(|name| {
-                            let detail = if is_local_provider(name) {
-                                self.setup
-                                    .local_base_url(name)
-                                    .unwrap_or("Local endpoint")
-                                    .to_owned()
-                            } else {
-                                "API key".into()
-                            };
-                            row(format!("{name} · {detail}")).child(
-                                button(
-                                    gpui::SharedString::from(format!("provider-{name}")),
-                                    "Configure",
+            body.children(self.feedback.clone().map(|text| message(&theme, text)))
+                .child(
+                    div().flex().flex_col().gap(px(6.)).children(
+                        self.matching_names(self.filter.read(cx).value())
+                            .map(|name| {
+                                let detail = if is_local_provider(name) {
+                                    self.setup
+                                        .local_base_url(name)
+                                        .unwrap_or("Local endpoint")
+                                        .to_owned()
+                                } else {
+                                    "API key".into()
+                                };
+                                row(&theme, format!("{name} · {detail}")).child(
+                                    button(
+                                        &theme,
+                                        gpui::SharedString::from(format!("provider-{name}")),
+                                        "Configure",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| this.edit(name, window, cx),
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| this.edit(name, window, cx),
-                                )),
-                            )
-                        }),
+                            }),
+                    ),
                 ),
-            ),
         )
     }
 }

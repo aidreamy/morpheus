@@ -1,14 +1,16 @@
-use gpui::{FontWeight, Window, deferred, div, prelude::*, px, rgb, rgba};
+use gpui::{FontWeight, Window, deferred, div, prelude::*, px};
 
 use super::Desktop;
 use crate::{component::tabs, keymap::*, left_panel, theme};
 
 impl Render for Desktop {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *theme::current(cx);
         let strip = tabs::strip(&self.tab_scroll).children(self.chats.iter().enumerate().map(
             |(index, chat)| {
                 let id = chat.entity_id();
                 tabs::tab(
+                    theme,
                     id,
                     chat.read(cx).title().to_owned(),
                     index == self.active,
@@ -41,7 +43,7 @@ impl Render for Desktop {
                         .px(px(20.))
                         .py(px(12.))
                         .border_b_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(theme.border)
                         .child(
                             div()
                                 .id("back-to-chat")
@@ -49,8 +51,8 @@ impl Render for Desktop {
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(5.))
-                                .hover(|style| style.bg(rgb(theme::HOVER)))
-                                .text_color(rgb(theme::MUTED))
+                                .hover(move |style| style.bg(theme.hover))
+                                .text_color(theme.muted)
                                 .text_size(px(13.))
                                 .child("← Chat")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -71,7 +73,7 @@ impl Render for Desktop {
                 .flex_1()
                 .min_h_0()
                 .when(self.sidebar_visible, |body| {
-                    body.child(left_panel::render())
+                    body.child(left_panel::render(&theme))
                 })
                 .child(self.chats[self.active].clone())
         };
@@ -81,8 +83,8 @@ impl Render for Desktop {
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(theme::CANVAS))
-            .text_color(rgb(theme::TEXT))
+            .bg(theme.canvas)
+            .text_color(theme.text)
             .key_context(if self.dialog.is_some() {
                 "CommandDialog"
             } else {
@@ -127,8 +129,8 @@ impl Render for Desktop {
                 }
             }))
             .child(
-                tabs::bar().child(strip).child(
-                    tabs::new_button()
+                tabs::bar(&theme).child(strip).child(
+                    tabs::new_button(&theme)
                         .on_click(cx.listener(|this, _, window, cx| this.open_chat(window, cx))),
                 ),
             )
@@ -144,7 +146,7 @@ impl Render for Desktop {
                         .items_center()
                         .justify_center()
                         .p(px(16.))
-                        .bg(rgba(0x00000066))
+                        .bg(theme.scrim)
                         .child(dialog.view.clone()),
                 )
             }))

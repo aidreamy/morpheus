@@ -2,13 +2,13 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, FontStyle, FontWeight, HighlightStyle, InteractiveText, IntoElement,
-    StrikethroughStyle, StyledText, UnderlineStyle, px, rgb,
+    StrikethroughStyle, StyledText, UnderlineStyle, px,
 };
 use pulldown_cmark::{Event, Tag};
 use url::Url;
 
 use super::Node;
-use crate::theme;
+use crate::theme::Theme;
 
 #[derive(Default)]
 pub(super) struct Text {
@@ -18,9 +18,9 @@ pub(super) struct Text {
 }
 
 impl Text {
-    pub(super) fn from_nodes(nodes: &[Node<'_>]) -> Self {
+    pub(super) fn from_nodes(theme: &Theme, nodes: &[Node<'_>]) -> Self {
         let mut text = Self::default();
-        text.append(nodes, HighlightStyle::default(), true);
+        text.append(theme, nodes, HighlightStyle::default(), true);
         text
     }
 
@@ -35,15 +35,21 @@ impl Text {
             .into_any_element()
     }
 
-    fn append(&mut self, nodes: &[Node<'_>], style: HighlightStyle, links_enabled: bool) {
+    fn append(
+        &mut self,
+        theme: &Theme,
+        nodes: &[Node<'_>],
+        style: HighlightStyle,
+        links_enabled: bool,
+    ) {
         for node in nodes {
             match node {
-                Node::Leaf(event) => self.push_event(event, style),
+                Node::Leaf(event) => self.push_event(theme, event, style),
                 Node::Element(
                     Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. },
                     children,
                 ) => {
-                    self.link(dest_url, children, style, links_enabled);
+                    self.link(theme, dest_url, children, style, links_enabled);
                 }
                 Node::Element(tag, children) => {
                     let mut style = style;
@@ -58,7 +64,7 @@ impl Text {
                         }
                         _ => {}
                     }
-                    self.append(children, style, links_enabled);
+                    self.append(theme, children, style, links_enabled);
                 }
             }
         }
@@ -66,6 +72,7 @@ impl Text {
 
     fn link(
         &mut self,
+        theme: &Theme,
         destination: &str,
         nodes: &[Node<'_>],
         mut style: HighlightStyle,
@@ -74,14 +81,14 @@ impl Text {
         let target = if enabled { web_url(destination) } else { None };
         let start = self.text.len();
         if target.is_some() {
-            style.color = Some(rgb(0xb7cdee).into());
+            style.color = Some(theme.markdown.link);
             style.underline = Some(UnderlineStyle {
                 thickness: px(1.),
                 color: None,
                 wavy: false,
             });
         }
-        self.append(nodes, style, enabled && target.is_none());
+        self.append(theme, nodes, style, enabled && target.is_none());
         if let Some(target) = target
             && self.text.len() > start
         {
@@ -89,13 +96,14 @@ impl Text {
         }
     }
 
-    fn push_event(&mut self, event: &Event<'_>, mut style: HighlightStyle) {
+    fn push_event(&mut self, theme: &Theme, event: &Event<'_>, mut style: HighlightStyle) {
         match event {
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 self.push(text, style)
             }
             Event::Code(text) => {
-                style.background_color = Some(rgb(theme::HOVER).into());
+                style.background_color = Some(theme.hover);
+                style.color.get_or_insert(theme.markdown.code);
                 self.push(text, style);
             }
             Event::SoftBreak => self.push(" ", style),
@@ -131,7 +139,7 @@ mod tests {
     fn keeps_link_and_style_ranges_on_utf8_boundaries() {
         let nodes =
             parse("Olá **[*ação*](https://example.com)** e `猫`.\nPróxima  \nlinha").unwrap();
-        let text = Text::from_nodes(&nodes);
+        let text = Text::from_nodes(&crate::theme::morpheus(), &nodes);
         assert_eq!(text.text, "Olá ação e 猫. Próxima\nlinha");
         let (range, target) = &text.links[0];
         assert_eq!(&text.text[range.clone()], "ação");
@@ -144,7 +152,7 @@ mod tests {
     #[test]
     fn displays_unsafe_links_and_raw_html_as_text() {
         let nodes = parse("[local](file:///tmp/document) <b>trecho</b>").unwrap();
-        let text = Text::from_nodes(&nodes);
+        let text = Text::from_nodes(&crate::theme::morpheus(), &nodes);
         assert_eq!(text.text, "local <b>trecho</b>");
         assert!(text.links.is_empty());
     }

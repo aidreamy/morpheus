@@ -1,14 +1,14 @@
 use aiface::connector::ToolCallMode;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, FontWeight, Modifiers, ScrollHandle, Window,
-    div, prelude::*, px, rgb,
+    div, prelude::*, px,
 };
 use morpheus::ModelEntry;
 
 use super::button;
 use crate::{
     component::prompt::{Prompt, Submitted},
-    theme,
+    theme::{self, Theme},
 };
 
 #[derive(Clone)]
@@ -185,6 +185,7 @@ impl CommandDialog {
 
 impl Render for CommandDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *theme::current(cx);
         let is_picker = matches!(self.body, Body::Choices { .. });
         let scrollable = div()
             .id("command-dialog-options")
@@ -216,11 +217,11 @@ impl Render for CommandDialog {
                         .py(px(8.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .bg(rgb(theme::SURFACE))
+                        .border_color(theme.border)
+                        .bg(theme.surface)
                         .cursor_pointer()
                         .when(*selected == index, |row| {
-                            row.bg(rgb(theme::ACTIVE)).border_color(rgb(theme::FOCUS))
+                            row.bg(theme.selected).border_color(theme.focus)
                         })
                         .child(
                             div()
@@ -237,10 +238,11 @@ impl Render for CommandDialog {
                                         .child(item.label.clone()),
                                 )
                                 .children(
-                                    item.detail.map(|detail| hint(detail).line_height(px(17.))),
+                                    item.detail
+                                        .map(|detail| hint(&theme, detail).line_height(px(17.))),
                                 ),
                         )
-                        .children(is_current.then(|| hint("Current").flex_shrink_0()))
+                        .children(is_current.then(|| hint(&theme, "Current").flex_shrink_0()))
                         .on_mouse_move(cx.listener(move |dialog, _, _, cx| {
                             dialog.point_to_choice(index, cx);
                         }))
@@ -263,6 +265,7 @@ impl Render for CommandDialog {
                     ),
                 )
                 .child(hint(
+                    &theme,
                     "Use /worktree add [path] <branch> to attach or /worktree exit to return.",
                 ))
                 .into_any_element(),
@@ -274,6 +277,7 @@ impl Render for CommandDialog {
             .gap(px(8.))
             .child(
                 button(
+                    &theme,
                     "dismiss-dialog",
                     if matches!(self.body, Body::Worktrees(_)) {
                         "Close"
@@ -285,8 +289,8 @@ impl Render for CommandDialog {
                     button
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .bg(rgb(theme::CHROME))
+                        .border_color(theme.border)
+                        .bg(theme.menu)
                 })
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Confirmed::Close))),
             )
@@ -294,8 +298,8 @@ impl Render for CommandDialog {
                 Body::Rename(field) => {
                     let field = field.clone();
                     Some(
-                        button("confirm-rename", "Rename")
-                            .bg(rgb(theme::ACTIVE))
+                        button(&theme, "confirm-rename", "Rename")
+                            .bg(theme.selected)
                             .on_click(cx.listener(move |dialog, _, _, cx| {
                                 let name = field.read(cx).value().to_owned();
                                 dialog.confirm_name(&name, cx);
@@ -318,8 +322,8 @@ impl Render for CommandDialog {
             .p(px(16.))
             .rounded(px(12.))
             .border_1()
-            .border_color(rgb(theme::FOCUS))
-            .bg(rgb(theme::CHROME))
+            .border_color(theme.menu_border)
+            .bg(theme.menu)
             .shadow_md()
             .when(is_picker, |panel| {
                 panel
@@ -327,7 +331,6 @@ impl Render for CommandDialog {
                     .gap(px(16.))
                     .p(px(20.))
                     .rounded(px(16.))
-                    .border_color(rgb(0x414141))
                     .shadow_lg()
             })
             .on_key_down(cx.listener(|dialog, event: &gpui::KeyDownEvent, _, cx| {
@@ -360,15 +363,15 @@ impl Render for CommandDialog {
             .children(
                 self.feedback
                     .clone()
-                    .map(|feedback| hint(feedback).text_color(rgb(theme::TEXT))),
+                    .map(|feedback| hint(&theme, feedback).text_color(theme.text)),
             )
             .child(footer)
     }
 }
 
-fn hint(text: impl Into<gpui::SharedString>) -> gpui::Div {
+fn hint(theme: &Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .text_size(px(12.))
-        .text_color(rgb(theme::MUTED))
+        .text_color(theme.muted)
         .child(text.into())
 }

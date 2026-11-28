@@ -1,10 +1,10 @@
-use gpui::{App, ClickEvent, FontWeight, Window, div, prelude::*, px, rgb};
+use gpui::{App, ClickEvent, FontWeight, Window, div, prelude::*, px};
 use morpheus::harness::PermissionAction;
 
 use super::agent_loop::Approval;
-use crate::theme;
+use crate::theme::Theme;
 
-pub(super) fn render<F>(approval: &Approval, on_answer: F) -> impl IntoElement
+pub(super) fn render<F>(theme: Theme, approval: &Approval, on_answer: F) -> impl IntoElement
 where
     F: Fn(PermissionAction, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
 {
@@ -17,9 +17,9 @@ where
         .p(px(10.))
         .rounded(px(12.))
         .border_1()
-        .border_color(rgb(theme::HOVER))
-        .bg(rgb(theme::CHROME))
-        .text_color(rgb(theme::TEXT));
+        .border_color(theme.menu_border)
+        .bg(theme.menu)
+        .text_color(theme.text);
     // Let the scrollable details give up space to the composer controls.
     card.style().flex_shrink = Some(2.);
     card.child(
@@ -39,7 +39,7 @@ where
             .overflow_y_scroll()
             .text_size(px(12.))
             .line_height(px(14.))
-            .text_color(rgb(theme::MUTED))
+            .text_color(theme.muted)
             .child(approval.description.clone())
             .child(approval.args.clone()),
     )
@@ -66,8 +66,8 @@ where
                         .cursor_pointer()
                         .text_size(px(12.))
                         .line_height(px(16.))
-                        .bg(rgb(theme::SURFACE))
-                        .hover(|style| style.bg(rgb(theme::HOVER)))
+                        .bg(theme.surface)
+                        .hover(move |style| style.bg(theme.hover))
                         .child(label)
                         .on_click(move |event, window, cx| on_answer(action, event, window, cx))
                 }),

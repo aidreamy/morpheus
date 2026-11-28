@@ -1,12 +1,10 @@
 mod inline;
 
-use gpui::{
-    AnyElement, FontWeight, HighlightStyle, StyledText, TextAlign, div, prelude::*, px, rgb,
-};
+use gpui::{AnyElement, FontWeight, HighlightStyle, StyledText, TextAlign, div, prelude::*, px};
 use morpheus_sdk::tree_sitter::highlight::{HighlightCategory, highlight};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
-use crate::theme;
+use crate::theme::Theme;
 
 const CODE_FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
@@ -52,19 +50,19 @@ fn parse(markdown: &str) -> Option<Vec<Node<'_>>> {
     Some(root)
 }
 
-pub(crate) fn render(markdown: &str) -> AnyElement {
+pub(crate) fn render(theme: &Theme, markdown: &str) -> AnyElement {
     match parse(markdown) {
-        Some(nodes) => Renderer::default().blocks(&nodes),
+        Some(nodes) => Renderer { theme, next_id: 0 }.blocks(&nodes),
         None => div().child(markdown.to_owned()).into_any_element(),
     }
 }
 
-#[derive(Default)]
-struct Renderer {
+struct Renderer<'a> {
+    theme: &'a Theme,
     next_id: usize,
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn id(&mut self) -> usize {
         let id = self.next_id;
         self.next_id += 1;
@@ -103,7 +101,7 @@ impl Renderer {
                     div()
                         .h(px(1.))
                         .w_full()
-                        .bg(rgb(theme::BORDER))
+                        .bg(self.theme.markdown.rule)
                         .into_any_element(),
                 );
             }
@@ -123,16 +121,17 @@ impl Renderer {
                     .text_size(px(font_size))
                     .line_height(px(font_size + 8.))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(self.theme.markdown.heading)
                     .mt(px(4.))
                     .child(self.inline(children))
                     .into_any_element()
             }
             Tag::BlockQuote(_) => div()
                 .border_l_2()
-                .border_color(rgb(theme::FOCUS))
+                .border_color(self.theme.focus)
                 .pl(px(12.))
                 .py(px(2.))
-                .text_color(rgb(theme::MUTED))
+                .text_color(self.theme.markdown.quote)
                 .child(self.blocks(children))
                 .into_any_element(),
             Tag::List(start) => self.list(*start, children),
@@ -144,7 +143,7 @@ impl Renderer {
     }
 
     fn inline(&mut self, nodes: &[Node<'_>]) -> AnyElement {
-        inline::Text::from_nodes(nodes).render(self.id())
+        inline::Text::from_nodes(self.theme, nodes).render(self.id())
     }
 
     fn list(&mut self, start: Option<u64>, items: &[Node<'_>]) -> AnyElement {
@@ -177,7 +176,7 @@ impl Renderer {
                 div()
                     .min_w(px(14.))
                     .flex_shrink_0()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(self.theme.muted)
                     .child(marker),
             )
             .child(div().flex_1().min_w_0().child(self.blocks(children)))
@@ -185,11 +184,12 @@ impl Renderer {
     }
 
     fn code(&mut self, kind: &CodeBlockKind<'_>, children: &[Node<'_>]) -> AnyElement {
+        let theme = self.theme;
         let language = match kind {
             CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or_default(),
             CodeBlockKind::Indented => "",
         };
-        let source = inline::Text::from_nodes(children).text;
+        let source = inline::Text::from_nodes(theme, children).text;
         let source = source.strip_suffix('\n').unwrap_or(&source);
         let spans = highlight(source, &language.to_ascii_lowercase()).unwrap_or_default();
         let mut last_end = 0;
@@ -200,17 +200,17 @@ impl Renderer {
             }
             last_end = span.end;
             let color = match span.category {
-                HighlightCategory::Keyword => 0xcab0dd,
-                HighlightCategory::String => 0xb8ceaa,
-                HighlightCategory::Comment => theme::MUTED,
-                HighlightCategory::Type | HighlightCategory::Builtin => 0xa5cbd2,
-                HighlightCategory::Function => 0xb0c4e6,
-                HighlightCategory::Number => 0xd9b599,
+                HighlightCategory::Keyword => theme.syntax.keyword,
+                HighlightCategory::String => theme.syntax.string,
+                HighlightCategory::Comment => theme.syntax.comment,
+                HighlightCategory::Type | HighlightCategory::Builtin => theme.syntax.data_type,
+                HighlightCategory::Function => theme.syntax.function,
+                HighlightCategory::Number => theme.syntax.number,
             };
             Some((
                 start..span.end,
                 HighlightStyle {
-                    color: Some(rgb(color).into()),
+                    color: Some(color),
                     ..Default::default()
                 },
             ))
@@ -223,15 +223,16 @@ impl Renderer {
             .min_w_0()
             .rounded(px(9.))
             .border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::CHROME))
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .text_color(theme.markdown.code_block)
             .when(!language.is_empty(), |block| {
                 block.child(
                     div()
                         .px(px(12.))
                         .pt(px(6.))
                         .text_size(px(12.))
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme.muted)
                         .child(language.to_owned()),
                 )
             })
@@ -250,6 +251,7 @@ impl Renderer {
     }
 
     fn table(&mut self, alignments: &[Alignment], children: &[Node<'_>]) -> AnyElement {
+        let theme = self.theme;
         let rows = children.iter().enumerate().filter_map(|(index, row)| {
             let Node::Element(tag @ (Tag::TableHead | Tag::TableRow), cells) = row else {
                 return None;
@@ -258,10 +260,11 @@ impl Renderer {
                 div()
                     .flex()
                     .when(index > 0, |row| {
-                        row.border_t_1().border_color(rgb(theme::BORDER))
+                        row.border_t_1().border_color(theme.markdown.table_border)
                     })
                     .when(matches!(tag, Tag::TableHead), |row| {
-                        row.bg(rgb(theme::SURFACE))
+                        row.bg(theme.surface)
+                            .text_color(theme.markdown.table_header)
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .children(cells.iter().zip(alignments).enumerate().filter_map(
@@ -276,7 +279,7 @@ impl Renderer {
                                     .px(px(10.))
                                     .py(px(6.))
                                     .when(column > 0, |cell| {
-                                        cell.border_l_1().border_color(rgb(theme::BORDER))
+                                        cell.border_l_1().border_color(theme.markdown.table_border)
                                     })
                                     .text_align(match alignment {
                                         Alignment::Center => TextAlign::Center,
@@ -300,7 +303,7 @@ impl Renderer {
             .min_w_0()
             .rounded(px(9.))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(theme.markdown.table_border)
             .overflow_x_scroll()
             .child(body)
             .into_any_element()

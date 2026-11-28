@@ -1,11 +1,11 @@
 use gpui::{
-    App, ClickEvent, Div, EntityId, PathBuilder, ScrollHandle, Stateful, Window, canvas, div,
-    point, prelude::*, px, rgb,
+    App, ClickEvent, Div, EntityId, Hsla, PathBuilder, ScrollHandle, Stateful, Window, canvas, div,
+    point, prelude::*, px,
 };
 
-use crate::theme;
+use crate::theme::Theme;
 
-pub(crate) fn bar() -> Div {
+pub(crate) fn bar(theme: &Theme) -> Div {
     div()
         .flex()
         .items_center()
@@ -14,8 +14,8 @@ pub(crate) fn bar() -> Div {
         .px(px(8.))
         .flex_shrink_0()
         .border_b_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::CHROME))
+        .border_color(theme.border)
+        .bg(theme.panel)
 }
 
 pub(crate) fn strip(scroll: &ScrollHandle) -> Stateful<Div> {
@@ -30,12 +30,15 @@ pub(crate) fn strip(scroll: &ScrollHandle) -> Stateful<Div> {
 }
 
 pub(crate) fn tab(
+    theme: Theme,
     id: EntityId,
     title: String,
     active: bool,
     select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let surface = theme.surface;
+    let foreground = if active { theme.text } else { theme.muted };
     div()
         .id(("chat-tab", id))
         .flex()
@@ -45,10 +48,8 @@ pub(crate) fn tab(
         .h(px(34.))
         .pr(px(4.))
         .rounded(px(7.))
-        .when(active, |tab| tab.bg(rgb(theme::ACTIVE)))
-        .when(!active, |tab| {
-            tab.hover(|style| style.bg(rgb(theme::SURFACE)))
-        })
+        .when(active, |tab| tab.bg(theme.selected))
+        .when(!active, |tab| tab.hover(move |style| style.bg(surface)))
         .child(
             div()
                 .id("select-tab")
@@ -60,10 +61,7 @@ pub(crate) fn tab(
                 .h_full()
                 .pl(px(12.))
                 .cursor_pointer()
-                .child(icon(
-                    Icon::Chat,
-                    if active { theme::TEXT } else { theme::MUTED },
-                ))
+                .child(icon(Icon::Chat, foreground))
                 .when(!title.is_empty(), |tab| {
                     tab.child(
                         div()
@@ -72,24 +70,25 @@ pub(crate) fn tab(
                             .truncate()
                             .line_height(px(18.))
                             .text_size(px(12.))
-                            .text_color(rgb(if active { theme::TEXT } else { theme::MUTED }))
+                            .text_color(foreground)
                             .child(title),
                     )
                 })
                 .on_click(select),
         )
         .child(
-            icon_button("close-tab", Icon::Close)
+            icon_button(&theme, "close-tab", Icon::Close)
                 .size(px(24.))
                 .on_click(close),
         )
 }
 
-pub(crate) fn new_button() -> Stateful<Div> {
-    icon_button("new-tab", Icon::Add).size(px(32.))
+pub(crate) fn new_button(theme: &Theme) -> Stateful<Div> {
+    icon_button(theme, "new-tab", Icon::Add).size(px(32.))
 }
 
-fn icon_button(id: &'static str, glyph: Icon) -> Stateful<Div> {
+fn icon_button(theme: &Theme, id: &'static str, glyph: Icon) -> Stateful<Div> {
+    let hover = theme.hover;
     div()
         .id(id)
         .flex()
@@ -98,8 +97,8 @@ fn icon_button(id: &'static str, glyph: Icon) -> Stateful<Div> {
         .flex_shrink_0()
         .cursor_pointer()
         .rounded(px(5.))
-        .hover(|style| style.bg(rgb(theme::HOVER)))
-        .child(icon(glyph, theme::MUTED))
+        .hover(move |style| style.bg(hover))
+        .child(icon(glyph, theme.muted))
 }
 
 enum Icon {
@@ -108,7 +107,7 @@ enum Icon {
     Chat,
 }
 
-fn icon(glyph: Icon, color: u32) -> impl IntoElement {
+fn icon(glyph: Icon, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -137,7 +136,7 @@ fn icon(glyph: Icon, color: u32) -> impl IntoElement {
                 }
             }
             if let Ok(path) = path.build() {
-                window.paint_path(path, rgb(color));
+                window.paint_path(path, color);
             }
         },
     )

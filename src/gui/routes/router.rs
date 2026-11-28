@@ -11,6 +11,7 @@ use morpheus::{
 
 use super::{Saved, button, content, message, row, section};
 use crate::component::prompt::{Prompt, Submitted};
+use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Chain {
@@ -174,6 +175,7 @@ impl Router {
 
 impl Render for Router {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *theme::current(cx);
         let entries = self.entries();
         let query = self.filter.read(cx).value().trim();
         let matches: Vec<_> = self
@@ -201,10 +203,8 @@ impl Render for Router {
                 ]
                 .into_iter()
                 .map(|(chain, label)| {
-                    button(label, label)
-                        .when(self.chain == chain, |tab| {
-                            tab.bg(gpui::rgb(crate::theme::ACTIVE))
-                        })
+                    button(&theme, label, label)
+                        .when(self.chain == chain, |tab| tab.bg(theme.selected))
                         .on_click(cx.listener(move |router, _, _, cx| {
                             router.chain = chain;
                             cx.notify();
@@ -212,47 +212,48 @@ impl Render for Router {
                 }),
             )
             .child(
-                button("save-routes", "Save")
+                button(&theme, "save-routes", "Save")
                     .on_click(cx.listener(|router, _, _, cx| router.save(cx))),
             );
 
         content().child(
             section()
                 .child(controls)
-                .children(self.feedback.clone().map(message))
+                .children(self.feedback.clone().map(|text| message(&theme, text)))
                 .when(entries.is_empty(), |body| {
-                    body.child(message("Uses the active model for summarization."))
+                    body.child(message(&theme, "Uses the active model for summarization."))
                 })
                 .children(entries.iter().enumerate().map(|(index, entry)| {
-                    row(format!(
-                        "{}. {} / {}",
-                        index + 1,
-                        entry.provider,
-                        entry.model
-                    ))
+                    row(
+                        &theme,
+                        format!("{}. {} / {}", index + 1, entry.provider, entry.model),
+                    )
                     .children((index > 0).then(|| {
-                        button(("fallback-up", index), "↑").on_click(
+                        button(&theme, ("fallback-up", index), "↑").on_click(
                             cx.listener(move |router, _, _, cx| router.move_entry(index, -1, cx)),
                         )
                     }))
                     .children((index + 1 < entries.len()).then(|| {
-                        button(("fallback-down", index), "↓").on_click(
+                        button(&theme, ("fallback-down", index), "↓").on_click(
                             cx.listener(move |router, _, _, cx| router.move_entry(index, 1, cx)),
                         )
                     }))
                     .child(
-                        button(("fallback-remove", index), "Remove").on_click(
+                        button(&theme, ("fallback-remove", index), "Remove").on_click(
                             cx.listener(move |router, _, _, cx| router.remove(index, cx)),
                         ),
                     )
                 }))
                 .child(self.filter.clone())
                 .when(matches.is_empty(), |body| {
-                    body.child(message(if self.loading {
-                        "Loading models…"
-                    } else {
-                        "No models available to add."
-                    }))
+                    body.child(message(
+                        &theme,
+                        if self.loading {
+                            "Loading models…"
+                        } else {
+                            "No models available to add."
+                        },
+                    ))
                 })
                 .when(!matches.is_empty(), |body| {
                     body.child(
@@ -261,15 +262,16 @@ impl Render for Router {
                                 .map(|index| {
                                     let model = matches[index].clone();
                                     let view = view.clone();
-                                    row(format!("{} / {}", model.provider, model.model))
+                                    row(&theme, format!("{} / {}", model.provider, model.model))
                                         .h(px(46.))
-                                        .child(button(("add-fallback", index), "Add").on_click(
-                                            move |_, _, cx| {
-                                                let _ = view.update(cx, |router, cx| {
-                                                    router.add(model.clone(), cx)
-                                                });
-                                            },
-                                        ))
+                                        .child(
+                                            button(&theme, ("add-fallback", index), "Add")
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = view.update(cx, |router, cx| {
+                                                        router.add(model.clone(), cx)
+                                                    });
+                                                }),
+                                        )
                                 })
                                 .collect::<Vec<_>>()
                         })

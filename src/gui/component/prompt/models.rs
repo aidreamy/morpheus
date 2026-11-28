@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
-    Context, CursorStyle, Div, MouseButton, Stateful, Window, div, prelude::*, px, relative, rgb,
-    rgba,
+    Context, CursorStyle, Div, MouseButton, Stateful, Window, div, prelude::*, px, relative,
 };
 use morpheus::{ModelEntry, assembly::agent_runtime, models};
 
@@ -82,6 +81,7 @@ impl Prompt {
     }
 
     pub(super) fn render_draft(&self, draft: &Draft, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = theme::current(cx);
         let preview = draft
             .text
             .lines()
@@ -92,7 +92,7 @@ impl Prompt {
             .id("prompt-draft")
             .cursor(CursorStyle::IBeam)
             .text_size(px(15.))
-            .text_color(rgb(theme::TEXT))
+            .text_color(theme.text)
             .child(
                 div()
                     .w_full()
@@ -117,6 +117,7 @@ impl Prompt {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = *theme::current(cx);
         let focused = self.focus.is_focused(window);
         let search = self
             .render_input("model-search", cx)
@@ -127,8 +128,8 @@ impl Prompt {
             .py(px(9.))
             .rounded(px(8.))
             .border_1()
-            .border_color(rgba(if focused { 0xffffff22 } else { 0xffffff16 }))
-            .bg(rgb(theme::SURFACE))
+            .border_color(theme.prompt.border(focused))
+            .bg(theme.prompt.fill)
             .when(self.text.is_empty(), |input| {
                 input.child(
                     div()
@@ -137,7 +138,7 @@ impl Prompt {
                         .top(px(9.))
                         .text_size(px(13.))
                         .line_height(LINE_HEIGHT)
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(theme.muted)
                         .child("Search by model or provider"),
                 )
             });
@@ -152,6 +153,7 @@ impl Prompt {
             .bottom(relative(1.))
             .pb(px(8.))
             .child(self.model_picker.render(
+                theme,
                 &self.text,
                 search,
                 list_height,

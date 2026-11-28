@@ -1,10 +1,15 @@
-use gpui::{App, ClickEvent, PathBuilder, Window, canvas, div, point, prelude::*, px, rgb};
+use gpui::{
+    App, ClickEvent, Div, PathBuilder, Stateful, Window, canvas, div, point, prelude::*, px,
+};
 
-use crate::theme;
+use crate::theme::Theme;
 
 pub(super) fn render(
+    theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
+    let hover = theme.action_hover;
+    let foreground = theme.action_text;
     div()
         .id("send-prompt")
         .flex()
@@ -13,15 +18,15 @@ pub(super) fn render(
         .flex_shrink_0()
         .size(px(36.))
         .rounded(px(11.))
-        .bg(rgb(theme::TEXT))
-        .hover(|style| style.bg(rgb(0xf0f0f0)))
+        .bg(theme.action)
+        .hover(move |style| style.bg(hover))
         .block_mouse_except_scroll()
         .cursor_pointer()
         .on_click(on_click)
         .child(
             canvas(
                 |_, _, _| (),
-                |bounds, (), window, _| {
+                move |bounds, (), window, _| {
                     let mut path = PathBuilder::fill();
                     let at = |x, y| bounds.origin + point(px(x), px(y));
                     path.move_to(at(15.5, 2.5));
@@ -38,7 +43,7 @@ pub(super) fn render(
                     path.line_to(at(2.5, 16.75));
                     path.close();
                     if let Ok(path) = path.build() {
-                        window.paint_path(path, rgb(theme::SURFACE));
+                        window.paint_path(path, foreground);
                     }
                 },
             )

@@ -1,13 +1,13 @@
 mod input;
 mod layout;
+mod mode_preview;
 mod models;
 mod send_button;
 
 use std::ops::Range;
 
 use gpui::{
-    BoxShadow, CursorStyle, Div, EventEmitter, FocusHandle, MouseButton, Stateful, Window, div,
-    point, prelude::*, px, rgb, rgba,
+    CursorStyle, Div, EventEmitter, FocusHandle, MouseButton, Stateful, Window, div, prelude::*, px,
 };
 
 use layout::{Editor, LINE_HEIGHT, Layout};
@@ -34,6 +34,7 @@ pub(crate) struct Prompt {
     menu: Menu,
     model_picker: ModelPicker,
     model_draft: Option<Draft>,
+    preview_form: mode_preview::Form,
     field: Option<Field>,
 }
 
@@ -60,6 +61,7 @@ impl Prompt {
             menu: Menu::default(),
             model_picker: ModelPicker::default(),
             model_draft: None,
+            preview_form: mode_preview::Form::default(),
             field: None,
         }
     }
@@ -110,6 +112,11 @@ impl Prompt {
 
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
+        cx.notify();
+    }
+
+    fn cycle_mode_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_form = self.preview_form.next();
         cx.notify();
     }
 
@@ -200,6 +207,7 @@ impl Prompt {
     }
 
     fn render_input(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = theme::current(cx);
         div()
             .id(id)
             .track_focus(&self.focus)
@@ -207,7 +215,7 @@ impl Prompt {
             .flex()
             .flex_col()
             .text_size(px(15.))
-            .text_color(rgb(theme::TEXT))
+            .text_color(theme.text)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -218,6 +226,8 @@ impl Prompt {
     }
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *theme::current(cx);
+        let avatar_color = self.preview_form.base_color(&theme.sprite);
         let searching = self.model_draft.is_some();
         let focused = !searching && self.focus.is_focused(window);
         let can_send = !searching
@@ -242,17 +252,12 @@ impl Prompt {
             .py(vertical_padding)
             .rounded(px(16.))
             .border_1()
-            .border_color(rgba(if focused { 0xffffff22 } else { 0xffffff16 }))
-            .bg(rgb(theme::SURFACE))
-            .shadow(vec![BoxShadow {
-                color: rgba(0x00000033).into(),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(8.),
-                spread_radius: px(0.),
-            }])
+            .border_color(theme.prompt.composer_border(avatar_color, focused))
+            .bg(theme.prompt.fill)
             .when(can_send, |input| {
                 input.child(div().absolute().right(px(16.)).bottom(px(21.)).child(
                     send_button::render(
+                        &theme,
                         cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
                     ),
                 ))
@@ -271,11 +276,14 @@ impl Prompt {
                     .top_0()
                     .left(px(16.))
                     .right(px(16.))
-                    .h(px(52.))
-                    .rounded(px(16.))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::CHROME)),
+                    // Stop where the editor starts so the translucent fills meet once.
+                    .h(frame_top)
+                    .rounded_t(px(16.))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme.prompt.composer_border(avatar_color, false))
+                    .bg(theme.prompt.fill),
             )
             .child(input)
     }
@@ -283,6 +291,7 @@ impl Prompt {
 
 impl Render for Prompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *theme::current(cx);
         if let Some(field) = &self.field {
             return self
                 .render_input("route-input", cx)
@@ -291,13 +300,9 @@ impl Render for Prompt {
                 .px(px(12.))
                 .py(px(8.))
                 .rounded(px(8.))
-                .bg(rgb(theme::SURFACE))
+                .bg(theme.prompt.fill)
                 .border_1()
-                .border_color(rgb(if self.focus.is_focused(window) {
-                    theme::FOCUS
-                } else {
-                    theme::BORDER
-                }))
+                .border_color(theme.prompt.border(self.focus.is_focused(window)))
                 .when(self.text.is_empty(), |input| {
                     input.child(
                         div()
@@ -306,22 +311,24 @@ impl Render for Prompt {
                             .left(px(13.))
                             .text_size(px(14.))
                             .line_height(LINE_HEIGHT)
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(theme.muted)
                             .child(field.placeholder),
                     )
                 })
                 .into_any_element();
         }
         let searching = self.model_draft.is_some();
-        div()
+        let composer = div()
             .relative()
             .flex()
             .flex_col()
+            .flex_1()
             .min_h_0()
             .min_w_0()
             .when(!searching, |prompt| {
                 let view = cx.entity().downgrade();
                 prompt.children(self.menu.render(
+                    theme,
                     &self.text,
                     (window.viewport_size().height - px(218.)).min(px(294.)),
                     move |command, _, window, cx| {
@@ -340,7 +347,22 @@ impl Render for Prompt {
             .child(self.render_composer(window, cx))
             .when(searching, |prompt| {
                 prompt.child(self.render_models(window, cx))
-            })
+            });
+        div()
+            .flex()
+            .items_end()
+            .gap(px(8.))
+            .min_h_0()
+            .min_w_0()
+            .child(mode_preview::render(
+                self.preview_form,
+                window.viewport_size().width < px(640.),
+                cx.listener(|prompt, _, window, cx| {
+                    prompt.cycle_mode_preview(cx);
+                    prompt.focus(window);
+                }),
+            ))
+            .child(composer)
             .into_any_element()
     }
 }

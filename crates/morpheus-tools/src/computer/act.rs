@@ -27,11 +27,9 @@
 //!
 //! Dropping the call cancels pending actions at the next input boundary.
 //! The OS may still finish an input operation already dispatched to it.
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::{sync::atomic::AtomicBool, time::Duration};
 
+use super::execution::{self, ensure_running};
 use super::keyboard::{self, MAX_WAIT_MS};
 use super::observation::Observations;
 use super::recovery;
@@ -68,27 +66,11 @@ pub(super) async fn act_with(
     validate_chain(input, ACT_CHAIN_MAX_DEPTH)?;
     // `spawn_blocking` needs 'static - clone the (small) input struct in.
     let owned = input.clone();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let _cancel_on_drop = CancelOnDrop(cancelled.clone());
-    tokio::task::spawn_blocking(move || act_blocking(&owned, observations.as_ref(), &cancelled))
-        .await
-        .map_err(|e| format!("computer_act: blocking task failed: {e}"))?
-}
-
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-pub(super) fn ensure_running(cancelled: &AtomicBool) -> Result<(), String> {
-    if cancelled.load(Ordering::Acquire) {
-        Err("computer_act: the call was canceled before sending input".into())
-    } else {
-        Ok(())
-    }
+    execution::blocking("computer_act", move |cancelled| {
+        let _desktop = execution::acquire(cancelled, None)?;
+        act_blocking(&owned, observations.as_ref(), cancelled)
+    })
+    .await
 }
 
 /// Validate the WHOLE chain up front (shape + per-step rules) before any
@@ -386,7 +368,8 @@ fn run_step(
 ) -> Result<String, String> {
     // Wait step: a plain pause (validated standalone).
     if let Some(ms) = step.wait {
-        return Ok(keyboard::run_wait_step(ms));
+        execution::pause(cancelled, Duration::from_millis(ms))?;
+        return Ok(format!("waited {ms} ms"));
     }
     // Hold/release steps (validated standalone): persistent keyboard state.
     if let Some(names) = &step.hold {

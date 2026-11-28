@@ -74,6 +74,10 @@ pub fn validate(step: &ComputerAct, tool: &str) -> Result<(), String> {
         ));
     }
 
+    validate_payload(step, tool)
+}
+
+pub(super) fn validate_payload(step: &ComputerAct, tool: &str) -> Result<(), String> {
     // Payload validation BEFORE dispatching, so a malformed call fails fast
     // instead of auto-waiting for an element that was never the problem.
     match step.action.unwrap_or_default() {
@@ -193,7 +197,7 @@ fn dispatch_action(
         .as_deref()
         .expect("validated: semantic step carries a selector");
     let deadline = std::time::Instant::now();
-    let check_cancelled = || cancelled.map_or(Ok(()), super::act::ensure_running);
+    let check_cancelled = || cancelled.map_or(Ok(()), super::execution::ensure_running);
     let element = loop {
         check_cancelled()?;
         if let Some(element) = super::select_target(locator, step.nth, tool)?

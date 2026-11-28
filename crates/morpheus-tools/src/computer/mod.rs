@@ -31,12 +31,15 @@ pub mod act;
 pub mod apps;
 pub mod control;
 pub mod errors;
+mod execution;
 pub mod keyboard;
 pub mod mouse;
 mod observation;
 mod pointer_target;
 mod recovery;
+pub mod routine;
 pub mod screenshot;
+pub mod sequence;
 pub mod snapshot;
 pub mod surface;
 pub mod touch;
@@ -52,7 +55,11 @@ pub use act::act;
 pub use apps::AppsResult;
 pub use apps::apps;
 pub use control::control;
+pub use routine::{
+    ComputerRoutine, ComputerRoutineList, PreparedRoutine, RoutineOutput, RoutineSummary,
+};
 pub use screenshot::screenshot;
+pub use sequence::{ComputerSequence, SequenceOutput, SequenceStep};
 pub use snapshot::snapshot;
 pub use types::{
     ActAction, ActGuard, ActOutput, AppInfo, AppsOutput, AppsTarget, ComputerAct, ComputerApps,
@@ -71,63 +78,93 @@ use xa11y::AppExt;
 
 use crate::ToolDescription;
 
-/// Resolve an application by exact `name` or `pid`.
-///
-/// An exact name keeps priority. On a miss the lookup retries with a
-/// normalized comparison (trim + case-insensitive, then a unique substring)
-/// so the everyday near-miss - `chrome` for `Google Chrome` - costs no extra
-/// tool call. Only a UNIQUE candidate is substituted: acting on the wrong
-/// application is worse than reporting the miss, which already carries the
-/// candidate list.
+/// Resolve a unique application in one lookup budget.
 pub(crate) fn resolve_app(
     name: Option<&str>,
     pid: Option<u32>,
     timeout: std::time::Duration,
     tool: &str,
 ) -> Result<xa11y::App, String> {
-    let name = name.map(str::trim).filter(|s| !s.is_empty());
-    match (name, pid) {
-        (Some(name), None) => xa11y::App::by_name(name, timeout)
-            .or_else(|err| fuzzy_app(name, timeout).ok_or(err))
-            .map_err(|e| errors::render_app_miss(tool, &e)),
+    use std::time::{Duration, Instant};
+
+    let field = match tool {
+        "computer_control" | "computer_screenshot" => "app",
+        _ => "name",
+    };
+    let name = name.map(str::trim).filter(|name| !name.is_empty());
+    let name = match (name, pid) {
+        (Some(name), None) => name,
         (None, Some(pid)) => {
-            xa11y::App::by_pid(pid, timeout).map_err(|e| errors::render_app_miss(tool, &e))
+            return xa11y::App::by_pid(pid, timeout)
+                .map_err(|error| errors::render_app_miss(tool, &error));
         }
-        (None, None) => Err(format!("{tool}: provide `name` or `pid`")),
-        (Some(_), Some(_)) => Err(format!("{tool}: provide `name` or `pid`, not both")),
+        (None, None) => return Err(format!("{tool}: provide `{field}` or `pid`")),
+        (Some(_), Some(_)) => return Err(format!("{tool}: provide `{field}` or `pid`, only one")),
+    };
+    let started = Instant::now();
+    loop {
+        let mut apps = xa11y::App::list().map_err(|error| errors::render_app_miss(tool, &error))?;
+        let mut applications = std::collections::HashSet::new();
+        apps.retain(|app| {
+            app.pid
+                .is_none_or(|pid| applications.insert((pid, app.name.clone())))
+        });
+        let names: Vec<_> = apps.iter().map(|app| app.name.as_str()).collect();
+        match app_match(name, &names) {
+            Ok(Some(index)) => return Ok(apps.swap_remove(index)),
+            Ok(None) => {}
+            Err(indices) => {
+                let matches: Vec<_> = indices
+                    .iter()
+                    .map(|index| {
+                        let app = &apps[*index];
+                        format!("{:?} (PID {:?})", app.name, app.pid)
+                    })
+                    .collect();
+                return Err(format!(
+                    "{tool}: `{field}` {name:?} is ambiguous. Use a PID from {}.",
+                    matches.join(", ")
+                ));
+            }
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(format!(
+                "{tool}: no app matches `{field}` {name:?}. Check computer_apps for running names or target transient UI with `surface`."
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
-/// Unique normalized match for a name that missed an exact lookup.
-fn fuzzy_app(name: &str, timeout: std::time::Duration) -> Option<xa11y::App> {
-    let apps = xa11y::App::list().ok()?;
-    let resolved = unique_fuzzy_name(name, apps.iter().map(|app| app.name.as_str()))?;
-    // `App::by_name` refuses names carrying a double quote (the selector
-    // grammar cannot escape it); those are outside this convenience path.
-    xa11y::App::by_name(resolved, timeout).ok()
-}
-
-/// The single application name among `candidates` that matches `needle`
-/// case-insensitively (equal, or one containing the other).
-///
-/// Blank names never match: `"chrome".contains("")` is true, so an unnamed
-/// application would otherwise become the unique match for EVERY miss - the
-/// wrong-application outcome this helper exists to prevent.
-fn unique_fuzzy_name<'a>(
-    needle: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
-    let needle = needle.trim().to_lowercase();
+fn app_match(needle: &str, names: &[&str]) -> Result<Option<usize>, Vec<usize>> {
+    let needle = needle.trim();
     if needle.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let mut matches = candidates.into_iter().filter(|candidate| {
-        let candidate = candidate.trim().to_lowercase();
-        !candidate.is_empty()
-            && (candidate == needle || candidate.contains(&needle) || needle.contains(&candidate))
-    });
-    let only = matches.next()?;
-    matches.next().is_none().then_some(only)
+    let normalized = needle.to_lowercase();
+    let mut matches = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, candidate) in names.iter().enumerate() {
+        let candidate = candidate.trim();
+        let folded = candidate.to_lowercase();
+        if candidate == needle {
+            matches[0].push(i);
+        } else if folded == normalized {
+            matches[1].push(i);
+        } else if !folded.is_empty()
+            && (folded.contains(&normalized) || normalized.contains(&folded))
+        {
+            matches[2].push(i);
+        }
+    }
+    for tier in matches {
+        match tier.as_slice() {
+            [] => {}
+            [index] => return Ok(Some(*index)),
+            _ => return Err(tier),
+        }
+    }
+    Ok(None)
 }
 
 /// Select a single target before dispatch. Explicit ordinals keep their
@@ -187,6 +224,7 @@ pub(crate) fn shared_input_sim() -> Result<xa11y::InputSim, String> {
 /// tools and the current session’s observation references.
 pub struct Computer {
     observations: observation::Observations,
+    routines: routine::Routines,
     /// MCP Tool description for `computer_apps`.
     pub description_apps: ToolDescription,
     /// MCP Tool description for `computer_snapshot`.
@@ -201,6 +239,10 @@ pub struct Computer {
     /// MCP Tool description for `computer_control` (pointer + keyboard
     /// pipeline).
     pub description_control: ToolDescription,
+    /// MCP Tool description for a mixed, window-scoped sequence.
+    pub description_sequence: ToolDescription,
+    pub description_routine: ToolDescription,
+    pub description_routine_list: ToolDescription,
     /// MCP Tool description for `computer_windows` (window list +
     /// management).
     pub description_windows: ToolDescription,
@@ -218,6 +260,10 @@ impl Computer {
     pub fn new() -> Self {
         Self {
             observations: observation::Observations::default(),
+            routines: routine::Routines::default(),
+            description_routine: routine::description(),
+            description_routine_list: routine::list_description(),
+            description_sequence: sequence::description(),
             description_apps: serde_json::json!({
                 "name": "computer_apps",
                 "description": concat!(
@@ -228,8 +274,8 @@ impl Computer {
                     "\n\nWith target \"focused\" (default \"all\") it instead reports the ",
                     "FOREGROUND application and the element inside it that currently ",
                     "holds keyboard focus (role, name, current value, role path) - the ",
-                    "cheap 'where will my keystrokes go?' check before computer_keyboard, ",
-                    "which types into the focused element."
+                    "cheap focus check before keyboard input. Prefer computer_sequence ",
+                    "to scope keyboard input to an expected focused element."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -516,6 +562,10 @@ impl Computer {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "window": {
+                            "type": "string",
+                            "description": "Bound an annotated capture to one visible window matching this selector. Requires annotate and app or pid."
+                        },
                         "annotate": {
                             "type": "boolean",
                             "description": "Draw a labeled box on every matching element and return a legend mapping each tag to a selector computer_act accepts. Requires `app` or `pid`; mutually exclusive with `region`. Default false."
@@ -929,21 +979,18 @@ impl Computer {
                     "\n\nClick actions accept `count` (2 = double-click) and `held` ",
                     "modifiers (ctrl+click = held [\"ctrl\"] + click); key + held = ",
                     "chord (key `a` + held [\"ctrl\"] = select all; keys are lowercase - ",
-                    "for uppercase hold `shift`); `text` types any literal string and ",
-                    "rejects `held`. A `wait` step (millisecond cap 10 s, standalone - no ",
-                    "other fields) gives the app time to catch up: click the menu item ",
-                    "that opens a rename box, then {\"wait\": 600}, then type into the ",
-                    "field it created. `action: drag` moves the pressed button from the ",
-                    "start to the end point over `duration_ms` (default 150, min 50) - ",
+                    "for uppercase hold `shift`); `text` types literal text supported by the ",
+                    "keyboard layout and rejects `held`. Use computer_sequence with a ",
+                    "focused target and conditions for workflows that depend on UI transitions. ",
+                    "A standalone `wait` pauses for up to 10 seconds. `action: drag` moves the pressed button from the ",
+                    "start to the end point over `duration_ms` (default 150, range 50–10000) - ",
                     "endpoints must share the form: x/y + x2/y2, or selector + ",
                     "to_selector. `action: up` needs no target. A `hold` step presses ",
-                    "keys down and LEAVES them down across steps (clicks land as ",
-                    "ctrl+click, typed text lands shifted); a `release` step puts them ",
-                    "back up - both standalone, like `wait`; `release: [\"all\"]` puts ",
-                    "back every key a `hold` left down. If the target appears ",
-                    "in computer_snapshot, prefer computer_act - it is semantic and ",
-                    "auto-waits. Each step report ends with an `after:` line (target's ",
-                    "fresh state, foreground app, focused element), and a selector ",
+                    "keys down across steps for gestures such as ctrl+click. Release ",
+                    "the keys with a standalone `release` step or `release: [\"all\"]`. ",
+                    "Prefer computer_act for accessible targets and computer_sequence ",
+                    "when the result depends on focus or other conditions. The `after:` ",
+                    "line reports the affected target and foreground app when available. A selector ",
                     "that matches several elements requires `nth` or a narrower selector. In Build ",
                     "mode the element form asks for approval; the ",
                     "coordinate form is denied (coordinates go stale when the approval ",
@@ -1056,6 +1103,7 @@ impl Computer {
                                 "duration_ms": {
                                     "type": "integer",
                                     "minimum": 50,
+                                    "maximum": 10000,
                                     "description": "Total duration of a `drag` movement in milliseconds (default 150)."
                                 },
                                 "key": {
@@ -1070,7 +1118,7 @@ impl Computer {
                                     "type": "integer",
                                     "minimum": 1,
                                     "maximum": 10000,
-                                    "description": "Milliseconds to WAIT as a STANDALONE step (no other fields): gives the app time to open a dialog or create an ephemeral field before the next step acts - e.g. click the menu item, then {\"wait\": 600}, then type into the rename box."
+                                    "description": "Standalone pause capped at 10 seconds. Prefer a condition in computer_sequence when the next step depends on a transition."
                                 },
                                 "hold": {
                                     "type": "array",
@@ -1415,5 +1463,45 @@ impl Computer {
     /// unavailable input backend.
     pub async fn control(&self, input: &ComputerControl) -> Result<ControlOutput, String> {
         control::control_with(input, Some(self.observations.clone())).await
+    }
+
+    /// Execute a mixed sequence bound to a window in this computer session.
+    pub async fn sequence(&self, input: &ComputerSequence) -> Result<SequenceOutput, String> {
+        sequence::run(input.clone(), self.observations.clone()).await
+    }
+    /// Construct an independent computer session with a specified routine catalog.
+    pub fn with_routine_catalog(path: std::path::PathBuf) -> Self {
+        Self {
+            routines: routine::Routines::at(path),
+            ..Self::new()
+        }
+    }
+
+    /// List the catalog without accessing the desktop.
+    pub async fn routine_list(
+        &self,
+        input: ComputerRoutineList,
+    ) -> Result<Vec<RoutineSummary>, String> {
+        self.routines.list(input.app).await
+    }
+
+    /// Resolve and validate the exact routine that will be dispatched.
+    pub async fn prepare_routine(&self, input: ComputerRoutine) -> Result<PreparedRoutine, String> {
+        self.routines
+            .prepare(input, self.observations.clone())
+            .await
+    }
+
+    /// Execute a previously prepared plan in this computer session.
+    pub async fn run_prepared_routine(
+        &self,
+        plan: PreparedRoutine,
+    ) -> Result<RoutineOutput, String> {
+        self.routines.execute(plan, self.observations.clone()).await
+    }
+
+    pub async fn routine(&self, input: ComputerRoutine) -> Result<RoutineOutput, String> {
+        let plan = self.prepare_routine(input).await?;
+        self.run_prepared_routine(plan).await
     }
 }

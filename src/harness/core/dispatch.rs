@@ -21,6 +21,13 @@ impl Harness {
     /// Returns an error if the queue is empty, the tool is unknown,
     /// arguments are not a JSON object, or the execution fails.
     pub async fn dispatch_next(&mut self) -> Result<String, String> {
+        self.dispatch_with_routine(None).await
+    }
+
+    pub(super) async fn dispatch_with_routine(
+        &mut self,
+        prepared_routine: Option<morpheus_tools::computer::PreparedRoutine>,
+    ) -> Result<String, String> {
         let (tool_name, args_map) = {
             let tc = self
                 .tool_issuer
@@ -45,6 +52,18 @@ impl Harness {
         if is_tool_disabled(&tool_name, &self.disabled_tools) {
             self.tool_issuer.pop_front();
             return Err(format!("tool '{tool_name}' is disabled"));
+        }
+
+        // A Build approval is for an already resolved plan and cannot be reused
+        // to load a different catalog revision or queue entry.
+        if tool_name == "computer_routine" {
+            if self.mode == Mode::Ask || (self.mode == Mode::Build && prepared_routine.is_none()) {
+                self.tool_issuer.pop_front();
+                return Err("computer_routine requires a mode that permits desktop changes and Build approval".into());
+            }
+        } else if prepared_routine.is_some() {
+            self.tool_issuer.pop_front();
+            return Err("the approved routine does not match the queued tool".into());
         }
 
         // The merged `subagent_call` tool has TWO dispatch paths behind one
@@ -561,7 +580,11 @@ impl Harness {
             // surface on an unrelated tool result.
             let _ = morpheus.take_pending_images();
             let args = serde_json::Value::Object(args_map.clone());
-            match morpheus.dispatch(&tool_name, args).await {
+            let result = match prepared_routine {
+                Some(plan) => morpheus.dispatch_computer_routine(plan).await,
+                None => morpheus.dispatch(&tool_name, args).await,
+            };
+            match result {
                 Ok(result) => {
                     self.tool_issuer.pop_front();
                     images = morpheus.take_pending_images();

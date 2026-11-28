@@ -2,10 +2,8 @@
 //!
 //! A step report says what was sent; this component says whether anything
 //! happened: the target's fresh state (or that it is gone), the application
-//! now in the foreground and the element holding keyboard focus. That is the
-//! information a human gets for free by looking at the screen, and without it
-//! every chain costs an extra `computer_snapshot` and a click swallowed by an
-//! overlay reads as success.
+//! now in the foreground and whether the affected target holds focus. Explicit
+//! conditions in computer_sequence verify transitions with a deadline.
 //!
 //! Feedback is best-effort by construction: every provider call here is
 //! allowed to fail and simply contributes nothing, because a successful
@@ -15,10 +13,6 @@ use std::time::Duration;
 use xa11y::{App, AppExt};
 
 use super::types::SurfaceKind;
-
-/// Observation window for the post-action re-reads. Short on purpose: the
-/// step already happened, so this only asks "what is there now".
-const LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The foreground query is the one re-read that runs on EVERY step, so it
 /// gets a single attempt instead of a poll - "where is focus now" has no
@@ -61,13 +55,19 @@ fn target_state(target: &Target<'_>, selector: &str) -> String {
     let Some(locator) = locator(target, selector) else {
         return format!("`{selector}` state unknown");
     };
-    // `element()` fails fast, so a widget the action just re-created would
-    // read as "gone". The short window is what makes the answer describe the
-    // SETTLED UI instead of one frame of it.
-    render_target_state(
-        selector,
-        locator.wait_until(|element| element.is_some(), LOOKUP_TIMEOUT),
-    )
+    match locator.elements() {
+        Ok(elements) if target.nth.is_none() && elements.len() > 1 => {
+            format!("`{selector}` state ambiguous")
+        }
+        result => render_target_state(
+            selector,
+            result.map(|elements| {
+                elements
+                    .into_iter()
+                    .nth(target.nth.unwrap_or(1).saturating_sub(1))
+            }),
+        ),
+    }
 }
 
 /// Render the target's fresh state from its wait result.
@@ -77,10 +77,8 @@ pub(super) fn render_target_state(
 ) -> String {
     match waited {
         Ok(Some(element)) => state_line(selector, element.data()),
-        // A miss is meaningful: the control stopped existing (a dialog closed,
-        // a row was replaced) - exactly what a trained eye would notice. The
-        // wait only returns this once the target stayed missing for the whole
-        // observation window.
+        // This is an immediate observation. Use an explicit condition when the
+        // application is still transitioning.
         Ok(None) | Err(xa11y::Error::Timeout { .. }) => format!("`{selector}` is gone"),
         Err(_) => format!("`{selector}` state unknown"),
     }
@@ -107,31 +105,19 @@ pub(super) fn state_line(selector: &str, data: &xa11y::ElementData) -> String {
     format!("`{selector}` now {state}")
 }
 
-/// Foreground application and the element inside it holding keyboard focus -
-/// where the next keystroke will land.
+/// Immediate foreground application, without a focus-tree scan.
 fn foreground() -> Option<String> {
     let app = App::foreground(FOREGROUND_TIMEOUT).ok()?;
-    let app_name = app.name.clone();
-    Some(match super::apps::find_focused_below(&app.as_element()) {
-        Some((_, leaf)) => {
-            let mut focus = leaf.role.to_snake_case().to_string();
-            if let Some(name) = leaf.name.as_deref().filter(|n| !n.is_empty()) {
-                focus.push_str(&format!(" {name:?}"));
-            }
-            format!("foreground {app_name:?}, focus {focus}")
-        }
-        None => format!("foreground {app_name:?}"),
-    })
+    Some(format!("foreground {:?}", app.name))
 }
 
 /// Rebuild the step's locator from the same root and selector it acted on.
 fn locator(target: &Target<'_>, selector: &str) -> Option<xa11y::Locator> {
-    let nth = target.nth.unwrap_or(1);
     if let Some(kind) = target.surface {
-        return super::surface::resolve(kind, LOOKUP_TIMEOUT)
+        return super::surface::resolve(kind, Duration::ZERO)
             .ok()
-            .map(|surface| surface.locator(selector).nth(nth));
+            .map(|surface| surface.locator(selector));
     }
-    let app = super::resolve_app(target.name, target.pid, LOOKUP_TIMEOUT, "computer").ok()?;
-    Some(app.locator(selector).nth(nth))
+    let app = super::resolve_app(target.name, target.pid, Duration::ZERO, "computer").ok()?;
+    Some(app.locator(selector))
 }

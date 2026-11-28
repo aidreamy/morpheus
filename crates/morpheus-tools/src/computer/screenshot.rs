@@ -59,6 +59,20 @@ pub(super) async fn screenshot_with(
 ) -> Result<ScreenshotOutput, String> {
     super::surface::validate_screenshot(input)?;
     if let Some(region) = &input.region {
+        if let Some(window) = &input.window {
+            if !input.annotate
+                || input.surface.is_some()
+                || (input.app.is_none() && input.pid.is_none())
+            {
+                return Err(
+                    "computer_screenshot: `window` requires `annotate` and an application".into(),
+                );
+            }
+            let selector = super::recovery::scoped_selector(window)?;
+            if selector.segments.len() != 1 {
+                return Err("computer_screenshot: `window` requires a single selector".into());
+            }
+        }
         if input.annotate {
             return Err(
                 "computer_screenshot: `annotate` boxes the app's matched elements and is \
@@ -212,8 +226,8 @@ pub(crate) fn save_png(path: &str, png: &[u8]) -> Result<String, String> {
 /// Annotated capture: boxes + tags drawn on the matched elements, legend
 /// mapping every tag back to a round-trippable selector.
 ///
-/// `screenshot_annotated` captures the full display (the plan's shape: the
-/// model sees the whole UI, acts only through selectors); the selector
+/// By default the capture covers the display. A window selector bounds the
+/// captured pixels and keeps legend selectors relative to the application; the selector
 /// defaults to `"*"` - box every element of the app. Selectors resolve
 /// before the capture, so a bad selector costs no pixels.
 fn annotated_blocking(
@@ -227,6 +241,34 @@ fn annotated_blocking(
         .filter(|s| !s.is_empty())
         .unwrap_or("*");
     let (root, scope) = target_root(input)?;
+    let region = input
+        .window
+        .as_deref()
+        .map(|window_selector| -> Result<Rect, String> {
+            let scope = scope
+                .as_ref()
+                .ok_or("the application is missing a verifiable scope")?;
+            let windows = scope.windows()?;
+            let parsed = super::recovery::scoped_selector(window_selector)?;
+            let simple = &parsed.segments[0].simple;
+            let mut matching = windows.iter().filter(|window| {
+                window.states.visible && xa11y_core::selector::matches_simple(window.data(), simple)
+            });
+            let window = matching
+                .next()
+                .ok_or("no visible window matches the capture selector")?;
+            if matching.next().is_some() {
+                return Err("multiple windows match the capture selector".into());
+            }
+            window
+                .bounds
+                .filter(|bounds| bounds.width > 0 && bounds.height > 0)
+                .ok_or("the selected window has no capture bounds".into())
+        })
+        .transpose()?;
+    let app = (root.role == Role::Application)
+        .then(|| root.name.clone())
+        .flatten();
     let locator = locator(&root, selector);
     let mut tree = observations
         .zip(scope)
@@ -236,7 +278,7 @@ fn annotated_blocking(
     } else {
         Vec::new()
     };
-    let annotated: Annotated = screenshot_annotated(None, &[locator])
+    let annotated: Annotated = screenshot_annotated(region, &[locator])
         .map_err(|e| super::errors::render("computer_screenshot", "annotated capture", &e))?;
 
     // Downscale oversized captures exactly like the plain path; xa11y's
@@ -301,6 +343,7 @@ fn annotated_blocking(
         })
         .collect();
     Ok(ScreenshotOutput {
+        app,
         observation_id: observations
             .zip(tree)
             .and_then(|(store, tree)| store.tree(tree)),
@@ -356,6 +399,7 @@ fn plain_blocking(
     observations: Option<&Observations>,
 ) -> Result<ScreenshotOutput, String> {
     let mut frame = None;
+    let mut app = None;
     let original = match (&input.region, &input.selector) {
         (Some(region), _) => {
             if observations.is_some() {
@@ -373,6 +417,9 @@ fn plain_blocking(
         }
         (None, Some(selector)) => {
             let (root, scope) = target_root(input)?;
+            if root.role == Role::Application {
+                app.clone_from(&root.name);
+            }
             let element = locator(&root, selector)
                 .nth(input.nth.unwrap_or(1))
                 .element()
@@ -417,6 +464,7 @@ fn plain_blocking(
         resized.as_ref().unwrap_or(&original),
         input.save_path.as_deref(),
     )?;
+    output.app = app;
     if let Some((store, (frame, window))) = observations.zip(frame)
         && frame.check_pointer_scope(&window).is_ok()
         && let Some(capture) = Capture::new(frame, window.bounds, original, resized)
@@ -445,6 +493,7 @@ fn image_output(capture: &Screenshot, save_path: Option<&str>) -> Result<Screens
     let saved_to = save_path.map(|path| save_png(path, &png)).transpose()?;
 
     Ok(ScreenshotOutput {
+        app: None,
         observation_id: None,
         width: capture.width,
         height: capture.height,

@@ -35,7 +35,7 @@ pub enum AppsResult {
 ///
 /// With `target: "focused"` only the foreground application is resolved, plus
 /// the element inside it holding keyboard focus - the cheap "where do my
-/// keystrokes go?" check before `computer_keyboard`.
+/// keystrokes go?" check before sending input.
 ///
 /// # Errors
 ///
@@ -77,7 +77,7 @@ fn list_all() -> Result<AppsOutput, String> {
 ///
 /// The focused element is found by a bounded depth-first walk looking for
 /// `states.focused` - the same state the snapshot reports, so what this
-/// answers is exactly what `computer_keyboard` will type into. A miss (focus
+/// answers is exactly what receives synthetic text. A miss (focus
 /// on the window itself, or the platform not reporting element focus)
 /// reports `focused_element: null` rather than failing, because the app
 /// answer is still correct and useful.

@@ -1099,3 +1099,63 @@ fn guarded_computer_reopen_stays_in_the_approval_request() {
         PermissionCheck::Denied(_)
     ));
 }
+
+#[test]
+fn computer_sequence_uses_existing_desktop_permissions() {
+    let args = serde_json::json!({
+        "observed": {"observation_id": "o1", "element_id": 2},
+        "steps": [
+            {"kind": "act", "selector": "button[name='Add']", "reopen": {"element_id": 4, "action": "press"}},
+            {"kind": "enter_dialog", "selector": "dialog[name='Add']"},
+            {"kind": "text", "selector": "text_field[name='Name']", "text": "audit"}
+        ]
+    });
+    let decision = check_tool_permission("computer_sequence", &args, Mode::Build, None);
+    let PermissionCheck::NeedsApproval(request) = decision else {
+        panic!("desktop sequences require Build approval: {decision:?}");
+    };
+    assert!(request.args.contains("\"element_id\":4"));
+    assert!(matches!(
+        check_tool_permission("computer_sequence", &args, Mode::Ask, None),
+        PermissionCheck::Denied(_)
+    ));
+    assert!(matches!(
+        check_tool_permission("computer_sequence", &args, Mode::Yolo, None),
+        PermissionCheck::Allowed
+    ));
+
+    let mut raw = args;
+    raw["steps"][0]["x"] = serde_json::json!(10);
+    assert!(matches!(
+        check_tool_permission("computer_sequence", &raw, Mode::Build, None),
+        PermissionCheck::Denied(_)
+    ));
+}
+
+#[test]
+fn routine_mutations_require_build_approval_and_catalog_remains_read_only() {
+    let args =
+        serde_json::json!({"operation":"run","id":"add-mcp-server","parameters":{"name":"test"}});
+    assert!(matches!(
+        check_tool_permission("computer_routine", &args, Mode::Build, None),
+        PermissionCheck::NeedsApproval(_)
+    ));
+    assert!(matches!(
+        check_tool_permission("computer_routine", &args, Mode::Ask, None),
+        PermissionCheck::Denied(_)
+    ));
+    assert!(matches!(
+        check_tool_permission(
+            "computer_routine_list",
+            &serde_json::json!({}),
+            Mode::Ask,
+            None
+        ),
+        PermissionCheck::Allowed
+    ));
+    let raw = serde_json::json!({"operation":"run","id":"add-mcp-server","parameters":{},"x":12});
+    assert!(matches!(
+        check_tool_permission("computer_routine", &raw, Mode::Build, None),
+        PermissionCheck::Denied(_)
+    ));
+}

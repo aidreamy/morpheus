@@ -7,7 +7,10 @@
 //! and Python 3 with GTK 3/PyGObject to run it. Output is JSON Lines.
 //! Pass `--observations` for observation binding or `--recovery` for
 //! bounded recovery and effect verification scenarios. `--regressions`
-//! checks stale target, focus, cancellation and outcome errors.
+//! checks stale target, focus, cancellation and outcome errors. Use
+//! `--sequence` to verify a mixed operation in one tool call.
+//! Use `--polish` for input, app resolution and capture regressions.
+//! Use `--routines [samples model_ms approval_ms]` to replay persisted routines.
 //!
 //! The scripted planner makes its next decision after observing a tool result.
 //! It supplies targets identified in the test observations, giving a
@@ -29,7 +32,10 @@ use morpheus_tools::computer::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod polish;
 mod regressions;
+mod routines;
+mod sequences;
 use xa11y::{App, AppExt, Point};
 
 const ADD: &str = "button[name='Add server']";
@@ -99,6 +105,23 @@ fn main() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if args.next_if_eq("--sequence").is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(sequences::run())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if args.next_if_eq("--polish").is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(polish::run())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let routine_replay = args.next_if_eq("--routines").is_some();
     let samples = args.next().map_or(Ok(3), |value| value.parse::<usize>())?;
     let model_ms = args.next().map_or(Ok(350), |value| value.parse::<u64>())?;
     let approval_ms = args.next().map_or(Ok(75), |value| value.parse::<u64>())?;
@@ -109,7 +132,13 @@ fn main() -> Result<ExitCode> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(run(samples, model_ms, approval_ms))?;
+        .block_on(async {
+            if routine_replay {
+                routines::run(samples, model_ms, approval_ms).await
+            } else {
+                run(samples, model_ms, approval_ms).await
+            }
+        })?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -590,6 +619,30 @@ async fn test_observations() -> Result<()> {
             assert!(
                 crop.observation_id.is_some() && !crop.images.is_empty(),
                 "{scenario} returned an unusable crop"
+            );
+            let window = app
+                .locator("window")
+                .element()?
+                .bounds
+                .ok_or("no window bounds")?;
+            assert!(
+                crop.width <= 289 && crop.height <= 289,
+                "{scenario}: crop is oversized"
+            );
+            let within = |x: i32, y: i32| {
+                x >= window.x
+                    && y >= window.y
+                    && x < window.x + i32::try_from(window.width).unwrap()
+                    && y < window.y + i32::try_from(window.height).unwrap()
+            };
+            let (x, y) = crop.desktop_origin;
+            assert!(within(x, y), "{scenario}: crop starts outside the window");
+            assert!(
+                within(
+                    x + (f64::from(crop.width - 1) * crop.desktop_scale.0).round() as i32,
+                    y + (f64::from(crop.height - 1) * crop.desktop_scale.1).round() as i32
+                ),
+                "{scenario}: crop ends outside the window"
             );
         }
     }

@@ -45,7 +45,7 @@ const CATALOG_CACHE_DIR: Option<&str> = Some("morpheus/cache");
 /// Only `computer_screenshot` qualifies: it is the single computer tool whose
 /// result carries an inline PNG (`ScreenshotOutput::images`). `computer_apps`,
 /// `computer_snapshot`, `computer_windows` and `computer_wait` return the
-/// accessibility TREE (text), and `computer_act` / `computer_control` / `computer_pointer`
+/// accessibility TREE (text), and `computer_act` / `computer_control`
 /// send input from text arguments - all of them stay useful without vision.
 pub(crate) const VISION_DEPENDENT_TOOLS: &[&str] = &["computer_screenshot"];
 

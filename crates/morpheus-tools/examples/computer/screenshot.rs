@@ -98,6 +98,7 @@ fn main() {
 /// mapping math above is runnable offline.
 fn sample_output() -> ScreenshotOutput {
     ScreenshotOutput {
+        app: None,
         observation_id: None,
         width: 800,
         height: 600,

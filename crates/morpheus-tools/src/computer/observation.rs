@@ -154,34 +154,48 @@ impl Observation {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) enum Scope {
-    App { pid: u32, name: String },
+    App {
+        pid: u32,
+        name: String,
+        root: Element,
+    },
     Surface(SurfaceKind),
 }
+
+impl PartialEq for Scope {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::App { pid, name, .. },
+                Self::App {
+                    pid: other_pid,
+                    name: other_name,
+                    ..
+                },
+            ) => pid == other_pid && name == other_name,
+            (Self::Surface(kind), Self::Surface(other)) => kind == other,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Scope {}
 
 impl Scope {
     pub(super) fn app(app: &App) -> Option<Self> {
         Some(Self::App {
             pid: app.pid?,
             name: app.name.clone(),
+            root: app.as_element(),
         })
     }
 
-    fn windows(&self) -> Result<Vec<Element>, String> {
+    pub(super) fn windows(&self) -> Result<Vec<Element>, String> {
         match self {
-            Self::App { pid, name } => {
-                let app = App::by_pid(*pid, Duration::ZERO).map_err(
-                    |_| "the observed application is unavailable. Take a fresh observation.",
-                )?;
-                if app.name != *name {
-                    return Err(
-                        "the observed application changed. Take a fresh observation.".into(),
-                    );
-                }
-                app.windows()
-                    .map_err(|error| format!("read windows for the observation: {error}"))
-            }
+            Self::App { root, .. } => App::windows_with(root.provider().clone(), root.data())
+                .map_err(|error| format!("read windows for the observation: {error}")),
             Self::Surface(kind) => super::surface::resolve(*kind, Duration::ZERO)
                 .map(|surface| vec![surface.as_element()]),
         }
@@ -296,6 +310,7 @@ impl Identity {
 
 /// Identity plus the labels that distinguish the current document or record
 /// inside a window. Geometry and editable values may change independently.
+#[derive(Clone)]
 pub(super) struct Frame {
     scope: Scope,
     identity: Identity,
@@ -324,7 +339,7 @@ impl Frame {
         Some((Self::new(Scope::app(&app)?, window)?, window.clone()))
     }
 
-    fn new(scope: Scope, window: &Element) -> Option<Self> {
+    pub(super) fn new(scope: Scope, window: &Element) -> Option<Self> {
         let identity = Identity::new(window.data());
         // The macOS backend allocates a new handle on each read. Only an
         // AXIdentifier is usable across separate observations and actions.
@@ -467,6 +482,14 @@ impl Frame {
 
     pub(super) fn can_disappear(&self) -> bool {
         matches!(self.scope, Scope::App { .. }) && self.identity.label.role == Role::Dialog
+    }
+
+    pub(super) fn is_visible(&self, windows: &[Element]) -> bool {
+        windows.iter().any(|window| {
+            window.states.visible
+                && window.pid == self.identity.pid
+                && self.identity.same_identifier(window.data())
+        })
     }
 
     pub(super) fn refresh(&self) -> Option<Element> {

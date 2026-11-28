@@ -195,45 +195,39 @@ fn wait_blocking(input: &ComputerWait) -> Result<WaitResult, String> {
         .selector
         .as_deref()
         .expect("validated: computer_wait carries a selector");
-    let locator = if let Some(kind) = input.surface {
-        super::surface::resolve(kind, app_timeout)
-            .map_err(|e| format!("{TOOL}: {e}"))?
-            .locator(selector.trim())
-            .nth(input.nth.unwrap_or(1))
+    let (locator, app) = if let Some(kind) = input.surface {
+        (
+            super::surface::resolve(kind, app_timeout)
+                .map_err(|e| format!("{TOOL}: {e}"))?
+                .locator(selector.trim()),
+            None,
+        )
     } else {
-        super::resolve_app(input.name.as_deref(), input.pid, app_timeout, TOOL)?
-            .locator(selector.trim())
-            .nth(input.nth.unwrap_or(1))
+        let app = super::resolve_app(input.name.as_deref(), input.pid, app_timeout, TOOL)?;
+        (app.locator(selector.trim()), Some(app.name))
     };
-    // Value mode: a predicate over the element's value - exact or
-    // substring. xa11y's WAIT semantics handle the matching polling; the
-    // success payload carries the fresh element the condition was met on.
-    if let Some(path) = &input.value {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        return wait_value(locator, remaining, started, move |value| {
-            value == path.as_str()
+    let locator = locator.nth(input.nth.unwrap_or(1));
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let mut result = if let Some(expected) = &input.value {
+        wait_value(locator, remaining, started, |value| {
+            value == expected.as_str()
         })
-        .map(WaitResult::State);
-    }
-    if let Some(needle) = &input.value_contains {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        return wait_value(locator, remaining, started, move |value| {
+    } else if let Some(needle) = &input.value_contains {
+        wait_value(locator, remaining, started, |value| {
             value.contains(needle.as_str())
         })
-        .map(WaitResult::State);
-    }
-    if let Some(threshold) = input.numeric_value_gte {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        return wait_numeric(locator, threshold, remaining, started).map(WaitResult::State);
-    }
-
-    let state = wait_state(input.state.unwrap_or_default());
-    // The element wait gets whatever budget the app lookup left - the
-    // TOTAL stays within the caller's timeout_ms (xa11y's poll loop
-    // evaluates the predicate at least once even at Duration::ZERO, and
-    // overshoots by at most one ~100 ms poll).
-    let remaining = timeout.saturating_sub(started.elapsed());
-    wait_on_locator(&locator, state, remaining, started).map(WaitResult::State)
+    } else if let Some(threshold) = input.numeric_value_gte {
+        wait_numeric(locator, threshold, remaining, started)
+    } else {
+        wait_on_locator(
+            &locator,
+            wait_state(input.state.unwrap_or_default()),
+            remaining,
+            started,
+        )
+    }?;
+    result.app = app;
+    Ok(WaitResult::State(result))
 }
 
 /// Block until the app emits an event of the requested kind, then report
@@ -380,6 +374,7 @@ fn met_output(element: Option<&xa11y::Element>, started: Instant) -> WaitOutput 
         },
     };
     WaitOutput {
+        app: None,
         met: true,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         observed,
@@ -387,6 +382,18 @@ fn met_output(element: Option<&xa11y::Element>, started: Instant) -> WaitOutput 
 }
 
 /// Map the wire enum onto xa11y's state vocabulary.
+pub(super) fn condition_met(
+    element: Option<&xa11y::Element>,
+    state: Option<WaitState>,
+    value: Option<&str>,
+) -> bool {
+    if let Some(value) = value {
+        element.and_then(|element| element.value.as_deref()) == Some(value)
+    } else {
+        wait_state(state.unwrap_or_default()).is_met(element.map(xa11y::Element::data))
+    }
+}
+
 pub(crate) fn wait_state(state: WaitState) -> ElementState {
     match state {
         WaitState::Attached => ElementState::Attached,
@@ -419,6 +426,7 @@ pub(crate) fn wait_on_locator(
 ) -> Result<WaitOutput, String> {
     match locator.wait_for_state(state, timeout) {
         Ok(Some(element)) => Ok(WaitOutput {
+            app: None,
             met: true,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             observed: observation(&element.data().states, true),
@@ -426,6 +434,7 @@ pub(crate) fn wait_on_locator(
         // An absence condition (detached/hidden) met with nothing in the
         // tree: nothing to observe beyond the fact.
         Ok(None) => Ok(WaitOutput {
+            app: None,
             met: true,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             observed: WaitObservation {

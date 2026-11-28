@@ -54,20 +54,84 @@ pub(super) fn validate(step: &ComputerAct, guard: &ActGuard) -> Result<(), Strin
                     .into(),
             );
         }
-        let group = SelectorGroup::parse(condition.selector.trim())
-            .map_err(|error| format!("invalid guard selector: {error}"))?;
-        if group.clauses.len() != 1
-            || group.clauses[0]
-                .segments
-                .iter()
-                .any(|segment| segment.simple.nth.is_some())
-        {
-            return Err(
-                "guard conditions require a unique selector without alternatives or nth".into(),
-            );
-        }
+        scoped_selector(&condition.selector)?;
     }
     Ok(())
+}
+
+pub(super) fn scoped_selector(selector: &str) -> Result<Selector, String> {
+    let mut group = SelectorGroup::parse(selector.trim())
+        .map_err(|error| format!("invalid scoped selector: {error}"))?;
+    if group.clauses.len() != 1
+        || group.clauses[0]
+            .segments
+            .iter()
+            .any(|segment| segment.simple.nth.is_some())
+    {
+        return Err(
+            "scoped conditions require a unique selector without alternatives or nth".into(),
+        );
+    }
+    Ok(group.clauses.remove(0))
+}
+
+pub(super) fn scoped_element(
+    window: &Element,
+    selector: &Selector,
+    source: &str,
+) -> Result<Option<Element>, String> {
+    ScopedLocator::new(selector, source).find(window)
+}
+
+pub(super) struct ScopedLocator<'a> {
+    selector: &'a Selector,
+    source: &'a str,
+    cached: Option<(u64, Locator)>,
+}
+
+impl<'a> ScopedLocator<'a> {
+    pub(super) fn new(selector: &'a Selector, source: &'a str) -> Self {
+        Self {
+            selector,
+            source,
+            cached: None,
+        }
+    }
+
+    pub(super) fn find(&mut self, window: &Element) -> Result<Option<Element>, String> {
+        let handle = window.data().handle;
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != handle)
+        {
+            self.cached = Some((
+                handle,
+                Locator::new(
+                    window.provider().clone(),
+                    Some(window.data().clone()),
+                    self.source.trim(),
+                ),
+            ));
+        }
+        let (_, locator) = self.cached.as_ref().expect("a scoped locator was prepared");
+        let mut matches = locator
+            .elements()
+            .map_err(|error| format!("resolve scoped selector: {error}"))?;
+        if let [root] = self.selector.segments.as_slice()
+            && matches_simple(window.data(), &root.simple)
+        {
+            matches.push(window.clone());
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "scoped selector {:?} matched {} elements",
+                self.source,
+                matches.len()
+            ));
+        }
+        Ok(matches.pop())
+    }
 }
 
 pub(super) fn run(
@@ -112,7 +176,7 @@ pub(super) fn run(
             Some(preceding) => format!("{preceding}. {error}"),
             None => error,
         });
-        if super::act::ensure_running(cancelled).is_err() {
+        if super::execution::ensure_running(cancelled).is_err() {
             return (sent, report);
         }
         report.snapshot = fresh_subtree(store, &bound).or_else(|| {
@@ -276,7 +340,7 @@ fn execute(
             return Ok(());
         }
         budget.pause().map_err(|error| {
-            if super::act::ensure_running(budget.cancelled).is_err() {
+            if super::execution::ensure_running(budget.cancelled).is_err() {
                 return error;
             }
             let outcomes = expectations.iter().map(|check| check.condition.selector.as_str())
@@ -305,7 +369,10 @@ fn recoverable(element: Option<&Element>, step: &ComputerAct) -> bool {
     })
 }
 
-fn navigation_action(action: ReopenAction, element: &Element) -> Result<ActAction, String> {
+pub(super) fn navigation_action(
+    action: ReopenAction,
+    element: &Element,
+) -> Result<ActAction, String> {
     match action {
         ReopenAction::Press if matches!(element.role, Role::Button | Role::MenuItem) => {
             Ok(ActAction::Press)
@@ -335,8 +402,7 @@ impl<'a> Check<'a> {
         if frame.scope() != target.frame().scope() {
             return Err("guard conditions must stay in the observed app or shell surface".into());
         }
-        let selector =
-            Selector::parse(condition.selector.trim()).map_err(|error| error.to_string())?;
+        let selector = scoped_selector(&condition.selector)?;
         Ok(Self {
             condition,
             frame,
@@ -358,33 +424,12 @@ impl<'a> Check<'a> {
                 None,
             ));
         };
-        let locator = Locator::new(
-            window.provider().clone(),
-            Some(window.data().clone()),
-            self.condition.selector.trim(),
+        let element = scoped_element(window, &self.selector, &self.condition.selector)?;
+        let met = super::wait::condition_met(
+            element.as_ref(),
+            self.condition.state,
+            self.condition.value.as_deref(),
         );
-        let mut matches = locator
-            .elements()
-            .map_err(|error| format!("resolve guard condition: {error}"))?;
-        if let [root] = self.selector.segments.as_slice()
-            && matches_simple(window.data(), &root.simple)
-        {
-            matches.push(window.clone());
-        }
-        if matches.len() > 1 {
-            return Err(format!(
-                "guard selector {:?} matched {} elements",
-                self.condition.selector,
-                matches.len()
-            ));
-        }
-        let element = matches.pop();
-        let met = if let Some(expected) = &self.condition.value {
-            element.as_ref().and_then(|element| element.value.as_ref()) == Some(expected)
-        } else {
-            let check = super::wait::wait_state(self.condition.state.unwrap_or_default());
-            check.is_met(element.as_ref().map(Element::data))
-        };
         Ok((met, element))
     }
 }
@@ -449,15 +494,15 @@ fn met_outcome<'a>(checks: &[Check<'a>], after_dispatch: bool) -> Result<Option<
     Ok(met)
 }
 
-struct Budget<'a> {
+pub(super) struct Budget<'a> {
     cancelled: &'a AtomicBool,
     started: Instant,
     timeout: Duration,
-    events: Option<Subscription>,
+    pub(super) events: Option<Subscription>,
 }
 
 impl<'a> Budget<'a> {
-    fn new(timeout_ms: u64, cancelled: &'a AtomicBool) -> Self {
+    pub(super) fn new(timeout_ms: u64, cancelled: &'a AtomicBool) -> Self {
         Self {
             cancelled,
             started: Instant::now(),
@@ -466,20 +511,32 @@ impl<'a> Budget<'a> {
         }
     }
 
+    pub(super) fn deadline(&self) -> Instant {
+        self.started + self.timeout
+    }
+
     fn remaining(&self) -> Duration {
         self.timeout.saturating_sub(self.started.elapsed())
     }
 
-    fn ensure_time(&self) -> Result<(), String> {
-        super::act::ensure_running(self.cancelled)?;
+    pub(super) fn cancelled(&self) -> &AtomicBool {
+        self.cancelled
+    }
+
+    pub(super) fn running(&self) -> bool {
+        super::execution::ensure_running(self.cancelled).is_ok()
+    }
+
+    pub(super) fn ensure_time(&self) -> Result<(), String> {
+        super::execution::ensure_running(self.cancelled)?;
         if self.remaining().is_zero() {
-            Err("the guarded step reached its deadline.".into())
+            Err("the desktop operation reached its deadline.".into())
         } else {
             Ok(())
         }
     }
 
-    fn pause(&self) -> Result<(), String> {
+    pub(super) fn pause(&self) -> Result<(), String> {
         self.ensure_time()?;
         let interval = self.remaining().min(POLL_INTERVAL);
         let start = Instant::now();

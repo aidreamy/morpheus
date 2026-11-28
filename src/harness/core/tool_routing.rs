@@ -284,7 +284,7 @@ impl Harness {
             let descriptions: Vec<serde_json::Value> = match self.mode {
                 Mode::Build => {
                     // All tools minus disabled: every mode sees the full
-                    // toolset now. The coordinate forms of computer_pointer /
+                    // toolset now. The coordinate forms of computer_control /
                     // computer_screenshot are gated per-call by the guardrail
                     // (denied in Build with guidance toward the tree-grounded
                     // forms), not by hiding the tool.

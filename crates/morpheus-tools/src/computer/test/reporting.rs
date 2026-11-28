@@ -117,7 +117,25 @@ mod target_state_tests {
 
 #[cfg(test)]
 mod fuzzy_name_tests {
-    use crate::computer::unique_fuzzy_name;
+    use crate::computer::app_match;
+
+    fn unique_fuzzy_name<'a>(needle: &str, names: impl AsRef<[&'a str]>) -> Option<&'a str> {
+        let names = names.as_ref();
+        app_match(needle, names)
+            .ok()
+            .flatten()
+            .map(|index| names[index])
+    }
+
+    #[test]
+    fn exact_normalized_name_wins_and_duplicate_exact_names_are_ambiguous() {
+        let names = ["Google Chrome Beta", "Google Chrome", "Chrome"];
+        assert_eq!(app_match("google chrome", &names), Ok(Some(1)));
+        assert_eq!(
+            app_match("Google Chrome", &["Google Chrome", "Google Chrome"]),
+            Err(vec![0, 1])
+        );
+    }
 
     /// The everyday near-miss resolves: a unique case-insensitive substring
     /// (`chrome` -> `Google Chrome`) is substituted.

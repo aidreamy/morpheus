@@ -13,7 +13,7 @@ use morpheus_sdk::find::{GlobMatch, GrepMatch};
 use morpheus_tools::{
     bash::{Bash, BashRunInput},
     computer::{
-        Computer,
+        Computer, ComputerRoutine, ComputerRoutineList, ComputerSequence, PreparedRoutine,
         types::{
             ComputerAct, ComputerApps, ComputerControl, ComputerScreenshot, ComputerSnapshot,
             ComputerWait, ComputerWindows,
@@ -480,6 +480,7 @@ impl MorpheusTools {
         v.push(self.computer.description_wait.clone());
         v.push(self.computer.description_screenshot.clone());
         v.push(self.computer.description_windows.clone());
+        v.push(self.computer.description_routine_list.clone());
         if let Some(lsp) = &self.lsp {
             v.push(lsp.description_definitions.clone());
             v.push(lsp.description_references.clone());
@@ -637,6 +638,12 @@ impl MorpheusTools {
             &self.computer.description_windows,
             include_schema,
         );
+        write_tool_if_enabled(
+            out,
+            disabled_tools,
+            &self.computer.description_routine_list,
+            include_schema,
+        );
     }
 
     /// All schemas, skipping disabled ones.
@@ -683,6 +690,7 @@ impl MorpheusTools {
         v.push(extract_schema(&self.computer.description_wait));
         v.push(extract_schema(&self.computer.description_screenshot));
         v.push(extract_schema(&self.computer.description_windows));
+        v.push(extract_schema(&self.computer.description_routine_list));
         if let Some(lsp) = &self.lsp {
             v.push(extract_schema(&lsp.description_definitions));
             v.push(extract_schema(&lsp.description_references));
@@ -916,6 +924,24 @@ fn build_lsp(cwd: &str) -> Option<Arc<Lsp>> {
     }
 }
 
+impl MorpheusTools {
+    pub(crate) async fn prepare_computer_routine(
+        &self,
+        args: serde_json::Value,
+    ) -> Result<PreparedRoutine, String> {
+        let input = serde_json::from_value(args).map_err(|error| error.to_string())?;
+        self.computer.prepare_routine(input).await
+    }
+
+    pub(crate) async fn dispatch_computer_routine(
+        &self,
+        plan: PreparedRoutine,
+    ) -> Result<String, String> {
+        let output = self.computer.run_prepared_routine(plan).await?;
+        serde_json::to_string(&output).map_err(|error| error.to_string())
+    }
+}
+
 impl Tools for MorpheusTools {
     fn write_tool_descriptions(&self, out: &mut String) {
         // This trait method always renders the full schema (the harness uses
@@ -950,6 +976,9 @@ impl Tools for MorpheusTools {
         write_single_tool(out, &self.computer.description_windows, true);
         write_single_tool(out, &self.computer.description_act, true);
         write_single_tool(out, &self.computer.description_control, true);
+        write_single_tool(out, &self.computer.description_sequence, true);
+        write_single_tool(out, &self.computer.description_routine, true);
+        write_single_tool(out, &self.computer.description_routine_list, true);
         if let Some(lsp) = &self.lsp {
             write_single_tool(out, &lsp.description_definitions, true);
             write_single_tool(out, &lsp.description_references, true);
@@ -996,6 +1025,9 @@ impl Tools for MorpheusTools {
         v.push(self.computer.description_windows.clone());
         v.push(self.computer.description_act.clone());
         v.push(self.computer.description_control.clone());
+        v.push(self.computer.description_sequence.clone());
+        v.push(self.computer.description_routine.clone());
+        v.push(self.computer.description_routine_list.clone());
         if let Some(lsp) = &self.lsp {
             v.push(lsp.description_definitions.clone());
             v.push(lsp.description_references.clone());
@@ -1041,6 +1073,9 @@ impl Tools for MorpheusTools {
         v.push(extract_schema(&self.computer.description_windows));
         v.push(extract_schema(&self.computer.description_act));
         v.push(extract_schema(&self.computer.description_control));
+        v.push(extract_schema(&self.computer.description_sequence));
+        v.push(extract_schema(&self.computer.description_routine));
+        v.push(extract_schema(&self.computer.description_routine_list));
         if let Some(lsp) = &self.lsp {
             v.push(extract_schema(&lsp.description_definitions));
             v.push(extract_schema(&lsp.description_references));
@@ -2013,6 +2048,26 @@ impl Tools for MorpheusTools {
                 let input: ComputerAct = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let output = self.computer.act(&input).await?;
                 serde_json::to_string(&output).map_err(|e| e.to_string())
+            }
+
+            "computer_routine" => {
+                let input: ComputerRoutine =
+                    serde_json::from_value(args).map_err(|error| error.to_string())?;
+                let output = self.computer.routine(input).await?;
+                serde_json::to_string(&output).map_err(|error| error.to_string())
+            }
+            "computer_routine_list" => {
+                let input: ComputerRoutineList =
+                    serde_json::from_value(args).map_err(|error| error.to_string())?;
+                let output = self.computer.routine_list(input).await?;
+                serde_json::to_string(&output).map_err(|error| error.to_string())
+            }
+
+            "computer_sequence" => {
+                let input: ComputerSequence =
+                    serde_json::from_value(args).map_err(|error| error.to_string())?;
+                let output = self.computer.sequence(&input).await?;
+                serde_json::to_string(&output).map_err(|error| error.to_string())
             }
 
             "computer_control" => {

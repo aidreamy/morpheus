@@ -111,6 +111,7 @@ mod screenshot_annotate_tests {
 
     fn output(legend: Vec<LegendEntryOutput>) -> ScreenshotOutput {
         ScreenshotOutput {
+            app: None,
             observation_id: None,
             width: 800,
             height: 600,

@@ -7358,6 +7358,7 @@ dependencies = [
  "ast-grep-core",
  "async-stream",
  "criterion",
+ "directories",
  "libc",
  "log",
  "morpheus-recall",
@@ -7379,6 +7380,7 @@ dependencies = [
  "x11rb 0.14.0",
  "xa11y",
  "xa11y-core",
+ "xkbcommon 0.9.0",
 ]
 
 [[package]]

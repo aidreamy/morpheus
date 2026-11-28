@@ -1422,7 +1422,7 @@ impl Harness {
                     let mut computer_call = computer_timing.as_mut().and_then(|timing| {
                         timing.call(info.as_ref().map_or("", |(_, name, _)| name.as_str()))
                     });
-                    let perm_check = check_tool_permission(
+                    let mut perm_check = check_tool_permission(
                         info.as_ref().map_or("?", |(_, n, _)| n.as_str()),
                         info.as_ref()
                             .map_or(&serde_json::Value::Null, |(_, _, a)| a),
@@ -1431,6 +1431,20 @@ impl Harness {
                             .as_ref()
                             .map(|ct| ct.project_root().as_path()),
                     );
+
+                    let mut prepared_routine = None;
+                    if let PermissionCheck::NeedsApproval(req) = &mut perm_check
+                        && req.tool == "computer_routine"
+                        && let (Some(tools), Some((_, _, args))) = (&self.morpheus_tools, &info)
+                    {
+                        match tools.prepare_computer_routine(args.clone()).await {
+                            Ok(plan) => {
+                                req.args = plan.approval_args().to_string();
+                                prepared_routine = Some(plan);
+                            }
+                            Err(error) => perm_check = PermissionCheck::Denied(error),
+                        }
+                    }
 
                     // Tracks whether the user chose AllowOnce, so we can remove
                     // the approved paths from the allowlist after dispatch.
@@ -1734,7 +1748,7 @@ impl Harness {
                         if let Some(morpheus) = self.morpheus_tools.as_ref() {
                             morpheus.set_active_call_ref(dispatch_call_ref.clone());
                         }
-                        let dispatch_fut = self.dispatch_next();
+                        let dispatch_fut = self.dispatch_with_routine(prepared_routine);
                         tokio::pin!(dispatch_fut);
 
                         tokio::select! {

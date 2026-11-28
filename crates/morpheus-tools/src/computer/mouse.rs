@@ -12,13 +12,43 @@
 //! coordinates (`x`/`y`, position-dependent) or the element form
 //! (`app`/`pid`/`surface` + `selector`), whose point resolves from the
 //! element's CURRENT bounds at dispatch time - never stale.
-use std::time::Duration;
+use std::{
+    sync::{Mutex, atomic::AtomicBool},
+    time::Duration,
+};
 
-use xa11y::{Anchor, ClickOptions, ClickTarget, DragOptions, MouseButton, Point, ScrollDelta};
+use xa11y::{Anchor, ClickOptions, ClickTarget, Key, MouseButton, Point, ScrollDelta};
 
 use super::keyboard;
 use super::snapshot::DEFAULT_TIMEOUT_MS;
 use super::types::{ComputerControl, ObservedPointer, PointerAction, PointerAnchor};
+
+static HELD_BUTTONS: Mutex<Vec<MouseButton>> = Mutex::new(Vec::new());
+
+pub(super) fn has_held_buttons() -> bool {
+    !HELD_BUTTONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_empty()
+}
+
+pub(super) fn remember_held_button(button: MouseButton) {
+    let mut held = HELD_BUTTONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !held.contains(&button) {
+        held.push(button);
+    }
+}
+
+pub(super) fn release_button(sim: &xa11y::InputSim, button: MouseButton) -> xa11y::Result<()> {
+    sim.mouse().up(button)?;
+    HELD_BUTTONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|held| *held != button);
+    Ok(())
+}
 
 /// Minimum duration of a `drag` movement - below this the interpolation
 /// degenerates to a jump, which drops intermediate hover/enter events.
@@ -26,6 +56,7 @@ pub const MIN_DRAG_MS: u64 = 50;
 
 /// Default duration of a `drag` movement, in milliseconds.
 pub const DEFAULT_DRAG_MS: u64 = 150;
+const MAX_DRAG_MS: u64 = 10_000;
 
 /// Pointer-step validation: one target form (coordinates XOR element, or
 /// neither for `up`), action-specific fields, drag endpoint pairing.
@@ -167,10 +198,9 @@ pub fn validate(step: &ComputerControl, tool: &str) -> Result<(), String> {
         if action != PointerAction::Drag {
             return Err(format!("{tool}: `duration_ms` applies only to `drag`"));
         }
-        if duration < MIN_DRAG_MS {
+        if !(MIN_DRAG_MS..=MAX_DRAG_MS).contains(&duration) {
             return Err(format!(
-                "{tool}: `duration_ms` must be >= {MIN_DRAG_MS} (a shorter \
-                 movement degenerates to a jump and drops hover events)"
+                "{tool}: `duration_ms` must be {MIN_DRAG_MS}–{MAX_DRAG_MS}"
             ));
         }
     }
@@ -243,7 +273,7 @@ pub fn run_step(
             "{tool}: observed targets require a Computer session"
         ));
     }
-    run_at(sim, step, tool, None)
+    run_at(sim, step, tool, None, &AtomicBool::new(false))
 }
 
 pub(super) fn run_at(
@@ -251,6 +281,7 @@ pub(super) fn run_at(
     step: &ComputerControl,
     tool: &str,
     observed: Option<Point>,
+    cancelled: &AtomicBool,
 ) -> Result<String, String> {
     let action = step.action.unwrap_or_default();
     let button = parse_button(step.button.as_deref(), tool)?;
@@ -259,10 +290,20 @@ pub(super) fn run_at(
 
     // Resolve the effective point for actions that need one. `up` and the
     // button-state half of `down` run at the current cursor position.
+    let root = step
+        .selector
+        .as_ref()
+        .map(|_| target_root(step, tool))
+        .transpose()?;
     let point: Option<Point> = if let Some(point) = observed {
         Some(point)
     } else if let Some(selector) = &step.selector {
-        let element = resolve_element(step, selector, step.nth, tool)?;
+        let element = resolve_element(
+            root.as_ref().expect("an element action resolved its root"),
+            selector,
+            step.nth,
+            tool,
+        )?;
         Some(
             xa11y::point_for(&element, anchor(step.anchor.unwrap_or_default())).map_err(|e| {
                 super::errors::render(tool, &format!("resolve point for `{selector}`"), &e)
@@ -315,9 +356,10 @@ pub(super) fn run_at(
                     .move_to(p)
                     .map_err(|e| super::errors::render(tool, "move pointer", &e))?;
             }
+            remember_held_button(button);
             sim.mouse().down(button)
         }
-        PointerAction::Up => sim.mouse().up(button),
+        PointerAction::Up => release_button(sim, button),
         PointerAction::Scroll => sim.mouse().scroll(
             point.expect("validated: scroll requires a target"),
             ScrollDelta {
@@ -327,18 +369,19 @@ pub(super) fn run_at(
         ),
         PointerAction::Drag => {
             let from = point.expect("validated: drag requires a start target");
-            let to = drag_end_point(step, tool)?;
+            let to = drag_end_point(step, root.as_ref(), tool)?;
             drag_to = Some(to);
-            sim.mouse().drag_with(
+            drag(
+                sim,
                 from,
                 to,
-                DragOptions::new()
-                    .button(button)
-                    .held(held)
-                    .duration(Duration::from_millis(
-                        step.duration_ms.unwrap_or(DEFAULT_DRAG_MS),
-                    )),
+                button,
+                &held,
+                Duration::from_millis(step.duration_ms.unwrap_or(DEFAULT_DRAG_MS)),
+                cancelled,
             )
+            .map_err(|error| format!("{tool}: {error}"))?;
+            Ok(())
         }
     };
     result.map_err(|e| super::errors::render(tool, &action_name(action).to_lowercase(), &e))?;
@@ -388,6 +431,115 @@ pub(super) fn run_at(
 
 /// Human-facing location of a pointer step's effect: the selector with its
 /// resolved point, the bare point, or the cursor for targetless steps.
+fn drag(
+    sim: &xa11y::InputSim,
+    from: Point,
+    to: Point,
+    button: MouseButton,
+    modifiers: &[Key],
+    duration: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    use super::execution;
+    if has_held_buttons() {
+        return Err("release previous pointer holds before dragging".into());
+    }
+    let mut acquired = Vec::new();
+    let mut button_attempted = false;
+    let result = (|| {
+        execution::ensure_running(cancelled)?;
+        sim.mouse()
+            .move_to(from)
+            .map_err(|error| error.to_string())?;
+        for key in modifiers {
+            if !keyboard::is_held(key) {
+                acquired.push(key.clone());
+                keyboard::remember_held_key(key.clone());
+                sim.keyboard()
+                    .down(key.clone())
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        button_attempted = true;
+        remember_held_button(button);
+        sim.mouse()
+            .down(button)
+            .map_err(|error| error.to_string())?;
+
+        #[cfg(target_os = "linux")]
+        let pointer = X11Pointer::open();
+        #[cfg(target_os = "linux")]
+        let mut last_pointer = pointer.as_ref().and_then(X11Pointer::position);
+        let started = std::time::Instant::now();
+        let frames = (duration.as_millis() / 12).max(2) as u32;
+        for frame in 1..=frames {
+            let progress = f64::from(frame) / f64::from(frames);
+            let due = duration.mul_f64(progress);
+            execution::pause(cancelled, due.saturating_sub(started.elapsed()))?;
+            #[cfg(target_os = "linux")]
+            if let Some(pointer) = &pointer
+                && let (Some(last), Some(current)) = (last_pointer, pointer.position())
+                && current != last
+            {
+                return Err("the pointer moved outside the drag path".into());
+            }
+            let eased = progress * progress * (3.0 - 2.0 * progress);
+            let lerp = |start: i32, end: i32| {
+                (f64::from(start) + (f64::from(end) - f64::from(start)) * eased).round() as i32
+            };
+            sim.mouse()
+                .move_to(Point::new(lerp(from.x, to.x), lerp(from.y, to.y)))
+                .map_err(|error| error.to_string())?;
+            #[cfg(target_os = "linux")]
+            {
+                last_pointer = pointer.as_ref().and_then(X11Pointer::position);
+            }
+        }
+        Ok::<(), String>(())
+    })();
+    let mut errors = Vec::new();
+    if let Err(error) = result {
+        errors.push(error);
+    }
+    if button_attempted && let Err(error) = release_button(sim, button) {
+        errors.push(format!("release drag button: {error}"));
+    }
+    for key in acquired.iter().rev() {
+        if let Err(error) = keyboard::release_tracked_key(sim, key) {
+            errors.push(format!("release drag modifier: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(". "))
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct X11Pointer(x11rb::rust_connection::RustConnection, u32);
+
+#[cfg(target_os = "linux")]
+impl X11Pointer {
+    fn open() -> Option<Self> {
+        use x11rb::connection::Connection;
+        if keyboard::linux_text::uses_wayland() {
+            return None;
+        }
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen)?.root;
+        Some(Self(conn, root))
+    }
+
+    fn position(&self) -> Option<(i16, i16)> {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let position = self.0.query_pointer(self.1).ok()?.reply().ok()?;
+        position
+            .same_screen
+            .then_some((position.root_x, position.root_y))
+    }
+}
+
 fn where_at(step: &ComputerControl, point: Option<Point>) -> String {
     match (step.selector.as_deref(), point) {
         (Some(sel), Some(p)) => format!("`{sel}` @{},{}", p.x, p.y),
@@ -397,49 +549,66 @@ fn where_at(step: &ComputerControl, point: Option<Point>) -> String {
     }
 }
 
-/// Build the locator for ONE selector under the step's root - a shell
-/// surface when `surface` is set, the application otherwise (validated:
-/// exactly one of app/pid/surface).
-fn element_locator(
-    step: &ComputerControl,
-    selector: &str,
-    tool: &str,
-) -> Result<xa11y::Locator, String> {
-    let timeout = Duration::from_millis(DEFAULT_TIMEOUT_MS);
-    if let Some(surface_kind) = step.surface {
-        let surface =
-            super::surface::resolve(surface_kind, timeout).map_err(|e| format!("{tool}: {e}"))?;
-        Ok(surface.locator(selector))
-    } else {
-        let app = super::resolve_app(step.app.as_deref(), step.pid, timeout, tool)?;
-        Ok(app.locator(selector))
+enum PointerRoot {
+    App(xa11y::App),
+    Surface(xa11y::ShellSurface),
+}
+
+impl PointerRoot {
+    fn name(&self) -> &str {
+        match self {
+            Self::App(app) => &app.name,
+            Self::Surface(surface) => &surface.name,
+        }
+    }
+
+    fn locator(&self, selector: &str) -> xa11y::Locator {
+        match self {
+            Self::App(app) => app.locator(selector),
+            Self::Surface(surface) => surface.locator(selector),
+        }
     }
 }
 
-/// Resolve ONE element under the step's root. Shared by the click/move/scroll
-/// point resolution and the drag's `to_selector` end, so a future root
-/// addition lands in one place.
+fn target_root(step: &ComputerControl, tool: &str) -> Result<PointerRoot, String> {
+    let timeout = Duration::from_millis(DEFAULT_TIMEOUT_MS);
+    if let Some(surface) = step.surface {
+        super::surface::resolve(surface, timeout)
+            .map(PointerRoot::Surface)
+            .map_err(|error| format!("{tool}: {error}"))
+    } else {
+        super::resolve_app(step.app.as_deref(), step.pid, timeout, tool).map(PointerRoot::App)
+    }
+}
+
 fn resolve_element(
-    step: &ComputerControl,
+    root: &PointerRoot,
     selector: &str,
     nth: Option<usize>,
     tool: &str,
 ) -> Result<xa11y::Element, String> {
-    let locator = element_locator(step, selector, tool)?;
-    super::select_target(&locator, nth, tool)?
-        .ok_or_else(|| format!("{tool}: no element matches `{selector}`"))
+    super::select_target(&root.locator(selector), nth, tool)?.ok_or_else(|| {
+        format!(
+            "{tool}: no element matches `{selector}` in {:?}",
+            root.name()
+        )
+    })
 }
 
-/// The drag's end point in the SAME form as the start (validated):
-/// element → element resolves `to_selector` on the same root at dispatch
-/// time; coordinates → coordinates pass through.
-fn drag_end_point(step: &ComputerControl, tool: &str) -> Result<Point, String> {
+fn drag_end_point(
+    step: &ComputerControl,
+    root: Option<&PointerRoot>,
+    tool: &str,
+) -> Result<Point, String> {
     if let Some(to_selector) = &step.to_selector {
-        // resolve_element already renders through the error component -
-        // no extra wrapper here.
-        let element = resolve_element(step, to_selector, None, tool)?;
+        let element = resolve_element(
+            root.expect("an element drag has a target root"),
+            to_selector,
+            None,
+            tool,
+        )?;
         xa11y::point_for(&element, anchor(step.anchor.unwrap_or_default()))
-            .map_err(|e| super::errors::render(tool, "resolve drag end point", &e))
+            .map_err(|error| super::errors::render(tool, "resolve drag end point", &error))
     } else {
         Ok(Point::new(
             step.x2.expect("validated: drag end coordinates"),

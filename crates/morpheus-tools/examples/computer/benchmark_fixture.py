@@ -55,7 +55,7 @@ class Fixture:
         dialog = Gtk.Dialog(title="Add server", transient_for=self.window, modal=True)
         dialog.add_button("Save server", Gtk.ResponseType.OK)
         fields = [Gtk.Entry(), Gtk.Entry()]
-        for field, name in zip(fields, ("Server name", "Endpoint")):
+        for field, name in zip(fields, ("Server name", self.endpoint_label)):
             field.get_accessible().set_name(name)
             dialog.get_content_area().pack_start(field, False, False, 4)
 
@@ -80,6 +80,9 @@ class Fixture:
         self.dialog = dialog
         dialog.connect("response", finish)
         dialog.show_all()
+        if self.switch_on_open:
+            self.document = "B"
+            self.document_label.set_text("Document B")
 
     def add_record(self, label):
         row = Gtk.Button(label=label)
@@ -127,6 +130,8 @@ class Fixture:
         self.status_label.set_text("")
         self.persist_record = False
         self.switch_on_save = False
+        self.switch_on_open = False
+        self.endpoint_label = "Endpoint"
         for child in self.records.get_children():
             child.destroy()
         self.close_menu()
@@ -162,6 +167,8 @@ class Fixture:
                 self.menu.get_children()[0].destroy()
             case "enable_status":
                 self.status_label.set_text("Unsaved")
+            case "switch_document_on_open":
+                self.switch_on_open = True
             case "switch_document_on_save":
                 self.switch_on_save = True
             case "close_menu":
@@ -173,8 +180,13 @@ class Fixture:
                 self.show_menu()
             case "restore_menu_soon":
                 GLib.timeout_add(160, self.show_menu)
+            case "rename_endpoint":
+                self.endpoint_label = "Server URL"
             case "hide_confirmation":
                 self.hide_confirmation = True
+            case "show_confirmation":
+                record = self.saved[-1]
+                self.add_record(f"{record['document']} saved {record['name']}")
             case "persist_record":
                 self.persist_record = True
             case "state":

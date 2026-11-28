@@ -183,14 +183,32 @@ pub(super) fn recovery_snapshot(
     window: &xa11y::Element,
     root: &xa11y::Element,
 ) -> Result<SnapshotOutput, String> {
+    window_snapshot(store, frame, window, root, 3, 48)
+}
+
+pub(super) fn window_snapshot(
+    store: &Observations,
+    frame: &Frame,
+    window: &xa11y::Element,
+    root: &xa11y::Element,
+    depth: usize,
+    limit: usize,
+) -> Result<SnapshotOutput, String> {
     let mut capture = Some(TreeCapture::for_window(frame.scope().clone(), window));
     let mut ancestry = parents(root);
-    let mut budget = 48;
-    let tree = build_state_tree(root, Some(3), 0, &mut ancestry, &mut capture, &mut budget)?;
+    let mut budget = limit;
+    let tree = build_state_tree(
+        root,
+        Some(depth),
+        0,
+        &mut ancestry,
+        &mut capture,
+        &mut budget,
+    )?;
     Ok(SnapshotOutput {
         app: window.name.clone().unwrap_or_default(),
         pid: window.pid,
-        elements: 48 - budget,
+        elements: limit - budget,
         snapshot: render_tree(&SnapshotFormat::Tree, &tree),
         observation_id: capture.and_then(|tree| store.tree(tree)),
     })

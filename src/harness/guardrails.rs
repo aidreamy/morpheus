@@ -293,6 +293,37 @@ pub fn check_tool_permission(
     // allows exactly that form and denies the plain capture, which hands
     // the model pixel coordinates.
     if mode == Mode::Build {
+        if tool_name == "computer_routine" {
+            if let Err(error) =
+                serde_json::from_value::<morpheus_tools::computer::ComputerRoutine>(args.clone())
+            {
+                return PermissionCheck::Denied(format!("invalid computer routine call: {error}"));
+            }
+            return PermissionCheck::NeedsApproval(PermissionRequest {
+                tool: tool_name.into(),
+                description: "run the resolved desktop routine and its reversible navigation"
+                    .into(),
+                args: args.to_string(),
+            });
+        }
+
+        if tool_name == "computer_sequence" {
+            let valid =
+                serde_json::from_value::<morpheus_tools::computer::ComputerSequence>(args.clone())
+                    .map_err(|error| error.to_string())
+                    .and_then(|input| morpheus_tools::computer::sequence::validate(&input));
+            if let Err(error) = valid {
+                return PermissionCheck::Denied(format!("invalid computer sequence: {error}"));
+            }
+            return PermissionCheck::NeedsApproval(PermissionRequest {
+                tool: tool_name.into(),
+                description:
+                    "run a window-scoped desktop sequence, including any specified reopen actions"
+                        .into(),
+                args: args.to_string(),
+            });
+        }
+
         // Pointer: the element form (`app`/`pid` + `selector`) resolves the
         // point from the a11y tree at dispatch time - no coordinate can go
         // stale while the approval dialog is open, so it may ASK like any
@@ -636,5 +667,7 @@ fn is_restricted_in_ask_mode(name: &str) -> bool {
             | "subagent_call"
             | "computer_act"
             | "computer_control"
+            | "computer_sequence"
+            | "computer_routine"
     )
 }

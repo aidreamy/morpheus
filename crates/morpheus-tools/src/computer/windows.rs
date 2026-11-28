@@ -131,21 +131,22 @@ pub fn validate(input: &ComputerWindows) -> Result<(), String> {
 /// (e.g. it closed in the meantime).
 pub async fn windows(input: &ComputerWindows) -> Result<WindowsResult, String> {
     let input = input.clone();
-    tokio::task::spawn_blocking(move || windows_blocking(&input))
-        .await
-        .map_err(|e| format!("computer_windows: blocking task failed: {e}"))?
-}
-
-fn windows_blocking(input: &ComputerWindows) -> Result<WindowsResult, String> {
-    const TOOL: &str = "computer_windows";
-    validate(input)?;
-    let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
-    let app = super::resolve_app(input.name.as_deref(), input.pid, timeout, TOOL)?;
-
-    match input.action {
-        None => list(&app, input),
-        Some(action) => manage(&app, input, action),
-    }
+    super::execution::blocking("computer_windows", move |cancelled| {
+        const TOOL: &str = "computer_windows";
+        validate(&input)?;
+        let _desktop = input
+            .action
+            .map(|_| super::execution::acquire(cancelled, None))
+            .transpose()?;
+        let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+        let app = super::resolve_app(input.name.as_deref(), input.pid, timeout, TOOL)?;
+        super::execution::ensure_running(cancelled)?;
+        match input.action {
+            None => list(&app, &input),
+            Some(action) => manage(&app, &input, action),
+        }
+    })
+    .await
 }
 
 /// List mode: every window of the application (enumeration order), or the

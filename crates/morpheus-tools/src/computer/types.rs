@@ -10,7 +10,7 @@ pub enum AppsTarget {
     All,
     /// The application that currently holds the system foreground, plus the
     /// element inside it holding keyboard focus - the cheap "where do my
-    /// keystrokes go?" check before `computer_keyboard`.
+    /// keystrokes go?" check before sending input.
     Focused,
 }
 
@@ -290,6 +290,8 @@ pub struct ComputerScreenshot {
     /// Default `false`.
     #[serde(default)]
     pub annotate: bool,
+    /// Exact, unique top-level window selector to bound an annotated capture.
+    pub window: Option<String>,
     /// Maximum delivered image width in pixels (default 1568). Larger
     /// captures are downscaled preserving aspect ratio; coordinates always
     /// refer to the delivered image.
@@ -317,6 +319,9 @@ pub struct ComputerScreenshot {
 /// `ImageBlock`s) - no file references.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ScreenshotOutput {
+    /// Resolved application name for application-scoped captures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     /// Reference for guarded actions in this computer session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
@@ -749,7 +754,7 @@ pub struct UiCondition {
     pub value: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReopenTarget {
     /// Element ID from the primary target's observation and window.
@@ -758,7 +763,7 @@ pub struct ReopenTarget {
     pub action: ReopenAction,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReopenAction {
     Press,
@@ -810,7 +815,7 @@ pub struct ActOutput {
 /// The condition `computer_wait` watches, mirroring xa11y's
 /// [`xa11y::ElementState`] (the same vocabulary `computer_snapshot` reports
 /// as state tokens).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum WaitState {
     /// A matching element exists in the tree.
@@ -928,6 +933,9 @@ pub enum WaitEvent {
 /// Output of `computer_wait` when the condition was met in time.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct WaitOutput {
+    /// Resolved application name for application-scoped conditions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     /// Whether the condition was met before the timeout (always `true` in
     /// the success response - a timeout is an error carrying the diagnosis).
     pub met: bool,
@@ -1148,7 +1156,7 @@ pub struct ComputerControl {
     /// `x2`/`y2`.
     pub to_selector: Option<String>,
     /// Total duration of a `drag`'s movement, in milliseconds (default 150,
-    /// min 50). Backends interpolate the pointer path across this time.
+    /// range 50–10000). The pointer follows an eased path.
     pub duration_ms: Option<u64>,
     // ── Keyboard fields ──
     /// Key to tap, by name: single characters (`a`, `5`, `.` - lowercase;
@@ -1158,13 +1166,11 @@ pub struct ComputerControl {
     /// the element focused by an earlier step's element click (or whatever
     /// holds focus).
     pub key: Option<String>,
-    /// Literal text to type into the focused element (any characters,
-    /// including uppercase). Mutually exclusive with `key`.
+    /// Literal text to type into the focused element. On Linux, the current
+    /// keyboard layout must support all characters. Mutually exclusive with `key`.
     pub text: Option<String>,
-    /// Milliseconds to WAIT as a STANDALONE step (no other fields): gives
-    /// the app time to open a dialog or create an ephemeral field before
-    /// the next step acts - e.g. click the menu item that opens a rename
-    /// box, then `{"wait": 600}`, then type into it. Capped at 10 s.
+    /// Optional standalone pause capped at 10 s. Prefer a condition in
+    /// computer_sequence when a step depends on a UI transition.
     pub wait: Option<u64>,
     /// Keys to press DOWN and KEEP held as a STANDALONE step (no other
     /// fields): modifier names (`shift`, `ctrl`, `alt`, `meta`) or ordinary

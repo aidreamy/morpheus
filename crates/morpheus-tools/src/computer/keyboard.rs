@@ -11,6 +11,9 @@ use std::sync::{Mutex, OnceLock};
 
 use xa11y::Key;
 
+#[cfg(target_os = "linux")]
+pub(super) mod linux_text;
+
 /// Maximum duration of a `wait` step, in milliseconds - the pipeline stays
 /// one tool call, so a wait is a pause for the app to catch up, not a
 /// sleep primitive.
@@ -30,6 +33,38 @@ pub const RELEASE_ALL: &str = "all";
 fn held_keys() -> &'static Mutex<Vec<Key>> {
     static HELD: OnceLock<Mutex<Vec<Key>>> = OnceLock::new();
     HELD.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(super) fn has_held_keys() -> bool {
+    !held_keys()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_empty()
+}
+
+pub(super) fn remember_held_key(key: Key) {
+    let mut held = held_keys()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !held.contains(&key) {
+        held.push(key);
+    }
+}
+
+pub(super) fn is_held(key: &Key) -> bool {
+    held_keys()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(key)
+}
+
+pub(super) fn release_tracked_key(sim: &xa11y::InputSim, key: &Key) -> xa11y::Result<()> {
+    sim.keyboard().up(key.clone())?;
+    held_keys()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|held| held != key);
+    Ok(())
 }
 
 /// Test seam: forget what is tracked (the OS keys are NOT touched) so a test
@@ -105,6 +140,25 @@ pub fn is_wait_step(wait_ms: Option<u64>) -> bool {
     wait_ms.is_some()
 }
 
+pub(super) fn prepare_text(
+    text: &str,
+) -> Result<impl FnOnce(&xa11y::InputSim) -> Result<(), String> + '_, String> {
+    #[cfg(target_os = "linux")]
+    let plan = linux_text::prepare(text)?;
+    Ok(move |sim: &xa11y::InputSim| {
+        #[cfg(target_os = "linux")]
+        {
+            plan.send(sim)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            sim.keyboard()
+                .type_text(text)
+                .map_err(|error| error.to_string())
+        }
+    })
+}
+
 /// Execute ONE validated keyboard step and return its human-facing report.
 ///
 /// `tool` prefixes every error (e.g. `computer_control`) so a shared
@@ -115,10 +169,10 @@ pub fn run_keyboard_step(
     tool: &str,
 ) -> Result<String, String> {
     if let Some(text) = step.text.filter(|t| !t.is_empty()) {
-        sim.keyboard()
-            .type_text(text)
-            .map_err(|e| super::errors::render(tool, "type text", &e))?;
-        return Ok(format!("typed {text:?}"));
+        prepare_text(text)
+            .and_then(|send| send(sim))
+            .map_err(|error| format!("{tool}: {error}"))?;
+        return Ok(format!("typed {} characters", text.chars().count()));
     }
 
     let key = step.key.unwrap_or_default().trim();
@@ -158,11 +212,7 @@ pub fn run_hold_step(
         sim.keyboard()
             .down(key.clone())
             .map_err(|e| super::errors::render(tool, &format!("hold {name}"), &e))?;
-        if let Ok(mut held) = held_keys().lock()
-            && !held.contains(&key)
-        {
-            held.push(key);
-        }
+        remember_held_key(key);
     }
     Ok(format!("holding {}", names.join(",")))
 }
@@ -185,12 +235,9 @@ pub fn run_release_step(
             .map(|keys| keys.clone())
             .unwrap_or_default();
         for key in &tracked {
-            sim.keyboard().up(key.clone()).map_err(|e| {
+            release_tracked_key(sim, key).map_err(|e| {
                 super::errors::render(tool, &format!("release {}", key_name(key)), &e)
             })?;
-            if let Ok(mut held) = held_keys().lock() {
-                held.retain(|tracked| tracked != key);
-            }
         }
         return Ok(if tracked.is_empty() {
             format!("released {RELEASE_ALL} (no key was held)")
@@ -202,12 +249,8 @@ pub fn run_release_step(
 
     let keys = parse_hold_keys(names, tool)?;
     for (name, key) in names.iter().zip(keys.iter().cloned()) {
-        sim.keyboard()
-            .up(key.clone())
+        release_tracked_key(sim, &key)
             .map_err(|e| super::errors::render(tool, &format!("release {name}"), &e))?;
-        if let Ok(mut held) = held_keys().lock() {
-            held.retain(|tracked| *tracked != key);
-        }
     }
     Ok(format!("released {}", names.join(",")))
 }

@@ -60,6 +60,9 @@ impl ComputerTiming {
             "computer_wait" => "computer_wait",
             "computer_act" => "computer_act",
             "computer_control" => "computer_control",
+            "computer_sequence" => "computer_sequence",
+            "computer_routine" => "computer_routine",
+            "computer_routine_list" => "computer_routine_list",
             "computer_windows" => "computer_windows",
             _ => return None,
         };
@@ -112,7 +115,10 @@ impl ComputerCall<'_> {
 
     pub(super) fn dispatch_started(&mut self, now: Instant) {
         self.started = Some(now);
-        if matches!(self.name, "computer_act" | "computer_control") {
+        if matches!(
+            self.name,
+            "computer_act" | "computer_control" | "computer_sequence"
+        ) {
             self.since_last_observation = self
                 .timing
                 .last_observation
@@ -154,12 +160,18 @@ impl ComputerCall<'_> {
 
 fn successful_outcome(name: &str, output: &str) -> &'static str {
     match name {
-        "computer_act"
+        "computer_act" | "computer_sequence"
             if serde_json::from_str::<Value>(output)
                 .is_ok_and(|result| result["stopped_at"].as_u64().is_some()) =>
         {
             "stopped"
         }
+        "computer_routine" => match serde_json::from_str::<Value>(output) {
+            Ok(result) if result["sequence"]["stopped_at"].is_u64() => "stopped",
+            Ok(result) if result["catalog_error"].is_string() => "catalog_error",
+            Ok(result) if result["already_satisfied"] == true => "already_satisfied",
+            _ => "ok",
+        },
         "computer_control"
             if serde_json::from_str::<Value>(output)
                 .is_ok_and(|result| result["rejected"].is_string()) =>

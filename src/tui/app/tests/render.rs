@@ -5,6 +5,7 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn prompt_avatar_only_reserves_space_after_the_first_message() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 
     use crate::component::prompt_avatar;
@@ -74,6 +75,33 @@ async fn prompt_avatar_only_reserves_space_after_the_first_message() {
         );
         assert!(looks.insert(cells), "pupil color repeated for {mode:?}");
     }
+
+    let eye = app.prompt_eye_area.expect("lowered prompt has an eye");
+    let click = |kind, column| MouseEvent {
+        kind,
+        column,
+        row: eye.y + eye.height / 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    let inside = eye.x + eye.width / 2;
+    for next in [Mode::Build, Mode::Ask, Mode::Yolo, Mode::Command] {
+        let previous = app.state.mode;
+        app.handle_mouse_event(click(MouseEventKind::Down(MouseButton::Left), inside))
+            .unwrap();
+        assert_eq!(app.state.mode, previous, "press alone does not cycle");
+        app.handle_mouse_event(click(MouseEventKind::Up(MouseButton::Left), inside))
+            .unwrap();
+        assert_eq!(app.state.mode, next);
+    }
+    app.handle_mouse_event(click(MouseEventKind::Down(MouseButton::Left), inside))
+        .unwrap();
+    app.handle_mouse_event(click(MouseEventKind::Up(MouseButton::Left), eye.right()))
+        .unwrap();
+    assert_eq!(
+        app.state.mode,
+        Mode::Command,
+        "release outside cancels the click"
+    );
 }
 
 #[test]

@@ -25,7 +25,7 @@ pub(crate) use crate::routes::session::pending_queue::PendingQueueRow;
 
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, delta_time: f64) {
-        let avatar_started_at = self.prompt_avatar_started_at.take();
+        self.prompt_eye_area = None;
         self.sync_agent_spinner();
         self.telemetry_view();
         // Background model installs finish here even when their router is
@@ -977,19 +977,41 @@ impl App {
                         );
                         if avatar_space > 0 && !hide_prompt_and_spinner {
                             let now = Instant::now();
-                            let started_at = avatar_started_at.unwrap_or(now);
-                            self.prompt_avatar_started_at = Some(started_at);
+                            let eye_area = prompt_avatar::bounds(prompt_area, avatar_space);
+                            self.prompt_eye_area = Some(eye_area);
+                            let pointer = self
+                                .prompt_eye_mouse_at
+                                .filter(|at| {
+                                    let x = self.last_mouse_x;
+                                    let y = self.last_mouse_y;
+                                    let edge = x <= area.x
+                                        || x >= area.right().saturating_sub(1)
+                                        || y <= area.y
+                                        || y >= area.bottom().saturating_sub(1);
+                                    let linger = if edge { 420 } else { 1_800 };
+                                    self.terminal_focused
+                                        && area.contains((x, y).into())
+                                        && now.saturating_duration_since(*at)
+                                            < std::time::Duration::from_millis(linger)
+                                })
+                                .map(|_| {
+                                    prompt_avatar::pointer_delta(
+                                        eye_area,
+                                        self.last_mouse_x,
+                                        self.last_mouse_y,
+                                    )
+                                });
+                            let eye = self.prompt_eye.frame(
+                                now,
+                                pointer,
+                                self.state.mode == morpheus::harness::Mode::Command,
+                            );
                             prompt_avatar::render(
                                 buf,
-                                Rect::new(
-                                    prompt_area.x - avatar_space,
-                                    prompt_area.y,
-                                    prompt_avatar::WIDTH,
-                                    prompt_area.height,
-                                ),
+                                eye_area,
                                 self.state.mode,
                                 self.theme.background,
-                                now.duration_since(started_at),
+                                &eye,
                             );
                         }
                     }

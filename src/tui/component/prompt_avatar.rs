@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use morpheus::{
     harness::Mode,
-    prompt_eye::{Eye, PERIOD, Paint, pupil_color},
+    prompt_eye::{Eye, Paint, pupil_color},
 };
 use morpheus_tui::core::lib::rgba::RGBA;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color};
@@ -13,39 +13,68 @@ pub(crate) const WIDTH: u16 = 14;
 pub(crate) const HEIGHT: u16 = 6;
 pub(crate) const BOTTOM_GAP: u16 = 1;
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(150);
-const TERMINAL_FRAMES: u128 = PERIOD.as_millis() / FRAME_INTERVAL.as_millis();
+pub(crate) const INTERACTIVE_INTERVAL: Duration = Duration::from_millis(72);
 const TONES: usize = 8;
 const SHADOW_TONES: usize = 3;
+const DUST_INDEX: usize = TONES * 2 + SHADOW_TONES;
+const LID_INDEX: usize = DUST_INDEX + 2;
 
-pub(crate) fn render(
-    buf: &mut Buffer,
-    area: Rect,
-    mode: Mode,
-    background: RGBA,
-    elapsed: Duration,
-) {
+pub(crate) fn bounds(prompt: Rect, space: u16) -> Rect {
+    Rect::new(
+        prompt.x.saturating_sub(space),
+        prompt.bottom().saturating_sub(HEIGHT + BOTTOM_GAP),
+        WIDTH,
+        HEIGHT,
+    )
+}
+
+pub(crate) fn pointer_delta(area: Rect, x: u16, y: u16) -> (f32, f32) {
+    let half_width = f32::from(area.width) / 2.;
+    let mid_x = f32::from(area.x) + half_width;
+    let mid_y = f32::from(area.y) + f32::from(area.height) / 2.;
+    (
+        (f32::from(x) + 0.5 - mid_x) / half_width,
+        (f32::from(y) + 0.5 - mid_y) * 2. / half_width,
+    )
+}
+
+pub(crate) fn render(buf: &mut Buffer, area: Rect, mode: Mode, background: RGBA, eye: &Eye) {
     let pupil = pupil_color(mode);
-    let palette: [Color; TONES * 2 + SHADOW_TONES] = std::array::from_fn(|index| {
+    let palette: [Color; LID_INDEX + TONES] = std::array::from_fn(|index| {
+        if index >= LID_INDEX {
+            let paint = Paint {
+                tone: (index - LID_INDEX) as f32 / (TONES - 1) as f32,
+                eyelid: 1.,
+                ..Paint::default()
+            };
+            let [r, g, b] = paint.color(pupil);
+            return Color::Rgb(r, g, b);
+        }
+        if index >= DUST_INDEX {
+            let paint = Paint {
+                tone: 0.18,
+                dust: [0.61, 1.][index - DUST_INDEX],
+                ..Paint::default()
+            };
+            let [r, g, b] = paint.color(pupil);
+            return Color::Rgb(r, g, b);
+        }
         if index >= TONES * 2 {
             let weight = [0.055, 0.082, 0.112][index - TONES * 2];
             return rgba_color(blend(background, contrast_fg(background), weight));
         }
         let paint = Paint {
             tone: (index % TONES) as f32 / (TONES - 1) as f32,
-            opacity: 1.,
             pigment: f32::from(index >= TONES),
-            shadow: false,
+            ..Paint::default()
         };
         let [r, g, b] = paint.color(pupil);
         Color::Rgb(r, g, b)
     });
-    let index = elapsed.as_millis() / FRAME_INTERVAL.as_millis() % TERMINAL_FRAMES;
-    let eye = Eye::new(index as f32 / TERMINAL_FRAMES as f32);
-    let top = area.bottom().saturating_sub(HEIGHT + BOTTOM_GAP);
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
-            let (upper, lower) = halves(&eye, x, y);
-            let Some(cell) = buf.cell_mut((area.x + x, top + y)) else {
+            let (upper, lower) = halves(eye, x, y);
+            let Some(cell) = buf.cell_mut((area.x + x, area.y + y)) else {
                 continue;
             };
             match (upper, lower) {
@@ -81,9 +110,12 @@ fn sample(eye: &Eye, x: u16, y: u16) -> Option<usize> {
     let mut opacity = 0.;
     let mut energy = 0.;
     let mut pigment = 0.;
+    let mut eyelid = 0.;
     let mut ground_shadow = 0.;
+    let mut dust = 0.;
     for (offset_x, offset_y) in [(-0.26, -0.26), (0.26, -0.26), (-0.26, 0.26), (0.26, 0.26)] {
         let paint = eye.sample(x + offset_x * pixel, y + offset_y * pixel, pixel * 0.45);
+        dust += paint.opacity * paint.dust * 0.25;
         if paint.shadow {
             ground_shadow += paint.opacity * 0.25;
             continue;
@@ -91,6 +123,10 @@ fn sample(eye: &Eye, x: u16, y: u16) -> Option<usize> {
         opacity += paint.opacity * 0.25;
         energy += paint.opacity * paint.tone * 0.25;
         pigment += paint.opacity * paint.pigment * 0.25;
+        eyelid += paint.opacity * paint.eyelid * 0.25;
+    }
+    if dust > 0.14 {
+        return Some(DUST_INDEX + usize::from(dust > 0.31));
     }
     if opacity < 0.46 {
         return (ground_shadow > 0.045).then(|| {
@@ -98,7 +134,11 @@ fn sample(eye: &Eye, x: u16, y: u16) -> Option<usize> {
         });
     }
     let tone = (energy / opacity) * opacity.sqrt();
-    let material = usize::from(pigment > opacity * 0.32) * TONES;
+    let material = if eyelid > opacity * 0.43 {
+        LID_INDEX
+    } else {
+        usize::from(pigment > opacity * 0.32) * TONES
+    };
     Some(material + (tone * (TONES - 1) as f32).round() as usize)
 }
 

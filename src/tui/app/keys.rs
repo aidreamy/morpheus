@@ -16,6 +16,28 @@ use crate::util::edit_history::{RedoOutcome, UndoOutcome};
 use crate::util::selection;
 
 impl App {
+    pub(super) fn cycle_harness_mode(&mut self) {
+        use morpheus::harness::Mode;
+
+        if !matches!(self.mode(), AppMode::Session) {
+            return;
+        }
+        let has_panes = self
+            .state
+            .current_session()
+            .is_some_and(|s| s.agents_panes.is_some());
+        self.state.mode = match self.state.mode {
+            Mode::Build => Mode::Ask,
+            Mode::Ask => Mode::Yolo,
+            // A session with registered panes uses Manager for its shared prompt.
+            Mode::Yolo if has_panes => Mode::Manager,
+            Mode::Yolo => Mode::Command,
+            Mode::Command | Mode::Manager => Mode::Build,
+        };
+        self.setup.set_mode_selection(self.state.mode);
+        self.sync_agents_pane_registry();
+    }
+
     /// Process a single key press (the press-only branch of
     /// `handle_events`). Extracted so tests can dispatch synthetic keys.
     pub(super) fn process_key_event(&mut self, key: KeyEvent) -> io::Result<bool> {
@@ -1901,41 +1923,7 @@ impl App {
                         return Ok(false);
                     }
                 }
-                Some(crate::keymap::Action::ToggleMode) => {
-                    if matches!(self.mode(), AppMode::Session) {
-                        use morpheus::harness::Mode;
-                        self.state.mode = match self.state.mode {
-                            Mode::Build => Mode::Ask,
-                            Mode::Ask => Mode::Yolo,
-                            // The Command mode is HIDDEN while the session has
-                            // /agents panes at all: the shared prompt is
-                            // intercepted there (the /agents split screen when
-                            // it is open, or the main-agent manager loop that
-                            // drives those panes when it is not), so the
-                            // plain-terminal shell mode makes no sense - the
-                            // cycle offers MANAGER there instead: the mode
-                            // whose loop IS that manager loop. The condition
-                            // is the session's pane LIST, not the open split:
-                            // parked panes (mode closed) still keep the
-                            // manager loop meaningful outside the screen.
-                            Mode::Yolo
-                                if self
-                                    .state
-                                    .current_session()
-                                    .is_some_and(|s| s.agents_panes.is_some()) =>
-                            {
-                                Mode::Manager
-                            }
-                            Mode::Yolo => Mode::Command,
-                            Mode::Command => Mode::Build,
-                            Mode::Manager => Mode::Build,
-                        };
-                        // The cycled-to mode becomes the user's preference:
-                        // future sessions start there instead of Build.
-                        self.setup.set_mode_selection(self.state.mode);
-                        self.sync_agents_pane_registry();
-                    }
-                }
+                Some(crate::keymap::Action::ToggleMode) => self.cycle_harness_mode(),
                 Some(crate::keymap::Action::HistoryUp) => {
                     self.prompt_view.note_activity();
                     let user_msgs = self.input_history();

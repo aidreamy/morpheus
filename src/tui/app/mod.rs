@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-use morpheus::harness::HarnessEvent;
+use morpheus::{harness::HarnessEvent, prompt_eye::EyeMotion};
 use morpheus_tui::core::lib::rgba::RGBA;
 
 use crate::component::any_spinner::AnySpinner as AgentSpinner;
@@ -628,8 +628,10 @@ pub struct App {
     last_frame_time: std::time::Instant,
     /// Fractional 30 Hz animation tick, independent of the draw cadence.
     animation_tick_remainder: f64,
-    /// Monotonic clock for the eye beside the lowered prompt.
-    prompt_avatar_started_at: Option<Instant>,
+    prompt_eye: EyeMotion,
+    prompt_eye_area: Option<Rect>,
+    prompt_eye_pressed: bool,
+    prompt_eye_mouse_at: Option<Instant>,
     /// Rate-limited resolver for the git branch shown in the session footer.
     branch_tracker: morpheus::git::branch::BranchTracker,
     /// Per-frame counter - rate-limits the PERF debug logs in the render hot
@@ -1015,7 +1017,10 @@ impl App {
             live_requested: false,
             last_frame_time: std::time::Instant::now(),
             animation_tick_remainder: 0.0,
-            prompt_avatar_started_at: None,
+            prompt_eye: EyeMotion::default(),
+            prompt_eye_area: None,
+            prompt_eye_pressed: false,
+            prompt_eye_mouse_at: None,
             branch_tracker: morpheus::git::branch::BranchTracker::default(),
             perf_frame: 0,
             last_mouse_x: 0,

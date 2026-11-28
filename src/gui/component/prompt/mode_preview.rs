@@ -1,25 +1,73 @@
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Animation, AnimationExt, App, ClickEvent, Context, RenderImage, Window, canvas, div,
-    prelude::*, px,
+    App, Bounds, ClickEvent, Context, DispatchPhase, MouseExitEvent, MouseMoveEvent, RenderImage,
+    Window, canvas, div, point, prelude::*, px,
 };
 use image::{Frame, Rgba, RgbaImage};
 use morpheus::{
     harness::Mode,
-    prompt_eye::{Eye, PERIOD, pupil_color},
+    prompt_eye::{Eye, EyeMotion, pupil_color},
 };
 
 use crate::theme;
 
 const RESOLUTION: u32 = 80;
-const FRAMES: usize = 120;
+const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 
-type TextureKey = (u32, usize);
+#[derive(Default)]
+pub(super) struct PreviewState {
+    motion: EyeMotion,
+    pointer_inside: Option<bool>,
+    frame: Option<(Instant, Mode, Arc<RenderImage>)>,
+}
 
-thread_local! {
-    // Upload each phase only once. The same painted frame can be reused across tabs.
-    static TEXTURES: RefCell<HashMap<TextureKey, Arc<RenderImage>>> = RefCell::default();
+impl PreviewState {
+    pub(super) fn release(&mut self, cx: &mut App) {
+        if let Some((_, _, image)) = self.frame.take() {
+            cx.drop_image(image, None);
+        }
+    }
+
+    fn image(
+        &mut self,
+        mode: Mode,
+        bounds: Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Arc<RenderImage> {
+        let now = Instant::now();
+        if let Some((at, previous_mode, image)) = &self.frame
+            && mode == *previous_mode
+            && now.duration_since(*at) < FRAME_INTERVAL
+        {
+            return image.clone();
+        }
+        let mouse = window.mouse_position();
+        let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        let pointer = (self.pointer_inside.unwrap_or(true)
+            && window.is_window_hovered()
+            && viewport.contains(&mouse))
+        .then(|| {
+            let half = bounds.size.width / 2.;
+            let center = bounds.center();
+            (
+                f32::from(mouse.x - center.x) / f32::from(half),
+                f32::from(mouse.y - center.y) / f32::from(half),
+            )
+        });
+        let eye = self.motion.frame(now, pointer, mode == Mode::Command);
+        let image = texture(&eye, pupil_color(mode));
+        if let Some((_, _, previous)) = self.frame.replace((now, mode, image.clone())) {
+            cx.drop_image(previous, Some(window));
+        }
+        image
+    }
 }
 
 pub(super) fn next(mode: Mode) -> Mode {
@@ -43,16 +91,13 @@ pub(super) fn label(mode: Mode) -> &'static str {
 }
 
 pub(super) fn render(
+    state: Rc<RefCell<PreviewState>>,
     mode: Mode,
     compact: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let side = px(if compact { 62. } else { 80. });
-    let painting = painting(mode, side, 0).with_animation(
-        ("mode-eye", mode as usize),
-        Animation::new(PERIOD).repeat(),
-        move |_, phase| painting(mode, side, (phase * FRAMES as f32) as usize % FRAMES),
-    );
+    let painting = painting(state, mode, side);
 
     div()
         .id("mode-preview")
@@ -86,34 +131,39 @@ impl Render for PreviewTooltip {
     }
 }
 
-fn painting(mode: Mode, side: gpui::Pixels, frame: usize) -> impl IntoElement {
+fn painting(state: Rc<RefCell<PreviewState>>, mode: Mode, side: gpui::Pixels) -> impl IntoElement {
+    let paint_state = state.clone();
     canvas(
-        move |_, _, _| texture(frame, pupil_color(mode)),
-        |bounds, image, window, _| {
+        move |bounds, window, cx| state.borrow_mut().image(mode, bounds, window, cx),
+        move |bounds, image, window, _| {
+            let moved = paint_state.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    moved.borrow_mut().pointer_inside = Some(true);
+                }
+            });
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    paint_state.borrow_mut().pointer_inside = Some(false);
+                }
+            });
             if let Err(err) = window.paint_image(bounds, Default::default(), image, 0, false) {
                 log::debug!("could not paint prompt eye: {err:#}");
             }
+            window.request_animation_frame();
         },
     )
     .size(side)
 }
 
-fn texture(frame: usize, pupil: u32) -> Arc<RenderImage> {
-    TEXTURES.with_borrow_mut(|textures| {
-        textures
-            .entry((pupil, frame))
-            .or_insert_with(|| {
-                let eye = Eye::new(frame as f32 / FRAMES as f32);
-                let pixel = 2. / RESOLUTION as f32;
-                let image = RgbaImage::from_fn(RESOLUTION, RESOLUTION, |x, y| {
-                    let x = (x as f32 + 0.5) * pixel - 1.;
-                    let y = (y as f32 + 0.5) * pixel - 1.;
-                    let paint = eye.sample(x, y, pixel);
-                    let [r, g, b] = paint.color(pupil);
-                    Rgba([b, g, r, (paint.opacity * 255.).round() as u8])
-                });
-                Arc::new(RenderImage::new(vec![Frame::new(image)]))
-            })
-            .clone()
-    })
+fn texture(eye: &Eye, pupil: u32) -> Arc<RenderImage> {
+    let pixel = 2. / RESOLUTION as f32;
+    let image = RgbaImage::from_fn(RESOLUTION, RESOLUTION, |x, y| {
+        let x = (x as f32 + 0.5) * pixel - 1.;
+        let y = (y as f32 + 0.5) * pixel - 1.;
+        let paint = eye.sample(x, y, pixel);
+        let [r, g, b] = paint.color(pupil);
+        Rgba([b, g, r, (paint.opacity * 255.).round() as u8])
+    });
+    Arc::new(RenderImage::new(vec![Frame::new(image)]))
 }

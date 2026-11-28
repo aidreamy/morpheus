@@ -119,8 +119,13 @@ impl App {
         {
             wait = wait.min(blink);
         }
-        if self.prompt_avatar_started_at.is_some() {
-            wait = wait.min(super::prompt_avatar::FRAME_INTERVAL);
+        if self.prompt_eye_area.is_some() {
+            let cadence = if self.prompt_eye.changing(std::time::Instant::now()) {
+                super::prompt_avatar::INTERACTIVE_INTERVAL
+            } else {
+                super::prompt_avatar::FRAME_INTERVAL
+            };
+            wait = wait.min(cadence);
         }
         // Modal dialog stack cursors blink too.
         if let Some(d) = self.dialog.current()
@@ -213,6 +218,8 @@ impl App {
             }
             Event::FocusLost => {
                 self.terminal_focused = false;
+                self.prompt_eye_mouse_at = None;
+                self.prompt_eye_pressed = false;
             }
             Event::Resize(_w, _h) => {}
             Event::Paste(text) => {

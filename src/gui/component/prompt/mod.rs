@@ -4,7 +4,7 @@ mod mode_preview;
 mod models;
 mod send_button;
 
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{
     CursorStyle, Div, EventEmitter, FocusHandle, MouseButton, Stateful, Window, div, prelude::*, px,
@@ -37,6 +37,7 @@ pub(crate) struct Prompt {
     model_picker: ModelPicker,
     model_draft: Option<Draft>,
     preview_mode: Mode,
+    eye_preview: Rc<RefCell<mode_preview::PreviewState>>,
     field: Option<Field>,
 }
 
@@ -51,6 +52,8 @@ impl EventEmitter<Submitted> for Prompt {}
 
 impl Prompt {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        cx.on_release(|prompt, cx| prompt.eye_preview.borrow_mut().release(cx))
+            .detach();
         Self {
             focus: cx.focus_handle(),
             text: String::new(),
@@ -64,6 +67,7 @@ impl Prompt {
             model_picker: ModelPicker::default(),
             model_draft: None,
             preview_mode: Mode::Build,
+            eye_preview: Rc::default(),
             field: None,
         }
     }
@@ -373,6 +377,7 @@ impl Render for Prompt {
             .min_h_0()
             .min_w_0()
             .child(mode_preview::render(
+                self.eye_preview.clone(),
                 self.preview_mode,
                 window.viewport_size().width < px(640.),
                 cx.listener(|prompt, _, window, cx| {

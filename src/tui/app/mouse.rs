@@ -29,6 +29,7 @@ impl App {
         let y = evt.row;
         self.last_mouse_x = x;
         self.last_mouse_y = y;
+        self.prompt_eye_mouse_at = Some(Instant::now());
 
         let modifiers = MouseModifiers {
             shift: evt.modifiers.contains(KeyModifiers::SHIFT),
@@ -83,6 +84,32 @@ impl App {
             || self.permission_dialog.visible
             || self.queue_choice_dialog.visible
             || self.free_gateway_dialog.visible;
+
+        let eye_under_mouse = !dialog_box_open
+            && !self.agents_picker.visible
+            && !self.slash_menu.visible
+            && matches!(self.mode(), AppMode::Session)
+            && self
+                .prompt_eye_area
+                .is_some_and(|area| area.contains((x, y).into()));
+        if button == MouseButton::Left {
+            match event_type {
+                MouseEventType::Down if eye_under_mouse => {
+                    self.prompt_eye_pressed = true;
+                    return Ok(true);
+                }
+                MouseEventType::Up if std::mem::take(&mut self.prompt_eye_pressed) => {
+                    if eye_under_mouse {
+                        self.cycle_harness_mode();
+                        self.prompt_view.focus();
+                        self.prompt_view.note_activity();
+                    }
+                    return Ok(true);
+                }
+                MouseEventType::Drag if self.prompt_eye_pressed => return Ok(true),
+                _ => {}
+            }
+        }
 
         // Voice controls are painted after each answer's final word. Their
         // rectangles come from the last rendered frame, so a click always

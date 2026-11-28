@@ -5353,3 +5353,140 @@ async fn agents_compact_waits_for_a_running_pane_instead_of_failing() {
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].request_id, op_id);
 }
+
+#[tokio::test]
+async fn confidence_is_scoped_per_agent_and_model_across_sibling_panes() {
+    use morpheus::agent_profiles::Confidence;
+    use crate::routes::session::agents_split::AgentSessionInfo;
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    let id = crate::session::store::generate_session_id();
+    app.state
+        .add_empty_session(id.clone(), "confidence".into(), 0);
+    app.state.current_session_id = Some(id);
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "claude".into(),
+        instances: 2,
+    }]);
+    {
+        let split = app.agents_split.as_mut().unwrap();
+        split.set_session_info(
+            0,
+            AgentSessionInfo {
+                model: Some("sonnet-4".into()),
+                provider: Some("anthropic".into()),
+                ..Default::default()
+            },
+        );
+        split.set_session_info(
+            1,
+            AgentSessionInfo {
+                model: Some("opus-4".into()),
+                provider: Some("anthropic".into()),
+                ..Default::default()
+            },
+        );
+    }
+    app.run_confidence_command("claude#1 low");
+    let split = app.agents_split.as_ref().unwrap();
+    assert_eq!(
+        app.pane_profile(split, 0).unwrap().confidence,
+        Some(Confidence::Low)
+    );
+    assert_eq!(app.pane_profile(split, 1).unwrap().confidence, None);
+}
+
+#[tokio::test]
+async fn confidence_is_scoped_per_model_from_config_options() {
+    use morpheus::agent_profiles::Confidence;
+    use morpheus_agents::events::{AgentConfigOption, AgentConfigValue};
+    fn option(current: &str) -> AgentConfigOption {
+        AgentConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: Some("model".into()),
+            values: ["sonnet", "opus"]
+                .iter()
+                .map(|value| AgentConfigValue {
+                    value: (*value).into(),
+                    name: (*value).into(),
+                })
+                .collect(),
+            current: current.into(),
+            boolean: None,
+        }
+    }
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    let id = crate::session::store::generate_session_id();
+    app.state
+        .add_empty_session(id.clone(), "confidence".into(), 0);
+    app.state.current_session_id = Some(id);
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "claude".into(),
+        instances: 2,
+    }]);
+    {
+        let split = app.agents_split.as_mut().unwrap();
+        split.set_agent_config_options(0, vec![option("sonnet")]);
+        split.set_agent_config_options(1, vec![option("opus")]);
+    }
+    app.run_confidence_command("claude#1 low");
+    let split = app.agents_split.as_ref().unwrap();
+    assert_eq!(
+        app.pane_profile(split, 0).unwrap().model.as_deref(),
+        Some("sonnet")
+    );
+    assert_eq!(app.pane_profile(split, 1).unwrap().model.as_deref(), Some("opus"));
+    assert_eq!(
+        app.pane_profile(split, 0).unwrap().confidence,
+        Some(Confidence::Low)
+    );
+    assert_eq!(app.pane_profile(split, 1).unwrap().confidence, None);
+}
+
+#[tokio::test]
+async fn confidence_with_a_shared_agent_model_stays_with_the_pane() {
+    use crate::routes::session::agents_split::AgentSessionInfo;
+    use morpheus::agent_profiles::Confidence;
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    let id = crate::session::store::generate_session_id();
+    app.state
+        .add_empty_session(id.clone(), "confidence".into(), 0);
+    app.state.current_session_id = Some(id);
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "claude".into(),
+        instances: 2,
+    }]);
+    // Neither pane has reported a model: both inherit the agent-wide pick.
+    app.agents_model_picks.set("claude", "sonnet-4").unwrap();
+    app.run_confidence_command("claude#1 low");
+    let split = app.agents_split.as_ref().unwrap();
+    assert_eq!(
+        app.pane_profile(split, 0).unwrap().confidence,
+        Some(Confidence::Low)
+    );
+    assert_eq!(app.pane_profile(split, 1).unwrap().confidence, None);
+
+    // The harness reporting the model later keeps this pane's rating, while
+    // the sibling stays unrated.
+    app.agents_split.as_mut().unwrap().set_session_info(
+        0,
+        AgentSessionInfo {
+            model: Some("sonnet-4".into()),
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        },
+    );
+    let split = app.agents_split.as_ref().unwrap();
+    assert_eq!(
+        app.pane_profile(split, 0).unwrap().confidence,
+        Some(Confidence::Low)
+    );
+    assert_eq!(app.pane_profile(split, 1).unwrap().confidence, None);
+}

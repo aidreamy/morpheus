@@ -119,6 +119,9 @@ impl App {
         {
             wait = wait.min(blink);
         }
+        if self.prompt_avatar_started_at.is_some() {
+            wait = wait.min(super::prompt_avatar::FRAME_INTERVAL);
+        }
         // Modal dialog stack cursors blink too.
         if let Some(d) = self.dialog.current()
             && let Some(blink) = blink_deadline(&d.cursor)

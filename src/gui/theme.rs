@@ -1,4 +1,5 @@
 use gpui::{App, Global, Hsla, rgb, rgba};
+use morpheus::harness::Mode;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Theme {
@@ -23,7 +24,6 @@ pub(crate) struct Theme {
     pub(crate) prompt: PromptColors,
     pub(crate) markdown: MarkdownColors,
     pub(crate) syntax: SyntaxColors,
-    pub(crate) sprite: SpriteColors,
 }
 
 #[derive(Clone, Copy)]
@@ -65,17 +65,15 @@ pub(crate) struct SyntaxColors {
     pub(crate) data_type: Hsla,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SpriteColors {
-    pub(crate) build: [Hsla; 5],
-    pub(crate) ask: [Hsla; 5],
-    pub(crate) yolo: [Hsla; 5],
-    pub(crate) command: [Hsla; 5],
-    pub(crate) manager: [Hsla; 5],
-    pub(crate) reviewer: [Hsla; 5],
-    pub(crate) outline: Hsla,
-    pub(crate) shadow_edge: Hsla,
-    pub(crate) shadow_center: Hsla,
+pub(crate) fn mode_label(mode: Mode) -> Hsla {
+    rgb(match mode {
+        Mode::Build => 0x9698ae,
+        Mode::Ask => 0x5fd4cb,
+        Mode::Yolo => 0xd4a742,
+        Mode::Manager => 0x9999b4,
+        Mode::Command => 0x5cb87a,
+    })
+    .into()
 }
 
 impl Global for Theme {}
@@ -84,7 +82,7 @@ pub(crate) fn current(cx: &App) -> &Theme {
     cx.global::<Theme>()
 }
 
-/// The desktop Morpheus palette pairs black surfaces with mode-colored sprites.
+/// The desktop Morpheus palette pairs black surfaces with neutral controls.
 pub(crate) fn morpheus() -> Theme {
     let canvas = gray(0x00);
     let panel = gray(0x00);
@@ -93,7 +91,6 @@ pub(crate) fn morpheus() -> Theme {
     let muted = gray(0xa3);
     let text = gray(0xe7);
     let border = surface.blend(muted.opacity(0.085));
-    let sprite_ink = gray(0x20);
 
     Theme {
         canvas,
@@ -137,29 +134,7 @@ pub(crate) fn morpheus() -> Theme {
             number: gray(0xce),
             data_type: gray(0xbf),
         },
-        sprite: SpriteColors {
-            build: sprite_shades(0x474955, sprite_ink, text),
-            ask: sprite_shades(0x5fd4cb, sprite_ink, text),
-            yolo: sprite_shades(0xd4a742, sprite_ink, text),
-            command: sprite_shades(0x5cb87a, sprite_ink, text),
-            manager: sprite_shades(0x9999b4, sprite_ink, text),
-            reviewer: [sprite_ink, gray(0x52), gray(0x82), gray(0xb0), gray(0xe0)],
-            outline: gray(0x0e),
-            shadow_edge: rgba(0x00000032).into(),
-            shadow_center: rgba(0x00000046).into(),
-        },
     }
-}
-
-fn sprite_shades(mode: u32, ink: Hsla, light: Hsla) -> [Hsla; 5] {
-    let mode: Hsla = rgb(mode).into();
-    [
-        ink,
-        ink.blend(mode.opacity(0.52)),
-        ink.blend(mode.opacity(0.78)),
-        mode,
-        mode.blend(light.opacity(0.42)),
-    ]
 }
 
 fn gray(level: u8) -> Hsla {

@@ -10,6 +10,8 @@ use gpui::{
     CursorStyle, Div, EventEmitter, FocusHandle, MouseButton, Stateful, Window, div, prelude::*, px,
 };
 
+use morpheus::harness::Mode;
+
 use layout::{Editor, LINE_HEIGHT, Layout};
 use models::Draft;
 
@@ -34,7 +36,7 @@ pub(crate) struct Prompt {
     menu: Menu,
     model_picker: ModelPicker,
     model_draft: Option<Draft>,
-    preview_form: mode_preview::Form,
+    preview_mode: Mode,
     field: Option<Field>,
 }
 
@@ -61,7 +63,7 @@ impl Prompt {
             menu: Menu::default(),
             model_picker: ModelPicker::default(),
             model_draft: None,
-            preview_form: mode_preview::Form::default(),
+            preview_mode: Mode::Build,
             field: None,
         }
     }
@@ -116,7 +118,7 @@ impl Prompt {
     }
 
     fn cycle_mode_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview_form = self.preview_form.next();
+        self.preview_mode = mode_preview::next(self.preview_mode);
         cx.notify();
     }
 
@@ -252,8 +254,8 @@ impl Prompt {
                     .line_height(px(18.))
                     .text_size(px(13.))
                     .font(label_font)
-                    .text_color(self.preview_form.label_color(&theme.sprite))
-                    .child(self.preview_form.label()),
+                    .text_color(theme::mode_label(self.preview_mode))
+                    .child(mode_preview::label(self.preview_mode)),
             )
             .when(can_send, |footer| {
                 footer.child(send_button::render(
@@ -371,7 +373,7 @@ impl Render for Prompt {
             .min_h_0()
             .min_w_0()
             .child(mode_preview::render(
-                self.preview_form,
+                self.preview_mode,
                 window.viewport_size().width < px(640.),
                 cx.listener(|prompt, _, window, cx| {
                     prompt.cycle_mode_preview(cx);

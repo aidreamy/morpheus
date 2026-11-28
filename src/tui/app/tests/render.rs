@@ -45,7 +45,7 @@ async fn prompt_avatar_only_reserves_space_after_the_first_message() {
     assert!(lowered.y > raised.y);
     let (_, _, space) = app.prompt_horizontal_layout(Rect::new(0, 0, 120, 30), false);
     assert_eq!(space, prompt_avatar::WIDTH + 2);
-    let mut silhouettes = std::collections::HashSet::new();
+    let mut looks = std::collections::HashSet::new();
     for mode in [
         Mode::Build,
         Mode::Ask,
@@ -58,18 +58,21 @@ async fn prompt_avatar_only_reserves_space_after_the_first_message() {
         let buf = terminal.backend().buffer();
         let x_start = lowered.x - space;
         let avatar_bottom = lowered.bottom() - prompt_avatar::BOTTOM_GAP;
-        let rows: Vec<String> = (avatar_bottom - prompt_avatar::HEIGHT..avatar_bottom)
-            .map(|y| {
-                (x_start..x_start + prompt_avatar::WIDTH)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect()
+        let cells: Vec<_> = (avatar_bottom - prompt_avatar::HEIGHT..avatar_bottom)
+            .flat_map(|y| {
+                (x_start..x_start + prompt_avatar::WIDTH).map(move |x| {
+                    let cell = &buf[(x, y)];
+                    (cell.symbol().to_owned(), cell.fg, cell.bg)
+                })
             })
             .collect();
         assert!(
-            rows.iter().any(|row| row.contains(['▀', '▄', '█'])),
-            "{mode:?}: {rows:?}"
+            cells
+                .iter()
+                .any(|(symbol, _, _)| symbol.contains(['▀', '▄', '█'])),
+            "{mode:?}: {cells:?}"
         );
-        assert!(silhouettes.insert(rows));
+        assert!(looks.insert(cells), "pupil color repeated for {mode:?}");
     }
 }
 

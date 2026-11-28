@@ -25,6 +25,7 @@ pub(crate) use crate::routes::session::pending_queue::PendingQueueRow;
 
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, delta_time: f64) {
+        let avatar_started_at = self.prompt_avatar_started_at.take();
         self.sync_agent_spinner();
         self.telemetry_view();
         // Background model installs finish here even when their router is
@@ -974,7 +975,10 @@ impl App {
                             reasoning,
                             pane_badge,
                         );
-                        if avatar_space > 0 {
+                        if avatar_space > 0 && !hide_prompt_and_spinner {
+                            let now = Instant::now();
+                            let started_at = avatar_started_at.unwrap_or(now);
+                            self.prompt_avatar_started_at = Some(started_at);
                             prompt_avatar::render(
                                 buf,
                                 Rect::new(
@@ -984,8 +988,8 @@ impl App {
                                     prompt_area.height,
                                 ),
                                 self.state.mode,
-                                cap_color,
-                                &self.theme,
+                                self.theme.background,
+                                now.duration_since(started_at),
                             );
                         }
                     }

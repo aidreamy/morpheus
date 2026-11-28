@@ -24,6 +24,8 @@
 //! tokio's blocking pool.
 use super::keyboard::{self, MAX_WAIT_MS};
 use super::mouse;
+use super::observation::Observations;
+use super::types::ObservedPointer;
 use super::types::{ComputerControl, ControlOutput};
 
 /// Maximum number of steps in a `then` pipeline (the root step included);
@@ -46,10 +48,17 @@ pub const CONTROL_CHAIN_MAX_DEPTH: usize = 8;
 /// app/selector does not resolve or the platform input backend is
 /// unavailable.
 pub async fn control(input: &ComputerControl) -> Result<ControlOutput, String> {
+    control_with(input, None).await
+}
+
+pub(super) async fn control_with(
+    input: &ComputerControl,
+    observations: Option<Observations>,
+) -> Result<ControlOutput, String> {
     validate_chain(input, CONTROL_CHAIN_MAX_DEPTH)?;
     // `spawn_blocking` needs 'static - clone the (small) input struct in.
     let owned = input.clone();
-    tokio::task::spawn_blocking(move || control_blocking(&owned))
+    tokio::task::spawn_blocking(move || control_blocking(&owned, observations.as_ref()))
         .await
         .map_err(|e| format!("computer_control: blocking task failed: {e}"))?
 }
@@ -91,6 +100,7 @@ fn validate_step(step: &ComputerControl) -> Result<(), String> {
             (step.pid.is_some(), "`pid`"),
             (step.surface.is_some(), "`surface`"),
             (step.selector.is_some(), "`selector`"),
+            (step.observed.is_some(), "`observed`"),
             (step.nth.is_some(), "`nth`"),
             (step.anchor.is_some(), "`anchor`"),
             (step.count.is_some(), "`count`"),
@@ -141,6 +151,7 @@ fn validate_step(step: &ComputerControl) -> Result<(), String> {
                 (step.pid.is_some(), "`pid`"),
                 (step.surface.is_some(), "`surface`"),
                 (step.selector.is_some(), "`selector`"),
+                (step.observed.is_some(), "`observed`"),
                 (step.nth.is_some(), "`nth`"),
                 (step.anchor.is_some(), "`anchor`"),
                 (step.count.is_some(), "`count`"),
@@ -182,6 +193,7 @@ fn validate_step(step: &ComputerControl) -> Result<(), String> {
             (step.pid.is_some(), "`pid`"),
             (step.surface.is_some(), "`surface`"),
             (step.selector.is_some(), "`selector`"),
+            (step.observed.is_some(), "`observed`"),
             (step.nth.is_some(), "`nth`"),
             (step.anchor.is_some(), "`anchor`"),
             (step.count.is_some(), "`count`"),
@@ -238,6 +250,7 @@ fn validate_step(step: &ComputerControl) -> Result<(), String> {
             (step.pid.is_some(), "`pid`"),
             (step.surface.is_some(), "`surface`"),
             (step.selector.is_some(), "`selector`"),
+            (step.observed.is_some(), "`observed`"),
             (step.nth.is_some(), "`nth`"),
             (step.hold.is_some(), "`hold`"),
             (step.release.is_some(), "`release`"),
@@ -268,7 +281,10 @@ fn validate_step(step: &ComputerControl) -> Result<(), String> {
     mouse::validate(step, "computer_control")
 }
 
-fn control_blocking(input: &ComputerControl) -> Result<ControlOutput, String> {
+fn control_blocking(
+    input: &ComputerControl,
+    observations: Option<&Observations>,
+) -> Result<ControlOutput, String> {
     let sim =
         keyboard::shared_sim().map_err(|e| format!("computer_control: input backend: {e}"))?;
     // Walk the chain iteratively (&&-semantics): one step at a time, each
@@ -278,7 +294,57 @@ fn control_blocking(input: &ComputerControl) -> Result<ControlOutput, String> {
     let mut step = input;
     let mut index = 1usize;
     loop {
-        let sent = run_step(&sim, step).map_err(|e| {
+        let result = match &step.observed {
+            Some(target) => {
+                let store = observations.ok_or("observed actions require a Computer session")?;
+                let point = match target {
+                    ObservedPointer::Element(target) => {
+                        store.element(target, true).and_then(|(element, frame)| {
+                            if !element.states.visible || !element.states.enabled {
+                                return Err("the observed element is hidden or disabled".into());
+                            }
+                            let point = xa11y::point_for(
+                                &element,
+                                mouse::anchor(step.anchor.unwrap_or_default()),
+                            )
+                            .map_err(|error| error.to_string())?;
+                            if !frame
+                                .bounds
+                                .is_some_and(|bounds| super::observation::contains(bounds, point))
+                            {
+                                return Err(
+                                    "the observed element is outside its window or surface".into(),
+                                );
+                            }
+                            Ok(point)
+                        })
+                    }
+                    ObservedPointer::Image(target) => match store.point(target) {
+                        Ok(point) => Ok(point),
+                        Err(failure) => {
+                            if let Some((capture, frame)) = failure.crop
+                                && let Ok(crop) =
+                                    super::screenshot::retry_crop(store, target, capture, &frame)
+                            {
+                                return Ok(ControlOutput {
+                                    sent: format!(
+                                        "{}{}",
+                                        completed.join(" → "),
+                                        keyboard::held_report()
+                                    ),
+                                    rejected: Some(format!("step {index}: {}", failure.message)),
+                                    crop: Some(crop),
+                                });
+                            }
+                            Err(failure.message)
+                        }
+                    },
+                };
+                point.and_then(|point| mouse::run_at(&sim, step, "computer_control", Some(point)))
+            }
+            None => run_step(&sim, step),
+        };
+        let sent = result.map_err(|e| {
             let done = completed.join(" → ");
             let held = keyboard::held_report();
             if done.is_empty() {
@@ -296,6 +362,8 @@ fn control_blocking(input: &ComputerControl) -> Result<ControlOutput, String> {
             None => {
                 return Ok(ControlOutput {
                     sent: format!("{}{}", completed.join(" → "), keyboard::held_report()),
+                    rejected: None,
+                    crop: None,
                 });
             }
         }
@@ -305,7 +373,11 @@ fn control_blocking(input: &ComputerControl) -> Result<ControlOutput, String> {
 /// What the UI looks like after this step, or `""` for steps that act on no
 /// element and change no input state.
 fn step_feedback(step: &ComputerControl) -> String {
-    if step.wait.is_some() || step.hold.is_some() || step.release.is_some() {
+    if step.observed.is_some()
+        || step.wait.is_some()
+        || step.hold.is_some()
+        || step.release.is_some()
+    {
         return String::new();
     }
     super::verify::after(&super::verify::Target {

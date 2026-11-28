@@ -98,12 +98,14 @@ fn main() {
 /// mapping math above is runnable offline.
 fn sample_output() -> ScreenshotOutput {
     ScreenshotOutput {
+        observation_id: None,
         width: 800,
         height: 600,
         desktop_origin: (0, 0),
         desktop_scale: (1.0, 1.0),
         bytes: 42,
         legend: vec![LegendEntryOutput {
+            element_id: None,
             tag: "B7".into(),
             selector: "button[name='Export']:nth(7)".into(),
             role: "button".into(),

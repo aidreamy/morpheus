@@ -111,6 +111,7 @@ mod screenshot_annotate_tests {
 
     fn output(legend: Vec<LegendEntryOutput>) -> ScreenshotOutput {
         ScreenshotOutput {
+            observation_id: None,
             width: 800,
             height: 600,
             desktop_origin: (0, 0),
@@ -201,6 +202,7 @@ mod screenshot_annotate_tests {
         let msg = screenshot_tool_result(
             "t1",
             &output(vec![LegendEntryOutput {
+                element_id: None,
                 tag: "B7".into(),
                 selector: "button[name='Export']:nth(7)".into(),
                 role: "button".into(),
@@ -219,6 +221,7 @@ mod screenshot_annotate_tests {
     #[test]
     fn annotated_result_renders_omission_and_truncation_lines() {
         let mut out = output(vec![LegendEntryOutput {
+            element_id: None,
             tag: "A1".into(),
             selector: "button:nth(1)".into(),
             role: "button".into(),

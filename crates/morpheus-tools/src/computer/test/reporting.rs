@@ -1,4 +1,4 @@
-//! Tests for the post-action report: the ambiguous-selector note, the
+//! Tests for the post-action report: ambiguous selector rejection, the
 //! `after:` target state and the tolerant application-name matching. These are
 //! the pieces the report leans on, so they are pinned against the mock tree
 //! instead of being asserted by inspection.
@@ -9,7 +9,7 @@ mod ambiguity_tests {
     use xa11y::mock::build_provider;
     use xa11y::{Locator, Provider};
 
-    use crate::computer::ambiguity_note;
+    use crate::computer::select_target;
 
     /// The fixture's app root, as a locator scoped to the whole application.
     fn app_locator(selector: &str) -> Locator {
@@ -18,28 +18,27 @@ mod ambiguity_tests {
         Locator::new(provider, Some(root), selector)
     }
 
-    /// `button` matches two fixture buttons: acting on the first without
-    /// `nth` must be stated, with the count, so the caller can retarget.
+    /// `button` matches two fixture buttons: acting on an ambiguous selector must fail before dispatch.
     #[test]
     fn multiple_matches_without_nth_are_reported() {
         let locator = app_locator("button");
-        let note = ambiguity_note(&locator, None);
+        let note = select_target(&locator, None, "test").unwrap_err();
         assert!(note.contains("matched 2 elements"), "note: {note}");
-        assert!(note.contains("`nth`"), "the note must name the fix: {note}");
+        assert!(note.contains("nth"), "the note must name the fix: {note}");
     }
 
     /// An explicit `nth` is the caller's decision - no note.
     #[test]
-    fn explicit_nth_stays_silent() {
+    fn explicit_nth_selects_a_target() {
         let locator = app_locator("button");
-        assert_eq!(ambiguity_note(&locator, Some(2)), "");
+        assert!(select_target(&locator, Some(2), "test").unwrap().is_some());
     }
 
     /// A selector with a single match has nothing to warn about.
     #[test]
-    fn unique_match_stays_silent() {
+    fn unique_match_selects_a_target() {
         let locator = app_locator("button[name='Back']");
-        assert_eq!(ambiguity_note(&locator, None), "");
+        assert!(select_target(&locator, None, "test").unwrap().is_some());
     }
 }
 

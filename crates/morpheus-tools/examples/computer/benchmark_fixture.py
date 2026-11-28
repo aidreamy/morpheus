@@ -31,6 +31,9 @@ class Fixture:
     def show_menu(self, *_):
         if self.menu.get_children():
             return
+        self.add_button()
+
+    def add_button(self):
         button = Gtk.Button(label="Add server")
         button.connect("clicked", self.open_form)
         self.menu.add(button)
@@ -81,6 +84,7 @@ class Fixture:
             child.destroy()
         self.close_menu()
         self.show_menu()
+        self.window.resize(380, 220)
         self.window.move(30, 30)
         self.window.show_all()
         self.window.present()
@@ -91,6 +95,17 @@ class Fixture:
                 self.reset()
             case "move_window":
                 self.window.move(470, 300)
+            case "resize_window":
+                self.window.resize(520, 300)
+            case "duplicate_control":
+                self.close_menu()
+                self.add_button()
+                self.add_button()
+            case "open_other_dialog":
+                self.dialog = Gtk.Dialog(title="Other document", transient_for=self.window, modal=True)
+                button = self.dialog.add_button("Add server", Gtk.ResponseType.OK)
+                button.connect("clicked", self.open_form)
+                self.dialog.show_all()
             case "recreate_control":
                 self.close_menu()
                 self.show_menu()

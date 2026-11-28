@@ -317,11 +317,14 @@ pub fn check_tool_permission(
             let mut element_seen = false;
             while let Some(s) = step {
                 let is_keyboard = s.get("key").is_some() || s.get("text").is_some();
-                if !is_keyboard
+                let observed = s.get("observed");
+                if observed.is_some_and(|target| {
+                    target.get("image_x").is_some() || target.get("image_y").is_some()
+                }) || (!is_keyboard
                     && (s.get("x").is_some()
                         || s.get("y").is_some()
                         || s.get("x2").is_some()
-                        || s.get("y2").is_some())
+                        || s.get("y2").is_some()))
                 {
                     return PermissionCheck::Denied(format!(
                         "`computer_control` step {index} uses pixel coordinates: coordinates go \
@@ -347,7 +350,13 @@ pub fn check_tool_permission(
                             .to_string(),
                     );
                 }
-                element_seen |= s.get("selector").is_some();
+                element_seen |= s.get("selector").is_some()
+                    || observed.is_some_and(|target| target.get("element_id").is_some())
+                        && matches!(
+                            s.get("action").and_then(Value::as_str),
+                            None | Some("click" | "double_click")
+                        )
+                        && matches!(s.get("button").and_then(Value::as_str), None | Some("left"));
                 step = s.get("then");
                 index += 1;
             }
@@ -375,8 +384,9 @@ pub fn check_tool_permission(
                     args: args
                         .get("selector")
                         .and_then(Value::as_str)
-                        .unwrap_or("?")
-                        .to_string(),
+                        .map(str::to_string)
+                        .or_else(|| args.get("observed").map(Value::to_string))
+                        .unwrap_or_else(|| "?".to_string()),
                 });
             }
             // Targetless pointer steps only (e.g. a lone `up`): still
@@ -415,7 +425,9 @@ pub fn check_tool_permission(
                             .to_string(),
                     );
                 }
-                element_seen |= s.get("selector").is_some();
+                element_seen |= s.get("selector").is_some()
+                    || s.get("observed")
+                        .is_some_and(|target| target.get("element_id").is_some());
                 step = s.get("then");
             }
             if element_seen {
@@ -442,8 +454,9 @@ pub fn check_tool_permission(
                     args: args
                         .get("selector")
                         .and_then(Value::as_str)
-                        .unwrap_or("?")
-                        .to_string(),
+                        .map(str::to_string)
+                        .or_else(|| args.get("observed").map(Value::to_string))
+                        .unwrap_or_else(|| "?".to_string()),
                 });
             }
             // Wait-only (or otherwise targetless) chain: still synthetic

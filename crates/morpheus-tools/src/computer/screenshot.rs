@@ -10,12 +10,15 @@ use std::time::Duration;
 
 use aiface::connector::{ChatMessage, ImageBlock, tool_result_message_with_images};
 use xa11y::{
-    Annotated, Rect, Screenshot, screenshot as xa11y_screenshot, screenshot_annotated,
-    screenshot_element, screenshot_region as xa11y_screenshot_region,
+    Annotated, Element, Locator, Rect, Role, Screenshot, screenshot as xa11y_screenshot,
+    screenshot_annotated, screenshot_element, screenshot_region as xa11y_screenshot_region,
 };
 
+use super::observation::{Capture, Frame, Observations, Scope, TreeCapture, actionable, parents};
 use super::snapshot::DEFAULT_TIMEOUT_MS;
-use super::types::{ComputerScreenshot, LegendEntryOutput, OmissionOutput, ScreenshotOutput};
+use super::types::{
+    ComputerScreenshot, LegendEntryOutput, ObservedPoint, OmissionOutput, ScreenshotOutput,
+};
 
 /// Default maximum width of the delivered image, in pixels.
 ///
@@ -47,6 +50,13 @@ const DEFAULT_MAX_WIDTH: u32 = 1568;
 /// not resolve, or when capture/encode fails (e.g. missing screen-recording
 /// permission).
 pub async fn screenshot(input: &ComputerScreenshot) -> Result<ScreenshotOutput, String> {
+    screenshot_with(input, None).await
+}
+
+pub(super) async fn screenshot_with(
+    input: &ComputerScreenshot,
+    observations: Option<Observations>,
+) -> Result<ScreenshotOutput, String> {
     super::surface::validate_screenshot(input)?;
     if let Some(region) = &input.region {
         if input.annotate {
@@ -158,16 +168,19 @@ pub async fn screenshot(input: &ComputerScreenshot) -> Result<ScreenshotOutput, 
     }
 
     let input = input.clone();
-    tokio::task::spawn_blocking(move || screenshot_blocking(&input))
+    tokio::task::spawn_blocking(move || screenshot_blocking(&input, observations.as_ref()))
         .await
         .map_err(|e| format!("computer_screenshot: blocking task failed: {e}"))?
 }
 
-fn screenshot_blocking(input: &ComputerScreenshot) -> Result<ScreenshotOutput, String> {
+fn screenshot_blocking(
+    input: &ComputerScreenshot,
+    observations: Option<&Observations>,
+) -> Result<ScreenshotOutput, String> {
     if input.annotate {
-        annotated_blocking(input)
+        annotated_blocking(input, observations)
     } else {
-        plain_blocking(input)
+        plain_blocking(input, observations)
     }
 }
 
@@ -203,14 +216,26 @@ pub(crate) fn save_png(path: &str, png: &[u8]) -> Result<String, String> {
 /// model sees the whole UI, acts only through selectors); the selector
 /// defaults to `"*"` - box every element of the app. Selectors resolve
 /// before the capture, so a bad selector costs no pixels.
-fn annotated_blocking(input: &ComputerScreenshot) -> Result<ScreenshotOutput, String> {
+fn annotated_blocking(
+    input: &ComputerScreenshot,
+    observations: Option<&Observations>,
+) -> Result<ScreenshotOutput, String> {
     let selector = input
         .selector
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("*");
-    let locator = target_locator(input, selector, None)?;
+    let (root, scope) = target_root(input)?;
+    let locator = locator(&root, selector);
+    let mut tree = observations
+        .zip(scope)
+        .map(|(_, scope)| TreeCapture::new(scope, &root));
+    let targets = if tree.is_some() {
+        locator.elements().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let annotated: Annotated = screenshot_annotated(None, &[locator])
         .map_err(|e| super::errors::render("computer_screenshot", "annotated capture", &e))?;
 
@@ -240,23 +265,51 @@ fn annotated_blocking(input: &ComputerScreenshot) -> Result<ScreenshotOutput, St
         None => None,
     };
 
-    Ok(ScreenshotOutput {
-        width: shot.width,
-        height: shot.height,
-        desktop_origin: origin,
-        desktop_scale,
-        bytes: png.len(),
-        legend: annotated
-            .legend
-            .iter()
-            .map(|entry| LegendEntryOutput {
+    let legend = annotated
+        .legend
+        .iter()
+        .map(|entry| {
+            let element = if entry.selector == selector {
+                // A trailing :nth already reduced the query to one match.
+                targets.first()
+            } else {
+                entry
+                    .index
+                    .checked_sub(1)
+                    .and_then(|index| targets.get(index))
+            };
+            let element_id = element
+                .filter(|element| {
+                    element.bounds == Some(entry.bounds)
+                        && actionable(element.data())
+                        && element.name == entry.name
+                        && element.role.to_snake_case() == entry.role
+                })
+                .and_then(|element| {
+                    let mut path = parents(element);
+                    path.push(element.clone());
+                    tree.as_mut()?.record(&path)
+                });
+            LegendEntryOutput {
+                element_id,
                 tag: entry.tag.clone(),
                 selector: entry.selector.clone(),
                 role: entry.role.clone(),
                 name: entry.name.clone(),
                 color: entry.color,
-            })
-            .collect(),
+            }
+        })
+        .collect();
+    Ok(ScreenshotOutput {
+        observation_id: observations
+            .zip(tree)
+            .and_then(|(store, tree)| store.tree(tree)),
+        width: shot.width,
+        height: shot.height,
+        desktop_origin: origin,
+        desktop_scale,
+        bytes: png.len(),
+        legend,
         omitted: annotated
             .omitted
             .iter()
@@ -273,20 +326,12 @@ fn annotated_blocking(input: &ComputerScreenshot) -> Result<ScreenshotOutput, St
     })
 }
 
-/// Resolve the capture root - an application or a shell surface, exactly
-/// one (validated) - and build the locator for `selector` under it.
-/// Shared by the annotated and plain element paths.
-fn target_locator(
-    input: &ComputerScreenshot,
-    selector: &str,
-    nth: Option<usize>,
-) -> Result<xa11y::Locator, String> {
+fn target_root(input: &ComputerScreenshot) -> Result<(Element, Option<Scope>), String> {
     let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
-    let nth = nth.unwrap_or(1);
-    if let Some(surface_kind) = input.surface {
-        let surface = super::surface::resolve(surface_kind, timeout)
+    if let Some(kind) = input.surface {
+        let surface = super::surface::resolve(kind, timeout)
             .map_err(|e| format!("computer_screenshot: {e}"))?;
-        Ok(surface.locator(selector).nth(nth))
+        Ok((surface.as_element(), Some(Scope::Surface(kind))))
     } else {
         let app = super::resolve_app(
             input.app.as_deref(),
@@ -294,14 +339,28 @@ fn target_locator(
             timeout,
             "computer_screenshot",
         )?;
-        Ok(app.locator(selector).nth(nth))
+        Ok((app.as_element(), Scope::app(&app)))
     }
 }
 
-fn plain_blocking(input: &ComputerScreenshot) -> Result<ScreenshotOutput, String> {
-    let capture = match (&input.region, &input.selector) {
-        // Explicit region of the display.
+fn locator(root: &Element, selector: &str) -> Locator {
+    if root.role == Role::Application {
+        Locator::new_for_app(root.provider().clone(), root.data().clone(), selector)
+    } else {
+        Locator::new(root.provider().clone(), Some(root.data().clone()), selector)
+    }
+}
+
+fn plain_blocking(
+    input: &ComputerScreenshot,
+    observations: Option<&Observations>,
+) -> Result<ScreenshotOutput, String> {
+    let mut frame = None;
+    let original = match (&input.region, &input.selector) {
         (Some(region), _) => {
+            if observations.is_some() {
+                frame = Frame::foreground();
+            }
             let rect = Rect {
                 x: region[0],
                 y: region[1],
@@ -312,51 +371,81 @@ fn plain_blocking(input: &ComputerScreenshot) -> Result<ScreenshotOutput, String
             };
             xa11y_screenshot_region(rect)
         }
-        // Element capture: resolve the root (app or shell surface), match
-        // the selector, shoot the element's current bounds.
         (None, Some(selector)) => {
-            let locator = target_locator(input, selector, input.nth)?;
-            let element = locator.element().map_err(|e| {
-                super::errors::render("computer_screenshot", "resolve selector", &e)
-            })?;
+            let (root, scope) = target_root(input)?;
+            let element = locator(&root, selector)
+                .nth(input.nth.unwrap_or(1))
+                .element()
+                .map_err(|e| {
+                    super::errors::render("computer_screenshot", "resolve selector", &e)
+                })?;
+            if let Some((_, scope)) = observations.zip(scope) {
+                let anchor = if matches!(scope, Scope::Surface(_)) {
+                    &root
+                } else {
+                    &element
+                };
+                frame = Frame::for_element(scope, anchor);
+            }
             screenshot_element(&element)
         }
-        // Full display.
-        (None, None) => xa11y_screenshot(),
+        (None, None) => {
+            if observations.is_some() {
+                frame = Frame::foreground();
+            }
+            xa11y_screenshot()
+        }
     }
     .map_err(|e| super::errors::render("computer_screenshot", "capture", &e))?;
 
-    // Downscale oversized captures so the base64 payload stays inside a
-    // tool-result budget. xa11y's resize preserves the desktop mapping, so
-    // re-derive origin/scale from the FINAL image below.
     let max_width = input.max_width.unwrap_or(DEFAULT_MAX_WIDTH).max(256);
-    let capture = if capture.width > max_width {
-        let target_height = ((f64::from(capture.height) * f64::from(max_width)
-            / f64::from(capture.width))
+    let resized = if original.width > max_width {
+        let height = ((f64::from(original.height) * f64::from(max_width)
+            / f64::from(original.width))
         .round() as u32)
             .max(1);
-        capture
-            .resize(max_width, target_height)
-            .map_err(|e| super::errors::render("computer_screenshot", "resize capture", &e))?
+        Some(
+            original
+                .resize(max_width, height)
+                .map_err(|e| super::errors::render("computer_screenshot", "resize capture", &e))?,
+        )
     } else {
-        capture
+        None
     };
 
-    // Re-derive the desktop transform from the FINAL delivered image so
-    // computer_pointer can map image pixels back to screen coordinates
-    // exactly.
-    let (origin, desktop_scale) = delivered_mapping(&capture);
+    let mut output = image_output(
+        resized.as_ref().unwrap_or(&original),
+        input.save_path.as_deref(),
+    )?;
+    if let Some((store, (frame, window))) = observations.zip(frame)
+        && frame.check_pointer_scope(&window).is_ok()
+        && let Some(capture) = Capture::new(frame, window.bounds, original, resized)
+    {
+        output.observation_id = store.image(capture);
+    }
+    Ok(output)
+}
 
+pub(super) fn retry_crop(
+    store: &Observations,
+    target: &ObservedPoint,
+    capture: Screenshot,
+    frame: &Element,
+) -> Result<ScreenshotOutput, String> {
+    let mut output = image_output(&capture, None)?;
+    output.observation_id = store.retry_image(target, capture, frame);
+    Ok(output)
+}
+
+fn image_output(capture: &Screenshot, save_path: Option<&str>) -> Result<ScreenshotOutput, String> {
+    let (origin, desktop_scale) = delivered_mapping(capture);
     let png = capture
         .to_png()
         .map_err(|e| super::errors::render("computer_screenshot", "encode PNG", &e))?;
-    let saved_to = match &input.save_path {
-        Some(path) => Some(save_png(path, &png)?),
-        None => None,
-    };
-    let image = ImageBlock::png(&png);
+    let saved_to = save_path.map(|path| save_png(path, &png)).transpose()?;
 
     Ok(ScreenshotOutput {
+        observation_id: None,
         width: capture.width,
         height: capture.height,
         desktop_origin: origin,
@@ -365,7 +454,7 @@ fn plain_blocking(input: &ComputerScreenshot) -> Result<ScreenshotOutput, String
         legend: Vec::new(),
         omitted: Vec::new(),
         truncated: 0,
-        images: vec![image],
+        images: vec![ImageBlock::png(&png)],
         saved_to,
     })
 }
@@ -424,6 +513,9 @@ pub fn screenshot_tool_result(tool_call_id: &str, output: &ScreenshotOutput) -> 
         output.desktop_scale.0,
         output.desktop_scale.1,
     );
+    if let Some(id) = &output.observation_id {
+        let _ = writeln!(text, "\nobservation_id={id}");
+    }
     if let Some(saved) = &output.saved_to {
         let _ = writeln!(text, "saved to: {saved}");
     }
@@ -433,18 +525,14 @@ pub fn screenshot_tool_result(tool_call_id: &str, output: &ScreenshotOutput) -> 
 selector to computer_act:\n",
         );
         for entry in &output.legend {
-            match &entry.name {
-                Some(name) => {
-                    let _ = writeln!(
-                        text,
-                        "{}  {}  {} '{}'",
-                        entry.tag, entry.selector, entry.role, name
-                    );
-                }
-                None => {
-                    let _ = writeln!(text, "{}  {}  {}", entry.tag, entry.selector, entry.role);
-                }
+            let _ = write!(text, "{}  {}  {}", entry.tag, entry.selector, entry.role);
+            if let Some(name) = &entry.name {
+                let _ = write!(text, " '{name}'");
             }
+            if let Some(id) = entry.element_id {
+                let _ = write!(text, "  element_id={id}");
+            }
+            text.push('\n');
         }
     }
     // Omission and truncation reporting sits OUTSIDE the legend block: a

@@ -91,6 +91,7 @@ mod snapshot_render_tests {
     #[test]
     fn default_states_render_nothing() {
         let node = StateNode {
+            element_id: None,
             role: "button".into(),
             name: Some("OK".into()),
             value: None,
@@ -117,6 +118,7 @@ mod snapshot_render_tests {
             ..ElementStates::default()
         };
         let node = StateNode {
+            element_id: None,
             role: "checkbox".into(),
             name: None,
             value: None,
@@ -140,6 +142,7 @@ mod snapshot_render_tests {
             ..ElementStates::default()
         };
         let unchecked_node = StateNode {
+            element_id: None,
             role: "checkbox".into(),
             name: None,
             value: None,
@@ -154,6 +157,7 @@ mod snapshot_render_tests {
             ..ElementStates::default()
         };
         let mixed_node = StateNode {
+            element_id: None,
             role: "checkbox".into(),
             name: None,
             value: None,
@@ -170,6 +174,7 @@ mod snapshot_render_tests {
     #[test]
     fn json_format_embeds_states_object() {
         let child = StateNode {
+            element_id: None,
             role: "text_field".into(),
             name: Some("Search".into()),
             value: Some("hi".into()),
@@ -181,6 +186,7 @@ mod snapshot_render_tests {
             ..StateNode::default()
         };
         let root = StateNode {
+            element_id: None,
             role: "window".into(),
             name: Some("Main".into()),
             value: None,
@@ -217,6 +223,7 @@ mod snapshot_render_tests {
             ..ElementStates::default()
         };
         let toggled_node = StateNode {
+            element_id: None,
             role: "checkbox".into(),
             name: None,
             value: None,
@@ -233,6 +240,7 @@ mod snapshot_render_tests {
             ..ElementStates::default()
         };
         let mixed_node = StateNode {
+            element_id: None,
             role: "checkbox".into(),
             name: None,
             value: None,
@@ -252,6 +260,7 @@ mod snapshot_render_tests {
     #[test]
     fn metadata_and_states_render_on_the_line() {
         let node = StateNode {
+            element_id: None,
             role: "button".into(),
             name: Some("Run".into()),
             description: Some("Start the job".into()),
@@ -277,6 +286,7 @@ mod snapshot_render_tests {
     #[test]
     fn cut_branch_is_marked_unknown() {
         let node = StateNode {
+            element_id: None,
             role: "group".into(),
             children_not_read: true,
             ..StateNode::default()

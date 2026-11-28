@@ -5,6 +5,7 @@
 //! and simulated approval delay in milliseconds. The example launches itself
 //! under Xvfb with a private session bus. Install Xvfb, xauth, dbus-run-session,
 //! and Python 3 with GTK 3/PyGObject to run it. Output is JSON Lines.
+//! Pass `--observations` for deterministic observation binding scenarios.
 //!
 //! The scripted planner makes its next decision after observing a tool result.
 //! It supplies targets identified in the test observations, giving a
@@ -20,8 +21,8 @@ use std::{
 };
 
 use morpheus_tools::computer::{
-    self, ActAction, ComputerAct, ComputerControl, ComputerScreenshot, ComputerSnapshot,
-    ComputerWait, WaitState,
+    self, ActAction, Computer, ComputerAct, ComputerControl, ComputerScreenshot, ComputerSnapshot,
+    ComputerWait, ObservedElement, ObservedPoint, ObservedPointer, SnapshotFormat, WaitState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -68,6 +69,14 @@ fn main() -> Result<ExitCode> {
         } else {
             ExitCode::FAILURE
         });
+    }
+
+    if args.next_if_eq("--observations").is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(test_observations())?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     let samples = args.next().map_or(Ok(3), |value| value.parse::<usize>())?;
@@ -136,6 +145,209 @@ impl Fixture {
         }
         Ok(serde_json::from_str(&line)?)
     }
+}
+
+async fn test_observations() -> Result<()> {
+    let mut fixture = Fixture::start()?;
+    let computer = Computer::new();
+    let pid = Some(fixture.child.id());
+    let snapshot = ComputerSnapshot {
+        pid,
+        format: Some(SnapshotFormat::Json),
+        ..Default::default()
+    };
+    for (scenario, change, expected) in [
+        ("tree-window-moved", "move_window", true),
+        ("tree-window-resized", "resize_window", true),
+        ("tree-control-recreated", "recreate_control", true),
+        ("tree-document-changed", "switch_document", false),
+        ("tree-other-modal", "open_other_dialog", false),
+        ("tree-ambiguous", "duplicate_control", false),
+        ("tree-menu-closed", "close_menu", false),
+    ] {
+        fixture.command("reset")?;
+        wait_for_gtk_frame().await;
+        let output = computer.snapshot(&snapshot).await?;
+        let tree: serde_json::Value = serde_json::from_str(&output.snapshot)?;
+        let element_id =
+            find_observed_id(&tree, "Add server").ok_or("snapshot omitted Add server ID")?;
+        let action = ComputerAct {
+            observed: Some(ObservedElement {
+                observation_id: output
+                    .observation_id
+                    .ok_or("snapshot omitted observation ID")?,
+                element_id,
+            }),
+            ..Default::default()
+        };
+        let other_session = Computer::new();
+        assert!(
+            other_session
+                .act(&action)
+                .await
+                .unwrap_err()
+                .contains("another computer session")
+        );
+        fixture.command(change)?;
+        wait_for_gtk_frame().await;
+        let outcome = computer.act(&action).await;
+        let opened = fixture.command("state")?.opened;
+        println!(
+            "{}",
+            json!({ "scenario": scenario, "opened": opened, "result": outcome.as_ref().map(|result| &result.sent).unwrap_or_else(|error| error) })
+        );
+        assert_eq!(outcome.is_ok(), expected, "{scenario}: {outcome:?}");
+        assert_eq!(
+            opened,
+            usize::from(expected),
+            "{scenario} dispatched unexpected input"
+        );
+    }
+
+    fixture.command("reset")?;
+    wait_for_gtk_frame().await;
+    let annotated = computer
+        .screenshot(&ComputerScreenshot {
+            pid,
+            selector: Some(ADD.into()),
+            annotate: true,
+            ..Default::default()
+        })
+        .await?;
+    let element_id = annotated
+        .legend
+        .iter()
+        .find_map(|entry| entry.element_id)
+        .ok_or_else(|| {
+            format!(
+                "annotated screenshot omitted Add server ID: {}",
+                json!(annotated)
+            )
+        })?;
+    computer
+        .control(&ComputerControl {
+            observed: Some(ObservedPointer::Element(ObservedElement {
+                observation_id: annotated
+                    .observation_id
+                    .ok_or("annotated screenshot omitted observation ID")?,
+                element_id,
+            })),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(fixture.command("state")?.opened, 1);
+    println!(
+        "{}",
+        json!({ "scenario": "annotated-element-pointer", "opened": 1 })
+    );
+
+    let dialog = computer.snapshot(&snapshot).await?;
+    let tree = serde_json::from_str(&dialog.snapshot)?;
+    computer
+        .act(&ComputerAct {
+            observed: Some(ObservedElement {
+                observation_id: dialog
+                    .observation_id
+                    .ok_or("dialog omitted observation ID")?,
+                element_id: find_observed_id(&tree, "Save server")
+                    .ok_or("dialog omitted Save server ID")?,
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let saved = fixture.command("state")?.saved;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].document, "A");
+    println!(
+        "{}",
+        json!({ "scenario": "observed-dialog", "saves_in_document_a": saved.len() })
+    );
+
+    for (scenario, change, expected) in [
+        ("image-stable", "state", true),
+        ("image-window-moved", "move_window", true),
+        ("image-window-resized", "resize_window", false),
+        ("image-target-gone", "close_menu", false),
+        ("image-document-changed", "switch_document", false),
+    ] {
+        fixture.command("reset")?;
+        wait_for_gtk_frame().await;
+        computer
+            .control(&ComputerControl {
+                action: Some(computer::PointerAction::Move),
+                x: Some(0),
+                y: Some(0),
+                ..Default::default()
+            })
+            .await?;
+        wait_for_gtk_frame().await;
+        let app = App::by_pid(pid.unwrap(), Duration::ZERO)?;
+        let target = xa11y::point_for(&app.locator(ADD).element()?, xa11y::Anchor::Center)?;
+        let output = computer
+            .screenshot(&ComputerScreenshot {
+                pid,
+                selector: Some("window".into()),
+                max_width: Some(256), // Force image-space coordinates through the resized mapping.
+                ..Default::default()
+            })
+            .await?;
+        let click = ComputerControl {
+            observed: Some(ObservedPointer::Image(ObservedPoint {
+                observation_id: output
+                    .observation_id
+                    .ok_or("plain screenshot omitted observation ID")?,
+                image_x: ((target.x - output.desktop_origin.0) as f64 / output.desktop_scale.0)
+                    .round() as i32,
+                image_y: ((target.y - output.desktop_origin.1) as f64 / output.desktop_scale.1)
+                    .round() as i32,
+            })),
+            ..Default::default()
+        };
+        fixture.command(change)?;
+        wait_for_gtk_frame().await;
+        let outcome = computer.control(&click).await?;
+        let opened = fixture.command("state")?.opened;
+        let crop = outcome.crop.as_ref();
+        println!(
+            "{}",
+            json!({ "scenario": scenario, "opened": opened, "rejected": outcome.rejected, "fresh_crop": crop.is_some() })
+        );
+        assert_eq!(
+            outcome.rejected.is_none(),
+            expected,
+            "{scenario}: {}",
+            outcome.rejected.unwrap_or_default()
+        );
+        assert_eq!(
+            opened,
+            usize::from(expected),
+            "{scenario} dispatched unexpected input"
+        );
+        if !expected {
+            let crop = crop.ok_or("expected a fresh crop after image rejection")?;
+            assert!(
+                crop.observation_id.is_some() && !crop.images.is_empty(),
+                "{scenario} returned an unusable crop"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn wait_for_gtk_frame() {
+    // GTK queues layout and redraw separately from handling the fixture
+    // command. Tests mutate the rendered frame before acting on it.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+}
+
+fn find_observed_id(tree: &serde_json::Value, name: &str) -> Option<u32> {
+    if tree["name"].as_str() == Some(name) {
+        return u32::try_from(tree["element_id"].as_u64()?).ok();
+    }
+    tree["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find_observed_id(child, name))
 }
 
 impl Drop for Fixture {

@@ -2019,6 +2019,11 @@ impl Tools for MorpheusTools {
                 let input: ComputerControl =
                     serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let output = self.computer.control(&input).await?;
+                *self
+                    .pending_images
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    output.crop.as_ref().map(|crop| crop.images.clone());
                 serde_json::to_string(&output).map_err(|e| e.to_string())
             }
 

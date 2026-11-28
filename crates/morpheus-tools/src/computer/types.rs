@@ -317,6 +317,9 @@ pub struct ComputerScreenshot {
 /// `ImageBlock`s) - no file references.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ScreenshotOutput {
+    /// Reference for guarded actions in this computer session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<String>,
     /// Width of the DELIVERED image, in pixels (after any downscale).
     /// Coordinates for touch tools are expressed in this space.
     pub width: u32,
@@ -356,6 +359,9 @@ pub struct ScreenshotOutput {
 /// selector that reaches the element it labels.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LegendEntryOutput {
+    /// Element in the capture's observation, when its scope is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<u32>,
     /// What is drawn in the box - `"B7"`.
     pub tag: String,
     /// Selector usable as-is against the annotation scope -
@@ -387,6 +393,9 @@ pub struct OmissionOutput {
 /// Output of `computer_snapshot`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SnapshotOutput {
+    /// Observation that owns the element IDs shown in the tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<String>,
     /// Name of the application the snapshot was taken from.
     pub app: String,
     /// Process ID of the application, when known.
@@ -570,6 +579,9 @@ impl ElementStates {
 /// trips per node.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StateNode {
+    /// Action target within this observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<u32>,
     /// Element role, snake_case (same vocabulary as selectors).
     pub role: String,
     /// Accessible name, when the element has one.
@@ -645,6 +657,8 @@ pub enum ActAction {
 /// shell `&&` semantics.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ComputerAct {
+    /// Element from a snapshot or annotated screenshot in this session.
+    pub observed: Option<ObservedElement>,
     /// Application name (exact match, e.g. 'Safari'). Provide `name` or `pid`.
     /// Semantic-action steps only.
     pub name: Option<String>,
@@ -655,7 +669,7 @@ pub struct ComputerAct {
     /// Required on a semantic-action step; absent on keyboard/wait steps.
     pub selector: Option<String>,
     /// 1-based match index when `selector` matches multiple elements
-    /// (default 1).
+    /// (required for multiple matches).
     pub nth: Option<usize>,
     /// Action to perform (default `press`). Semantic-action steps only.
     pub action: Option<ActAction>,
@@ -998,6 +1012,8 @@ pub enum PointerAnchor {
 /// target.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ComputerControl {
+    /// Element or image point from an observation in this session.
+    pub observed: Option<ObservedPointer>,
     // ── Pointer fields ──
     /// X coordinate in desktop pixels (coordinate form; also the drag START).
     pub x: Option<i32>,
@@ -1033,7 +1049,7 @@ pub struct ComputerControl {
     /// the right field. Per step.
     pub selector: Option<String>,
     /// 1-based match index when `selector` matches multiple elements
-    /// (default 1). Requires `selector`. Per step.
+    /// (required for multiple matches). Requires `selector`. Per step.
     pub nth: Option<usize>,
     /// Where inside the element's bounds the point lands (default `center`).
     pub anchor: Option<PointerAnchor>,
@@ -1095,4 +1111,32 @@ pub struct ControlOutput {
     /// `click <what>@x,y`, keyboard steps as the tapped key + held modifiers
     /// or the typed text. Pipeline steps join with ` → `.
     pub sent: String,
+    /// Why an observed image point was rejected before input was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<String>,
+    /// Fresh image of the target area for the next decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop: Option<ScreenshotOutput>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedElement {
+    pub observation_id: String,
+    pub element_id: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedPoint {
+    pub observation_id: String,
+    pub image_x: i32,
+    pub image_y: i32,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ObservedPointer {
+    Element(ObservedElement),
+    Image(ObservedPoint),
 }

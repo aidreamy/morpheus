@@ -1038,3 +1038,43 @@ fn unknown_tool_is_allowed() {
     let result = check_tool_permission("some_custom_mcp_tool", &args, Mode::Build, None);
     assert!(matches!(result, PermissionCheck::Allowed));
 }
+
+#[test]
+fn build_computer_distinguishes_observed_elements_from_image_points() {
+    let element = serde_json::json!({
+        "observed": {"observation_id": "o1", "element_id": 2},
+        "then": {"text": "value"}
+    });
+    for tool in ["computer_act", "computer_control"] {
+        assert!(matches!(
+            check_tool_permission(tool, &element, Mode::Build, None),
+            PermissionCheck::NeedsApproval(_)
+        ));
+    }
+
+    let image_point = serde_json::json!({
+        "observed": {"observation_id": "o1", "image_x": 10, "image_y": 20}
+    });
+    let chain = serde_json::json!({
+        "observed": element["observed"],
+        "then": image_point
+    });
+    assert!(matches!(
+        check_tool_permission("computer_control", &chain, Mode::Build, None),
+        PermissionCheck::Denied(_)
+    ));
+    assert!(matches!(
+        check_tool_permission("computer_control", &image_point, Mode::Yolo, None),
+        PermissionCheck::Allowed
+    ));
+
+    let moving = serde_json::json!({
+        "action": "move",
+        "observed": element["observed"],
+        "then": {"text": "value"}
+    });
+    assert!(matches!(
+        check_tool_permission("computer_control", &moving, Mode::Build, None),
+        PermissionCheck::Denied(_)
+    ));
+}

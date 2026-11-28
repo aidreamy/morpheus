@@ -32,6 +32,7 @@
 //! appears. Callers that need hard cancellation must gate the tool call
 //! itself (the harness-level authorization), not rely on future drops.
 use super::keyboard::{self, MAX_WAIT_MS};
+use super::observation::Observations;
 use super::touch;
 use super::types::{ActOutput, ComputerAct};
 
@@ -55,10 +56,17 @@ pub const ACT_CHAIN_MAX_DEPTH: usize = 8;
 /// selector match does not appear within the timeout, or the platform
 /// rejects the action.
 pub async fn act(input: &ComputerAct) -> Result<ActOutput, String> {
+    act_with(input, None).await
+}
+
+pub(super) async fn act_with(
+    input: &ComputerAct,
+    observations: Option<Observations>,
+) -> Result<ActOutput, String> {
     validate_chain(input, ACT_CHAIN_MAX_DEPTH)?;
     // `spawn_blocking` needs 'static - clone the (small) input struct in.
     let owned = input.clone();
-    tokio::task::spawn_blocking(move || act_blocking(&owned))
+    tokio::task::spawn_blocking(move || act_blocking(&owned, observations.as_ref()))
         .await
         .map_err(|e| format!("computer_act: blocking task failed: {e}"))?
 }
@@ -95,6 +103,7 @@ pub(crate) fn validate_step(step: &ComputerAct) -> Result<(), String> {
             (step.pid.is_some(), "`pid`"),
             (step.surface.is_some(), "`surface`"),
             (step.selector.is_some(), "`selector`"),
+            (step.observed.is_some(), "`observed`"),
             (step.nth.is_some(), "`nth`"),
             (step.action.is_some(), "`action`"),
             (step.value.is_some(), "`value`"),
@@ -146,6 +155,7 @@ pub(crate) fn validate_step(step: &ComputerAct) -> Result<(), String> {
             (step.pid.is_some(), "`pid`"),
             (step.surface.is_some(), "`surface`"),
             (step.selector.is_some(), "`selector`"),
+            (step.observed.is_some(), "`observed`"),
             (step.nth.is_some(), "`nth`"),
             (step.action.is_some(), "`action`"),
             (step.value.is_some(), "`value`"),
@@ -194,6 +204,7 @@ pub(crate) fn validate_step(step: &ComputerAct) -> Result<(), String> {
             (step.pid.is_some(), "`pid`"),
             (step.surface.is_some(), "`surface`"),
             (step.selector.is_some(), "`selector`"),
+            (step.observed.is_some(), "`observed`"),
             (step.nth.is_some(), "`nth`"),
             (step.action.is_some(), "`action`"),
             (step.value.is_some(), "`value`"),
@@ -251,7 +262,10 @@ pub(crate) fn chain_needs_sim(step: &ComputerAct) -> bool {
         || step.then.as_deref().is_some_and(chain_needs_sim)
 }
 
-fn act_blocking(input: &ComputerAct) -> Result<ActOutput, String> {
+fn act_blocking(
+    input: &ComputerAct,
+    observations: Option<&Observations>,
+) -> Result<ActOutput, String> {
     let sim = if chain_needs_sim(input) {
         Some(keyboard::shared_sim().map_err(|e| format!("computer_act: input backend: {e}"))?)
     } else {
@@ -264,7 +278,7 @@ fn act_blocking(input: &ComputerAct) -> Result<ActOutput, String> {
     let mut step = input;
     let mut index = 1usize;
     loop {
-        let sent = run_step(sim.as_ref(), step).map_err(|e| {
+        let sent = run_step(sim.as_ref(), step, observations).map_err(|e| {
             let done = completed.join(" → ");
             let held = keyboard::held_report();
             if done.is_empty() {
@@ -291,7 +305,11 @@ fn act_blocking(input: &ComputerAct) -> Result<ActOutput, String> {
 /// What the UI looks like after this step, or `""` for steps that act on no
 /// element and change no input state.
 fn step_feedback(step: &ComputerAct) -> String {
-    if step.wait.is_some() || step.hold.is_some() || step.release.is_some() {
+    if step.observed.is_some()
+        || step.wait.is_some()
+        || step.hold.is_some()
+        || step.release.is_some()
+    {
         return String::new();
     }
     super::verify::after(&super::verify::Target {
@@ -304,7 +322,11 @@ fn step_feedback(step: &ComputerAct) -> String {
 }
 
 /// Execute ONE validated step and return its human-facing report.
-fn run_step(sim: Option<&xa11y::InputSim>, step: &ComputerAct) -> Result<String, String> {
+fn run_step(
+    sim: Option<&xa11y::InputSim>,
+    step: &ComputerAct,
+    observations: Option<&Observations>,
+) -> Result<String, String> {
     // Wait step: a plain pause (validated standalone).
     if let Some(ms) = step.wait {
         return Ok(keyboard::run_wait_step(ms));
@@ -332,6 +354,11 @@ fn run_step(sim: Option<&xa11y::InputSim>, step: &ComputerAct) -> Result<String,
             },
             "computer_act",
         )
+    } else if let Some(target) = &step.observed {
+        let (element, _) = observations
+            .ok_or("observed actions require a Computer session")?
+            .element(target, false)?;
+        touch::run_observed(step, &element, "computer_act")
     } else {
         touch::run_step(step, "computer_act")
     }

@@ -33,6 +33,7 @@ pub mod control;
 pub mod errors;
 pub mod keyboard;
 pub mod mouse;
+mod observation;
 pub mod screenshot;
 pub mod snapshot;
 pub mod surface;
@@ -54,10 +55,11 @@ pub use snapshot::snapshot;
 pub use types::{
     ActAction, ActOutput, AppInfo, AppsOutput, AppsTarget, ComputerAct, ComputerApps,
     ComputerControl, ComputerScreenshot, ComputerSnapshot, ComputerWait, ComputerWindows,
-    ControlOutput, ElementStates, FocusedElement, FocusedOutput, PointerAction, PointerAnchor,
-    ScreenshotOutput, SnapshotFormat, SnapshotOutput, StateNode, ToggleState, WaitEvent,
-    WaitObservation, WaitOutput, WaitResult, WaitState, WaitedEvent, WaitedEventTarget,
-    WindowAction, WindowBounds, WindowInfo, WindowManageOutput, WindowsOutput, WindowsResult,
+    ControlOutput, ElementStates, FocusedElement, FocusedOutput, ObservedElement, ObservedPoint,
+    ObservedPointer, PointerAction, PointerAnchor, ScreenshotOutput, SnapshotFormat,
+    SnapshotOutput, StateNode, ToggleState, WaitEvent, WaitObservation, WaitOutput, WaitResult,
+    WaitState, WaitedEvent, WaitedEventTarget, WindowAction, WindowBounds, WindowInfo,
+    WindowManageOutput, WindowsOutput, WindowsResult,
 };
 pub use wait::wait;
 pub use windows::windows;
@@ -125,22 +127,41 @@ fn unique_fuzzy_name<'a>(
     matches.next().is_none().then_some(only)
 }
 
-/// Note appended to a step report when its selector matched more than one
-/// element and the caller did not pick one with `nth`.
-///
-/// Acting on an arbitrary first match is the quietest way to do the wrong
-/// thing; the count is one query and turns an invisible assumption into a
-/// sentence the model can act on.
-pub(crate) fn ambiguity_note(locator: &xa11y::Locator, nth: Option<usize>) -> String {
-    if nth.is_some() {
-        return String::new();
+/// Select a single target before dispatch. Explicit ordinals keep their
+/// existing meaning, while a broad selector must identify one element.
+pub(crate) fn select_target(
+    locator: &xa11y::Locator,
+    nth: Option<usize>,
+    tool: &str,
+) -> Result<Option<xa11y::Element>, String> {
+    let elements = locator
+        .elements()
+        .map_err(|error| errors::render(tool, "resolve selector", &error))?;
+    if let Some(nth) = nth {
+        let index = nth
+            .checked_sub(1)
+            .ok_or_else(|| format!("{tool}: nth is 1-based"))?;
+        return Ok(elements.into_iter().nth(index));
     }
-    match locator.count() {
-        Ok(count) if count > 1 => format!(
-            " (selector matched {count} elements; acted on the first - set `nth` to target another)"
-        ),
-        _ => String::new(),
+    if elements.len() > 1 {
+        let names = elements
+            .iter()
+            .take(5)
+            .map(|element| {
+                format!(
+                    "{} {:?}",
+                    element.role,
+                    element.name.as_deref().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "{tool}: selector matched {} elements ({names}). Narrow the selector or specify nth.",
+            elements.len()
+        ));
     }
+    Ok(elements.into_iter().next())
 }
 
 /// Process-wide input simulator shared by every computer-control step.
@@ -160,8 +181,9 @@ pub(crate) fn shared_input_sim() -> Result<xa11y::InputSim, String> {
 /// Shared-state wrapper for computer-control tool operations.
 ///
 /// Carries the MCP tool descriptions so the harness can register the
-/// tools; the operation methods are stateless.
+/// tools and the current session’s observation references.
 pub struct Computer {
+    observations: observation::Observations,
     /// MCP Tool description for `computer_apps`.
     pub description_apps: ToolDescription,
     /// MCP Tool description for `computer_snapshot`.
@@ -192,6 +214,7 @@ impl Computer {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            observations: observation::Observations::default(),
             description_apps: serde_json::json!({
                 "name": "computer_apps",
                 "description": concat!(
@@ -229,7 +252,8 @@ impl Computer {
                     "compact outline (role, name, value and state flags of every ",
                     "element). Prefer ",
                     "this over a screenshot when you need structure: names and roles ",
-                    "are exact and can be used directly as selectors for computer_act. ",
+                    "are exact. Prefer an observed target using the result's observation_id ",
+                    "and the element_id printed on the target line. ",
                     "Each line carries the element's current state as plain tokens - ",
                     "disabled, hidden, focused, checked/unchecked/mixed, selected, ",
                     "expanded/collapsed, editable, busy, modal, required, active - so a ",
@@ -453,6 +477,10 @@ impl Computer {
             description_screenshot: serde_json::json!({
                 "name": "computer_screenshot",
                 "description": concat!(
+                    "If observation_id is returned, use it with the legend's element_id ",
+                    "for annotated screenshots, or with image_x and image_y from the ",
+                    "delivered image for plain screenshots. Plain image points are scoped ",
+                    "to the window or surface seen during capture.\n\n",
                     "Capture the screen and return it as an image you can see. Use when visual ",
                     "layout matters; use computer_snapshot when you need exact element ",
                     "structure.",
@@ -584,6 +612,10 @@ impl Computer {
             description_act: serde_json::json!({
                 "name": "computer_act",
                 "description": concat!(
+                    "Prefer observed from computer_snapshot or an annotated screenshot ",
+                    "using the observation_id and target element_id returned together. ",
+                    "The live context must still identify the same target. Refresh the observation ",
+                    "if the tool reports a stale or ambiguous target.\n\n",
                     "Act on a desktop element AND type as ONE pipeline. A call is a ",
                     "STEP - either a SEMANTIC action on the element matched by ",
                     "`selector` (press/toggle/select/set_value/..., auto-waiting for ",
@@ -616,16 +648,22 @@ impl Computer {
                     "chains containing an element step ask for approval; keyboard ",
                     "steps with no element step in the chain are denied (the approval ",
                     "dialog hands focus to the TUI).",
-                    "\n\nEvery step report ends with an `after:` line describing the UI ",
-                    "you just changed - the target's fresh state (or `is gone`), the ",
-                    "foreground app and the element that now holds keyboard focus - so ",
-                    "a step that did nothing is visible without another snapshot. When ",
-                    "a selector matched several elements and you did not pass `nth`, ",
-                    "the report says how many matched and which one was used."
+                    "\n\nLegacy selector actions report the target's state and keyboard ",
+                    "focus after dispatch. A selector with several matches requires nth ",
+                    "or a narrower selector."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "$defs": {
+                        "observedElement": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "observation_id": { "type": "string", "minLength": 1 },
+                                "element_id": { "type": "integer", "minimum": 1 }
+                            },
+                            "required": ["observation_id", "element_id"]
+                        },
                         "step": {
                             "type": "object",
                             "properties": {
@@ -639,15 +677,19 @@ impl Computer {
                                     "minimum": 1,
                                     "description": "Application process ID. Provide `name` or `pid` - exactly one. Semantic-action steps only."
                                 },
+                                "observed": {
+                                    "$ref": "#/$defs/observedElement",
+                                    "description": "Element reference from a recent snapshot or annotated screenshot. Use by itself as the target."
+                                },
                                 "selector": {
                                     "type": "string",
                                     "minLength": 1,
-                                    "description": "CSS-like selector for the target element, e.g. \"button[name='OK']\". Required on a semantic-action step; absent on keyboard/wait steps."
+                                    "description": "CSS-like selector for the target element, e.g. \"button[name='OK']\". Alternative to an observed target on semantic steps."
                                 },
                                 "nth": {
                                     "type": "integer",
                                     "minimum": 1,
-                                    "description": "1-based match index when `selector` matches multiple elements (default 1)."
+                                    "description": "1-based match index. Use it to explicitly select among multiple matches."
                                 },
                                 "action": {
                                     "type": "string",
@@ -723,6 +765,7 @@ impl Computer {
                             "allOf": [
                                 {
                                     "anyOf": [
+                                        { "required": ["observed"] },
                                         { "required": ["selector"] },
                                         { "required": ["key"] },
                                         { "required": ["text"] },
@@ -734,7 +777,7 @@ impl Computer {
                                 {
                                     "if": { "anyOf": [{ "required": ["key"] }, { "required": ["text"] }] },
                                     "then": {
-                                        "not": { "anyOf": [{ "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }] }
+                                        "not": { "anyOf": [{ "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }] }
                                     }
                                 },
                                 {
@@ -751,19 +794,23 @@ impl Computer {
                                 },
                                 {
                                     "if": { "required": ["wait"] },
-                                    "then": { "not": { "anyOf": [{ "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["held"] }, { "required": ["hold"] }, { "required": ["release"] }] } }
+                                    "then": { "not": { "anyOf": [{ "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["held"] }, { "required": ["hold"] }, { "required": ["release"] }] } }
                                 },
                                 {
                                     "if": { "required": ["hold"] },
-                                    "then": { "not": { "anyOf": [{ "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["held"] }, { "required": ["wait"] }, { "required": ["release"] }] } }
+                                    "then": { "not": { "anyOf": [{ "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["held"] }, { "required": ["wait"] }, { "required": ["release"] }] } }
                                 },
                                 {
                                     "if": { "required": ["release"] },
-                                    "then": { "not": { "anyOf": [{ "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["held"] }, { "required": ["wait"] }, { "required": ["hold"] }] } }
+                                    "then": { "not": { "anyOf": [{ "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["held"] }, { "required": ["wait"] }, { "required": ["hold"] }] } }
                                 },
                                 {
                                     "if": { "anyOf": [{ "required": ["action"] }, { "required": ["value"] }, { "required": ["numeric_value"] }, { "required": ["range"] }, { "required": ["timeout_ms"] }] },
-                                    "then": { "required": ["selector"] }
+                                    "then": { "anyOf": [{ "required": ["selector"] }, { "required": ["observed"] }] }
+                                },
+                                {
+                                    "if": { "required": ["observed"] },
+                                    "then": { "not": { "anyOf": [{ "required": ["selector"] }, { "required": ["nth"] }, { "required": ["name"] }, { "required": ["pid"] }, { "required": ["surface"] }] } }
                                 },
                                 {
                                     "if": { "required": ["selector"] },
@@ -802,6 +849,12 @@ impl Computer {
             description_control: serde_json::json!({
                 "name": "computer_control",
                 "description": concat!(
+                    "Prefer observed with observation_id and element_id from a snapshot ",
+                    "or annotated screenshot. For a plain screenshot, pass its ",
+                    "observation_id with image_x and image_y from the delivered image. ",
+                    "If that region changed, the step stops before input and may return ",
+                    "a fresh crop. Observed targets support click, double_click, ",
+                    "right_click, move, scroll and down.\n\n",
                     "Control the desktop: pointer AND keyboard as ONE pipeline. A call ",
                     "is a STEP - either a pointer action (`action`, default `click`, with ",
                     "a target) or a keyboard action (`key` or `text`) - and a step may ",
@@ -838,7 +891,7 @@ impl Computer {
                     "in computer_snapshot, prefer computer_act - it is semantic and ",
                     "auto-waits. Each step report ends with an `after:` line (target's ",
                     "fresh state, foreground app, focused element), and a selector ",
-                    "that matched several elements without `nth` says so. In Build ",
+                    "that matches several elements requires `nth` or a narrower selector. In Build ",
                     "mode the element form asks for approval; the ",
                     "coordinate form is denied (coordinates go stale when the approval ",
                     "dialog moves the pointer)."
@@ -846,6 +899,25 @@ impl Computer {
                 "inputSchema": {
                     "type": "object",
                     "$defs": {
+                        "observedElement": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "observation_id": { "type": "string", "minLength": 1 },
+                                "element_id": { "type": "integer", "minimum": 1 }
+                            },
+                            "required": ["observation_id", "element_id"]
+                        },
+                        "observedImagePoint": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "observation_id": { "type": "string", "minLength": 1 },
+                                "image_x": { "type": "integer", "minimum": 0 },
+                                "image_y": { "type": "integer", "minimum": 0 }
+                            },
+                            "required": ["observation_id", "image_x", "image_y"]
+                        },
                         "step": {
                             "type": "object",
                             "properties": {
@@ -888,6 +960,10 @@ impl Computer {
                                     "enum": ["menu_bar", "status_items", "taskbar", "panel", "dock", "desktop", "flyout", "unknown"],
                                     "description": "Target an OS SHELL SURFACE instead of an application (element form: requires `selector`): the menu bar, Dock/taskbar/panel, tray status items, the desktop, or a flyout open right now. Exactly one of `app`/`pid`/`surface` per step."
                                 },
+                                "observed": {
+                                    "oneOf": [{ "$ref": "#/$defs/observedElement" }, { "$ref": "#/$defs/observedImagePoint" }],
+                                    "description": "Element or image point from a recent observation. Use by itself as the target."
+                                },
                                 "selector": {
                                     "type": "string",
                                     "description": "CSS-like selector for the element form, e.g. \"button[name='OK']\". A click on it moves OS keyboard focus to the element - how the next step's typing finds the field. For `drag`, the START element (end is `to_selector`)."
@@ -895,7 +971,7 @@ impl Computer {
                                 "nth": {
                                     "type": "integer",
                                     "minimum": 1,
-                                    "description": "1-based match index when `selector` matches multiple elements (default 1)."
+                                    "description": "1-based match index. Use it to explicitly select among multiple matches."
                                 },
                                 "anchor": {
                                     "type": "string",
@@ -964,7 +1040,7 @@ impl Computer {
                                 {
                                     "if": { "anyOf": [{ "required": ["key"] }, { "required": ["text"] }] },
                                     "then": {
-                                        "not": { "anyOf": [{ "required": ["action"] }, { "required": ["x"] }, { "required": ["y"] }, { "required": ["button"] }, { "required": ["dx"] }, { "required": ["dy"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["anchor"] }, { "required": ["count"] }, { "required": ["x2"] }, { "required": ["y2"] }, { "required": ["to_selector"] }, { "required": ["duration_ms"] }] }
+                                        "not": { "anyOf": [{ "required": ["action"] }, { "required": ["x"] }, { "required": ["y"] }, { "required": ["button"] }, { "required": ["dx"] }, { "required": ["dy"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["anchor"] }, { "required": ["count"] }, { "required": ["x2"] }, { "required": ["y2"] }, { "required": ["to_selector"] }, { "required": ["duration_ms"] }] }
                                     }
                                 },
                                 {
@@ -981,19 +1057,19 @@ impl Computer {
                                 },
                                 {
                                     "if": { "not": { "properties": { "action": { "const": "up" } }, "required": ["action"] } },
-                                    "then": { "anyOf": [{ "allOf": [{ "required": ["key"] }, { "not": { "required": ["text"] } }] }, { "required": ["text"] }, { "allOf": [{ "required": ["x"] }, { "required": ["y"] }] }, { "required": ["selector"] }, { "required": ["wait"] }, { "required": ["hold"] }, { "required": ["release"] }] }
+                                    "then": { "anyOf": [{ "allOf": [{ "required": ["key"] }, { "not": { "required": ["text"] } }] }, { "required": ["text"] }, { "allOf": [{ "required": ["x"] }, { "required": ["y"] }] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["wait"] }, { "required": ["hold"] }, { "required": ["release"] }] }
                                 },
                                 {
                                     "if": { "required": ["wait"] },
-                                    "then": { "not": { "anyOf": [{ "required": ["action"] }, { "required": ["x"] }, { "required": ["y"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["anchor"] }, { "required": ["count"] }, { "required": ["held"] }, { "required": ["x2"] }, { "required": ["y2"] }, { "required": ["to_selector"] }, { "required": ["duration_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["dx"] }, { "required": ["dy"] }, { "required": ["button"] }, { "required": ["hold"] }, { "required": ["release"] }] } }
+                                    "then": { "not": { "anyOf": [{ "required": ["action"] }, { "required": ["x"] }, { "required": ["y"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["anchor"] }, { "required": ["count"] }, { "required": ["held"] }, { "required": ["x2"] }, { "required": ["y2"] }, { "required": ["to_selector"] }, { "required": ["duration_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["dx"] }, { "required": ["dy"] }, { "required": ["button"] }, { "required": ["hold"] }, { "required": ["release"] }] } }
                                 },
                                 {
                                     "if": { "required": ["hold"] },
-                                    "then": { "not": { "anyOf": [{ "required": ["action"] }, { "required": ["x"] }, { "required": ["y"] }, { "required": ["button"] }, { "required": ["dx"] }, { "required": ["dy"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["anchor"] }, { "required": ["count"] }, { "required": ["held"] }, { "required": ["x2"] }, { "required": ["y2"] }, { "required": ["to_selector"] }, { "required": ["duration_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["wait"] }, { "required": ["release"] }] } }
+                                    "then": { "not": { "anyOf": [{ "required": ["action"] }, { "required": ["x"] }, { "required": ["y"] }, { "required": ["button"] }, { "required": ["dx"] }, { "required": ["dy"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["anchor"] }, { "required": ["count"] }, { "required": ["held"] }, { "required": ["x2"] }, { "required": ["y2"] }, { "required": ["to_selector"] }, { "required": ["duration_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["wait"] }, { "required": ["release"] }] } }
                                 },
                                 {
                                     "if": { "required": ["release"] },
-                                    "then": { "not": { "anyOf": [{ "required": ["action"] }, { "required": ["x"] }, { "required": ["y"] }, { "required": ["button"] }, { "required": ["dx"] }, { "required": ["dy"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["anchor"] }, { "required": ["count"] }, { "required": ["held"] }, { "required": ["x2"] }, { "required": ["y2"] }, { "required": ["to_selector"] }, { "required": ["duration_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["wait"] }, { "required": ["hold"] }] } }
+                                    "then": { "not": { "anyOf": [{ "required": ["action"] }, { "required": ["x"] }, { "required": ["y"] }, { "required": ["button"] }, { "required": ["dx"] }, { "required": ["dy"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }, { "required": ["observed"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["anchor"] }, { "required": ["count"] }, { "required": ["held"] }, { "required": ["x2"] }, { "required": ["y2"] }, { "required": ["to_selector"] }, { "required": ["duration_ms"] }, { "required": ["key"] }, { "required": ["text"] }, { "required": ["wait"] }, { "required": ["hold"] }] } }
                                 },
                                 {
                                     "if": { "anyOf": [{ "required": ["x"] }, { "required": ["y"] }] },
@@ -1002,6 +1078,13 @@ impl Computer {
                                         { "required": ["x"] },
                                         { "not": { "anyOf": [{ "required": ["selector"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }] } }
                                     ] }
+                                },
+                                {
+                                    "if": { "required": ["observed"] },
+                                    "then": {
+                                        "not": { "anyOf": [{ "required": ["x"] }, { "required": ["y"] }, { "required": ["selector"] }, { "required": ["nth"] }, { "required": ["app"] }, { "required": ["pid"] }, { "required": ["surface"] }] },
+                                        "properties": { "action": { "enum": ["click", "double_click", "right_click", "move", "scroll", "down"] } }
+                                    }
                                 },
                                 {
                                     "if": { "required": ["selector"] },
@@ -1020,8 +1103,14 @@ impl Computer {
                                     "then": { "not": { "required": ["surface"] } }
                                 },
                                 {
-                                    "if": { "anyOf": [{ "required": ["nth"] }, { "required": ["anchor"] }] },
+                                    "if": { "required": ["nth"] },
                                     "then": { "required": ["selector"] }
+                                },
+                                {
+                                    "if": { "required": ["anchor"] },
+                                    "then": {
+                                        "anyOf": [{ "required": ["selector"] }, { "required": ["observed"], "properties": { "observed": { "$ref": "#/$defs/observedElement" } } }]
+                                    }
                                 },
                                 {
                                     "if": { "properties": { "action": { "const": "drag" } }, "required": ["action"] },
@@ -1201,7 +1290,7 @@ impl Computer {
     /// Returns `Err` for invalid input, an app/selector that never matches,
     /// or an unreachable platform accessibility API.
     pub async fn snapshot(&self, input: &ComputerSnapshot) -> Result<SnapshotOutput, String> {
-        snapshot::snapshot(input).await
+        snapshot::snapshot_with(input, Some(self.observations.clone())).await
     }
 
     /// Block until an element reaches a state/value or the app raises an
@@ -1243,7 +1332,7 @@ impl Computer {
     /// a failed capture (e.g. missing screen-recording permission), or an
     /// encode failure.
     pub async fn screenshot(&self, input: &ComputerScreenshot) -> Result<ScreenshotOutput, String> {
-        screenshot::screenshot(input).await
+        screenshot::screenshot_with(input, Some(self.observations.clone())).await
     }
 
     /// Run a semantic pipeline on an accessibility-tree element: actions,
@@ -1258,7 +1347,7 @@ impl Computer {
     /// payload, when the app or a visible+enabled element match does not
     /// appear within the timeout, or when the platform rejects the action.
     pub async fn act(&self, input: &ComputerAct) -> Result<ActOutput, String> {
-        act::act(input).await
+        act::act_with(input, Some(self.observations.clone())).await
     }
 
     /// Run a desktop-control pipeline: pointer and keyboard steps chained
@@ -1272,6 +1361,6 @@ impl Computer {
     /// before any event), an app/selector that does not resolve, or an
     /// unavailable input backend.
     pub async fn control(&self, input: &ComputerControl) -> Result<ControlOutput, String> {
-        control::control(input).await
+        control::control_with(input, Some(self.observations.clone())).await
     }
 }

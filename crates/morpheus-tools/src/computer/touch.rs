@@ -31,19 +31,37 @@ use super::types::{ActAction, ComputerAct};
 /// `set_numeric_value` needs `numeric_value`, `select_text` needs a
 /// well-formed `range` (exactly two numbers, start <= end).
 pub fn validate(step: &ComputerAct, tool: &str) -> Result<(), String> {
-    if step
-        .selector
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        return Err(format!(
-            "{tool}: a semantic action requires `selector` (the element to act on); \
+    if let Some(target) = &step.observed {
+        if target.observation_id.trim().is_empty() || target.element_id == 0 {
+            return Err(format!(
+                "{tool}: observed requires an observation ID and a positive element ID"
+            ));
+        }
+        if step.selector.is_some()
+            || step.name.is_some()
+            || step.pid.is_some()
+            || step.surface.is_some()
+            || step.nth.is_some()
+        {
+            return Err(format!(
+                "{tool}: observed cannot be combined with an app, surface, selector, or nth"
+            ));
+        }
+    } else {
+        if step
+            .selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            return Err(format!(
+                "{tool}: a semantic action requires `selector` (the element to act on); \
              use `key`/`text` for typing, or `wait` to pause"
-        ));
+            ));
+        }
+        super::surface::validate_act(step)?;
     }
-    super::surface::validate_act(step)?;
     if step.nth == Some(0) {
         return Err(format!(
             "{tool}: `nth` is 1-based; use 1 for the first match"
@@ -100,12 +118,16 @@ pub fn validate(step: &ComputerAct, tool: &str) -> Result<(), String> {
 /// surface), match the selector (auto-waiting for visible + enabled),
 /// invoke the action. Returns the step's report fragment.
 pub fn run_step(step: &ComputerAct, tool: &str) -> Result<String, String> {
+    if step.observed.is_some() {
+        return Err(format!(
+            "{tool}: observed targets require a Computer session"
+        ));
+    }
     let timeout = Duration::from_millis(step.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
     let selector = step
         .selector
         .as_deref()
         .expect("validated: semantic step carries a selector");
-    let nth = step.nth.unwrap_or(1);
     let action = step.action.unwrap_or_default();
 
     // Shell-surface targeting: same selector flow, rooted at the surface
@@ -116,8 +138,8 @@ pub fn run_step(step: &ComputerAct, tool: &str) -> Result<String, String> {
         return run_step_on_surface(step, surface, timeout, tool);
     }
     let app = super::resolve_app(step.name.as_deref(), step.pid, timeout, tool)?;
-    let locator = app.locator(selector.trim()).nth(nth).with_timeout(timeout);
-    dispatch_action(&locator, action, step, app.name.clone(), tool)
+    let locator = app.locator(selector.trim());
+    dispatch_action(&locator, action, step, app.name, timeout, tool)
 }
 
 /// Run a validated semantic step against an ALREADY-RESOLVED surface -
@@ -133,13 +155,9 @@ pub(crate) fn run_step_on_surface(
         .selector
         .as_deref()
         .expect("validated: semantic step carries a selector");
-    let nth = step.nth.unwrap_or(1);
     let action = step.action.unwrap_or_default();
-    let locator = surface
-        .locator(selector.trim())
-        .nth(nth)
-        .with_timeout(timeout);
-    dispatch_action(&locator, action, step, surface.name.clone(), tool)
+    let locator = surface.locator(selector.trim());
+    dispatch_action(&locator, action, step, surface.name, timeout, tool)
 }
 
 /// Invoke the action on an already-built locator and format the report
@@ -149,32 +167,94 @@ fn dispatch_action(
     action: ActAction,
     step: &ComputerAct,
     target_name: String,
+    timeout: Duration,
     tool: &str,
 ) -> Result<String, String> {
     let selector = step
         .selector
         .as_deref()
         .expect("validated: semantic step carries a selector");
+    let deadline = std::time::Instant::now();
+    let element = loop {
+        if let Some(element) = super::select_target(locator, step.nth, tool)?
+            && usable(&element, action, step.value.as_deref())
+        {
+            break element;
+        }
+        let remaining = timeout.saturating_sub(deadline.elapsed());
+        if remaining.is_zero() {
+            return Err(format!(
+                "{tool}: selector `{selector}` did not resolve to an actionable element"
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    };
+    dispatch(&element, action, step, tool, false)?;
+    Ok(format!(
+        "{} `{}` ({})",
+        action_name(action),
+        selector,
+        target_name
+    ))
+}
+
+fn usable(element: &xa11y::Element, action: ActAction, value: Option<&str>) -> bool {
+    let can_reach_hidden = action == ActAction::ScrollIntoView
+        || (action == ActAction::PerformAction
+            && matches!(
+                value,
+                Some(
+                    "activate" | "minimize" | "maximize" | "enter_fullscreen" | "restore" | "close"
+                )
+            ));
+    element.states.enabled && (element.states.visible || can_reach_hidden)
+}
+
+pub(super) fn run_observed(
+    step: &ComputerAct,
+    element: &xa11y::Element,
+    tool: &str,
+) -> Result<String, String> {
+    let action = step.action.unwrap_or_default();
+    if !usable(element, action, step.value.as_deref()) {
+        return Err("the observed element is hidden or disabled. Take a fresh snapshot.".into());
+    }
+    dispatch(element, action, step, tool, true)?;
+    Ok(format!(
+        "{} {} {:?}",
+        action_name(action),
+        element.role,
+        element.name.as_deref().unwrap_or("")
+    ))
+}
+
+fn dispatch(
+    element: &xa11y::Element,
+    action: ActAction,
+    step: &ComputerAct,
+    tool: &str,
+    require_focus: bool,
+) -> Result<(), String> {
     let result = match action {
-        ActAction::Press => locator.press(),
-        ActAction::Focus => locator.focus(),
-        ActAction::Blur => locator.blur(),
-        ActAction::Toggle => locator.toggle(),
-        ActAction::Select => locator.select(),
-        ActAction::Expand => locator.expand(),
-        ActAction::Collapse => locator.collapse(),
-        ActAction::ShowMenu => locator.show_menu(),
-        ActAction::Increment => locator.increment(),
-        ActAction::Decrement => locator.decrement(),
-        ActAction::ScrollIntoView => locator.scroll_into_view(),
+        ActAction::Press => element.press(),
+        ActAction::Focus => element.focus(),
+        ActAction::Blur => element.blur(),
+        ActAction::Toggle => element.toggle(),
+        ActAction::Select => element.select(),
+        ActAction::Expand => element.expand(),
+        ActAction::Collapse => element.collapse(),
+        ActAction::ShowMenu => element.show_menu(),
+        ActAction::Increment => element.increment(),
+        ActAction::Decrement => element.decrement(),
+        ActAction::ScrollIntoView => element.scroll_into_view(),
         ActAction::SetValue => {
             let value = step.value.as_deref().unwrap_or_default();
             // A slider/spinner rejects text input (no ValuePattern), but the
             // model's value may still be numeric - retry through the
             // RangeValue path `set_numeric_value` uses before giving up.
-            match locator.set_value(value) {
+            match element.set_value(value) {
                 Err(xa11y::Error::TextValueNotSupported) => match value.trim().parse::<f64>() {
-                    Ok(numeric) => locator.set_numeric_value(numeric),
+                    Ok(numeric) => element.set_numeric_value(numeric),
                     // Not numeric: keep the original text-input rejection.
                     Err(_) => Err(xa11y::Error::TextValueNotSupported),
                 },
@@ -182,11 +262,11 @@ fn dispatch_action(
             }
         }
         ActAction::SetNumericValue => {
-            locator.set_numeric_value(step.numeric_value.unwrap_or_default())
+            element.set_numeric_value(step.numeric_value.unwrap_or_default())
         }
         ActAction::SelectText => {
             let range = step.range.as_deref().unwrap_or_default();
-            locator.select_text(
+            element.select_text(
                 range.first().copied().unwrap_or(0),
                 range.get(1).copied().unwrap_or(0),
             )
@@ -197,20 +277,26 @@ fn dispatch_action(
             // the target first keeps a successful call from typing into
             // whatever happened to hold focus. A platform that cannot focus
             // still gets its chance - the insertion error says what to do.
-            let _ = locator.focus();
-            locator.type_text(value)
+            let focus = if element.states.focused {
+                Ok(())
+            } else {
+                element.focus()
+            };
+            if require_focus {
+                focus.and_then(|()| element.type_text(value))
+            } else {
+                element.type_text(value)
+            }
         }
         ActAction::PerformAction => {
-            locator.perform_action(step.value.as_deref().unwrap_or_default())
+            element.perform_action(step.value.as_deref().unwrap_or_default())
         }
     };
     result.map_err(|e| {
         let mut message = super::errors::render(tool, &action_name(action).to_lowercase(), &e);
         // The element usually knows which actions it does accept; say so
         // instead of only suggesting verbs from its role.
-        if matches!(e, xa11y::Error::ActionNotSupported { .. })
-            && let Ok(element) = locator.element()
-        {
+        if matches!(e, xa11y::Error::ActionNotSupported { .. }) {
             let data = element.data();
             if !data.actions.is_empty() {
                 message.push_str(&format!(
@@ -225,13 +311,7 @@ fn dispatch_action(
         message
     })?;
 
-    Ok(format!(
-        "{} `{}` ({}){}",
-        action_name(action),
-        selector,
-        target_name,
-        super::ambiguity_note(locator, step.nth)
-    ))
+    Ok(())
 }
 
 /// Wire-facing name of an action (matches the `snake_case` serde renaming).
@@ -253,5 +333,37 @@ pub fn action_name(action: ActAction) -> &'static str {
         ActAction::SelectText => "select_text",
         ActAction::TypeText => "type_text",
         ActAction::PerformAction => "perform_action",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xa11y::App;
+
+    #[test]
+    fn semantic_restore_can_reach_a_minimized_window() {
+        let app = App::by_name_with(xa11y::mock::build_provider(), "TestApp", Duration::ZERO)
+            .expect("mock application");
+        let locator = app.locator("window");
+        locator.minimize().expect("minimize mock window");
+        assert!(!locator.element().unwrap().states.visible);
+
+        let step = ComputerAct {
+            selector: Some("window".into()),
+            action: Some(ActAction::PerformAction),
+            value: Some("restore".into()),
+            ..Default::default()
+        };
+        dispatch_action(
+            &locator,
+            ActAction::PerformAction,
+            &step,
+            app.name,
+            Duration::ZERO,
+            "computer_act",
+        )
+        .expect("restore must reach the hidden window");
+        assert!(locator.element().unwrap().states.visible);
     }
 }

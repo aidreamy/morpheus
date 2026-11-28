@@ -18,7 +18,7 @@ use xa11y::{Anchor, ClickOptions, ClickTarget, DragOptions, MouseButton, Point, 
 
 use super::keyboard;
 use super::snapshot::DEFAULT_TIMEOUT_MS;
-use super::types::{ComputerControl, PointerAction, PointerAnchor};
+use super::types::{ComputerControl, ObservedPointer, PointerAction, PointerAnchor};
 
 /// Minimum duration of a `drag` movement - below this the interpolation
 /// degenerates to a jump, which drops intermediate hover/enter events.
@@ -55,6 +55,30 @@ pub fn validate(step: &ComputerControl, tool: &str) -> Result<(), String> {
         || step.pid.is_some()
         || step.surface.is_some();
 
+    if let Some(target) = &step.observed {
+        if has_point || has_element || step.nth.is_some() {
+            return Err(format!(
+                "{tool}: observed cannot be combined with coordinates, a selector, or an app scope"
+            ));
+        }
+        if matches!(action, PointerAction::Drag | PointerAction::Up) {
+            return Err(format!("{tool}: observed is unavailable for drag and up"));
+        }
+        match target {
+            ObservedPointer::Element(element)
+                if !element.observation_id.trim().is_empty() && element.element_id > 0 => {}
+            ObservedPointer::Image(point)
+                if !point.observation_id.trim().is_empty()
+                    && point.image_x >= 0
+                    && point.image_y >= 0
+                    && step.anchor.is_none() => {}
+            _ => {
+                return Err(format!(
+                    "{tool}: provide valid observation coordinates or a positive element ID; anchor applies to elements"
+                ));
+            }
+        }
+    }
     // Exactly one target form (or neither, which only `up` allows).
     if has_point && has_element {
         return Err(format!(
@@ -62,7 +86,7 @@ pub fn validate(step: &ComputerControl, tool: &str) -> Result<(), String> {
              (`app`/`pid`/`surface` + `selector`), not both"
         ));
     }
-    if action != PointerAction::Up && !has_point && !has_element {
+    if action != PointerAction::Up && !has_point && !has_element && step.observed.is_none() {
         return Err(format!(
             "{tool}: action `{}` requires a target - coordinates (`x`/`y`) \
              or the element form (`app`/`pid`/`surface` + `selector`)",
@@ -104,7 +128,7 @@ pub fn validate(step: &ComputerControl, tool: &str) -> Result<(), String> {
     if step.nth.is_some() && step.selector.is_none() {
         return Err(format!("{tool}: `nth` requires `selector`"));
     }
-    if step.anchor.is_some() && step.selector.is_none() {
+    if step.anchor.is_some() && step.selector.is_none() && step.observed.is_none() {
         return Err(format!(
             "{tool}: `anchor` applies to the element form and requires `selector`"
         ));
@@ -214,6 +238,20 @@ pub fn run_step(
     step: &ComputerControl,
     tool: &str,
 ) -> Result<String, String> {
+    if step.observed.is_some() {
+        return Err(format!(
+            "{tool}: observed targets require a Computer session"
+        ));
+    }
+    run_at(sim, step, tool, None)
+}
+
+pub(super) fn run_at(
+    sim: &xa11y::InputSim,
+    step: &ComputerControl,
+    tool: &str,
+    observed: Option<Point>,
+) -> Result<String, String> {
     let action = step.action.unwrap_or_default();
     let button = parse_button(step.button.as_deref(), tool)?;
     let held = keyboard::parse_keys(step.held.as_deref().unwrap_or_default(), tool)?;
@@ -221,22 +259,10 @@ pub fn run_step(
 
     // Resolve the effective point for actions that need one. `up` and the
     // button-state half of `down` run at the current cursor position.
-    let mut ambiguity = String::new();
-    let point: Option<Point> = if let Some(selector) = &step.selector {
-        // A broad selector on a click is where acting on the wrong element
-        // costs the most; the count is only paid for click actions.
-        let locator = element_locator(step, selector, step.nth.unwrap_or(1), tool)?;
-        if matches!(
-            action,
-            PointerAction::Click | PointerAction::DoubleClick | PointerAction::RightClick
-        ) {
-            ambiguity = super::ambiguity_note(&locator, step.nth);
-        }
-        // resolve_element already renders through the error component with
-        // the failing selector in context - no extra wrapper here.
-        let element = locator
-            .element()
-            .map_err(|e| super::errors::render(tool, "resolve element", &e))?;
+    let point: Option<Point> = if let Some(point) = observed {
+        Some(point)
+    } else if let Some(selector) = &step.selector {
+        let element = resolve_element(step, selector, step.nth, tool)?;
         Some(
             xa11y::point_for(&element, anchor(step.anchor.unwrap_or_default())).map_err(|e| {
                 super::errors::render(tool, &format!("resolve point for `{selector}`"), &e)
@@ -357,7 +383,7 @@ pub fn run_step(
             format!("dragged {} → ({},{})", where_at(step, point), to.x, to.y)
         }
     };
-    Ok(format!("{report}{ambiguity}"))
+    Ok(report)
 }
 
 /// Human-facing location of a pointer step's effect: the selector with its
@@ -377,17 +403,16 @@ fn where_at(step: &ComputerControl, point: Option<Point>) -> String {
 fn element_locator(
     step: &ComputerControl,
     selector: &str,
-    nth: usize,
     tool: &str,
 ) -> Result<xa11y::Locator, String> {
     let timeout = Duration::from_millis(DEFAULT_TIMEOUT_MS);
     if let Some(surface_kind) = step.surface {
         let surface =
             super::surface::resolve(surface_kind, timeout).map_err(|e| format!("{tool}: {e}"))?;
-        Ok(surface.locator(selector).nth(nth))
+        Ok(surface.locator(selector))
     } else {
         let app = super::resolve_app(step.app.as_deref(), step.pid, timeout, tool)?;
-        Ok(app.locator(selector).nth(nth))
+        Ok(app.locator(selector))
     }
 }
 
@@ -397,12 +422,12 @@ fn element_locator(
 fn resolve_element(
     step: &ComputerControl,
     selector: &str,
-    nth: usize,
+    nth: Option<usize>,
     tool: &str,
 ) -> Result<xa11y::Element, String> {
-    element_locator(step, selector, nth, tool)?
-        .element()
-        .map_err(|e| super::errors::render(tool, "resolve element", &e))
+    let locator = element_locator(step, selector, tool)?;
+    super::select_target(&locator, nth, tool)?
+        .ok_or_else(|| format!("{tool}: no element matches `{selector}`"))
 }
 
 /// The drag's end point in the SAME form as the start (validated):
@@ -412,7 +437,7 @@ fn drag_end_point(step: &ComputerControl, tool: &str) -> Result<Point, String> {
     if let Some(to_selector) = &step.to_selector {
         // resolve_element already renders through the error component -
         // no extra wrapper here.
-        let element = resolve_element(step, to_selector, 1, tool)?;
+        let element = resolve_element(step, to_selector, None, tool)?;
         xa11y::point_for(&element, anchor(step.anchor.unwrap_or_default()))
             .map_err(|e| super::errors::render(tool, "resolve drag end point", &e))
     } else {

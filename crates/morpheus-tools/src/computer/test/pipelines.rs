@@ -604,6 +604,7 @@ mod touch_surface_tests {
         let step = ComputerAct {
             surface: Some(SurfaceKind::Taskbar),
             selector: Some("button".into()),
+            nth: Some(1),
             action: Some(ActAction::Press),
             ..ComputerAct::default()
         };

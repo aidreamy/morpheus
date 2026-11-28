@@ -11,6 +11,7 @@
 //! settling answers with the element instead of a miss.
 use std::time::Duration;
 
+use super::observation::{Observations, Scope, TreeCapture, actionable, parents};
 use super::types::{ComputerSnapshot, ElementStates, SnapshotFormat, SnapshotOutput, StateNode};
 
 /// Default auto-wait for the application to appear.
@@ -39,6 +40,13 @@ const MAX_NODES: usize = 4000;
 /// snapshot exceeds [`MAX_NODES`], or when the platform accessibility API
 /// is unreachable.
 pub async fn snapshot(input: &ComputerSnapshot) -> Result<SnapshotOutput, String> {
+    snapshot_with(input, None).await
+}
+
+pub(super) async fn snapshot_with(
+    input: &ComputerSnapshot,
+    observations: Option<Observations>,
+) -> Result<SnapshotOutput, String> {
     super::surface::validate_snapshot(input)?;
     if input.nth == Some(0) {
         return Err("computer_snapshot: `nth` is 1-based; use 1 for the first match".into());
@@ -48,14 +56,16 @@ pub async fn snapshot(input: &ComputerSnapshot) -> Result<SnapshotOutput, String
     }
 
     let input = input.clone();
-    tokio::task::spawn_blocking(move || snapshot_blocking(&input))
+    tokio::task::spawn_blocking(move || snapshot_blocking(&input, observations.as_ref()))
         .await
         .map_err(|e| format!("computer_snapshot: blocking task failed: {e}"))?
 }
 
-fn snapshot_blocking(input: &ComputerSnapshot) -> Result<SnapshotOutput, String> {
-    let timeout_ms = input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-    let timeout = Duration::from_millis(timeout_ms);
+fn snapshot_blocking(
+    input: &ComputerSnapshot,
+    observations: Option<&Observations>,
+) -> Result<SnapshotOutput, String> {
+    let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
     let max_depth = Some(
         input
             .max_depth
@@ -63,13 +73,21 @@ fn snapshot_blocking(input: &ComputerSnapshot) -> Result<SnapshotOutput, String>
             .min(MAX_MAX_DEPTH) as usize,
     );
     let format = input.format.unwrap_or_default();
-
-    // Shell-surface targeting: the SAME selector flow, rooted at the
-    // surface instead of an app (validated: exactly one of name/pid/surface).
-    if let Some(surface_kind) = input.surface {
-        let surface = super::surface::resolve(surface_kind, timeout)
+    if let Some(kind) = input.surface {
+        let surface = super::surface::resolve(kind, timeout)
             .map_err(|e| format!("computer_snapshot: {e}"))?;
-        return snapshot_surface(input, surface, max_depth, format);
+        let locator = input
+            .selector
+            .as_deref()
+            .map(|selector| surface.locator(selector));
+        return render_root(
+            input,
+            surface.as_element(),
+            locator,
+            max_depth,
+            format,
+            observations.zip(Some(Scope::Surface(kind))),
+        );
     }
 
     let app = super::resolve_app(
@@ -78,81 +96,77 @@ fn snapshot_blocking(input: &ComputerSnapshot) -> Result<SnapshotOutput, String>
         timeout,
         "computer_snapshot",
     )?;
-
-    let (snapshot, elements) = match &input.selector {
-        Some(selector) => {
-            let nth = input.nth.unwrap_or(1);
-            let locator = app.locator(selector).nth(nth);
-            render(&format, &locator, max_depth, timeout)?
-        }
-        None => render_root(&format, &app.as_element(), max_depth)?,
-    };
-
-    Ok(SnapshotOutput {
-        app: app.name.clone(),
-        pid: app.pid,
-        snapshot,
-        elements,
-    })
+    let locator = input
+        .selector
+        .as_deref()
+        .map(|selector| app.locator(selector));
+    render_root(
+        input,
+        app.as_element(),
+        locator,
+        max_depth,
+        format,
+        observations.zip(Scope::app(&app)),
+    )
 }
 
-/// Render a surface-rooted snapshot - shared by the production path
-/// (resolved against the singleton provider) and the tests (mock provider,
-/// via the `ShellSurface` handle they build directly).
+#[cfg(test)]
 pub(crate) fn snapshot_surface(
     input: &ComputerSnapshot,
     surface: xa11y::ShellSurface,
     max_depth: Option<usize>,
     format: SnapshotFormat,
 ) -> Result<SnapshotOutput, String> {
-    let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
-    let (snapshot, elements) = match &input.selector {
-        Some(selector) => {
-            let nth = input.nth.unwrap_or(1);
-            let locator = surface.locator(selector).nth(nth);
-            render(&format, &locator, max_depth, timeout)?
-        }
-        None => render_root(&format, &surface.as_element(), max_depth)?,
-    };
-    Ok(SnapshotOutput {
-        app: surface.name.clone(),
-        pid: surface.pid,
-        snapshot,
-        elements,
-    })
+    let locator = input
+        .selector
+        .as_deref()
+        .map(|selector| surface.locator(selector));
+    render_root(
+        input,
+        surface.as_element(),
+        locator,
+        max_depth,
+        format,
+        None,
+    )
 }
 
-/// Render a locator-rooted snapshot in the requested format.
-///
-/// The match auto-waits up to `timeout`, so a snapshot taken right after a
-/// UI transition reports the element instead of a bare miss.
-fn render(
-    format: &SnapshotFormat,
-    locator: &xa11y::Locator,
-    max_depth: Option<usize>,
-    timeout: Duration,
-) -> Result<(String, usize), String> {
-    // Wait for ATTACHED, not visible: a minimized or hidden subtree is still
-    // a legitimate snapshot target.
-    let root = locator
-        .wait_attached(timeout)
-        .map_err(|e| super::errors::render("computer_snapshot", "resolve selector", &e))?;
-    let tree = build_state_tree(&root, max_depth, 0)?;
-    let count = checked_node_count(&tree)?;
-    Ok((render_tree(format, &tree), count))
-}
-
-/// Render a snapshot rooted at ANY element handle - an application root or
-/// a shell-surface root take the same path (both wrap a real platform
-/// element).
 fn render_root(
-    format: &SnapshotFormat,
-    root: &xa11y::Element,
+    input: &ComputerSnapshot,
+    scope_root: xa11y::Element,
+    locator: Option<xa11y::Locator>,
     max_depth: Option<usize>,
-) -> Result<(String, usize), String> {
-    let tree = build_state_tree(root, max_depth, 0)?;
-    let count = checked_node_count(&tree)?;
-    Ok((render_tree(format, &tree), count))
+    format: SnapshotFormat,
+    observation: Option<(&Observations, Scope)>,
+) -> Result<SnapshotOutput, String> {
+    let root = match locator {
+        Some(locator) => locator
+            .nth(input.nth.unwrap_or(1))
+            .wait_attached(Duration::from_millis(
+                input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+            ))
+            .map_err(|e| super::errors::render("computer_snapshot", "resolve selector", &e))?,
+        None => scope_root.clone(),
+    };
+    let mut capture = observation
+        .as_ref()
+        .map(|(_, scope)| TreeCapture::new(scope.clone(), &scope_root));
+    let mut ancestry = if capture.is_some() {
+        parents(&root)
+    } else {
+        Vec::new()
+    };
+    let tree = build_state_tree(&root, max_depth, 0, &mut ancestry, &mut capture)?;
+    let elements = checked_node_count(&tree)?;
+    Ok(SnapshotOutput {
+        app: scope_root.name.clone().unwrap_or_default(),
+        pid: scope_root.pid,
+        snapshot: render_tree(&format, &tree),
+        elements,
+        observation_id: observation
+            .zip(capture)
+            .and_then(|((store, _), capture)| store.tree(capture)),
+    })
 }
 
 /// Build the tool's own tree with states, mirroring xa11y's
@@ -165,20 +179,29 @@ fn build_state_tree(
     element: &xa11y::Element,
     max_depth: Option<usize>,
     depth: usize,
+    ancestry: &mut Vec<xa11y::Element>,
+    capture: &mut Option<TreeCapture>,
 ) -> Result<StateNode, String> {
     let data = element.data();
+    ancestry.push(element.clone());
+    let element_id = capture
+        .as_mut()
+        .filter(|_| actionable(data))
+        .and_then(|tree| tree.record(ancestry));
     let states = ElementStates::from_state_set(&data.states);
     let children = if max_depth.is_none_or(|d| depth < d) {
         element
             .children()
             .map_err(|e| super::errors::render("computer_snapshot", "read tree", &e))?
             .into_iter()
-            .map(|child| build_state_tree(&child, max_depth, depth + 1))
+            .map(|child| build_state_tree(&child, max_depth, depth + 1, ancestry, capture))
             .collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
     };
+    ancestry.pop();
     Ok(StateNode {
+        element_id,
         role: data.role.to_snake_case().to_string(),
         name: data.name.clone(),
         value: data.value.clone(),
@@ -223,6 +246,9 @@ pub(crate) fn write_outline(node: &StateNode, depth: usize, out: &mut String) {
     }
     if let Some(id) = node.stable_id.as_deref().filter(|i| !i.is_empty()) {
         out.push_str(&format!(" stable_id={}", escape_text(id)));
+    }
+    if let Some(id) = node.element_id {
+        out.push_str(&format!(" element_id={id}"));
     }
     for token in node.states.outline_tokens() {
         out.push(' ');

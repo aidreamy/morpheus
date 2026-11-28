@@ -6,7 +6,7 @@ use morpheus::ModelEntry;
 use morpheus_tui::core::types::MouseEvent;
 
 use crate::component::search_bar::SearchBar;
-use crate::fallback::{FallbackEntry, PromptCorrectorFallback, default_fallbacks};
+use crate::fallback::{FallbackEntry, PromptCorrectorFallback};
 use crate::theme::{Theme, rgba_color};
 use crate::util::draw::draw_text_line;
 use crate::util::list_selection::ListSelection;
@@ -278,7 +278,7 @@ impl RouterView {
         Self {
             selection: ListSelection::new(),
             search_bar: SearchBar::new(),
-            fallbacks: default_fallbacks(),
+            fallbacks: Vec::new(),
             prompt_corrector_fallbacks: Vec::new(),
             active_tab: RouterTab::Auto,
             focus: FocusTarget::Models,

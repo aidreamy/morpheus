@@ -376,22 +376,11 @@ impl Tools {
     }
 }
 
-/// The application's default provider→model fallback chain, applied when
-/// the user has not customized `setup.json` → `routing.fallbacks`. Lives
-/// here, next to the [`Routing`] section it defaults, because the chain is
-/// persisted app configuration - the TUI's Router Settings screen edits it,
-/// and the harness connectors consume it.
-pub const DEFAULT_FALLBACKS: &[(&str, &str)] = &[
-    ("nvidia", "deepseek-ai/deepseek-v4-pro"),
-    ("openrouter", "deepseek/deepseek-v4-pro"),
-    ("groq", "openai/gpt-oss-120b"),
-    ("charm", "deepseek-ai/deepseek-v4-pro"),
-];
-
 /// Model routing / fallback chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Routing {
-    /// Ordered fallback entries (provider, model).
+    /// Ordered fallback entries (provider, model). Empty until the user
+    /// configures the chain in Router Settings.
     pub fallbacks: Vec<FallbackEntry>,
     /// Ordered correction candidates. Entries may be a direct REST model or
     /// an external ACP agent; their stored order is the correction fallback
@@ -406,13 +395,7 @@ impl Default for Routing {
         Self {
             summarization_models: Vec::new(),
             fallback_prompt_corrector: Vec::new(),
-            fallbacks: DEFAULT_FALLBACKS
-                .iter()
-                .map(|&(p, m)| FallbackEntry {
-                    provider: p.to_string(),
-                    model: m.to_string(),
-                })
-                .collect(),
+            fallbacks: Vec::new(),
         }
     }
 }

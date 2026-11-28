@@ -27,19 +27,32 @@ impl App {
         }
         let info = pane.session_info.as_ref();
         let options = pane.config_options.as_deref().unwrap_or_default();
-        let configured = morpheus::coordinator::turn::model_option_id(options)
-            .and_then(|id| options.iter().find(|option| option.id == id))
-            .map(|option| option.current.as_str());
-        let model = info
+        let model_option_id = morpheus::coordinator::turn::model_option_id(options);
+        let model_option = model_option_id
+            .and_then(|id| options.iter().find(|option| option.id == id));
+        let reported = info
             .and_then(|info| info.model.as_deref())
-            .filter(|model| !model.is_empty())
-            .or_else(|| configured.filter(|model| !model.is_empty()))
+            .filter(|model| !model.is_empty());
+        let configured = model_option
+            .map(|option| option.current.as_str())
+            .filter(|model| !model.is_empty());
+        // The pane's model option is SEEDED from the persisted per-agent pick
+        // unless this pane picked it itself (see the `ConfigOptions` event
+        // handler). Only a report or the pane's own pick identifies the model
+        // this pane serves; the seeded global pick is shared by every sibling
+        // that never picked, so it must not become the confidence identity.
+        let picked = model_option_id
+            .is_some_and(|id| pane.picked_config_ids.iter().any(|picked| picked == id));
+        let model = reported
+            .or(configured)
             .or_else(|| self.agents_model_picks.get(&pane.agent))
             .map(str::to_owned);
+        let model_shared = model.is_some() && reported.is_none() && !picked;
         let mut profile = AgentProfile {
             id: split.pane_registry_id(index)?,
             agent: pane.agent.clone(),
             model,
+            model_shared,
             provider: info.and_then(|info| info.provider.clone()),
             reasoning: options
                 .iter()

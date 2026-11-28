@@ -80,8 +80,9 @@ impl ConfidenceCommand {
     }
 }
 
-/// Confidence is scoped to the serving configuration. The empty key is the
-/// unrouted profile and applies while the serving model is unknown.
+/// Confidence is scoped to the agent and the serving model. A profile whose
+/// model is not confirmed yet keeps a rating in its OWN bucket, so sibling
+/// panes of the same agent never share a rating while their models differ.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ConfidencePreferences(BTreeMap<String, BTreeMap<String, Confidence>>);
@@ -96,32 +97,34 @@ impl ConfidencePreferences {
         models
             .get(&key)
             .or_else(|| {
+                // A rating set before the pane's model was confirmed lives in
+                // the pane's own bucket: it follows THIS pane once the model
+                // is revealed, without leaking to its siblings.
+                models.get(&profile.pane_bucket())
+            })
+            .or_else(|| {
                 // A preference may be set before the first turn reveals its
                 // provider. Keep it visible once the serving model becomes
                 // provider-qualified, while preferring a more specific rating.
-                profile
-                    .model
-                    .as_deref()
-                    .filter(|model| key.as_str() != model.rsplit('/').next().unwrap_or(model))
-                    .and_then(|model| model.rsplit('/').next())
-                    .and_then(|model| models.get(model))
+                let model = profile.confirmed_model()?;
+                let basename = model.rsplit('/').next().unwrap_or(model);
+                (key != basename).then(|| models.get(basename))?
             })
             .copied()
     }
 
     pub fn set(&mut self, profile: &AgentProfile, level: Option<Confidence>) {
         let key = profile.confidence_key();
-        if key.contains('/')
-            && let Some(model) = profile
-                .model
-                .as_deref()
-                .and_then(|model| model.rsplit('/').next())
-        {
-            // Once the provider is known, migrate any pre-discovery rating
-            // to the specific profile (or clear it on reset) to avoid the
-            // unresolved alias bleeding into another provider later.
+        if let Some(model) = profile.confirmed_model() {
+            // The pane's model is known now: migrate (or clear) its
+            // pre-confirmation bucket and the unresolved alias for this
+            // model, so neither bleeds into another model or provider.
             if let Some(models) = self.0.get_mut(&profile.agent) {
-                models.remove(model);
+                models.remove(&profile.pane_bucket());
+                let basename = model.rsplit('/').next().unwrap_or(model);
+                if key.contains('/') {
+                    models.remove(basename);
+                }
                 if models.is_empty() {
                     self.0.remove(&profile.agent);
                 }
@@ -245,17 +248,38 @@ pub struct AgentProfile {
     pub worktree: Option<String>,
     pub busy: bool,
     pub bound: bool,
+    /// `model` is the agent-wide fallback (the last model the user picked for
+    /// this agent), not a model this pane reported or configured for itself.
+    /// Sibling panes can serve other models behind it, so it cannot identify
+    /// a confidence rating: those stay on the pane until the model is known.
+    pub model_shared: bool,
     pub confidence: Option<Confidence>,
     pub commands: Vec<String>,
     pub observed: BTreeSet<String>,
 }
 
 impl AgentProfile {
+    /// The model this pane is CONFIRMED to serve: reported by its harness
+    /// (or configured on the pane itself). The agent-wide fallback is not a
+    /// confirmation.
+    fn confirmed_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .filter(|model| !self.model_shared && !model.is_empty())
+    }
+
+    /// The key of a rating stored before the pane's model is known. Keyed by
+    /// the pane address so two panes of the same agent never collide while
+    /// their models are still unresolved.
+    fn pane_bucket(&self) -> String {
+        format!("pane:{}", self.id)
+    }
+
     fn confidence_key(&self) -> String {
-        match self.model.as_deref() {
+        match self.confirmed_model() {
             Some(model) => qualified_model(self.provider.as_deref(), Some(model))
                 .unwrap_or_else(|| model.to_string()),
-            None => String::new(),
+            None => self.pane_bucket(),
         }
     }
 
@@ -285,6 +309,7 @@ impl AgentProfile {
         self.agent == other.agent
             && self.provider == other.provider
             && self.model == other.model
+            && self.model_shared == other.model_shared
             && self.reasoning == other.reasoning
             && self.mode == other.mode
             && self.session_mode == other.session_mode
@@ -657,6 +682,61 @@ mod tests {
         disk.merge_changes(&baseline, &without_a);
         assert_eq!(disk.get(&a), None);
         assert_eq!(disk.get(&b), Some(Confidence::High));
+    }
+
+    #[test]
+    fn confidence_keeps_same_agent_models_independent() {
+        let sonnet = profile("claude#1", "sonnet");
+        let opus = profile("claude#2", "opus");
+        let mut preferences = ConfidencePreferences::default();
+        preferences.set(&sonnet, Some(Confidence::High));
+        assert_eq!(preferences.get(&opus), None);
+        preferences.set(&opus, Some(Confidence::Low));
+        assert_eq!(preferences.get(&sonnet), Some(Confidence::High));
+        assert_eq!(preferences.get(&opus), Some(Confidence::Low));
+    }
+
+    #[test]
+    fn confidence_for_a_shared_agent_model_stays_with_the_pane() {
+        // The TUI falls back to the persisted per-agent pick when a pane has
+        // not reported its own model. Sibling panes may serve different
+        // models behind that same stand-in, so the rating must not leak.
+        let mut first = profile("claude#1", "sonnet");
+        first.model_shared = true;
+        let mut second = profile("claude#2", "opus");
+        second.model_shared = true;
+        let mut preferences = ConfidencePreferences::default();
+        preferences.set(&first, Some(Confidence::High));
+        assert_eq!(preferences.get(&first), Some(Confidence::High));
+        assert_eq!(preferences.get(&second), None);
+        // A confirmed rating for one of the agent's models is a different
+        // combination and stays untouched.
+        assert_eq!(preferences.get(&profile("claude#3", "sonnet")), None);
+    }
+
+    #[test]
+    fn confidence_set_before_model_discovery_follows_the_pane() {
+        let mut unknown = profile("claude#1", "sonnet");
+        unknown.model_shared = true;
+        let mut preferences = ConfidencePreferences::default();
+        preferences.set(&unknown, Some(Confidence::High));
+
+        let mut sibling = profile("claude#2", "opus");
+        sibling.model_shared = true;
+        assert_eq!(preferences.get(&sibling), None);
+
+        // Once the harness reveals the pane's model, the rating follows it.
+        let mut confirmed = profile("claude#1", "sonnet");
+        confirmed.model = Some("anthropic/sonnet".into());
+        assert_eq!(preferences.get(&confirmed), Some(Confidence::High));
+
+        // Re-rating it migrates off the pre-confirmation bucket, and a reset
+        // clears both entries.
+        preferences.set(&confirmed, Some(Confidence::Low));
+        assert_eq!(preferences.get(&confirmed), Some(Confidence::Low));
+        preferences.set(&confirmed, None);
+        assert_eq!(preferences.get(&confirmed), None);
+        assert_eq!(preferences.get(&unknown), None);
     }
 
     #[test]

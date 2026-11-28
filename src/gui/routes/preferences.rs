@@ -9,54 +9,25 @@ use morpheus::{
 use super::{Saved, button, content, message, row, section};
 use crate::theme;
 
-pub(crate) enum Page {
-    Settings,
-    Tools(String),
-}
-
-impl Page {
-    pub(crate) fn title(&self) -> &'static str {
-        match self {
-            Self::Settings => "Settings",
-            Self::Tools(_) => "Tools",
-        }
-    }
-}
-
 pub(crate) struct Preferences {
     focus: FocusHandle,
-    view: View,
+    setup: Box<Setup>,
+    cwd: String,
+    disabled: HashSet<String>,
     feedback: Option<String>,
-}
-
-enum View {
-    Settings(Box<Setup>),
-    Tools {
-        setup: Box<Setup>,
-        cwd: String,
-        disabled: HashSet<String>,
-    },
 }
 
 impl EventEmitter<Saved> for Preferences {}
 
 impl Preferences {
-    pub(crate) fn new(page: Page, cx: &mut Context<Self>) -> Self {
-        let view = match page {
-            Page::Settings => View::Settings(Box::new(Setup::load())),
-            Page::Tools(cwd) => {
-                let setup = Box::new(Setup::load());
-                let disabled = load_disabled_tools(&setup, &cwd, setup.tools.is_global());
-                View::Tools {
-                    setup,
-                    cwd,
-                    disabled,
-                }
-            }
-        };
+    pub(crate) fn new(cwd: String, cx: &mut Context<Self>) -> Self {
+        let setup = Box::new(Setup::load());
+        let disabled = load_disabled_tools(&setup, &cwd, setup.tools.is_global());
         Self {
             focus: cx.focus_handle(),
-            view,
+            setup,
+            cwd,
+            disabled,
             feedback: None,
         }
     }
@@ -65,31 +36,13 @@ impl Preferences {
         self.focus.focus(window);
     }
 
-    fn change_setting(&mut self, change: impl FnOnce(&mut Setup), cx: &mut Context<Self>) {
-        let View::Settings(setup) = &mut self.view else {
-            return;
-        };
-        let mut next = Box::new(Setup::load());
-        change(&mut next);
-        if next.save() {
-            *setup = next;
-            self.feedback = Some("Settings saved.".into());
-            cx.emit(Saved);
-        } else {
-            self.feedback = Some("Could not save settings.".into());
-        }
-        cx.notify();
-    }
-
     fn change_scope(&mut self, cx: &mut Context<Self>) {
-        let View::Tools {
+        let Self {
             setup,
             cwd,
             disabled,
-        } = &mut self.view
-        else {
-            return;
-        };
+            ..
+        } = self;
         let mut next = Box::new(Setup::load());
         let scope = if setup.tools.is_global() {
             "project"
@@ -101,7 +54,7 @@ impl Preferences {
             *disabled = load_disabled_tools(&next, cwd, next.tools.is_global());
             *setup = next;
             self.feedback = Some("Tool scope saved.".into());
-            cx.emit(Saved);
+            cx.emit(Saved::default());
         } else {
             self.feedback = Some("Could not save tool scope.".into());
         }
@@ -109,14 +62,12 @@ impl Preferences {
     }
 
     fn toggle_tool(&mut self, name: &str, cx: &mut Context<Self>) {
-        let View::Tools {
+        let Self {
             setup,
             cwd,
             disabled,
-        } = &mut self.view
-        else {
-            return;
-        };
+            ..
+        } = self;
         let mut next = Box::new(Setup::load());
         let global = next.tools.is_global();
         let mut names = load_disabled_tools(&next, cwd, global);
@@ -135,7 +86,7 @@ impl Preferences {
                 *disabled = names;
                 *setup = next;
                 self.feedback = None;
-                cx.emit(Saved);
+                cx.emit(Saved::default());
             }
             Err(error) => self.feedback = Some(format!("Could not save tools: {error}")),
         }
@@ -147,69 +98,39 @@ impl Render for Preferences {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
         let body = section().children(self.feedback.clone().map(|text| message(&theme, text)));
-        let body = match &self.view {
-            View::Settings(setup) => {
-                type Setting = (&'static str, &'static str, bool, fn(&mut Setup));
-                let settings: [Setting; 3] = [
-                    ("lsp", "Language server integration", setup.lsp, |setup| {
-                        setup.lsp = !setup.lsp
-                    }),
-                    (
-                        "skills",
-                        "Search skill directories recursively",
-                        setup.skills.recursive,
-                        |setup| setup.skills.recursive = !setup.skills.recursive,
-                    ),
-                    (
-                        "context",
-                        "Effective context budget",
-                        setup.effective_context,
-                        |setup| setup.effective_context = !setup.effective_context,
-                    ),
-                ];
-                body.children(settings.into_iter().map(|(id, label, enabled, toggle)| {
-                    row(&theme, label).child(
-                        button(&theme, id, if enabled { "On" } else { "Off" }).on_click(
-                            cx.listener(move |this, _, _, cx| this.change_setting(toggle, cx)),
-                        ),
+        let Self {
+            setup, disabled, ..
+        } = self;
+        let body = body
+            .child(
+                row(&theme, "Tool scope").child(
+                    button(
+                        &theme,
+                        "tool-scope",
+                        if setup.tools.is_global() {
+                            "Global"
+                        } else {
+                            "Project"
+                        },
                     )
-                }))
-            }
-            View::Tools {
-                setup, disabled, ..
-            } => body
-                .child(
-                    row(&theme, "Tool scope").child(
+                    .on_click(cx.listener(|this, _, _, cx| this.change_scope(cx))),
+                ),
+            )
+            .children(internal_tools().iter().filter_map(|&(name, details)| {
+                if super::session::UNAVAILABLE_TOOLS.contains(&name) {
+                    return None;
+                }
+                Some(
+                    row(&theme, format!("{name} · {details}")).child(
                         button(
                             &theme,
-                            "tool-scope",
-                            if setup.tools.is_global() {
-                                "Global"
-                            } else {
-                                "Project"
-                            },
+                            name,
+                            if disabled.contains(name) { "Off" } else { "On" },
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.change_scope(cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(name, cx))),
                     ),
                 )
-                .children(internal_tools().iter().filter_map(|&(name, details)| {
-                    if super::session::UNAVAILABLE_TOOLS.contains(&name) {
-                        return None;
-                    }
-                    Some(
-                        row(&theme, format!("{name} · {details}")).child(
-                            button(
-                                &theme,
-                                name,
-                                if disabled.contains(name) { "Off" } else { "On" },
-                            )
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.toggle_tool(name, cx)),
-                            ),
-                        ),
-                    )
-                })),
-        };
+            }));
 
         content().track_focus(&self.focus).child(body)
     }

@@ -10,10 +10,7 @@ use morpheus::{
 use super::Desktop;
 use crate::{
     routes::{
-        Saved,
-        preferences::{Page, Preferences},
-        providers::Providers,
-        router::Router,
+        Saved, preferences::Preferences, providers::Providers, router::Router, settings::Settings,
     },
     ui::command_dialog::{CommandDialog, Confirmed},
 };
@@ -97,10 +94,16 @@ impl Desktop {
                 view.read(cx).focus(window, cx);
                 self.show_route("Providers", view, window, cx);
             }
-            (Command::Settings, _) => self.open_preferences(Page::Settings, window, cx),
+            (Command::Settings, _) => {
+                let view = cx.new(Settings::new);
+                view.read(cx).focus(window, cx);
+                self.show_route("Settings", view, window, cx);
+            }
             (Command::Tools, _) => {
                 let cwd = chat.read(cx).cwd().to_owned();
-                self.open_preferences(Page::Tools(cwd), window, cx);
+                let view = cx.new(|cx| Preferences::new(cwd, cx));
+                view.read(cx).focus(window);
+                self.show_route("Tools", view, window, cx);
             }
             (Command::ToolCall, _) => {
                 let mode = chat.read(cx).tool_call_mode();
@@ -189,13 +192,6 @@ impl Desktop {
         }
     }
 
-    fn open_preferences(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        let title = page.title();
-        let view = cx.new(|cx| Preferences::new(page, cx));
-        view.read(cx).focus(window);
-        self.show_route(title, view, window, cx);
-    }
-
     fn show_route<V: Render + EventEmitter<Saved>>(
         &mut self,
         title: &'static str,
@@ -203,8 +199,18 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let saved = cx.subscribe_in(&view, window, |desktop, _, _, _, cx| {
+        let saved = cx.subscribe_in(&view, window, |desktop, _, saved, _, cx| {
             desktop.reload_configuration(&Setup::load(), cx);
+            if let Some(change) = &saved.provider_change {
+                for chat in &desktop.chats {
+                    chat.update(cx, |chat, cx| chat.update_provider(change, cx));
+                }
+            }
+            if let Some(model) = &saved.model {
+                desktop.chats[desktop.active].update(cx, |chat, cx| {
+                    chat.apply_model(model, None, cx);
+                });
+            }
         });
         self.route = Some(Route {
             title,

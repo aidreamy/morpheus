@@ -7,34 +7,10 @@
 //! `/models` uses - so this module only owns the rows and the filter.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use crate::component::list_dialog::ListRow;
 
-/// One selectable voice in the picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VoiceChoice {
-    /// Speaker id persisted in `setup.json` → `voice.speaker`.
-    pub speaker: i32,
-    /// Published voice name (`pf_dora`).
-    pub name: String,
-    /// espeak-ng language code (`pt-br`) written to `voice.language`.
-    pub language: String,
-    /// Human-readable language (`Portuguese (Brazil)`), shown in the header.
-    pub language_label: String,
-    /// `female` or `male`.
-    pub gender: String,
-    /// Bundle label (`Kokoro v1.0`), shown in the header and searchable.
-    pub model: String,
-    /// The bundle directory this row belongs to when it is NOT the configured
-    /// one; confirming the row switches `voice.model_dir` to it so a
-    /// Portuguese voice of the v1.0 bundle can be picked from a list that was
-    /// built around the v1.1 default.
-    pub model_dir: Option<PathBuf>,
-    /// Whether the voice needs an external frontend (every language except
-    /// the bundles' English and Chinese lexicons).
-    pub needs_phonemize: bool,
-}
+pub use morpheus::setup::voice::VoiceChoice;
 
 /// Case-insensitive match against everything the user can see or type: the
 /// voice name, its id, the language code/label, the gender and the model.

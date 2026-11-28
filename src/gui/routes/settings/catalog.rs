@@ -1,0 +1,328 @@
+use morpheus::setup::{
+    Setup,
+    settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT},
+};
+
+use super::{Collection, Editor};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Category {
+    General,
+    Automation,
+    Models,
+    Environment,
+    Integrations,
+    WhatsApp,
+    #[cfg(feature = "speak")]
+    Voice,
+}
+
+pub(super) const CATEGORIES: &[Category] = &[
+    Category::General,
+    Category::Automation,
+    Category::Models,
+    Category::Environment,
+    Category::Integrations,
+    Category::WhatsApp,
+    #[cfg(feature = "speak")]
+    Category::Voice,
+];
+
+pub(super) struct Setting {
+    pub(super) title: &'static str,
+    pub(super) description: &'static str,
+    pub(super) control: Control,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Control {
+    Toggle {
+        value: fn(&Setup) -> bool,
+        set: fn(&mut Setup, bool),
+    },
+    Edit(Editor),
+    List(Collection),
+    Hooks {
+        collection: Collection,
+        set: fn(&mut Setup, bool),
+    },
+}
+
+impl Category {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Automation => "Automation",
+            Self::Models => "Models & caching",
+            Self::Environment => "Environment",
+            Self::Integrations => "Integrations",
+            Self::WhatsApp => "WhatsApp",
+            #[cfg(feature = "speak")]
+            Self::Voice => "Voice",
+        }
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::General => "Privacy and data sharing preferences.",
+            Self::Automation => "Configure summarization and actions that run around tool calls.",
+            Self::Models => "Manage the context window and provider prompt caches.",
+            Self::Environment => "Configure the editor, skills and language servers.",
+            Self::Integrations => "Connect tool servers, agent harnesses and model providers.",
+            Self::WhatsApp => "Control who can reach the agent and how it replies.",
+            #[cfg(feature = "speak")]
+            Self::Voice => "Choose how Morpheus generates speech.",
+        }
+    }
+
+    pub(super) fn settings(self) -> &'static [Setting] {
+        use Control::{Edit, Hooks, List};
+        match self {
+            Self::General => {
+                const {
+                    &[Setting::toggle(
+                        "Telemetry",
+                        "Share anonymous terminal usage aggregates. Applies on next launch. MORPHEUS_TELEMETRY can override this preference.",
+                        |setup| setup.telemetry,
+                        |setup, enabled| setup.telemetry = enabled,
+                    )]
+                }
+            }
+            Self::Automation => {
+                const {
+                    &[
+                        Setting::new(
+                            "Summarization models",
+                            "Models are tried in order when compacting context. An empty list uses the active agent model.",
+                            List(Collection::Models),
+                        ),
+                        Setting::new(
+                            "PreToolUse hooks",
+                            "Run shell commands before tool calls.",
+                            Hooks {
+                                collection: Collection::Hooks(PRE_TOOL_USE_EVENT),
+                                set: |setup, enabled| setup.hooks.pre_tool_use_enabled = enabled,
+                            },
+                        ),
+                        Setting::new(
+                            "PostToolUse hooks",
+                            "Run shell commands after successful tool calls.",
+                            Hooks {
+                                collection: Collection::Hooks(POST_TOOL_USE_EVENT),
+                                set: |setup, enabled| setup.hooks.post_tool_use_enabled = enabled,
+                            },
+                        ),
+                        #[cfg(feature = "onnx")]
+                        Setting::toggle(
+                            "Termination checkup",
+                            "Use a local decision model to review ambiguous stops before the agent ends its turn.",
+                            |setup| setup.decision.termination.enabled,
+                            |setup, enabled| setup.decision.termination.enabled = enabled,
+                        ),
+                        #[cfg(feature = "onnx")]
+                        Setting::new(
+                            "Decision model",
+                            "Checkpoint used by the termination checkup.",
+                            Edit(Editor::DecisionModel),
+                        ),
+                        #[cfg(feature = "onnx")]
+                        Setting::new(
+                            "Checkup minimum confidence",
+                            "Minimum confidence that a turn is unfinished before the checkup resumes it.",
+                            Edit(Editor::Confidence),
+                        ),
+                    ]
+                }
+            }
+            Self::Models => {
+                const {
+                    &[
+                        Setting::new(
+                            "Anthropic cache TTL",
+                            "Prompt-cache lifetime. Writes for a one-hour cache cost twice the base input price.",
+                            Edit(Editor::AnthropicCache),
+                        ),
+                        Setting::new(
+                            "OpenAI cache retention",
+                            "Use the provider default or request 24-hour prompt-cache retention.",
+                            Edit(Editor::OpenAiCache),
+                        ),
+                        Setting::toggle(
+                            "Effective context",
+                            "Use the model’s recommended context budget before reaching its full window.",
+                            |setup| setup.effective_context,
+                            |setup, enabled| setup.effective_context = enabled,
+                        ),
+                    ]
+                }
+            }
+            Self::Environment => {
+                const {
+                    &[
+                        Setting::new(
+                            "Editor",
+                            "Command the terminal file explorer uses to open files.",
+                            Edit(Editor::EditorCommand),
+                        ),
+                        Setting::new(
+                            "Skill directories",
+                            "Directories where the skills tools discover SKILL.md files.",
+                            Edit(Editor::SkillDirs),
+                        ),
+                        Setting::toggle(
+                            "Search skill directories recursively",
+                            "Discover skills in nested directories.",
+                            |setup| setup.skills.recursive,
+                            |setup, enabled| setup.skills.recursive = enabled,
+                        ),
+                        Setting::toggle(
+                            "Language servers",
+                            "Enable language servers (LSP) for diagnostics, hover information and symbols.",
+                            |setup| setup.lsp,
+                            |setup, enabled| setup.lsp = enabled,
+                        ),
+                    ]
+                }
+            }
+            Self::Integrations => {
+                const {
+                    &[
+                        Setting::new(
+                            "MCP servers",
+                            "External tool servers connected over stdio or HTTP.",
+                            List(Collection::Mcp),
+                        ),
+                        Setting::new(
+                            "ACP agents",
+                            "Custom subagent harnesses launched through the Agent Client Protocol.",
+                            List(Collection::Agents),
+                        ),
+                        Setting::new(
+                            "Custom providers",
+                            "OpenAI-compatible model endpoints registered by URL.",
+                            List(Collection::Providers),
+                        ),
+                        Setting::toggle(
+                            "OpenCode native transport",
+                            "Use OpenCode’s native server. Turn off to use ACP. Applies on next launch.",
+                            |setup| !setup.native_transport.overrides().opencode_acp,
+                            |setup, enabled| setup.native_transport.opencode = transport(enabled),
+                        ),
+                        Setting::toggle(
+                            "Kilo native transport",
+                            "Use Kilo’s native server. Turn off to use ACP. Applies on next launch.",
+                            |setup| !setup.native_transport.overrides().kilo_acp,
+                            |setup, enabled| setup.native_transport.kilo = transport(enabled),
+                        ),
+                    ]
+                }
+            }
+            Self::WhatsApp => {
+                const {
+                    &[
+                        Setting::toggle(
+                            "Self-chat",
+                            "Answer messages the account sends to its own chat.",
+                            |setup| setup.whatsapp.self_chat,
+                            |setup, enabled| setup.whatsapp.self_chat = enabled,
+                        ),
+                        Setting::new(
+                            "Allowed contacts",
+                            "Contacts who can use the agent in one-to-one chats.",
+                            List(Collection::Contacts),
+                        ),
+                        Setting::new(
+                            "Allowed groups",
+                            "Groups that can use the agent.",
+                            List(Collection::Groups),
+                        ),
+                        Setting::toggle(
+                            "Humanized replies",
+                            "Show a short typing indicator before replies. The /human command overrides this per chat.",
+                            |setup| setup.whatsapp.humanize,
+                            |setup, enabled| setup.whatsapp.humanize = enabled,
+                        ),
+                    ]
+                }
+            }
+            #[cfg(feature = "speak")]
+            Self::Voice => {
+                const {
+                    &[
+                        Setting::toggle(
+                            "Auto-generate",
+                            "Generate an audio version of each final answer.",
+                            |setup| setup.voice.auto_generate,
+                            |setup, enabled| setup.voice.auto_generate = enabled,
+                        ),
+                        Setting::new(
+                            "Speaker",
+                            "Choose a voice by name, language or model bundle.",
+                            Edit(Editor::Speaker),
+                        ),
+                        Setting::new(
+                            "Speech pace",
+                            "Set the playback pace. A factor of 1.0 is natural.",
+                            Edit(Editor::SpeechPace),
+                        ),
+                    ]
+                }
+            }
+        }
+    }
+}
+
+impl Setting {
+    const fn new(title: &'static str, description: &'static str, control: Control) -> Self {
+        Self {
+            title,
+            description,
+            control,
+        }
+    }
+
+    const fn toggle(
+        title: &'static str,
+        description: &'static str,
+        value: fn(&Setup) -> bool,
+        set: fn(&mut Setup, bool),
+    ) -> Self {
+        Self::new(title, description, Control::Toggle { value, set })
+    }
+
+    pub(super) fn matches(&self, category: Category, query: &str) -> bool {
+        let text =
+            format!("{} {} {}", category.title(), self.title, self.description).to_lowercase();
+        query.split_whitespace().all(|word| text.contains(word))
+    }
+}
+
+fn transport(native: bool) -> String {
+    if native { String::new() } else { "acp".into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_respects_compiled_features() {
+        let matching = |query| {
+            CATEGORIES
+                .iter()
+                .copied()
+                .flat_map(|category| {
+                    category
+                        .settings()
+                        .iter()
+                        .map(move |setting| (category, setting))
+                })
+                .filter(|(category, setting)| setting.matches(*category, query))
+                .count()
+        };
+
+        assert_ne!(matching("lsp"), 0);
+        assert_eq!(matching("termination checkup") != 0, cfg!(feature = "onnx"));
+        assert_eq!(matching("speech pace") != 0, cfg!(feature = "speak"));
+    }
+}

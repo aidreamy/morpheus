@@ -2,6 +2,8 @@ mod agent_loop;
 mod commands;
 mod permission;
 mod right_panel;
+#[cfg(feature = "speak")]
+mod speech;
 mod tool_render;
 mod transcript;
 
@@ -57,6 +59,8 @@ pub(crate) struct Chat {
     compaction: Option<Compaction>,
     next_approval: u64,
     notice: Option<String>,
+    #[cfg(feature = "speak")]
+    speech: speech::Speech,
 }
 
 impl Chat {
@@ -83,6 +87,8 @@ impl Chat {
             compaction: None,
             next_approval: 0,
             notice: None,
+            #[cfg(feature = "speak")]
+            speech: speech::Speech::default(),
         }
     }
 
@@ -171,6 +177,27 @@ impl Chat {
             base_url: next.local_base_urls.get(&config.provider).cloned(),
             ..next
         });
+    }
+
+    pub(crate) fn update_provider(
+        &mut self,
+        change: &super::ProviderChange,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.provider != change.previous {
+            return;
+        }
+        let config = Arc::make_mut(&mut self.config);
+        if let Some(provider) = &change.replacement {
+            config.provider.clone_from(provider);
+            config.base_url = config.local_base_urls.get(provider).cloned();
+        } else {
+            config.provider.clear();
+            config.model = Some("auto".into());
+            config.reasoning = None;
+            config.base_url = None;
+        }
+        cx.notify();
     }
 
     pub(crate) fn matches_model(&self, model: &ModelEntry) -> bool {
@@ -306,6 +333,10 @@ impl Render for Chat {
                 &theme,
                 &self.messages,
                 &self.transcript_scroll,
+                #[cfg(feature = "speak")]
+                &self.speech.audio,
+                #[cfg(feature = "speak")]
+                &cx.entity().downgrade(),
             ))
             .child(
                 div()

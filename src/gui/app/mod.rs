@@ -5,7 +5,7 @@ mod worktrees;
 use std::sync::Arc;
 
 use gpui::{AppContext as _, Context, Entity, EntityId, Pixels, ScrollHandle, Window, px};
-use morpheus::assembly::config::AgentConfig;
+use morpheus::{assembly::config::AgentConfig, setup::Setup};
 
 use crate::routes::session::Chat;
 
@@ -25,7 +25,9 @@ pub(crate) struct Desktop {
 impl Desktop {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let config = Arc::new(AgentConfig::load(&cwd.to_string_lossy()));
+        let setup = Setup::load();
+        setup.native_transport.apply();
+        let config = Arc::new(AgentConfig::initialize(&setup, &cwd.to_string_lossy()));
         let chat = cx.new(|cx| Chat::new(config.clone(), cx));
         chat.read(cx).focus_prompt(window, cx);
         Self {

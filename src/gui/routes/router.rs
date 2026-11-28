@@ -165,7 +165,7 @@ impl Router {
             self.dirty_auto = false;
             self.dirty_summary = false;
             self.feedback = Some("Routes saved.".into());
-            cx.emit(Saved);
+            cx.emit(Saved::default());
         } else {
             self.feedback = Some("Could not save routes.".into());
         }

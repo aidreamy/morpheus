@@ -8,6 +8,7 @@ use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
 use morpheus::harness::{
     ContextManagerState, HarnessEvent, Mode, PermissionAction, context::ContextItem,
 };
+use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{Message, MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc};
@@ -155,7 +156,11 @@ impl Chat {
                 result = assemble(assembly, &event_tx) => result,
             };
             let mut harness = match assembled {
-                Ok(harness) => harness,
+                Ok(harness) => harness.with_hooks(
+                    &enabled_hooks(&config.hooks, PRE_TOOL_USE_EVENT),
+                    &enabled_hooks(&config.hooks, POST_TOOL_USE_EVENT),
+                    &config.cwd,
+                ),
                 Err(message) => {
                     let _ = event_tx.send(HarnessEvent::Error {
                         message,
@@ -307,6 +312,12 @@ impl Chat {
                         && matches!(message.parts.first(), Some(morpheus::types::Part::Text(part)) if part.text == *content))
                 {
                     self.push_text(MessageRole::Assistant, content.clone());
+                }
+                #[cfg(feature = "speak")]
+                if self.turn.as_ref().is_some_and(|turn| !turn.stopping)
+                    && let Some(ContextItem::Closure { content, .. }) = context.items.back()
+                {
+                    self.prepare_audio(content, cx);
                 }
                 self.finish_turn(Some(context), None, cx);
                 return true;

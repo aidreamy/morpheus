@@ -30,6 +30,11 @@ fn keyring_id(server_name: &str) -> String {
     format!("mcp:{server_name}")
 }
 
+/// Open the OS credential entry for a registered MCP server.
+pub fn keyring_entry(server_name: &str) -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new(SERVICE, &keyring_id(server_name))
+}
+
 /// Resolve the API key for `server_name` at dial time: keyring first, then
 /// the entry's environment variable. `Ok(None)` means "no credential
 /// needed" - the entry declares neither a stored key nor `api_key_env`.
@@ -77,7 +82,7 @@ pub fn resolve_key(
 /// The stored keyring credential for a server, if the store has one.
 /// Store access errors read as "absent" (see [`resolve_key`]).
 fn stored_key(server_name: &str) -> Result<Option<String>, keyring::Error> {
-    let entry = keyring::Entry::new(SERVICE, &keyring_id(server_name))?;
+    let entry = keyring_entry(server_name)?;
     match entry.get_password() {
         Ok(key) => Ok(Some(key)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -88,13 +93,13 @@ fn stored_key(server_name: &str) -> Result<Option<String>, keyring::Error> {
 /// Store (or overwrite) the server's API key in the OS keyring. The value
 /// never reaches `setup.json` - callers drop it right after this returns.
 pub fn store_key(server_name: &str, key: &str) -> Result<(), keyring::Error> {
-    keyring::Entry::new(SERVICE, &keyring_id(server_name))?.set_password(key)
+    keyring_entry(server_name)?.set_password(key)
 }
 
 /// Remove the server's stored credential through the keyring's own
 /// deletion API. Missing credentials succeed (idempotent forget).
 pub fn forget_key(server_name: &str) -> Result<(), keyring::Error> {
-    match keyring::Entry::new(SERVICE, &keyring_id(server_name)) {
+    match keyring_entry(server_name) {
         Ok(entry) => match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(err) => Err(err),

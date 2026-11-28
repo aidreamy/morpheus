@@ -24,6 +24,10 @@ pub struct AgentConfig {
     pub cwd: String,
     pub mcp_config: McpConfig,
     pub skills_config: SkillsConfig,
+    #[cfg(feature = "gui")]
+    pub hooks: crate::setup::Hooks,
+    #[cfg(all(feature = "gui", feature = "speak"))]
+    pub voice_auto_generate: bool,
     pub effective_context: bool,
     pub anthropic_ttl_1h: bool,
     pub openai_cache_retention: Option<String>,
@@ -120,6 +124,10 @@ impl AgentConfig {
             cwd: cwd.to_string(),
             mcp_config: setup.mcp.clone(),
             skills_config: setup.skills.clone(),
+            #[cfg(feature = "gui")]
+            hooks: setup.hooks.clone(),
+            #[cfg(all(feature = "gui", feature = "speak"))]
+            voice_auto_generate: setup.voice.auto_generate,
             effective_context: setup.effective_context,
             anthropic_ttl_1h: setup.anthropic_cache_ttl_1h(),
             openai_cache_retention: setup.openai_cache_retention().map(String::from),

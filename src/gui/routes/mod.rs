@@ -2,12 +2,22 @@ pub(crate) mod preferences;
 pub(crate) mod providers;
 pub(crate) mod router;
 pub(crate) mod session;
+pub(crate) mod settings;
 
 use gpui::{Div, Stateful, div, prelude::*, px};
 
 use crate::{theme::Theme, ui::button};
 
-pub(crate) struct Saved;
+#[derive(Default)]
+pub(crate) struct Saved {
+    pub(crate) model: Option<morpheus::ModelEntry>,
+    pub(crate) provider_change: Option<ProviderChange>,
+}
+
+pub(crate) struct ProviderChange {
+    pub(crate) previous: String,
+    pub(crate) replacement: Option<String>,
+}
 
 pub(super) fn content() -> Stateful<Div> {
     div()

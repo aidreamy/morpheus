@@ -1,0 +1,663 @@
+use morpheus::{
+    ModelEntry,
+    mcp::build_mcp_entry,
+    providers::provider_env_var_name,
+    setup::{
+        CustomProviderFamily, FallbackEntry, Setup, SkillsConfig, WhatsAppEntry,
+        format_cache_duration, parse_cache_duration,
+        settings::{hook_entries, validate_acp_agent, validate_custom_provider, validate_hook},
+    },
+};
+
+use super::super::ProviderChange;
+use super::{
+    Collection,
+    collection::{provider_account_used, publish_providers},
+    credential::{Account, Update},
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Editor {
+    AnthropicCache,
+    OpenAiCache,
+    EditorCommand,
+    SkillDirs,
+    #[cfg(feature = "onnx")]
+    DecisionModel,
+    #[cfg(feature = "onnx")]
+    Confidence,
+    #[cfg(feature = "speak")]
+    Speaker,
+    #[cfg(feature = "speak")]
+    SpeechPace,
+    Record(Collection, Option<usize>),
+    Remove(Collection, usize),
+}
+
+pub(super) struct Field {
+    pub(super) label: &'static str,
+    pub(super) hint: &'static str,
+    pub(super) value: String,
+    pub(super) secret: bool,
+}
+
+impl Field {
+    fn new(label: &'static str, hint: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            label,
+            hint,
+            value: value.into(),
+            secret: false,
+        }
+    }
+
+    fn secret(hint: &'static str) -> Self {
+        Self {
+            secret: true,
+            ..Self::new("API key", hint, "")
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Choice {
+    Model(ModelEntry),
+    #[cfg(feature = "onnx")]
+    Decision(morpheus::setup::DecisionModel),
+    #[cfg(feature = "speak")]
+    Voice(morpheus::setup::voice::VoiceChoice),
+}
+
+impl Choice {
+    pub(super) fn label(&self) -> &str {
+        match self {
+            Self::Model(entry) => &entry.model,
+            #[cfg(feature = "onnx")]
+            Self::Decision(model) => model.display_name(),
+            #[cfg(feature = "speak")]
+            Self::Voice(voice) => &voice.name,
+        }
+    }
+
+    pub(super) fn detail(&self) -> String {
+        match self {
+            Self::Model(entry) => entry.provider.clone(),
+            #[cfg(feature = "onnx")]
+            Self::Decision(model) => model.kind_name().to_owned(),
+            #[cfg(feature = "speak")]
+            Self::Voice(voice) => format!(
+                "{} · {} · {}",
+                voice.language_label, voice.model, voice.gender
+            ),
+        }
+    }
+
+    pub(super) fn available(&self) -> bool {
+        match self {
+            #[cfg(feature = "speak")]
+            Self::Voice(voice) => !voice.needs_phonemize || cfg!(feature = "speak-phonemize"),
+            _ => true,
+        }
+    }
+
+    pub(super) fn matches(&self, query: &str) -> bool {
+        let text = format!("{} {}", self.label(), self.detail()).to_lowercase();
+        query.split_whitespace().all(|word| text.contains(word))
+    }
+}
+
+pub(super) enum EditBody {
+    Fields(Vec<Field>),
+    Picker {
+        placeholder: &'static str,
+        choices: Vec<Choice>,
+    },
+    Confirm(String),
+}
+
+#[derive(Default)]
+pub(super) struct Effects {
+    pub(super) model: Option<ModelEntry>,
+    pub(super) provider_change: Option<ProviderChange>,
+    pub(super) registry: Option<Collection>,
+    pub(super) credential: Option<Update>,
+    pub(super) cleanup: Option<super::collection::Cleanup>,
+    #[cfg(feature = "speak")]
+    pub(super) restart_voice: bool,
+}
+
+impl Editor {
+    pub(super) fn value(self, setup: &Setup) -> String {
+        match self {
+            Self::AnthropicCache => format_cache_duration(setup.cache.anthropic_ttl_min),
+            Self::OpenAiCache => format_cache_duration(setup.cache.openai_retention_min),
+            Self::EditorCommand if setup.editor.is_empty() => "Auto".into(),
+            Self::EditorCommand => setup.editor.clone(),
+            Self::SkillDirs if setup.skills.dirs.is_empty() => SkillsConfig::default_dir(),
+            Self::SkillDirs => setup.skills.dirs.join(":"),
+            #[cfg(feature = "onnx")]
+            Self::DecisionModel => setup.decision.model.display_name().into(),
+            #[cfg(feature = "onnx")]
+            Self::Confidence => {
+                format!("{:.0}%", setup.decision.termination.min_confidence * 100.0)
+            }
+            #[cfg(feature = "speak")]
+            Self::Speaker => voice_summary(&setup.voice),
+            #[cfg(feature = "speak")]
+            Self::SpeechPace => format!("{:.2}×", setup.voice.speed),
+            Self::Record(..) | Self::Remove(..) => unreachable!("lists render their own controls"),
+        }
+    }
+
+    pub(super) fn title(self) -> String {
+        match self {
+            Self::AnthropicCache => "Anthropic cache TTL".into(),
+            Self::OpenAiCache => "OpenAI cache retention".into(),
+            Self::EditorCommand => "Editor command".into(),
+            Self::SkillDirs => "Skill directories".into(),
+            #[cfg(feature = "onnx")]
+            Self::DecisionModel => "Decision model".into(),
+            #[cfg(feature = "onnx")]
+            Self::Confidence => "Checkup minimum confidence".into(),
+            #[cfg(feature = "speak")]
+            Self::Speaker => "Choose a speaker".into(),
+            #[cfg(feature = "speak")]
+            Self::SpeechPace => "Speech pace".into(),
+            Self::Record(Collection::Models, _) => "Choose a summarization model".into(),
+            Self::Record(collection, index) => {
+                format!(
+                    "{} {}",
+                    if index.is_some() { "Edit" } else { "Add" },
+                    collection.noun()
+                )
+            }
+            Self::Remove(collection, _) => format!("Remove {}", collection.noun()),
+        }
+    }
+
+    pub(super) fn is_current(self, choice: &Choice, setup: &Setup) -> bool {
+        match (self, choice) {
+            (Self::Record(Collection::Models, Some(index)), Choice::Model(entry)) => setup
+                .routing
+                .summarization_models
+                .get(index)
+                .is_some_and(|current| {
+                    current.provider == entry.provider && current.model == entry.model
+                }),
+            #[cfg(feature = "onnx")]
+            (Self::DecisionModel, Choice::Decision(model)) => {
+                !matches!(
+                    setup.decision.model,
+                    morpheus::setup::DecisionModel::Custom { .. }
+                ) && setup.decision.model.kind_name() == model.kind_name()
+            }
+            #[cfg(feature = "speak")]
+            (Self::Speaker, Choice::Voice(voice)) => {
+                voice.model_dir.is_none() && voice.speaker == setup.voice.speaker
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn body(self, setup: &Setup) -> EditBody {
+        let fields = match self {
+            Self::AnthropicCache => vec![Field::new(
+                "Duration",
+                "Default, 5m, or 1h",
+                self.value(setup),
+            )],
+            Self::OpenAiCache => vec![Field::new("Duration", "Default or 24h", self.value(setup))],
+            Self::EditorCommand => vec![Field::new(
+                "Command",
+                "Auto (nvim, vim, nano)",
+                &setup.editor,
+            )],
+            Self::SkillDirs => vec![Field::new(
+                "Paths separated by colons",
+                "~/.skills",
+                setup.skills.dirs.join(":"),
+            )],
+            #[cfg(feature = "onnx")]
+            Self::DecisionModel => {
+                use morpheus::setup::DecisionModel::*;
+                return EditBody::Picker {
+                    placeholder: "Search checkpoints",
+                    choices: [English, Multilingual, TypedDecisions]
+                        .into_iter()
+                        .map(Choice::Decision)
+                        .collect(),
+                };
+            }
+            #[cfg(feature = "onnx")]
+            Self::Confidence => vec![Field::new(
+                "Confidence from 0 to 1",
+                "Default (0.75)",
+                setup.decision.termination.min_confidence.to_string(),
+            )],
+            #[cfg(feature = "speak")]
+            Self::Speaker => {
+                return EditBody::Picker {
+                    placeholder: "Search voices or languages",
+                    choices: morpheus::setup::voice::voice_choices(&setup.voice.model_dir)
+                        .into_iter()
+                        .map(Choice::Voice)
+                        .collect(),
+                };
+            }
+            #[cfg(feature = "speak")]
+            Self::SpeechPace => vec![Field::new(
+                "Pace factor",
+                "Default (1.0)",
+                setup.voice.speed.to_string(),
+            )],
+            Self::Record(Collection::Models, _) => {
+                return EditBody::Picker {
+                    placeholder: "Search models or providers",
+                    choices: Vec::new(),
+                };
+            }
+            Self::Record(Collection::Hooks(event), index) => {
+                let entry = index.and_then(|index| hook_entries(setup, event).get(index));
+                vec![
+                    Field::new("Name", "Optional", entry.map_or("", |entry| &entry.name)),
+                    Field::new(
+                        "Tool matcher",
+                        "Optional regular expression",
+                        entry.map_or("", |entry| &entry.matcher),
+                    ),
+                    Field::new(
+                        "Shell command",
+                        "Command to run",
+                        entry.map_or("", |entry| &entry.command),
+                    ),
+                    Field::new(
+                        "Timeout in seconds",
+                        "Default (30)",
+                        entry
+                            .and_then(|entry| entry.timeout)
+                            .map_or_else(String::new, |secs| secs.to_string()),
+                    ),
+                ]
+            }
+            Self::Record(Collection::Mcp, _) => vec![
+                Field::new("Server name", "Name", ""),
+                Field::new("Endpoint", "HTTP URL or stdio command", ""),
+                Field::new("HTTP timeout in seconds", "Default (30)", ""),
+                Field::secret("Optional key or $ENV_VAR for HTTP"),
+            ],
+            Self::Record(Collection::Agents, index) => {
+                let entry = index.and_then(|index| setup.acp_agents.get(index));
+                vec![
+                    Field::new(
+                        "Agent name",
+                        "Single word",
+                        entry.map_or("", |entry| &entry.name),
+                    ),
+                    Field::new(
+                        "Launch command",
+                        "Executable and arguments",
+                        entry.map_or("", |entry| &entry.command),
+                    ),
+                ]
+            }
+            Self::Record(Collection::Providers, index) => {
+                let entry = index.and_then(|index| setup.custom_providers.get(index));
+                let model = entry
+                    .filter(|entry| setup.model.provider == entry.name)
+                    .map_or("", |_| &setup.model.model);
+                vec![
+                    Field::new(
+                        "Provider name",
+                        "Single word",
+                        entry.map_or("", |entry| &entry.name),
+                    ),
+                    Field::new(
+                        "OpenAI-compatible base URL",
+                        "https://example.com/v1",
+                        entry.map_or("", |entry| &entry.base_url),
+                    ),
+                    Field::new("Model ID to select", "Optional", model),
+                    Field::secret("Optional · stored in the OS keyring"),
+                ]
+            }
+            Self::Record(collection @ (Collection::Contacts | Collection::Groups), _) => {
+                let caption = if collection == Collection::Contacts {
+                    "Contact IDs"
+                } else {
+                    "Group IDs"
+                };
+                vec![Field::new(
+                    caption,
+                    "Separate multiple entries with commas",
+                    "",
+                )]
+            }
+            Self::Remove(collection, index) => {
+                let entry = &collection.entries(setup)[index];
+                let suffix = if matches!(collection, Collection::Providers | Collection::Mcp) {
+                    " Its saved API key will also be removed."
+                } else {
+                    ""
+                };
+                return EditBody::Confirm(format!(
+                    "Remove “{}” from Settings?{suffix}",
+                    entry.title
+                ));
+            }
+        };
+        EditBody::Fields(fields)
+    }
+
+    pub(super) fn apply(
+        self,
+        previous: &Setup,
+        setup: &mut Setup,
+        values: &[String],
+        choice: Option<Choice>,
+    ) -> Result<Effects, String> {
+        let mut effects = Effects::default();
+        let value = || values[0].trim();
+        match self {
+            Self::AnthropicCache => {
+                setup.cache.anthropic_ttl_min = parse_cache_duration(value())?.unwrap_or_default()
+            }
+            Self::OpenAiCache => {
+                setup.cache.openai_retention_min =
+                    parse_cache_duration(value())?.unwrap_or_default()
+            }
+            Self::EditorCommand => setup.editor = value().into(),
+            Self::SkillDirs => {
+                setup.skills.dirs = value()
+                    .split(':')
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }
+            #[cfg(feature = "onnx")]
+            Self::Confidence => {
+                setup.decision.termination.min_confidence =
+                    if value().is_empty() || value().eq_ignore_ascii_case("default") {
+                        morpheus::setup::TerminationDecision::default().min_confidence
+                    } else {
+                        let confidence = value()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|value| value.is_finite())
+                            .ok_or("Enter a number between 0 and 1.")?;
+                        confidence.clamp(0.0, 1.0)
+                    };
+            }
+            #[cfg(feature = "onnx")]
+            Self::DecisionModel => {
+                let Some(Choice::Decision(model)) = choice else {
+                    return Err("Choose a decision model.".into());
+                };
+                setup.decision.model = model;
+            }
+            #[cfg(feature = "speak")]
+            Self::SpeechPace => {
+                setup.voice.speed = if value().is_empty() {
+                    1.0
+                } else {
+                    value()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|pace| pace.is_finite() && *pace > 0.)
+                        .ok_or("Enter a pace greater than zero.")?
+                };
+                effects.restart_voice = true;
+            }
+            #[cfg(feature = "speak")]
+            Self::Speaker => {
+                let Some(Choice::Voice(voice)) = choice else {
+                    return Err("Choose a speaker.".into());
+                };
+                voice.apply(&mut setup.voice);
+                effects.restart_voice = true;
+            }
+            Self::Record(collection, index) => {
+                if index.is_some() {
+                    collection.matches_disk(previous, setup)?;
+                }
+                effects = save_record(collection, index, setup, values, choice)?;
+            }
+            Self::Remove(collection, index) => {
+                collection.matches_disk(previous, setup)?;
+                if collection == Collection::Providers {
+                    let previous = setup.custom_providers[index].name.clone();
+                    if setup.model.provider == previous {
+                        setup.model = morpheus::setup::Model::default();
+                    }
+                    effects.provider_change = Some(ProviderChange {
+                        previous,
+                        replacement: None,
+                    });
+                }
+                effects.cleanup = Some(collection.remove(setup, index));
+            }
+        }
+        Ok(effects)
+    }
+}
+
+fn save_record(
+    collection: Collection,
+    index: Option<usize>,
+    setup: &mut Setup,
+    values: &[String],
+    choice: Option<Choice>,
+) -> Result<Effects, String> {
+    let mut effects = Effects::default();
+    match collection {
+        Collection::Models => {
+            let Some(Choice::Model(entry)) = choice else {
+                return Err("Choose a model.".into());
+            };
+            upsert(
+                &mut setup.routing.summarization_models,
+                index,
+                FallbackEntry {
+                    provider: entry.provider,
+                    model: entry.model,
+                },
+            );
+        }
+        Collection::Hooks(event) => {
+            if !setup.hooks.is_event_enabled(event) {
+                return Err("Enable these hooks before editing the list.".into());
+            }
+            let entry = validate_hook(&values[0], &values[1], &values[2], &values[3])?;
+            upsert(
+                setup.hooks.events.entry(event.into()).or_default(),
+                index,
+                entry,
+            );
+        }
+        Collection::Mcp => {
+            let draft = build_mcp_entry(&values[0], &values[1], &values[2], &values[3])?;
+            if setup
+                .mcp
+                .servers
+                .iter()
+                .any(|server| server.name == draft.entry.name)
+            {
+                return Err("A server with this name is already registered.".into());
+            }
+            effects.credential = draft.secret.map(|key| Update {
+                account: Account::Mcp(draft.entry.name.clone()),
+                secret: Some(key),
+                previous_account: None,
+            });
+            setup.mcp.servers.push(draft.entry);
+        }
+        Collection::Agents => {
+            let entry = validate_acp_agent(&values[0], &values[1], &setup.acp_agents, index)?;
+            upsert(&mut setup.acp_agents, index, entry);
+            morpheus_agents::acp::register_custom_agents(&setup.acp_agent_pairs())?;
+            effects.registry = Some(collection);
+        }
+        Collection::Providers => {
+            let entry = validate_custom_provider(
+                &values[0],
+                &values[1],
+                CustomProviderFamily::default().label(),
+                &setup.custom_providers,
+                index,
+            )?;
+            let provider = entry.name.clone();
+            let old_name = index.map(|index| setup.custom_providers[index].name.clone());
+            let previous_env = old_name.as_deref().map(provider_env_var_name);
+            if let Some(previous) = old_name.as_ref().filter(|previous| **previous != provider) {
+                effects.provider_change = Some(ProviderChange {
+                    previous: previous.clone(),
+                    replacement: Some(provider.clone()),
+                });
+            }
+            let env_var = provider_env_var_name(&provider);
+            let api_key = values[3].trim();
+            if (old_name.as_deref() != Some(provider.as_str()) || !api_key.is_empty())
+                && provider_account_used(setup, &env_var, index)
+            {
+                return Err(format!(
+                    "Another provider already uses the credential account {env_var}."
+                ));
+            }
+            let previous_account = previous_env
+                .filter(|old| *old != env_var && !provider_account_used(setup, old, index));
+            upsert(&mut setup.custom_providers, index, entry);
+            publish_providers(setup)?;
+            if !api_key.is_empty() || previous_account.is_some() {
+                effects.credential = Some(Update {
+                    account: Account::Provider(env_var),
+                    secret: (!api_key.is_empty()).then(|| api_key.to_owned()),
+                    previous_account,
+                });
+            }
+            effects.registry = Some(collection);
+
+            let model = values[2].trim();
+            if !model.is_empty() && (setup.model.provider != provider || setup.model.model != model)
+            {
+                setup.model.provider = provider.clone();
+                setup.model.model = model.into();
+                setup.model.reasoning = None;
+                effects.model = Some(ModelEntry {
+                    provider,
+                    model: model.into(),
+                });
+            } else if old_name.as_ref() == Some(&setup.model.provider) {
+                setup.model.provider = provider;
+            }
+        }
+        Collection::Contacts | Collection::Groups => {
+            let entries = collection.allowlist_mut(setup);
+            let ids = values[0]
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            for id in ids {
+                if !entries.iter().any(|entry| entry.id == id) {
+                    entries.push(WhatsAppEntry::new(id));
+                }
+            }
+        }
+    }
+    Ok(effects)
+}
+
+fn upsert<T>(entries: &mut Vec<T>, index: Option<usize>, entry: T) {
+    if let Some(index) = index {
+        entries[index] = entry;
+    } else {
+        entries.push(entry);
+    }
+}
+
+#[cfg(feature = "speak")]
+fn voice_summary(voice: &morpheus::setup::VoiceConfig) -> String {
+    let dir = morpheus::setup::voice::model_dir_path(&voice.model_dir);
+    morpheus::speak::voice_entry(&dir, voice.speaker).map_or_else(
+        || format!("Speaker {}", voice.speaker),
+        |entry| format!("{} · {}", entry.name, entry.language_label),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_a_stale_list_does_not_remove_a_different_entry() {
+        let mut previous = Setup::default();
+        previous.whatsapp.groups.push(WhatsAppEntry::new("first"));
+        let mut current = previous.clone();
+        current
+            .whatsapp
+            .groups
+            .insert(0, WhatsAppEntry::new("other"));
+
+        let result =
+            Editor::Remove(Collection::Groups, 0).apply(&previous, &mut current, &[], None);
+
+        assert!(result.is_err());
+        assert_eq!(current.whatsapp.groups[0].id, "other");
+        assert_eq!(current.whatsapp.groups[1].id, "first");
+    }
+
+    #[test]
+    fn provider_ids_cannot_share_a_keyring_account() {
+        let mut previous = Setup::default();
+        previous
+            .custom_providers
+            .push(morpheus::setup::CustomProviderEntry {
+                name: "team-api".into(),
+                base_url: "https://example.com/v1".into(),
+                family: CustomProviderFamily::default(),
+            });
+        let mut current = previous.clone();
+
+        let result = Editor::Record(Collection::Providers, None).apply(
+            &previous,
+            &mut current,
+            &[
+                "team_api".into(),
+                "https://example.org/v1".into(),
+                String::new(),
+                String::new(),
+            ],
+            None,
+        );
+
+        assert!(matches!(result, Err(message) if message.contains("credential account")));
+        assert_eq!(current.custom_providers, previous.custom_providers);
+    }
+
+    #[test]
+    fn adding_whatsapp_contacts_keeps_disabled_entries_and_skips_duplicates() {
+        let mut previous = Setup::default();
+        previous.whatsapp.contacts.push(WhatsAppEntry {
+            id: "first".into(),
+            enabled: false,
+        });
+        let mut current = previous.clone();
+
+        assert!(
+            Editor::Record(Collection::Contacts, None)
+                .apply(
+                    &previous,
+                    &mut current,
+                    &["first, second, second".into()],
+                    None
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            current.whatsapp.contacts,
+            [
+                previous.whatsapp.contacts[0].clone(),
+                WhatsAppEntry::new("second")
+            ],
+        );
+    }
+}

@@ -14,6 +14,9 @@ use crate::mcp::McpConfig;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+pub mod settings;
+pub mod voice;
+
 // Top-level struct
 
 /// Root object persisted as `~/.config/morpheus/setup.json`.

@@ -89,6 +89,10 @@ impl Prompt {
         input
     }
 
+    pub(crate) fn set_tab_focus(&mut self, enabled: bool) {
+        self.focus = self.focus.clone().tab_stop(enabled);
+    }
+
     pub(crate) fn value(&self) -> &str {
         &self.text
     }
@@ -114,6 +118,10 @@ impl Prompt {
 
     pub(crate) fn focus(&self, window: &mut Window) {
         self.focus.focus(window);
+    }
+
+    pub(crate) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {

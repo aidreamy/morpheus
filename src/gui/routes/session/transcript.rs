@@ -4,7 +4,13 @@ use morpheus::types::{Message, MessageRole, Part};
 use super::{CONTENT_PADDING, CONTENT_WIDTH, tool_render};
 use crate::{theme::Theme, util::markdown};
 
-pub(super) fn render(theme: &Theme, messages: &[Message], scroll: &ScrollHandle) -> Stateful<Div> {
+pub(super) fn render(
+    theme: &Theme,
+    messages: &[Message],
+    scroll: &ScrollHandle,
+    #[cfg(feature = "speak")] audio: &std::collections::HashMap<String, super::speech::Audio>,
+    #[cfg(feature = "speak")] chat: &gpui::WeakEntity<super::Chat>,
+) -> Stateful<Div> {
     // Use the previous layout to tell whether the reader is following the end.
     // GPUI then resolves the new bottom after laying out the text and footer.
     if scroll.offset().y + scroll.max_offset().height <= px(1.) {
@@ -30,7 +36,18 @@ pub(super) fn render(theme: &Theme, messages: &[Message], scroll: &ScrollHandle)
                     .text_size(px(15.))
                     .line_height(px(23.))
                     .text_color(theme.text)
-                    .children(messages.iter().filter_map(|entry| message(theme, entry))),
+                    .children(messages.iter().filter_map(|entry| {
+                        let body = message(theme, entry)?;
+                        #[cfg(feature = "speak")]
+                        let body = body.children(audio.get(&entry.id).map(|audio| {
+                            let chat = chat.clone();
+                            let id = entry.id.clone();
+                            super::speech::control(theme, audio, move |_, _, cx| {
+                                let _ = chat.update(cx, |chat, cx| chat.use_audio(&id, cx));
+                            })
+                        }));
+                        Some(body)
+                    })),
             ),
         )
 }

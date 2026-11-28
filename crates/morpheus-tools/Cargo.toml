@@ -188,6 +188,10 @@ path = "examples/computer/mouse.rs"
 name = "computer-keyboard"
 path = "examples/computer/keyboard.rs"
 
+[[example]]
+name = "computer-benchmark"
+path = "examples/computer/benchmark.rs"
+
 [dev-dependencies.criterion]
 version = "0.7"
 

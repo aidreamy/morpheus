@@ -1,0 +1,131 @@
+"""GTK form and ground truth for the computer benchmark's isolated display."""
+
+import json
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+GLib.set_prgname("morpheus-computer-benchmark")
+
+
+class Fixture:
+    def __init__(self):
+        self.window = Gtk.Window(title="Computer benchmark")
+        self.window.set_default_size(380, 220)
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.content.set_border_width(12)
+        self.window.add(self.content)
+        self.document_label = Gtk.Label()
+        self.actions = Gtk.Button(label="Actions")
+        self.actions.connect("clicked", self.show_menu)
+        self.menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.records = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for widget in (self.document_label, self.actions, self.menu, self.records):
+            self.content.pack_start(widget, False, False, 0)
+        self.dialog = None
+        self.reset()
+
+    def show_menu(self, *_):
+        if self.menu.get_children():
+            return
+        button = Gtk.Button(label="Add server")
+        button.connect("clicked", self.open_form)
+        self.menu.add(button)
+        button.show()
+
+    def close_menu(self):
+        for child in self.menu.get_children():
+            child.destroy()
+
+    def open_form(self, *_):
+        self.opened += 1
+        if self.dialog is not None:
+            return
+        dialog = Gtk.Dialog(title="Add server", transient_for=self.window, modal=True)
+        dialog.add_button("Save server", Gtk.ResponseType.OK)
+        fields = [Gtk.Entry(), Gtk.Entry()]
+        for field, name in zip(fields, ("Server name", "Endpoint")):
+            field.get_accessible().set_name(name)
+            dialog.get_content_area().pack_start(field, False, False, 4)
+
+        def finish(widget, response):
+            if response == Gtk.ResponseType.OK:
+                name, endpoint = [field.get_text() for field in fields]
+                self.saved.append(
+                    {"document": self.document, "name": name, "endpoint": endpoint}
+                )
+                if not self.hide_confirmation:
+                    row = Gtk.Button(label=f"{self.document} saved {name}")
+                    self.records.add(row)
+                    row.show()
+            self.dialog = None
+            widget.destroy()
+
+        self.dialog = dialog
+        dialog.connect("response", finish)
+        dialog.show_all()
+
+    def reset(self):
+        if self.dialog is not None:
+            self.dialog.destroy()
+            self.dialog = None
+        self.document = "A"
+        self.document_label.set_text("Document A")
+        self.opened = 0
+        self.saved = []
+        self.hide_confirmation = False
+        for child in self.records.get_children():
+            child.destroy()
+        self.close_menu()
+        self.show_menu()
+        self.window.move(30, 30)
+        self.window.show_all()
+        self.window.present()
+
+    def handle(self, command):
+        match command:
+            case "reset":
+                self.reset()
+            case "move_window":
+                self.window.move(470, 300)
+            case "recreate_control":
+                self.close_menu()
+                self.show_menu()
+            case "close_menu":
+                self.close_menu()
+            case "switch_document":
+                self.document = "B"
+                self.document_label.set_text("Document B")
+                self.close_menu()
+                self.show_menu()
+            case "hide_confirmation":
+                self.hide_confirmation = True
+            case "state":
+                pass
+            case _:
+                raise ValueError(f"Unknown fixture command {command!r}")
+
+    def respond(self):
+        print(json.dumps({"opened": self.opened, "saved": self.saved}), flush=True)
+        return False
+
+    def read_command(self, stream, _):
+        command = stream.readline()
+        if not command:
+            Gtk.main_quit()
+            return False
+        self.handle(command.strip())
+        self.window.get_display().sync()
+        GLib.idle_add(self.respond)
+        return True
+
+
+fixture = Fixture()
+GLib.io_add_watch(
+    sys.stdin, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, fixture.read_command
+)
+GLib.idle_add(fixture.respond)
+Gtk.main()

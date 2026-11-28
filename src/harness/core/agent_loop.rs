@@ -9,6 +9,7 @@ use tokio::time::Duration;
 
 use aiface::connector::{Connector, resolve_reasoning_effort};
 
+use super::computer_timing::ComputerTiming;
 #[cfg(not(test))]
 use super::context::ContextManager;
 #[cfg(not(test))]
@@ -200,6 +201,8 @@ impl Harness {
         self.context_manager.set_binding_sender(tx.clone());
         use super::guardrails::{PermissionCheck, check_tool_permission};
         use morpheus_tools::question::types::{QuestionInput, QuestionOutput};
+
+        let mut computer_timing = ComputerTiming::enabled();
 
         // The input lives in the context manager; `current_input` only carries
         // the harness's per-iteration steering message (empty for the first
@@ -608,6 +611,7 @@ impl Harness {
                         &system_context,
                         &messages,
                     ));
+                let model_start = computer_timing.as_ref().map(|_| std::time::Instant::now());
                 let attempt = self
                     .stream_chat_with_messages(&system_context, &messages, |event| {
                         match event {
@@ -626,6 +630,9 @@ impl Harness {
                         }
                     })
                     .await;
+                if let (Some(timing), Some(start)) = (&mut computer_timing, model_start) {
+                    timing.model_finished(start.elapsed());
+                }
                 if let Err(ref e) = attempt
                     && e == CONTEXT_WINDOW_MARKER
                     && overflow_recoveries < 2
@@ -1412,6 +1419,9 @@ impl Harness {
                     // Before dispatching, check if the tool needs user approval.
                     // This only applies to morpheus tools (fs_read, bash_run, etc.)
                     // MCP server tools are passed through unchecked.
+                    let mut computer_call = computer_timing.as_mut().and_then(|timing| {
+                        timing.call(info.as_ref().map_or("", |(_, name, _)| name.as_str()))
+                    });
                     let perm_check = check_tool_permission(
                         info.as_ref().map_or("?", |(_, n, _)| n.as_str()),
                         info.as_ref()
@@ -1534,6 +1544,8 @@ impl Harness {
                             } else {
                                 // Send permission request to TUI, wait for user response
                                 log::debug!("run_agent_loop PERM_NEEDS_APPROVAL tool={}", req.tool);
+                                let approval_start =
+                                    computer_call.as_ref().map(|_| std::time::Instant::now());
                                 let _ = tx.send(HarnessEvent::PermissionRequest {
                                     tool: req.tool.clone(),
                                     description: req.description.clone(),
@@ -1552,6 +1564,11 @@ impl Harness {
                                         }
                                     } => None,
                                 };
+                                if let (Some(call), Some(start)) =
+                                    (&mut computer_call, approval_start)
+                                {
+                                    call.approval_finished(start.elapsed());
+                                }
 
                                 match perm_action {
                                     Some(action) => {
@@ -1700,6 +1717,9 @@ impl Harness {
 
                     // Scope dispatch_fut tightly so its &mut self borrow is
                     // released BEFORE we match on the result below.
+                    if let Some(call) = &mut computer_call {
+                        call.dispatch_started(std::time::Instant::now());
+                    }
                     let dispatch_out = {
                         tools_ran = true;
                         // Per-call routing identity: the SAME ref the
@@ -1736,6 +1756,14 @@ impl Harness {
                         }
                         // dispatch_fut dropped here → &mut self released
                     };
+                    if let Some(call) = &mut computer_call {
+                        let outcome = match &dispatch_out {
+                            DispatchOut::Ok(_) => "ok",
+                            DispatchOut::Err(_) => "error",
+                            DispatchOut::Stopped => "interrupted",
+                        };
+                        call.dispatch_finished(std::time::Instant::now(), outcome);
+                    }
                     // The dispatch is over - every stream it emitted carries
                     // the ref; drop it so a LATER non-dispatch emission can
                     // never inherit a stale identity.

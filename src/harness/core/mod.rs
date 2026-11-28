@@ -49,6 +49,7 @@ mod capabilities;
 #[path = "../test/checkpoint_output.rs"]
 mod checkpoint_output;
 mod compaction;
+mod computer_timing;
 mod dispatch;
 mod extraction;
 mod guards;

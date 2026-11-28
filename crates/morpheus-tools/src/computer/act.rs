@@ -33,8 +33,9 @@
 //! itself (the harness-level authorization), not rely on future drops.
 use super::keyboard::{self, MAX_WAIT_MS};
 use super::observation::Observations;
+use super::recovery;
 use super::touch;
-use super::types::{ActOutput, ComputerAct};
+use super::types::{ActOutput, ComputerAct, GuardedStatus};
 
 /// Maximum number of steps in a `then` pipeline (the root step included) -
 /// the same cap `computer_control` uses, so the two pipelines behave alike.
@@ -94,6 +95,9 @@ pub(crate) fn validate_chain(step: &ComputerAct, remaining: usize) -> Result<(),
 /// live in the components.
 pub(crate) fn validate_step(step: &ComputerAct) -> Result<(), String> {
     const TOOL: &str = "computer_act";
+    if let Some(guard) = &step.guard {
+        recovery::validate(step, guard).map_err(|error| format!("{TOOL}: {error}"))?;
+    }
 
     // Wait step: STANDALONE - it carries no action, so any other field next
     // to it is ambiguous about what the wait applies to.
@@ -274,32 +278,55 @@ fn act_blocking(
     // Walk the chain iteratively (&&-semantics): one step at a time, each
     // only reached if the previous succeeded; the first failure aborts with
     // the exact step and everything that completed.
-    let mut completed: Vec<String> = Vec::new();
+    let mut completed = Vec::new();
+    let mut guarded_steps = Vec::new();
+    let mut stopped_at = None;
+    let mut error = None;
+    let mut index = 1;
     let mut step = input;
-    let mut index = 1usize;
     loop {
-        let sent = run_step(sim.as_ref(), step, observations).map_err(|e| {
-            let done = completed.join(" → ");
-            let held = keyboard::held_report();
-            if done.is_empty() {
-                format!("computer_act: step {index}: {e}{held}")
-            } else {
-                format!("computer_act: step {index}: {e} - completed: {done}{held}")
+        if let (Some(guard), Some(target)) = (&step.guard, &step.observed) {
+            let (sent, report) = recovery::run(observations, step, target, guard, index);
+            completed.extend(sent);
+            let stopped = matches!(
+                report.status,
+                GuardedStatus::NotDispatched | GuardedStatus::Uncertain
+            );
+            guarded_steps.push(report);
+            if stopped {
+                stopped_at = Some(index);
+                break;
             }
-        })?;
-        completed.push(format!("{sent}{}", step_feedback(step)));
-        match &step.then {
-            Some(next) => {
-                step = next;
-                index += 1;
-            }
-            None => {
-                return Ok(ActOutput {
-                    sent: format!("{}{}", completed.join(" → "), keyboard::held_report()),
-                });
-            }
+        } else {
+            let sent = match run_step(sim.as_ref(), step, observations) {
+                Ok(sent) => sent,
+                Err(cause) if !guarded_steps.is_empty() => {
+                    stopped_at = Some(index);
+                    error = Some(cause);
+                    break;
+                }
+                Err(cause) => {
+                    let done = completed.join(" → ");
+                    let held = keyboard::held_report();
+                    return Err(if done.is_empty() {
+                        format!("computer_act: step {index}: {cause}{held}")
+                    } else {
+                        format!("computer_act: step {index}: {cause} - completed: {done}{held}")
+                    });
+                }
+            };
+            completed.push(format!("{sent}{}", step_feedback(step)));
         }
+        let Some(next) = &step.then else { break };
+        step = next;
+        index += 1;
     }
+    Ok(ActOutput {
+        sent: format!("{}{}", completed.join(" → "), keyboard::held_report()),
+        guarded_steps,
+        stopped_at,
+        error,
+    })
 }
 
 /// What the UI looks like after this step, or `""` for steps that act on no

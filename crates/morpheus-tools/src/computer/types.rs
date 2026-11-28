@@ -659,6 +659,8 @@ pub enum ActAction {
 pub struct ComputerAct {
     /// Element from a snapshot or annotated screenshot in this session.
     pub observed: Option<ObservedElement>,
+    /// Optional precondition, recovery and effect verification for an observed action.
+    pub guard: Option<ActGuard>,
     /// Application name (exact match, e.g. 'Safari'). Provide `name` or `pid`.
     /// Semantic-action steps only.
     pub name: Option<String>,
@@ -720,6 +722,74 @@ pub struct ComputerAct {
     pub then: Option<Box<ComputerAct>>,
 }
 
+/// Checks and recovery for one observed semantic action.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActGuard {
+    /// Required state before any input and again before the primary action.
+    pub precondition: Option<UiCondition>,
+    /// Any of these outcomes confirms the action. Include a durable outcome
+    /// such as a record with a unique name when a toast may disappear.
+    #[serde(default)]
+    pub expect: Vec<UiCondition>,
+    /// An explicitly known reversible navigation action in the same observation.
+    pub reopen: Option<ReopenTarget>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UiCondition {
+    /// Unique selector rooted at the observed window or shell surface.
+    pub selector: String,
+    /// Optional element whose observed window contains the condition.
+    pub scope: Option<ObservedElement>,
+    /// Defaults to visible when no exact value is specified.
+    pub state: Option<WaitState>,
+    /// Exact expected value, mutually exclusive with state.
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenTarget {
+    /// Element ID from the primary target's observation and window.
+    pub element_id: u32,
+    /// Use press only for a control known to open the menu or panel.
+    pub action: ReopenAction,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReopenAction {
+    Press,
+    Expand,
+    ShowMenu,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardedStatus {
+    NotDispatched,
+    Dispatched,
+    Confirmed,
+    AlreadySatisfied,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GuardedStep {
+    pub step: usize,
+    pub status: GuardedStatus,
+    /// Recovery input was attempted. The provider may have applied it even
+    /// if it returned an error.
+    #[serde(skip_serializing_if = "is_false")]
+    pub reopen_attempted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotOutput>,
+}
+
 /// Output of `computer_act`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ActOutput {
@@ -728,6 +798,13 @@ pub struct ActOutput {
     /// held modifiers or the typed text, waits as `waited N ms`.
     /// Pipeline steps join with ` → `.
     pub sent: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guarded_steps: Vec<GuardedStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<usize>,
+    /// Failure from a later unguarded step. Earlier guarded receipts are retained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The condition `computer_wait` watches, mirroring xa11y's

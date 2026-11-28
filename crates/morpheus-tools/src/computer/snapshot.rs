@@ -11,7 +11,7 @@
 //! settling answers with the element instead of a miss.
 use std::time::Duration;
 
-use super::observation::{Observations, Scope, TreeCapture, actionable, parents};
+use super::observation::{Frame, Observations, Scope, TreeCapture, actionable, parents};
 use super::types::{ComputerSnapshot, ElementStates, SnapshotFormat, SnapshotOutput, StateNode};
 
 /// Default auto-wait for the application to appear.
@@ -156,7 +156,15 @@ fn render_root(
     } else {
         Vec::new()
     };
-    let tree = build_state_tree(&root, max_depth, 0, &mut ancestry, &mut capture)?;
+    let mut budget = usize::MAX;
+    let tree = build_state_tree(
+        &root,
+        max_depth,
+        0,
+        &mut ancestry,
+        &mut capture,
+        &mut budget,
+    )?;
     let elements = checked_node_count(&tree)?;
     Ok(SnapshotOutput {
         app: scope_root.name.clone().unwrap_or_default(),
@@ -166,6 +174,25 @@ fn render_root(
         observation_id: observation
             .zip(capture)
             .and_then(|((store, _), capture)| store.tree(capture)),
+    })
+}
+
+pub(super) fn recovery_snapshot(
+    store: &Observations,
+    frame: &Frame,
+    window: &xa11y::Element,
+    root: &xa11y::Element,
+) -> Result<SnapshotOutput, String> {
+    let mut capture = Some(TreeCapture::for_window(frame.scope().clone(), window));
+    let mut ancestry = parents(root);
+    let mut budget = 48;
+    let tree = build_state_tree(root, Some(3), 0, &mut ancestry, &mut capture, &mut budget)?;
+    Ok(SnapshotOutput {
+        app: window.name.clone().unwrap_or_default(),
+        pid: window.pid,
+        elements: 48 - budget,
+        snapshot: render_tree(&SnapshotFormat::Tree, &tree),
+        observation_id: capture.and_then(|tree| store.tree(tree)),
     })
 }
 
@@ -181,6 +208,7 @@ fn build_state_tree(
     depth: usize,
     ancestry: &mut Vec<xa11y::Element>,
     capture: &mut Option<TreeCapture>,
+    budget: &mut usize,
 ) -> Result<StateNode, String> {
     let data = element.data();
     ancestry.push(element.clone());
@@ -189,16 +217,28 @@ fn build_state_tree(
         .filter(|_| actionable(data))
         .and_then(|tree| tree.record(ancestry));
     let states = ElementStates::from_state_set(&data.states);
-    let children = if max_depth.is_none_or(|d| depth < d) {
-        element
+    *budget -= 1;
+    let mut children_not_read = max_depth.is_some_and(|d| depth >= d);
+    let mut children = Vec::new();
+    if !children_not_read {
+        for child in element
             .children()
             .map_err(|e| super::errors::render("computer_snapshot", "read tree", &e))?
-            .into_iter()
-            .map(|child| build_state_tree(&child, max_depth, depth + 1, ancestry, capture))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
-    };
+        {
+            if *budget == 0 {
+                children_not_read = true;
+                break;
+            }
+            children.push(build_state_tree(
+                &child,
+                max_depth,
+                depth + 1,
+                ancestry,
+                capture,
+                budget,
+            )?);
+        }
+    }
     ancestry.pop();
     Ok(StateNode {
         element_id,
@@ -209,7 +249,7 @@ fn build_state_tree(
         stable_id: data.stable_id.clone(),
         actions: data.actions.clone(),
         states,
-        children_not_read: max_depth.is_some_and(|d| depth >= d),
+        children_not_read,
         children,
     })
 }

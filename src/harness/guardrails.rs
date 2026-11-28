@@ -411,6 +411,8 @@ pub fn check_tool_permission(
         if tool_name == "computer_act" {
             let mut step = Some(args);
             let mut element_seen = false;
+            let mut recovery_steps = Vec::new();
+            let mut index = 1;
             while let Some(s) = step {
                 let is_keyboard = s.get("key").is_some() || s.get("text").is_some();
                 if is_keyboard && !element_seen {
@@ -428,7 +430,11 @@ pub fn check_tool_permission(
                 element_seen |= s.get("selector").is_some()
                     || s.get("observed")
                         .is_some_and(|target| target.get("element_id").is_some());
+                if let Some(reopen) = s.get("guard").and_then(|guard| guard.get("reopen")) {
+                    recovery_steps.push(format!("step {index} may reopen via {reopen}"));
+                }
                 step = s.get("then");
+                index += 1;
             }
             if element_seen {
                 let app = args
@@ -446,11 +452,14 @@ pub fn check_tool_permission(
                             .map(|s| format!("surface {s}"))
                     })
                     .unwrap_or_else(|| "?".to_string());
+                let mut description =
+                    format!("semantic/keyboard pipeline on a desktop UI element ({app})");
+                if !recovery_steps.is_empty() {
+                    description.push_str(&format!(" ({})", recovery_steps.join(", ")));
+                }
                 return PermissionCheck::NeedsApproval(PermissionRequest {
                     tool: "computer_act".to_string(),
-                    description: format!(
-                        "semantic/keyboard pipeline on a desktop UI element ({app})"
-                    ),
+                    description,
                     args: args
                         .get("selector")
                         .and_then(Value::as_str)

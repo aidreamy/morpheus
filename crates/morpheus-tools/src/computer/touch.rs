@@ -198,7 +198,7 @@ fn dispatch_action(
     ))
 }
 
-fn usable(element: &xa11y::Element, action: ActAction, value: Option<&str>) -> bool {
+pub(super) fn usable(element: &xa11y::Element, action: ActAction, value: Option<&str>) -> bool {
     let can_reach_hidden = action == ActAction::ScrollIntoView
         || (action == ActAction::PerformAction
             && matches!(

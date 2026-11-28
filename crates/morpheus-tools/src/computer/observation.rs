@@ -80,6 +80,16 @@ impl Observations {
         target: &ObservedElement,
         for_pointer: bool,
     ) -> Result<(Element, Element), String> {
+        let bound = self.bound(target)?;
+        let frame = bound.frame().resolve()?;
+        let target = bound.find(&frame)?.ok_or_else(|| bound.missing())?;
+        if for_pointer {
+            bound.frame().check_pointer_scope(&frame)?;
+        }
+        Ok((target, frame))
+    }
+
+    pub(super) fn bound(&self, target: &ObservedElement) -> Result<BoundTarget, String> {
         let observation = self.get(&target.observation_id)?;
         let Observation::Tree(targets) = observation.as_ref() else {
             return Err("use image_x and image_y with a plain screenshot observation.".into());
@@ -101,11 +111,10 @@ impl Observations {
             .take(2)
             .count()
             == 1;
-        let (target, frame) = element.resolve(unique_in_observation)?;
-        if for_pointer {
-            element.frame.check_pointer_scope(&frame)?;
-        }
-        Ok((target, frame))
+        Ok(BoundTarget {
+            target: element.clone(),
+            unique_in_observation,
+        })
     }
 
     pub(super) fn retry_image(
@@ -140,7 +149,7 @@ impl Observation {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Scope {
     App { pid: u32, name: String },
     Surface(SurfaceKind),
@@ -239,6 +248,7 @@ impl From<&ElementData> for Label {
     }
 }
 
+#[derive(Clone)]
 struct Identity {
     label: Label,
     pid: Option<u32>,
@@ -333,6 +343,10 @@ impl Frame {
     }
 
     fn live_window(&self) -> Result<Element, String> {
+        self.current_window(false)
+    }
+
+    fn current_window(&self, read_only: bool) -> Result<Element, String> {
         let windows = self.scope.windows()?;
         let mut matches = windows
             .iter()
@@ -346,11 +360,12 @@ impl Frame {
             );
         }
         if !window.states.visible
-            || windows.iter().any(|other| {
-                other.states.visible
-                    && other.states.modal
-                    && !self.identity.same_object(other.data())
-            })
+            || (!read_only
+                && windows.iter().any(|other| {
+                    other.states.visible
+                        && other.states.modal
+                        && !self.identity.same_object(other.data())
+                }))
         {
             return Err(
                 "the observed window is hidden or another modal is open. Take a fresh observation."
@@ -387,6 +402,27 @@ impl Frame {
         let window = self.live_window()?;
         self.check_context(&window)?;
         Ok(window)
+    }
+
+    pub(super) fn read(&self) -> Result<Element, String> {
+        let window = self.current_window(true)?;
+        self.check_context(&window)?;
+        Ok(window)
+    }
+
+    pub(super) fn refresh(&self) -> Option<Element> {
+        self.current_window(true).ok()
+    }
+
+    pub(super) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub(super) fn subscribe(&self) -> Option<xa11y::Subscription> {
+        let Scope::App { pid, .. } = self.scope else {
+            return None;
+        };
+        App::by_pid(pid, Duration::ZERO).ok()?.subscribe().ok()
     }
 
     pub(super) fn check_pointer_scope(&self, window: &Element) -> Result<(), String> {
@@ -480,6 +516,16 @@ impl TreeCapture {
         }
     }
 
+    pub(super) fn for_window(scope: Scope, window: &Element) -> Self {
+        Self {
+            scope,
+            root: window.clone(),
+            windows: vec![Identity::new(window.data())],
+            frames: Vec::new(),
+            targets: Vec::new(),
+        }
+    }
+
     pub(super) fn record(&mut self, path: &[Element]) -> Option<u32> {
         let target = path.last()?;
         let anchor = match self.scope {
@@ -507,6 +553,53 @@ impl TreeCapture {
     }
 }
 
+pub(super) struct BoundTarget {
+    target: TreeTarget,
+    unique_in_observation: bool,
+}
+
+impl BoundTarget {
+    pub(super) fn frame(&self) -> &Arc<Frame> {
+        &self.target.frame
+    }
+
+    pub(super) fn find(&self, window: &Element) -> Result<Option<Element>, String> {
+        self.target.find(window, self.unique_in_observation)
+    }
+
+    pub(super) fn missing(&self) -> String {
+        format!(
+            "the observed {} {:?} has 0 matching targets in its original context. Take a fresh snapshot.",
+            self.target.identity.label.role,
+            self.target.identity.label.name.as_deref().unwrap_or("")
+        )
+    }
+
+    /// Re-read the closest unambiguous ancestor from the observation.
+    pub(super) fn subtree(&self, window: &Element) -> Element {
+        let mut root = window.clone();
+        for label in self.target.ancestors.iter().rev() {
+            let Ok(children) = root.children() else { break };
+            let mut matches = children
+                .into_iter()
+                .filter(|child| *label == child.data().into());
+            let Some(next) = matches.next() else { break };
+            if matches.next().is_some() {
+                break;
+            }
+            root = next;
+        }
+        root
+    }
+
+    pub(super) fn find_in_subtree(&self, window: &Element) -> Result<Option<Element>, String> {
+        let root = self.subtree(window);
+        self.target
+            .find_below(window, &root, self.unique_in_observation)
+    }
+}
+
+#[derive(Clone)]
 struct TreeTarget {
     frame: Arc<Frame>,
     identity: Identity,
@@ -514,15 +607,27 @@ struct TreeTarget {
 }
 
 impl TreeTarget {
-    fn resolve(&self, unique_in_observation: bool) -> Result<(Element, Element), String> {
-        let frame = self.frame.resolve()?;
+    fn find(
+        &self,
+        frame: &Element,
+        unique_in_observation: bool,
+    ) -> Result<Option<Element>, String> {
+        self.find_below(frame, frame, unique_in_observation)
+    }
+
+    fn find_below(
+        &self,
+        frame: &Element,
+        root: &Element,
+        unique_in_observation: bool,
+    ) -> Result<Option<Element>, String> {
         if self.frame.identity.same_object(frame.data()) && self.identity.same_object(frame.data())
         {
-            return Ok((frame.clone(), frame));
+            return Ok(Some(frame.clone()));
         }
         let locator = Locator::new(
-            frame.provider().clone(),
-            Some(frame.data().clone()),
+            root.provider().clone(),
+            Some(root.data().clone()),
             self.identity.label.role.to_snake_case(),
         );
         let candidates = locator
@@ -561,12 +666,15 @@ impl TreeTarget {
         if self.identity.stable_id.is_some()
             && let [element] = original.as_slice()
         {
-            return Ok(((**element).clone(), frame));
+            return Ok(Some((**element).clone()));
         }
         if unique_in_observation && let [element] = matches.as_slice() {
-            return Ok((element.clone(), frame));
+            return Ok(Some(element.clone()));
         }
 
+        if matches.is_empty() && alternatives.is_empty() {
+            return Ok(None);
+        }
         let alternatives = if alternatives.is_empty() {
             String::new()
         } else {

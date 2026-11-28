@@ -1078,3 +1078,24 @@ fn build_computer_distinguishes_observed_elements_from_image_points() {
         PermissionCheck::Denied(_)
     ));
 }
+
+#[test]
+fn guarded_computer_reopen_stays_in_the_approval_request() {
+    let call = serde_json::json!({
+        "wait": 10,
+        "then": {
+            "observed": { "observation_id": "o1", "element_id": 2 },
+            "guard": { "reopen": { "element_id": 4, "action": "press" } }
+        }
+    });
+    let decision = check_tool_permission("computer_act", &call, Mode::Build, None);
+    let PermissionCheck::NeedsApproval(request) = decision else {
+        panic!("a guarded semantic action must require Build approval: {decision:?}");
+    };
+    assert!(request.description.contains("step 2 may reopen"));
+    assert!(request.description.contains("\"element_id\":4"));
+    assert!(matches!(
+        check_tool_permission("computer_act", &call, Mode::Ask, None),
+        PermissionCheck::Denied(_)
+    ));
+}

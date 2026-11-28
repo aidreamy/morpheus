@@ -5,7 +5,8 @@
 //! and simulated approval delay in milliseconds. The example launches itself
 //! under Xvfb with a private session bus. Install Xvfb, xauth, dbus-run-session,
 //! and Python 3 with GTK 3/PyGObject to run it. Output is JSON Lines.
-//! Pass `--observations` for deterministic observation binding scenarios.
+//! Pass `--observations` for observation binding or `--recovery` for
+//! bounded recovery and effect verification scenarios.
 //!
 //! The scripted planner makes its next decision after observing a tool result.
 //! It supplies targets identified in the test observations, giving a
@@ -79,6 +80,14 @@ fn main() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if args.next_if_eq("--recovery").is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(test_recovery())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let samples = args.next().map_or(Ok(3), |value| value.parse::<usize>())?;
     let model_ms = args.next().map_or(Ok(350), |value| value.parse::<u64>())?;
     let approval_ms = args.next().map_or(Ok(75), |value| value.parse::<u64>())?;
@@ -102,6 +111,7 @@ struct Fixture {
 #[derive(Deserialize)]
 struct FixtureState {
     opened: usize,
+    reopened: usize,
     saved: Vec<RecordedSave>,
 }
 
@@ -145,6 +155,245 @@ impl Fixture {
         }
         Ok(serde_json::from_str(&line)?)
     }
+}
+
+async fn test_recovery() -> Result<()> {
+    use computer::GuardedStatus::{
+        AlreadySatisfied, Confirmed, Dispatched, NotDispatched, Uncertain,
+    };
+
+    let mut fixture = Fixture::start()?;
+    let computer = Computer::new();
+    let pid = fixture.child.id();
+    for (scenario, change, allow_reopen, status, opened, reopened) in [
+        ("menu-reopened", "close_menu", true, Dispatched, 1, 1),
+        ("menu-still-open", "state", true, Dispatched, 1, 0),
+        (
+            "menu-reappeared",
+            "restore_menu_soon",
+            false,
+            Dispatched,
+            1,
+            0,
+        ),
+        (
+            "menu-ambiguous",
+            "duplicate_control",
+            true,
+            NotDispatched,
+            0,
+            0,
+        ),
+        (
+            "menu-document-changed",
+            "switch_document",
+            true,
+            NotDispatched,
+            0,
+            0,
+        ),
+        (
+            "menu-other-modal",
+            "open_other_dialog",
+            true,
+            NotDispatched,
+            0,
+            0,
+        ),
+    ] {
+        fixture.command("reset")?;
+        wait_for_gtk_frame().await;
+        let [add, actions] = recovery_targets(&computer, pid, ["Add server", "Actions"]).await?;
+        if change == "restore_menu_soon" {
+            fixture.command("close_menu")?;
+        }
+        fixture.command(change)?;
+        wait_for_gtk_frame().await;
+        let input = serde_json::from_value(json!({
+            "observed": reference(&add),
+            "guard": {
+                "precondition": {"selector": "static_text[name='Document A']"},
+                "reopen": allow_reopen.then(|| json!({"element_id": actions.element_id, "action": "press"}))
+            },
+            "timeout_ms": 1600
+        }))?;
+        let result = computer.act(&input).await?;
+        let actual = fixture.command("state")?;
+        println!(
+            "{}",
+            json!({ "scenario": scenario, "opened": actual.opened, "reopened": actual.reopened, "result": result })
+        );
+        assert_eq!(result.guarded_steps[0].status, status, "{scenario}");
+        assert_eq!(
+            result.guarded_steps[0].reopen_attempted,
+            reopened == 1,
+            "{scenario}"
+        );
+        assert_eq!(actual.opened, opened, "{scenario}");
+        assert_eq!(actual.reopened, reopened, "{scenario}");
+        if status == NotDispatched {
+            assert_eq!(result.stopped_at, Some(1), "{scenario}");
+            assert!(result.guarded_steps[0].snapshot.is_some(), "{scenario}");
+        }
+    }
+
+    for (scenario, persist, change_document, continuation_fails, status, saves) in [
+        (
+            "save-confirmed-by-durable-record",
+            true,
+            false,
+            false,
+            Confirmed,
+            1,
+        ),
+        (
+            "save-confirmed-continuation-fails",
+            true,
+            false,
+            true,
+            Confirmed,
+            1,
+        ),
+        ("save-effect-uncertain", false, false, false, Uncertain, 1),
+        ("save-document-changed", true, true, false, NotDispatched, 0),
+    ] {
+        fixture.command("reset")?;
+        fixture.command("hide_confirmation")?;
+        if persist {
+            fixture.command("persist_record")?;
+        }
+        wait_for_gtk_frame().await;
+        let [actions] = recovery_targets(&computer, pid, ["Actions"]).await?;
+        let save = open_recovery_form(&computer, pid).await?;
+        if change_document {
+            fixture.command("switch_document")?;
+            wait_for_gtk_frame().await;
+        }
+
+        let continuation = if continuation_fails {
+            "button[name='Missing control']"
+        } else {
+            ACTIONS
+        };
+        let input = serde_json::from_value(json!({
+            "wait": 1,
+            "then": {
+                "observed": reference(&save),
+                "guard": {
+                    "precondition": {"selector": "static_text[name='Document A']", "scope": reference(&actions)},
+                    "expect": [
+                        {"selector": "button[name='A saved audit']", "scope": reference(&actions)},
+                        {"selector": "button[name='Server audit']", "scope": reference(&actions)}
+                    ]
+                },
+                "timeout_ms": 1400,
+                "then": { "selector": continuation, "pid": pid, "timeout_ms": 300 }
+            }
+        }))?;
+        let result = computer.act(&input).await?;
+        let actual = fixture.command("state")?;
+        println!(
+            "{}",
+            json!({ "scenario": scenario, "saves": actual.saved.len(), "reopened": actual.reopened, "result": result })
+        );
+        assert_eq!(result.guarded_steps[0].status, status, "{scenario}");
+        assert_eq!(actual.saved.len(), saves, "{scenario}");
+        assert!(
+            actual
+                .saved
+                .iter()
+                .all(|save| save.document == "A" && save.name == "audit")
+        );
+        assert_eq!(
+            actual.reopened,
+            usize::from(status == Confirmed && !continuation_fails),
+            "{scenario}"
+        );
+        let expected_stop = if continuation_fails {
+            Some(3)
+        } else {
+            (status != Confirmed).then_some(2)
+        };
+        assert_eq!(result.stopped_at, expected_stop, "{scenario}");
+        assert_eq!(result.error.is_some(), continuation_fails, "{scenario}");
+        if status == Uncertain {
+            let snapshot = result.guarded_steps[0]
+                .snapshot
+                .as_ref()
+                .expect("fresh document subtree");
+            assert!(snapshot.snapshot.contains("Document A"), "{scenario}");
+            assert!(snapshot.observation_id.is_some(), "{scenario}");
+        }
+        if status == Confirmed && !continuation_fails {
+            let reopened = open_recovery_form(&computer, pid).await?;
+            let retry = serde_json::from_value(json!({
+                "observed": reference(&reopened),
+                "guard": { "expect": [{ "selector": "button[name='Server audit']", "scope": reference(&actions) }] }
+            }))?;
+            let result = computer.act(&retry).await?;
+            let actual = fixture.command("state")?;
+            println!(
+                "{}",
+                json!({ "scenario": "save-already-satisfied", "saves": actual.saved.len(), "result": result })
+            );
+            assert_eq!(result.guarded_steps[0].status, AlreadySatisfied);
+            assert_eq!(actual.saved.len(), 1);
+        }
+    }
+    Ok(())
+}
+
+async fn recovery_targets<const N: usize>(
+    computer: &Computer,
+    pid: u32,
+    names: [&str; N],
+) -> Result<[ObservedElement; N]> {
+    let snapshot = computer
+        .snapshot(&ComputerSnapshot {
+            pid: Some(pid),
+            format: Some(SnapshotFormat::Json),
+            ..Default::default()
+        })
+        .await?;
+    let tree = serde_json::from_str(&snapshot.snapshot)?;
+    let observation_id = snapshot.observation_id.ok_or("missing observation ID")?;
+    let targets = names
+        .into_iter()
+        .map(|name| {
+            let element_id = find_observed_id(&tree, name)
+                .ok_or_else(|| format!("missing element ID for {name}"))?;
+            Ok(ObservedElement {
+                observation_id: observation_id.clone(),
+                element_id,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    targets
+        .try_into()
+        .map_err(|_| "unexpected recovery target count".into())
+}
+
+async fn open_recovery_form(computer: &Computer, pid: u32) -> Result<ObservedElement> {
+    computer
+        .act(&ComputerAct {
+            pid: Some(pid),
+            selector: Some(ADD.into()),
+            then: Some(Box::new(ComputerAct {
+                pid: Some(pid),
+                selector: Some(NAME.into()),
+                action: Some(ActAction::SetValue),
+                value: Some("audit".into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .await?;
+    let [save] = recovery_targets(computer, pid, ["Save server"]).await?;
+    Ok(save)
+}
+
+fn reference(target: &ObservedElement) -> serde_json::Value {
+    json!({ "observation_id": target.observation_id, "element_id": target.element_id })
 }
 
 async fn test_observations() -> Result<()> {

@@ -1,0 +1,483 @@
+//! Bounded recovery for an observed semantic step.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use xa11y::{Element, EventKind, Locator, Role, SelectorGroup, Subscription};
+
+use super::{
+    observation::{BoundTarget, Frame, Observations},
+    snapshot::{DEFAULT_TIMEOUT_MS, recovery_snapshot},
+    touch,
+    types::{
+        ActAction, ActGuard, ComputerAct, GuardedStatus, GuardedStep, ObservedElement,
+        ReopenAction, SnapshotOutput, UiCondition,
+    },
+};
+
+pub(super) const MAX_GUARDED_TIMEOUT_MS: u64 = 10_000;
+const POLL_INTERVAL: Duration = Duration::from_millis(60);
+const TOOL: &str = "computer_act";
+
+pub(super) fn validate(step: &ComputerAct, guard: &ActGuard) -> Result<(), String> {
+    let target = step
+        .observed
+        .as_ref()
+        .ok_or("guard requires an observed element")?;
+    if !matches!(step.timeout_ms, None | Some(1..=MAX_GUARDED_TIMEOUT_MS)) {
+        return Err(format!(
+            "guarded timeout_ms must be between 1 and {MAX_GUARDED_TIMEOUT_MS}"
+        ));
+    }
+    if let Some(reopen) = &guard.reopen
+        && (reopen.element_id == 0 || reopen.element_id == target.element_id)
+    {
+        return Err("reopen requires a distinct element ID from the same observation".into());
+    }
+    if guard.expect.len() > 4 {
+        return Err("expect allows up to four alternative outcomes".into());
+    }
+    for condition in guard.precondition.iter().chain(&guard.expect) {
+        if condition.state.is_some() && condition.value.is_some() {
+            return Err("a guard condition accepts either state or value".into());
+        }
+        if condition
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.element_id == 0 || scope.observation_id.trim().is_empty())
+        {
+            return Err(
+                "a guard condition's scope requires an observation ID and positive element ID"
+                    .into(),
+            );
+        }
+        let group = SelectorGroup::parse(condition.selector.trim())
+            .map_err(|error| format!("invalid guard selector: {error}"))?;
+        if group.clauses.len() != 1
+            || group.clauses[0]
+                .segments
+                .iter()
+                .any(|segment| segment.simple.nth.is_some())
+        {
+            return Err(
+                "guard conditions require a unique selector without alternatives or nth".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(
+    store: Option<&Observations>,
+    step: &ComputerAct,
+    target: &ObservedElement,
+    guard: &ActGuard,
+    index: usize,
+) -> (Option<String>, GuardedStep) {
+    let mut report = GuardedStep {
+        step: index,
+        status: GuardedStatus::NotDispatched,
+        reopen_attempted: false,
+        detail: None,
+        snapshot: None,
+    };
+    let Some(store) = store else {
+        report.detail = Some("guarded actions require a Computer session".into());
+        return (None, report);
+    };
+    let bound = match store.bound(target) {
+        Ok(bound) => bound,
+        Err(error) => {
+            report.detail = Some(error);
+            return (None, report);
+        }
+    };
+    let mut sent = None;
+    if let Err(error) = execute(store, step, target, guard, &bound, &mut sent, &mut report) {
+        report.detail = Some(match report.detail.take() {
+            Some(preceding) => format!("{preceding}. {error}"),
+            None => error,
+        });
+        report.snapshot = fresh_subtree(store, &bound).or_else(|| {
+            guard
+                .expect
+                .iter()
+                .chain(&guard.precondition)
+                .filter_map(|condition| condition.scope.as_ref())
+                .filter_map(|scope| store.bound(scope).ok())
+                .filter(|scope| scope.frame().scope() == bound.frame().scope())
+                .find_map(|scope| fresh_subtree(store, &scope))
+        });
+    }
+    (sent, report)
+}
+
+fn fresh_subtree(store: &Observations, target: &BoundTarget) -> Option<SnapshotOutput> {
+    let window = target.frame().refresh()?;
+    let root = target.subtree(&window);
+    recovery_snapshot(store, target.frame(), &window, &root).ok()
+}
+
+fn execute(
+    store: &Observations,
+    step: &ComputerAct,
+    target: &ObservedElement,
+    guard: &ActGuard,
+    bound: &BoundTarget,
+    sent: &mut Option<String>,
+    report: &mut GuardedStep,
+) -> Result<(), String> {
+    let mut budget = Budget::new(step.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+    let expectations = guard
+        .expect
+        .iter()
+        .map(|condition| Check::new(condition, store, bound))
+        .collect::<Result<Vec<_>, _>>()?;
+    let precondition = guard
+        .precondition
+        .as_ref()
+        .map(|condition| Check::new(condition, store, bound))
+        .transpose()?;
+    let opener = guard
+        .reopen
+        .as_ref()
+        .map(|reopen| {
+            let opener = store.bound(&ObservedElement {
+                observation_id: target.observation_id.clone(),
+                element_id: reopen.element_id,
+            })?;
+            if !Arc::ptr_eq(opener.frame(), bound.frame()) {
+                return Err("reopen must stay in the primary target's observed window".into());
+            }
+            Ok::<_, String>((opener, reopen.action))
+        })
+        .transpose()?;
+
+    // Subscribe before either input. Events wake a read of the scoped tree.
+    if opener.is_some() || !expectations.is_empty() {
+        budget.events = bound.frame().subscribe();
+    }
+    budget.ensure_time()?;
+    let mut window = bound.frame().resolve()?;
+    check_precondition(precondition.as_ref())?;
+    if let Some(met) = met_outcome(&expectations)? {
+        report.status = GuardedStatus::AlreadySatisfied;
+        report.detail = Some(format!("outcome already satisfied by {met:?}"));
+        return Ok(());
+    }
+    let mut element = target_in_window(bound, &window)?;
+    if recoverable(element.as_ref())
+        && let Some((opener, action)) = opener.as_ref()
+    {
+        window = bound.frame().resolve()?;
+        check_precondition(precondition.as_ref())?;
+        // A menu can reappear between the first read and setup of the
+        // subscription. Recheck before toggling or pressing its opener.
+        element = target_in_window(bound, &window)?;
+        if recoverable(element.as_ref()) {
+            let opener = opener.find(&window)?.ok_or_else(|| opener.missing())?;
+            let action = navigation_action(*action, &opener)?;
+            budget.ensure_time()?;
+            report.reopen_attempted = true;
+            touch::run_observed(
+                &ComputerAct {
+                    action: Some(action),
+                    ..Default::default()
+                },
+                &opener,
+                TOOL,
+            )
+            .map_err(|error| format!("reopen was attempted, then the provider reported {error}"))?;
+            window = bound.frame().resolve()?;
+            check_precondition(precondition.as_ref())?;
+            element = target_in_window(bound, &window)?;
+        }
+    }
+
+    // Poll a narrowly anchored subtree first. Full window resolution is
+    // used on a miss to distinguish absence from an unexpected relocation.
+    let element = loop {
+        if !recoverable(element.as_ref()) {
+            break element.ok_or_else(|| bound.missing())?;
+        }
+        budget.pause().map_err(|error| {
+            let pending = if element.is_some() {
+                "The observed target remained hidden.".to_string()
+            } else {
+                bound.missing()
+            };
+            format!("{error} {pending}")
+        })?;
+        window = bound.frame().resolve()?;
+        check_precondition(precondition.as_ref())?;
+        element = target_in_window(bound, &window)?;
+    };
+
+    check_precondition(precondition.as_ref())?;
+    if let Some(met) = met_outcome(&expectations)? {
+        report.status = GuardedStatus::AlreadySatisfied;
+        report.detail = Some(format!("outcome already satisfied by {met:?}"));
+        return Ok(());
+    }
+    if !touch::usable(
+        &element,
+        step.action.unwrap_or_default(),
+        step.value.as_deref(),
+    ) {
+        return Err("the observed element is hidden or disabled".into());
+    }
+    budget.ensure_time()?;
+    // A provider error can arrive after the action took effect.
+    report.status = GuardedStatus::Uncertain;
+    let dispatch = touch::run_observed(step, &element, TOOL);
+    match dispatch {
+        Ok(dispatched) => {
+            *sent = Some(dispatched);
+            if expectations.is_empty() {
+                report.status = GuardedStatus::Dispatched;
+                return Ok(());
+            }
+        }
+        Err(error) if expectations.is_empty() => {
+            return Err(format!(
+                "dispatch was attempted and its effect is uncertain: {error}"
+            ));
+        }
+        Err(error) => {
+            report.detail = Some(format!(
+                "provider returned {error} after dispatch was attempted"
+            ));
+        }
+    }
+
+    loop {
+        if let Some(met) = met_outcome(&expectations)? {
+            report.status = GuardedStatus::Confirmed;
+            report.detail = Some(format!("confirmed by {met:?}"));
+            return Ok(());
+        }
+        budget.pause().map_err(|_| {
+            let outcomes = expectations.iter().map(|check| check.condition.selector.as_str())
+                .collect::<Vec<_>>().join(", ");
+            format!("no expected outcome was verified before the deadline ({outcomes}). The action may have taken effect. Inspect the result before repeating it.")
+        })?;
+    }
+}
+
+fn target_in_window(bound: &BoundTarget, window: &Element) -> Result<Option<Element>, String> {
+    match bound.find_in_subtree(window)? {
+        Some(element) => Ok(Some(element)),
+        None => bound.find(window),
+    }
+}
+
+fn recoverable(element: Option<&Element>) -> bool {
+    element.is_none_or(|element| !element.states.visible && element.states.enabled)
+}
+
+fn navigation_action(action: ReopenAction, element: &Element) -> Result<ActAction, String> {
+    match action {
+        ReopenAction::Press if matches!(element.role, Role::Button | Role::MenuItem) => {
+            Ok(ActAction::Press)
+        }
+        ReopenAction::Press => Err("reopen press requires an observed menu item or button".into()),
+        ReopenAction::Expand => Ok(ActAction::Expand),
+        ReopenAction::ShowMenu => Ok(ActAction::ShowMenu),
+    }
+}
+
+struct Check<'a> {
+    condition: &'a UiCondition,
+    frame: Arc<Frame>,
+}
+
+impl<'a> Check<'a> {
+    fn new(
+        condition: &'a UiCondition,
+        store: &Observations,
+        target: &BoundTarget,
+    ) -> Result<Self, String> {
+        let frame = match &condition.scope {
+            Some(reference) => store.bound(reference)?.frame().clone(),
+            None => target.frame().clone(),
+        };
+        if frame.scope() != target.frame().scope() {
+            return Err("guard conditions must stay in the observed app or shell surface".into());
+        }
+        Ok(Self { condition, frame })
+    }
+
+    fn met_in(&self, window: &Element) -> Result<bool, String> {
+        let locator = Locator::new(
+            window.provider().clone(),
+            Some(window.data().clone()),
+            self.condition.selector.trim(),
+        );
+        let element = super::select_target(&locator, None, TOOL)?;
+        if let Some(expected) = &self.condition.value {
+            Ok(element.as_ref().and_then(|element| element.value.as_ref()) == Some(expected))
+        } else {
+            let check = super::wait::wait_state(self.condition.state.unwrap_or_default());
+            Ok(check.is_met(element.as_ref().map(Element::data)))
+        }
+    }
+}
+
+fn check_precondition(precondition: Option<&Check<'_>>) -> Result<(), String> {
+    if let Some(check) = precondition
+        && !check.met_in(&check.frame.read()?)?
+    {
+        return Err(format!(
+            "precondition failed for {:?}",
+            check.condition.selector
+        ));
+    }
+    Ok(())
+}
+
+fn met_outcome<'a>(checks: &[Check<'a>]) -> Result<Option<&'a str>, String> {
+    let mut windows: Vec<(&Arc<Frame>, Element)> = Vec::new();
+    let mut met = None;
+    for check in checks {
+        let window = match windows
+            .iter()
+            .position(|(frame, _)| Arc::ptr_eq(frame, &check.frame))
+        {
+            Some(index) => &windows[index].1,
+            None => {
+                windows.push((&check.frame, check.frame.read()?));
+                &windows.last().expect("just added the observed window").1
+            }
+        };
+        if check.met_in(window)? {
+            met.get_or_insert(check.condition.selector.as_str());
+        }
+    }
+    Ok(met)
+}
+
+struct Budget {
+    started: Instant,
+    timeout: Duration,
+    events: Option<Subscription>,
+}
+
+impl Budget {
+    fn new(timeout_ms: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            timeout: Duration::from_millis(timeout_ms),
+            events: None,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+
+    fn ensure_time(&self) -> Result<(), String> {
+        if self.remaining().is_zero() {
+            Err("the guarded step reached its deadline.".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        self.ensure_time()?;
+        let interval = self.remaining().min(POLL_INTERVAL);
+        let start = Instant::now();
+        if self.events.as_ref().is_some_and(|events| {
+            events
+                .wait_for(
+                    |event| {
+                        matches!(
+                            event.kind,
+                            EventKind::StructureChanged
+                                | EventKind::StateChanged { .. }
+                                | EventKind::NameChanged
+                                | EventKind::ValueChanged
+                                | EventKind::FocusChanged
+                                | EventKind::SelectionChanged
+                                | EventKind::WindowOpened
+                                | EventKind::WindowClosed
+                                | EventKind::MenuOpened
+                                | EventKind::MenuClosed
+                        )
+                    },
+                    interval,
+                )
+                .is_ok()
+        }) {
+            return Ok(());
+        }
+        std::thread::sleep(interval.saturating_sub(start.elapsed()));
+        self.ensure_time()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::computer::act::{ACT_CHAIN_MAX_DEPTH, validate_chain};
+
+    #[test]
+    fn guard_validation_rejects_invalid_conditions_before_the_chain_runs() {
+        for (guard, error) in [
+            (
+                serde_json::json!({ "expect": [{ "selector": "button:nth(2)" }] }),
+                "unique selector",
+            ),
+            (
+                serde_json::json!({ "precondition": { "selector": "button", "state": "visible", "value": "" } }),
+                "either state or value",
+            ),
+            (
+                serde_json::json!({ "reopen": { "element_id": 2, "action": "press" } }),
+                "distinct element ID",
+            ),
+        ] {
+            let step = serde_json::from_value(serde_json::json!({
+                "wait": 1,
+                "then": {
+                    "observed": { "observation_id": "o1", "element_id": 2 },
+                    "guard": guard
+                }
+            }))
+            .unwrap();
+            assert!(
+                validate_chain(&step, ACT_CHAIN_MAX_DEPTH)
+                    .unwrap_err()
+                    .contains(error)
+            );
+        }
+    }
+
+    #[test]
+    fn guard_requires_observation_and_a_bounded_timeout() {
+        let legacy = serde_json::from_value(serde_json::json!({
+            "name": "Editor",
+            "selector": "button",
+            "guard": {}
+        }))
+        .unwrap();
+        assert!(
+            validate_chain(&legacy, ACT_CHAIN_MAX_DEPTH)
+                .unwrap_err()
+                .contains("observed element")
+        );
+
+        let no_budget = serde_json::from_value(serde_json::json!({
+            "observed": { "observation_id": "o1", "element_id": 2 },
+            "timeout_ms": 0,
+            "guard": {}
+        }))
+        .unwrap();
+        assert!(
+            validate_chain(&no_budget, ACT_CHAIN_MAX_DEPTH)
+                .unwrap_err()
+                .contains("timeout_ms")
+        );
+    }
+}

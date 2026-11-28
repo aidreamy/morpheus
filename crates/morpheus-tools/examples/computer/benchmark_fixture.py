@@ -28,7 +28,9 @@ class Fixture:
         self.dialog = None
         self.reset()
 
-    def show_menu(self, *_):
+    def show_menu(self, *event):
+        if event:
+            self.reopened += 1
         if self.menu.get_children():
             return
         self.add_button()
@@ -61,15 +63,21 @@ class Fixture:
                     {"document": self.document, "name": name, "endpoint": endpoint}
                 )
                 if not self.hide_confirmation:
-                    row = Gtk.Button(label=f"{self.document} saved {name}")
-                    self.records.add(row)
-                    row.show()
+                    self.add_record(f"{self.document} saved {name}")
+                if self.persist_record:
+                    GLib.timeout_add(120, self.add_record, f"Server {name}")
             self.dialog = None
             widget.destroy()
 
         self.dialog = dialog
         dialog.connect("response", finish)
         dialog.show_all()
+
+    def add_record(self, label):
+        row = Gtk.Button(label=label)
+        self.records.add(row)
+        row.show()
+        return False
 
     def reset(self):
         if self.dialog is not None:
@@ -78,8 +86,10 @@ class Fixture:
         self.document = "A"
         self.document_label.set_text("Document A")
         self.opened = 0
+        self.reopened = 0
         self.saved = []
         self.hide_confirmation = False
+        self.persist_record = False
         for child in self.records.get_children():
             child.destroy()
         self.close_menu()
@@ -116,15 +126,19 @@ class Fixture:
                 self.document_label.set_text("Document B")
                 self.close_menu()
                 self.show_menu()
+            case "restore_menu_soon":
+                GLib.timeout_add(160, self.show_menu)
             case "hide_confirmation":
                 self.hide_confirmation = True
+            case "persist_record":
+                self.persist_record = True
             case "state":
                 pass
             case _:
                 raise ValueError(f"Unknown fixture command {command!r}")
 
     def respond(self):
-        print(json.dumps({"opened": self.opened, "saved": self.saved}), flush=True)
+        print(json.dumps({"opened": self.opened, "reopened": self.reopened, "saved": self.saved}), flush=True)
         return False
 
     def read_command(self, stream, _):

@@ -34,6 +34,7 @@ pub mod errors;
 pub mod keyboard;
 pub mod mouse;
 mod observation;
+mod recovery;
 pub mod screenshot;
 pub mod snapshot;
 pub mod surface;
@@ -53,13 +54,14 @@ pub use control::control;
 pub use screenshot::screenshot;
 pub use snapshot::snapshot;
 pub use types::{
-    ActAction, ActOutput, AppInfo, AppsOutput, AppsTarget, ComputerAct, ComputerApps,
+    ActAction, ActGuard, ActOutput, AppInfo, AppsOutput, AppsTarget, ComputerAct, ComputerApps,
     ComputerControl, ComputerScreenshot, ComputerSnapshot, ComputerWait, ComputerWindows,
-    ControlOutput, ElementStates, FocusedElement, FocusedOutput, ObservedElement, ObservedPoint,
-    ObservedPointer, PointerAction, PointerAnchor, ScreenshotOutput, SnapshotFormat,
-    SnapshotOutput, StateNode, ToggleState, WaitEvent, WaitObservation, WaitOutput, WaitResult,
-    WaitState, WaitedEvent, WaitedEventTarget, WindowAction, WindowBounds, WindowInfo,
-    WindowManageOutput, WindowsOutput, WindowsResult,
+    ControlOutput, ElementStates, FocusedElement, FocusedOutput, GuardedStatus, GuardedStep,
+    ObservedElement, ObservedPoint, ObservedPointer, PointerAction, PointerAnchor, ReopenAction,
+    ReopenTarget, ScreenshotOutput, SnapshotFormat, SnapshotOutput, StateNode, ToggleState,
+    UiCondition, WaitEvent, WaitObservation, WaitOutput, WaitResult, WaitState, WaitedEvent,
+    WaitedEventTarget, WindowAction, WindowBounds, WindowInfo, WindowManageOutput, WindowsOutput,
+    WindowsResult,
 };
 pub use wait::wait;
 pub use windows::windows;
@@ -616,6 +618,17 @@ impl Computer {
                     "using the observation_id and target element_id returned together. ",
                     "The live context must still identify the same target. Refresh the observation ",
                     "if the tool reports a stale or ambiguous target.\n\n",
+                    "Add guard to an observed step for local recovery or effect checks. ",
+                    "precondition is a required window-scoped selector state or exact value. ",
+                    "expect is a list of alternative outcomes. For Save, include a unique ",
+                    "durable record and set scope to an observed element in the document ",
+                    "window when Save is in a modal. An already met outcome skips dispatch. ",
+                    "reopen names a separate element_id from the same observation and ",
+                    "window plus a known reversible press, expand or show_menu. It is ",
+                    "attempted once if the primary target disappears. timeout_ms budgets ",
+                    "the whole guarded step. A stopped_at result includes the step status ",
+                    "and can include a fresh subtree. Inspect an uncertain effect before ",
+                    "trying the action again.\n\n",
                     "Act on a desktop element AND type as ONE pipeline. A call is a ",
                     "STEP - either a SEMANTIC action on the element matched by ",
                     "`selector` (press/toggle/select/set_value/..., auto-waiting for ",
@@ -664,6 +677,35 @@ impl Computer {
                             },
                             "required": ["observation_id", "element_id"]
                         },
+                        "uiCondition": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "selector": { "type": "string", "minLength": 1, "description": "Unique selector within the observed window. Omit nth and alternatives." },
+                                "scope": { "$ref": "#/$defs/observedElement", "description": "An element in another observed window of the same app, when the condition refers to that window." },
+                                "state": { "enum": ["attached", "detached", "visible", "hidden", "enabled", "disabled", "focused", "unfocused"] },
+                                "value": { "type": "string", "description": "Exact value. With neither value nor state, checks visibility." }
+                            },
+                            "required": ["selector"],
+                            "not": { "required": ["state", "value"] }
+                        },
+                        "actGuard": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "precondition": { "$ref": "#/$defs/uiCondition" },
+                                "expect": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/uiCondition" } },
+                                "reopen": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "element_id": { "type": "integer", "minimum": 1 },
+                                        "action": { "enum": ["press", "expand", "show_menu"] }
+                                    },
+                                    "required": ["element_id", "action"]
+                                }
+                            }
+                        },
                         "step": {
                             "type": "object",
                             "properties": {
@@ -676,6 +718,10 @@ impl Computer {
                                     "type": "integer",
                                     "minimum": 1,
                                     "description": "Application process ID. Provide `name` or `pid` - exactly one. Semantic-action steps only."
+                                },
+                                "guard": {
+                                    "$ref": "#/$defs/actGuard",
+                                    "description": "Preconditions, reversible recovery, and outcome verification for an observed step."
                                 },
                                 "observed": {
                                     "$ref": "#/$defs/observedElement",
@@ -763,6 +809,10 @@ impl Computer {
                                 }
                             },
                             "allOf": [
+                                {
+                                    "if": { "required": ["guard"] },
+                                    "then": { "required": ["observed"], "properties": { "timeout_ms": { "minimum": 1, "maximum": 10000 } } }
+                                },
                                 {
                                     "anyOf": [
                                         { "required": ["observed"] },

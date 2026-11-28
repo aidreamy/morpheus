@@ -31,8 +31,6 @@ pub(crate) struct PromptColors {
     pub(crate) fill: Hsla,
     border: Hsla,
     focused_border: Hsla,
-    composer_border_opacity: f32,
-    focused_composer_border_opacity: f32,
 }
 
 impl PromptColors {
@@ -42,14 +40,6 @@ impl PromptColors {
         } else {
             self.border
         }
-    }
-
-    pub(crate) fn composer_border(self, avatar_color: Hsla, focused: bool) -> Hsla {
-        avatar_color.opacity(if focused {
-            self.focused_composer_border_opacity
-        } else {
-            self.composer_border_opacity
-        })
     }
 }
 
@@ -128,8 +118,6 @@ pub(crate) fn morpheus() -> Theme {
             fill: canvas.opacity(0.90),
             border: muted.opacity(0.075),
             focused_border: muted.opacity(0.15),
-            composer_border_opacity: 0.24,
-            focused_composer_border_opacity: 0.42,
         },
         markdown: MarkdownColors {
             heading: gray(0xe0),

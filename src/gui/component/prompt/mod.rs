@@ -227,7 +227,6 @@ impl Prompt {
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
-        let avatar_color = self.preview_form.base_color(&theme.sprite);
         let searching = self.model_draft.is_some();
         let focused = !searching && self.focus.is_focused(window);
         let can_send = !searching
@@ -277,7 +276,7 @@ impl Prompt {
             .pb(px(8.))
             .rounded(px(16.))
             .border_1()
-            .border_color(theme.prompt.composer_border(avatar_color, focused))
+            .border_color(theme.prompt.border(focused))
             .bg(theme.prompt.fill)
             .child(footer);
 
@@ -299,7 +298,7 @@ impl Prompt {
                     .border_t_1()
                     .border_l_1()
                     .border_r_1()
-                    .border_color(theme.prompt.composer_border(avatar_color, false))
+                    .border_color(theme.prompt.border(false))
                     .bg(theme.prompt.fill),
             )
             .child(input)

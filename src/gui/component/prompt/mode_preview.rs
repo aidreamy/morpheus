@@ -8,8 +8,6 @@ use morpheus::prompt_sprites as art;
 
 use crate::theme::{self, SpriteColors};
 
-const HALFTONE: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-
 /// The composer can audition these creatures independently of the harness mode.
 #[derive(Clone, Copy, Default)]
 pub(super) enum Form {
@@ -67,15 +65,12 @@ impl Form {
         }
     }
 
-    pub(super) fn base_color(self, colors: &SpriteColors) -> Hsla {
-        self.shades(colors)[3]
-    }
-
     pub(super) fn label_color(self, colors: &SpriteColors) -> Hsla {
+        let shades = self.shades(colors);
         match self {
             // Keep Build's dark base color legible as small text on black.
-            Self::Build => self.shades(colors)[4],
-            _ => self.base_color(colors),
+            Self::Build => shades[4],
+            _ => shades[3],
         }
     }
 
@@ -158,7 +153,6 @@ fn character(form: Form, side: f32, pixel_size: f32, lift: u8, blinking: bool) -
             );
             shadow(colors, bounds, pixel, lift, scale, window);
             draw_sprite(form, colors, origin, pixel, blinking, window);
-            draw_halftone(form, colors, origin, cell_pixels, scale, window);
         },
     )
     .size(px(side))
@@ -177,56 +171,25 @@ fn draw_sprite(
     window: &mut Window,
 ) {
     let shades = form.shades(colors);
-    let color = |symbol| shade(shades, colors.outline, symbol, blinking);
     for (row, pixels) in form.sprite().iter().enumerate() {
         let row_origin = point(origin.x, origin.y + pixel * row as f32);
+        let depth = row as f32 / (art::ROWS - 1) as f32;
+        let row_shades = matte_shades(shades, depth);
+        let color = |symbol| shade(&row_shades, colors.outline, symbol, blinking);
         draw_row(pixels.as_slice(), row_origin, pixel, color, window);
     }
 }
 
-fn draw_halftone(
-    form: Form,
-    colors: &SpriteColors,
-    origin: Point<Pixels>,
-    cell_pixels: usize,
-    scale: f32,
-    window: &mut Window,
-) {
-    let sprite = form.sprite();
-    let shades = form.shades(colors);
-    let pixel = px(1. / scale);
-    let dot_size = scale.round().max(1.) as usize;
-    let width = art::COLUMNS * cell_pixels;
-    let mut dots = Vec::with_capacity(width);
-
-    // Measure the screen from the sprite so it moves with the artwork.
-    for y in 0..art::ROWS * cell_pixels {
-        let row = sprite[y / cell_pixels];
-        let screen = HALFTONE[y / dot_size % HALFTONE.len()];
-        dots.clear();
-        dots.extend((0..width).map(|x| {
-            let threshold = screen[x / dot_size % screen.len()];
-            halftone_ink(row[x / cell_pixels], threshold)
-        }));
-        let row_origin = point(origin.x, origin.y + pixel * y as f32);
-        draw_row(
-            &dots,
-            row_origin,
-            pixel,
-            |symbol| shade(shades, colors.outline, symbol, false),
-            window,
-        );
+fn matte_shades(shades: &[Hsla; 5], depth: f32) -> [Hsla; 5] {
+    // Light falls across whole sprite rows so the surface stays clean at small sizes.
+    let highlight = shades[4].opacity(0.28 * (1. - depth).powi(2));
+    let shadow = shades[0].opacity(0.22 * depth.powi(2));
+    let mut surface = *shades;
+    for color in &mut surface[1..] {
+        *color = color.blend(highlight).blend(shadow);
     }
-}
-
-fn halftone_ink(symbol: u8, threshold: u8) -> u8 {
-    match symbol {
-        b'1' if threshold < 12 => b'0',
-        b'2' if threshold < 8 => b'0',
-        b'3' if threshold < 5 => b'1',
-        b'4' if threshold < 2 => b'3',
-        _ => b'.',
-    }
+    surface[4] = surface[3].blend(surface[4].opacity(0.72));
+    surface
 }
 
 fn draw_row(

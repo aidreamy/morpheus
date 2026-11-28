@@ -1,11 +1,10 @@
-mod art;
-
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClickEvent, Context, Hsla, Pixels, Point, Window, canvas,
     div, fill, point, prelude::*, px, size,
 };
+use morpheus::prompt_sprites as art;
 
 use crate::theme::{self, SpriteColors};
 
@@ -35,7 +34,7 @@ impl Form {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Build => "Build",
             Self::Ask => "Ask",
@@ -70,6 +69,14 @@ impl Form {
 
     pub(super) fn base_color(self, colors: &SpriteColors) -> Hsla {
         self.shades(colors)[3]
+    }
+
+    pub(super) fn label_color(self, colors: &SpriteColors) -> Hsla {
+        match self {
+            // Keep Build's dark base color legible as small text on black.
+            Self::Build => self.shades(colors)[4],
+            _ => self.base_color(colors),
+        }
     }
 
     fn idle(self) -> ([u8; 12], Duration) {

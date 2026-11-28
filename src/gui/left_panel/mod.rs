@@ -1,12 +1,19 @@
-use gpui::{Div, Styled, div, px};
+use gpui::{App, Div, ParentElement, Pixels, Styled, Window, div};
 
-use crate::theme::Theme;
+use crate::{
+    theme::Theme,
+    ui::panel::{self, Side},
+};
 
-pub(crate) fn render(theme: &Theme) -> Div {
+pub(crate) fn render(
+    theme: &Theme,
+    width: Pixels,
+    resize: impl Fn(&Pixels, &mut Window, &mut App) + 'static,
+) -> Div {
     div()
-        .w(px(208.))
+        .relative()
+        .w(width)
         .flex_shrink_0()
-        .border_r_1()
-        .border_color(theme.border)
         .bg(theme.panel)
+        .child(panel::divider(theme, Side::Left, resize))
 }

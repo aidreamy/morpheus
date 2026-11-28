@@ -1,10 +1,15 @@
 use gpui::{FontWeight, Window, deferred, div, prelude::*, px};
 
 use super::Desktop;
-use crate::{component::tabs, keymap::*, left_panel, theme};
+use crate::{
+    component::tabs,
+    keymap::*,
+    left_panel, theme,
+    ui::{header_divider, panel::Side},
+};
 
 impl Render for Desktop {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
         let strip = tabs::strip(&self.tab_scroll).children(self.chats.iter().enumerate().map(
             |(index, chat)| {
@@ -36,14 +41,14 @@ impl Render for Desktop {
                 .min_h_0()
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .items_center()
                         .gap(px(12.))
                         .flex_shrink_0()
                         .px(px(20.))
                         .py(px(12.))
-                        .border_b_1()
-                        .border_color(theme.border)
+                        .child(header_divider(&theme))
                         .child(
                             div()
                                 .id("back-to-chat")
@@ -73,7 +78,14 @@ impl Render for Desktop {
                 .flex_1()
                 .min_h_0()
                 .when(self.sidebar_visible, |body| {
-                    body.child(left_panel::render(&theme))
+                    body.child(left_panel::render(
+                        &theme,
+                        Side::Left.clamp_width(self.sidebar_width, window),
+                        cx.listener(|this, width: &gpui::Pixels, _, cx| {
+                            this.sidebar_width = *width;
+                            cx.notify();
+                        }),
+                    ))
                 })
                 .child(self.chats[self.active].clone())
         };

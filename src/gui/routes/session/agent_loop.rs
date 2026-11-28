@@ -8,11 +8,11 @@ use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
 use morpheus::harness::{
     ContextManagerState, HarnessEvent, Mode, PermissionAction, context::ContextItem,
 };
-use morpheus::types::{Message, MessageRole, Part};
+use morpheus::types::{Message, MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc};
 
-use super::{Chat, UNAVAILABLE_TOOLS, text_message};
+use super::{Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_render};
 
 pub(super) struct Turn {
     stop: Arc<AtomicBool>,
@@ -178,11 +178,24 @@ impl Chat {
         });
 
         cx.spawn(async move |chat, cx| {
+            let mut finished = false;
             while let Some(event) = event_rx.recv().await {
-                match chat.update(cx, |chat, cx| chat.handle_agent_event(event, cx)) {
-                    Ok(false) => {}
-                    _ => return,
+                if chat
+                    .update(cx, |chat, cx| {
+                        if finished {
+                            // Detached subagents can still emit on this turn's channel.
+                            chat.handle_tool_stream(event, false, cx);
+                        } else {
+                            finished = chat.handle_agent_event(event, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
                 }
+            }
+            if finished {
+                return;
             }
             let error = match worker.await {
                 Ok(()) => "The agent ended without completing the turn.",
@@ -262,8 +275,29 @@ impl Chat {
                     .send(Err("The desktop interface has no question form.".into()));
                 return false;
             }
-            HarnessEvent::ToolCall { tool, .. } => turn.tool = Some(tool),
-            HarnessEvent::ToolResult { .. } | HarnessEvent::ToolError { .. } => turn.tool = None,
+            HarnessEvent::ToolCall {
+                tool,
+                input,
+                call_ref,
+            } => {
+                turn.reply.discard_retry(&mut self.messages);
+                turn.reply.begin();
+                if tool == tool_render::SUBAGENT {
+                    self.subagents.start(&input, call_ref.clone());
+                }
+                turn.tool = Some(tool.clone());
+                tool_render::record(&mut self.messages, tool, input, call_ref);
+            }
+            HarnessEvent::ToolResult { output, call_ref } => {
+                self.complete_tool(call_ref.as_deref(), Ok(output));
+            }
+            HarnessEvent::ToolError { error, call_ref } => {
+                self.complete_tool(call_ref.as_deref(), Err(error));
+            }
+            event @ (HarnessEvent::ToolOutput { .. } | HarnessEvent::SubagentEvent { .. }) => {
+                self.handle_tool_stream(event, true, cx);
+                return false;
+            }
             HarnessEvent::Done { context, .. } => {
                 turn.reply.discard_retry(&mut self.messages);
                 if turn.reply.slot.is_none()
@@ -293,6 +327,102 @@ impl Chat {
         false
     }
 
+    fn complete_tool(&mut self, call_ref: Option<&str>, result: Result<String, String>) {
+        let Some(part) = tool_render::running(&mut self.messages, call_ref, None) else {
+            return;
+        };
+        if part.tool == tool_render::SUBAGENT {
+            let agent = part.input["agent"]
+                .as_str()
+                .filter(|agent| !agent.is_empty())
+                .unwrap_or("internal");
+            self.subagents.complete(
+                call_ref,
+                Some(agent),
+                result.as_ref().map(String::as_str).map_err(String::as_str),
+            );
+        }
+        match result {
+            Ok(mut output) => {
+                part.status = ToolStatus::Completed;
+                match part.tool.as_str() {
+                    tool_render::BASH => {
+                        tool_render::trim_output(&mut output);
+                        part.output = Some(output);
+                    }
+                    tool_render::TODO => part.output = Some(output),
+                    _ => {}
+                }
+            }
+            Err(error) => part.status = ToolStatus::Failed(error),
+        }
+        if part.tool == tool_render::TODO && todo::is_snapshot(part) {
+            let mut snapshots = self
+                .messages
+                .iter_mut()
+                .rev()
+                .take_while(|message| message.role != MessageRole::User)
+                .flat_map(|message| &mut message.parts)
+                .filter_map(|part| match part {
+                    Part::Tool(part)
+                        if part.tool == tool_render::TODO && todo::is_snapshot(part) =>
+                    {
+                        Some(part)
+                    }
+                    _ => None,
+                });
+            snapshots.next();
+            for previous in snapshots {
+                previous.output = None;
+            }
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.tool =
+                tool_render::running(&mut self.messages, None, None).map(|part| part.tool.clone());
+        }
+    }
+
+    fn handle_tool_stream(&mut self, event: HarnessEvent, main_turn: bool, cx: &mut Context<Self>) {
+        let changed = match event {
+            HarnessEvent::SubagentEvent {
+                call_ref, event, ..
+            } => self.subagents.activity(call_ref.as_deref(), event),
+            HarnessEvent::ToolOutput {
+                tool,
+                output,
+                finished,
+                call_ref,
+                agent,
+            } => match tool.as_str() {
+                tool_render::SUBAGENT => {
+                    self.subagents
+                        .stream(call_ref.as_deref(), agent.as_deref(), &output, finished)
+                }
+                "subagent_status" if finished => {
+                    self.subagents.notification(call_ref.as_deref(), &output)
+                }
+                tool_render::BASH if main_turn => {
+                    let Some(part) = tool_render::running(
+                        &mut self.messages,
+                        call_ref.as_deref(),
+                        Some(tool_render::BASH),
+                    ) else {
+                        return;
+                    };
+                    let buffer = part.output.get_or_insert_with(String::new);
+                    buffer.push_str(&output);
+                    tool_render::trim_output(buffer);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
     fn finish_turn(
         &mut self,
         context: Option<ContextManagerState>,
@@ -306,6 +436,19 @@ impl Chat {
             turn.reply.discard_retry(&mut self.messages);
             turn.stopping
         });
+        let interrupted = error.as_deref().unwrap_or("Interrupted");
+        self.subagents.interrupt(interrupted);
+        for part in self
+            .messages
+            .iter_mut()
+            .flat_map(|message| &mut message.parts)
+        {
+            if let Part::Tool(part) = part
+                && part.status == ToolStatus::Running
+            {
+                part.status = ToolStatus::Failed(interrupted.to_owned());
+            }
+        }
         if let Some(error) = error.filter(|_| !stopping) {
             self.error(error);
         }

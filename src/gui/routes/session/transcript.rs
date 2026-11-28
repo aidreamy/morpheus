@@ -1,7 +1,7 @@
 use gpui::{Div, ScrollHandle, SharedString, Stateful, div, prelude::*, px, relative};
 use morpheus::types::{Message, MessageRole, Part};
 
-use super::{CONTENT_PADDING, CONTENT_WIDTH};
+use super::{CONTENT_PADDING, CONTENT_WIDTH, tool_render};
 use crate::{theme::Theme, util::markdown};
 
 pub(super) fn render(theme: &Theme, messages: &[Message], scroll: &ScrollHandle) -> Stateful<Div> {
@@ -36,6 +36,14 @@ pub(super) fn render(theme: &Theme, messages: &[Message], scroll: &ScrollHandle)
 }
 
 fn message(theme: &Theme, message: &Message) -> Option<Stateful<Div>> {
+    if let [Part::Tool(part)] = message.parts.as_slice() {
+        return Some(
+            div()
+                .id(SharedString::from(message.id.clone()))
+                .w_full()
+                .child(tool_render::render(theme, part)?),
+        );
+    }
     let mut parts = message.parts.iter().filter_map(|part| match part {
         Part::Text(part) if !part.synthetic && !part.text.trim().is_empty() => Some(&part.text),
         _ => None,

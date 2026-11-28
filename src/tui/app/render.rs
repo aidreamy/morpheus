@@ -5,12 +5,10 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
-use super::{
-    App, AppMode, BACK_LINK_TEXT, EMPTY_SESSION_PROMPT_MIN_WIDTH, EMPTY_SESSION_PROMPT_RATIO,
-    MIN_PROMPT_RESERVE_ROWS, SessionArea,
-};
+use super::{App, AppMode, BACK_LINK_TEXT, MIN_PROMPT_RESERVE_ROWS, SessionArea};
 use crate::component::budget::{budget_bar_style, budget_block, budget_pct_style};
 use crate::component::prompt::PanePromptInfo;
+use crate::component::prompt_avatar;
 use crate::left_panel::{MIN_WIDTH_FOR_LEFT_PANEL, Mode};
 use crate::routes::session::agents_split::{MANAGER_LABEL, brand_name_styles};
 use crate::routes::session::footer::FooterView;
@@ -489,17 +487,8 @@ impl App {
                     .current_session()
                     .is_none_or(|s| s.messages.is_empty());
 
-            let full_w = main_area.width.saturating_sub(4);
-            let (prompt_area_x, prompt_area_w) = if is_empty_session {
-                let narrow = std::cmp::max(
-                    EMPTY_SESSION_PROMPT_MIN_WIDTH,
-                    (main_area.width as f64 * EMPTY_SESSION_PROMPT_RATIO) as u16,
-                )
-                .min(full_w);
-                (main_area.x + (main_area.width - narrow) / 2, narrow)
-            } else {
-                (main_area.x + 2, full_w)
-            };
+            let (prompt_area_x, prompt_area_w, avatar_space) =
+                self.prompt_horizontal_layout(main_area, is_empty_session);
 
             let prompt_h = if is_session && !hide_prompt_and_spinner {
                 // Responsive vertical budget: everything between the header and
@@ -785,11 +774,8 @@ impl App {
                         // one pane per chosen agent renders its own sub-agent
                         // activity stream; the shared prompt below is
                         // untouched. Pane rects are recorded by the split's
-                        // render for the mouse hit-test. The split is inset
-                        // with the SAME lateral breathing room the prompt
-                        // has (`session_area.x + 2`, width − 4): the panes
-                        // keep a gap to the screen edge and align with the
-                        // prompt's rails instead of touching it.
+                        // render for the mouse hit-test. Inset the panes
+                        // two columns from either side of the session.
                         if let Some(split) = &mut self.agents_split {
                             let inset_area = Rect::new(
                                 session_area.x.saturating_add(2),
@@ -988,6 +974,20 @@ impl App {
                             reasoning,
                             pane_badge,
                         );
+                        if avatar_space > 0 {
+                            prompt_avatar::render(
+                                buf,
+                                Rect::new(
+                                    prompt_area.x - avatar_space,
+                                    prompt_area.y,
+                                    prompt_avatar::WIDTH,
+                                    prompt_area.height,
+                                ),
+                                self.state.mode,
+                                cap_color,
+                                &self.theme,
+                            );
+                        }
                     }
                 }
             }

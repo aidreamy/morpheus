@@ -12,6 +12,7 @@ pub mod harness;
 pub mod mcp;
 pub mod models;
 pub mod notification;
+pub mod prompt_sprites;
 pub mod providers;
 pub mod session;
 pub mod setup;

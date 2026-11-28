@@ -3,19 +3,19 @@ use gpui::{
     point, prelude::*, px,
 };
 
-use crate::theme::Theme;
+use crate::{theme::Theme, ui::header_divider};
 
 pub(crate) fn bar(theme: &Theme) -> Div {
     div()
+        .relative()
         .flex()
         .items_center()
         .gap(px(6.))
         .h(px(50.))
         .px(px(8.))
         .flex_shrink_0()
-        .border_b_1()
-        .border_color(theme.border)
         .bg(theme.panel)
+        .child(header_divider(theme))
 }
 
 pub(crate) fn strip(scroll: &ScrollHandle) -> Stateful<Div> {

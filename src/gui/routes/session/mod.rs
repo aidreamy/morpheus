@@ -2,12 +2,15 @@ mod agent_loop;
 mod commands;
 mod permission;
 mod right_panel;
+mod tool_render;
 mod transcript;
 
 use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
-use gpui::{App, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px, relative};
+use gpui::{
+    App, Entity, Pixels, ScrollHandle, Subscription, Window, div, prelude::*, px, relative,
+};
 use morpheus::types::{Message, MessageRole, Part, TextPart, now_ms};
 use morpheus::{
     ModelEntry, assembly::config::AgentConfig, git::worktree::PaneWorktree,
@@ -17,6 +20,7 @@ use morpheus::{
 use crate::{
     component::prompt::{Prompt, Submitted},
     theme,
+    ui::panel::Side,
 };
 
 use self::agent_loop::Turn;
@@ -46,7 +50,9 @@ pub(crate) struct Chat {
     messages: Vec<Message>,
     context: Option<ContextManagerState>,
     transcript_scroll: ScrollHandle,
-    right_panel_visible: bool,
+    right_panel_override: Option<bool>,
+    right_panel_width: Pixels,
+    subagents: right_panel::Subagents,
     turn: Option<Turn>,
     compaction: Option<Compaction>,
     next_approval: u64,
@@ -70,7 +76,9 @@ impl Chat {
             messages: Vec::new(),
             context: None,
             transcript_scroll: ScrollHandle::new(),
-            right_panel_visible: true,
+            right_panel_override: None,
+            right_panel_width: px(240.),
+            subagents: right_panel::Subagents::default(),
             turn: None,
             compaction: None,
             next_approval: 0,
@@ -83,8 +91,13 @@ impl Chat {
     }
 
     pub(crate) fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
-        self.right_panel_visible = !self.right_panel_visible;
+        self.right_panel_override = Some(!self.right_panel_open());
         cx.notify();
+    }
+
+    fn right_panel_open(&self) -> bool {
+        self.right_panel_override
+            .unwrap_or_else(|| right_panel::has_content(&self.messages, &self.subagents))
     }
 
     pub(crate) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,8 +350,19 @@ impl Render for Chat {
             .min_h_0()
             .child(column)
             .when(
-                self.right_panel_visible && right_panel::fits(window),
-                |chat| chat.child(right_panel::render(&theme)),
+                self.right_panel_open() && right_panel::fits(window),
+                |chat| {
+                    chat.child(right_panel::render(
+                        &theme,
+                        Side::Right.clamp_width(self.right_panel_width, window),
+                        &self.messages,
+                        &self.subagents,
+                        cx.listener(|this, width: &Pixels, _, cx| {
+                            this.right_panel_width = *width;
+                            cx.notify();
+                        }),
+                    ))
+                },
             )
     }
 }

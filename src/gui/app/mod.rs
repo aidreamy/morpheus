@@ -4,7 +4,7 @@ mod worktrees;
 
 use std::sync::Arc;
 
-use gpui::{AppContext as _, Context, Entity, EntityId, ScrollHandle, Window};
+use gpui::{AppContext as _, Context, Entity, EntityId, Pixels, ScrollHandle, Window, px};
 use morpheus::assembly::config::AgentConfig;
 
 use crate::routes::session::Chat;
@@ -17,6 +17,7 @@ pub(crate) struct Desktop {
     active: usize,
     tab_scroll: ScrollHandle,
     sidebar_visible: bool,
+    sidebar_width: Pixels,
     route: Option<commands::Route>,
     dialog: Option<commands::ActiveDialog>,
 }
@@ -32,7 +33,8 @@ impl Desktop {
             chats: vec![chat],
             active: 0,
             tab_scroll: ScrollHandle::new(),
-            sidebar_visible: true,
+            sidebar_visible: false,
+            sidebar_width: px(208.),
             route: None,
             dialog: None,
         }

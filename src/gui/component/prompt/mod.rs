@@ -233,9 +233,35 @@ impl Prompt {
         let can_send = !searching
             && (!self.busy || self.menu.submit(&self.text).is_some())
             && !self.text.trim().is_empty();
-        let vertical_padding = px(28.);
-        let min_input_height = LINE_HEIGHT + vertical_padding * 2. + px(2.);
         let frame_top = px(28.);
+        // Apply italics to the resolved family so the system font fallback retains the style.
+        let font = window.text_style().font();
+        let text_system = cx.text_system();
+        let label_font = text_system
+            .get_font_for_id(text_system.resolve_font(&font))
+            .unwrap_or(font)
+            .italic();
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_shrink_0()
+            .mt(px(6.))
+            .h(px(36.))
+            .child(
+                div()
+                    .line_height(px(18.))
+                    .text_size(px(13.))
+                    .font(label_font)
+                    .text_color(self.preview_form.label_color(&theme.sprite))
+                    .child(self.preview_form.label()),
+            )
+            .when(can_send, |footer| {
+                footer.child(send_button::render(
+                    &theme,
+                    cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
+                ))
+            });
 
         let input = if let Some(draft) = &self.model_draft {
             self.render_draft(draft, cx)
@@ -245,29 +271,20 @@ impl Prompt {
         let input = input
             .relative()
             .w_full()
-            .min_h(min_input_height)
             .min_w_0()
             .px(px(16.))
-            .pr(px(if can_send { 64. } else { 16. }))
-            .py(vertical_padding)
+            .pt(px(18.))
+            .pb(px(8.))
             .rounded(px(16.))
             .border_1()
             .border_color(theme.prompt.composer_border(avatar_color, focused))
             .bg(theme.prompt.fill)
-            .when(can_send, |input| {
-                input.child(div().absolute().right(px(16.)).bottom(px(21.)).child(
-                    send_button::render(
-                        &theme,
-                        cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
-                    ),
-                ))
-            });
+            .child(footer);
 
         div()
             .relative()
             .flex()
             .flex_col()
-            .min_h(min_input_height + frame_top)
             .w_full()
             .pt(frame_top)
             .child(

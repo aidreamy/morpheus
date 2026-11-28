@@ -1,11 +1,13 @@
-pub(super) const COLUMNS: usize = 23;
-pub(super) const ROWS: usize = 18;
+//! Shared pixel silhouettes for the desktop and terminal prompt avatars.
 
-pub(super) type Sprite = [&'static [u8; COLUMNS]; ROWS];
+pub const COLUMNS: usize = 23;
+pub const ROWS: usize = 18;
+
+pub type Sprite = [&'static [u8; COLUMNS]; ROWS];
 
 // Each byte is one pixel. Dots are transparent, # is the silhouette,
 // 0–4 are shades from darkest to lightest, and e marks an eyelid.
-pub(super) const BUILD: Sprite = [
+pub const BUILD: Sprite = [
     b"....###........###.....",
     b"...#442#......#432#....",
     b"..#44332######44321#...",
@@ -26,7 +28,7 @@ pub(super) const BUILD: Sprite = [
     b".......................",
 ];
 
-pub(super) const ASK: Sprite = [
+pub const ASK: Sprite = [
     b".............###.......",
     b"............#444##.....",
     b"...........#4312#4#....",
@@ -47,7 +49,7 @@ pub(super) const ASK: Sprite = [
     b"...##.###..............",
 ];
 
-pub(super) const YOLO: Sprite = [
+pub const YOLO: Sprite = [
     b"..................###..",
     b"...............###444#.",
     b"............###44443#..",
@@ -68,7 +70,7 @@ pub(super) const YOLO: Sprite = [
     b".......................",
 ];
 
-pub(super) const MANAGER: Sprite = [
+pub const MANAGER: Sprite = [
     b"..........##...........",
     b".....#...#44#...#......",
     b"....#4###4442###3#.....",
@@ -89,7 +91,7 @@ pub(super) const MANAGER: Sprite = [
     b".....#...........#.....",
 ];
 
-pub(super) const COMMAND: Sprite = [
+pub const COMMAND: Sprite = [
     b"........######.........",
     b"......##444443##.......",
     b".....#4443334432#......",
@@ -110,7 +112,7 @@ pub(super) const COMMAND: Sprite = [
     b"...##......#.....#.....",
 ];
 
-pub(super) const REVIEWER: Sprite = [
+pub const REVIEWER: Sprite = [
     b"..###............##....",
     b".#443##........##42#...",
     b".#34432##....##4432#...",

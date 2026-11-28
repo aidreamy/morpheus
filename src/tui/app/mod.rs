@@ -15,6 +15,7 @@ use morpheus_tui::core::lib::rgba::RGBA;
 
 use crate::component::any_spinner::AnySpinner as AgentSpinner;
 use crate::component::prompt::PromptView;
+use crate::component::prompt_avatar;
 use crate::component::sparkle::SparkleState;
 use crate::config::{LlmConfig, TuiConfig};
 use crate::fallback;
@@ -1862,9 +1863,10 @@ impl App {
         let prompt_budget = footer_y
             .saturating_sub(area.y + 1)
             .saturating_sub(MIN_PROMPT_RESERVE_ROWS);
+        let (_, prompt_width, _) = self.prompt_horizontal_layout(main_area, false);
         let prompt_h = self
             .prompt_view
-            .required_height(main_area.width.saturating_sub(4), prompt_budget);
+            .required_height(prompt_width, prompt_budget);
         let question_h = if self.question_dialog.visible {
             self.question_dialog
                 .required_height(main_area.width.saturating_sub(4))
@@ -1960,6 +1962,33 @@ impl App {
         }
     }
 
+    fn prompt_horizontal_layout(&self, main_area: Rect, raised: bool) -> (u16, u16, u16) {
+        let full_width = main_area.width.saturating_sub(4);
+        if raised {
+            let width = EMPTY_SESSION_PROMPT_MIN_WIDTH
+                .max((main_area.width as f64 * EMPTY_SESSION_PROMPT_RATIO) as u16)
+                .min(full_width);
+            return (main_area.x + (main_area.width - width) / 2, width, 0);
+        }
+
+        let avatar_space = if full_width >= 46
+            && main_area.height >= 10
+            && self
+                .state
+                .current_session()
+                .is_some_and(|session| !session.messages.is_empty())
+        {
+            prompt_avatar::WIDTH + 2
+        } else {
+            0
+        };
+        (
+            main_area.x + 2 + avatar_space,
+            full_width - avatar_space,
+            avatar_space,
+        )
+    }
+
     fn compute_prompt_area(&self) -> Option<Rect> {
         if !matches!(self.mode(), AppMode::Session) {
             return None;
@@ -2010,17 +2039,8 @@ impl App {
                 .current_session()
                 .is_none_or(|s| s.messages.is_empty());
 
-        let full_w = main_area.width.saturating_sub(4);
-        let (prompt_area_x, prompt_area_w) = if is_empty_session {
-            let narrow = std::cmp::max(
-                EMPTY_SESSION_PROMPT_MIN_WIDTH,
-                (main_area.width as f64 * EMPTY_SESSION_PROMPT_RATIO) as u16,
-            )
-            .min(full_w);
-            (main_area.x + (main_area.width - narrow) / 2, narrow)
-        } else {
-            (main_area.x + 2, full_w)
-        };
+        let (prompt_area_x, prompt_area_w, _) =
+            self.prompt_horizontal_layout(main_area, is_empty_session);
 
         // Same responsive budget as `render()` so mouse mapping matches the
         // actually-rendered prompt height on every screen size.
@@ -2091,16 +2111,7 @@ impl App {
                 .state
                 .current_session()
                 .is_none_or(|s| s.messages.is_empty());
-        let full_w = main_area.width.saturating_sub(4);
-        let prompt_area_w = if is_empty_session {
-            std::cmp::max(
-                EMPTY_SESSION_PROMPT_MIN_WIDTH,
-                (main_area.width as f64 * EMPTY_SESSION_PROMPT_RATIO) as u16,
-            )
-            .min(full_w)
-        } else {
-            full_w
-        };
+        let (_, prompt_area_w, _) = self.prompt_horizontal_layout(main_area, is_empty_session);
 
         // Same responsive budget as `render()` so mouse mapping matches the
         // actually-rendered prompt height on every screen size.

@@ -3,6 +3,76 @@ use crate::app::FramePacer;
 use crate::app::render::PendingQueueRow;
 use std::time::Duration;
 
+#[tokio::test]
+async fn prompt_avatar_only_reserves_space_after_the_first_message() {
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+
+    use crate::component::prompt_avatar;
+    use crate::types::{Message, MessageRole, Part, TextPart};
+    use morpheus::harness::Mode;
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state
+        .add_empty_session("avatar-test".into(), "Avatar".into(), 0);
+    app.state.current_session_id = Some("avatar-test".into());
+    app.set_test_size(120, 30);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let raised = app.compute_prompt_area().unwrap();
+    assert_eq!(
+        app.prompt_horizontal_layout(Rect::new(0, 0, 120, 30), true)
+            .2,
+        0
+    );
+
+    app.state
+        .current_session_mut()
+        .unwrap()
+        .messages
+        .push(Message {
+            id: "avatar-message".into(),
+            role: MessageRole::User,
+            parts: vec![Part::Text(TextPart {
+                text: "Hello".into(),
+                synthetic: false,
+            })],
+            created_at: 0,
+            agent: None,
+            model: None,
+        });
+    let lowered = app.compute_prompt_area().unwrap();
+    assert!(lowered.y > raised.y);
+    let (_, _, space) = app.prompt_horizontal_layout(Rect::new(0, 0, 120, 30), false);
+    assert_eq!(space, prompt_avatar::WIDTH + 2);
+    let mut silhouettes = std::collections::HashSet::new();
+    for mode in [
+        Mode::Build,
+        Mode::Ask,
+        Mode::Yolo,
+        Mode::Manager,
+        Mode::Command,
+    ] {
+        app.state.mode = mode;
+        terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+        let buf = terminal.backend().buffer();
+        let x_start = lowered.x - space;
+        let avatar_bottom = lowered.bottom() - prompt_avatar::BOTTOM_GAP;
+        let rows: Vec<String> = (avatar_bottom - prompt_avatar::HEIGHT..avatar_bottom)
+            .map(|y| {
+                (x_start..x_start + prompt_avatar::WIDTH)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains(['▀', '▄', '█'])),
+            "{mode:?}: {rows:?}"
+        );
+        assert!(silhouettes.insert(rows));
+    }
+}
+
 #[test]
 fn frame_pacer_uses_60_fps_when_cheap_and_30_fps_under_load() {
     let mut pacer = FramePacer::default();

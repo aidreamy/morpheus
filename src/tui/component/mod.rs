@@ -8,6 +8,7 @@ pub mod budget;
 pub mod cursor;
 pub mod list_dialog;
 pub mod prompt;
+pub(crate) mod prompt_avatar;
 pub mod prompt_message_box;
 pub mod rag_input;
 pub mod scroll_pill;

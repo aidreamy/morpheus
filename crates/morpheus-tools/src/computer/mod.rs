@@ -34,6 +34,7 @@ pub mod errors;
 pub mod keyboard;
 pub mod mouse;
 mod observation;
+mod pointer_target;
 mod recovery;
 pub mod screenshot;
 pub mod snapshot;
@@ -626,7 +627,8 @@ impl Computer {
                     "reopen names a separate element_id from the same observation and ",
                     "window plus a known reversible press, expand or show_menu. It is ",
                     "attempted once if the primary target disappears. timeout_ms budgets ",
-                    "the whole guarded step. A stopped_at result includes the step status ",
+                    "the whole guarded step. Keyboard input after a guarded action requires ",
+                    "the observed target to hold focus. A stopped_at result includes the step status ",
                     "and can include a fresh subtree. Inspect an uncertain effect before ",
                     "trying the action again.\n\n",
                     "Act on a desktop element AND type as ONE pipeline. A call is a ",
@@ -902,6 +904,7 @@ impl Computer {
                     "Prefer observed with observation_id and element_id from a snapshot ",
                     "or annotated screenshot. For a plain screenshot, pass its ",
                     "observation_id with image_x and image_y from the delivered image. ",
+                    "Observed pointer input requires a verified native window at the point. ",
                     "If that region changed, the step stops before input and may return ",
                     "a fresh crop. Observed targets support click, double_click, ",
                     "right_click, move, scroll and down.\n\n",

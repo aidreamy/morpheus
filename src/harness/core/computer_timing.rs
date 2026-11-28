@@ -120,6 +120,10 @@ impl ComputerCall<'_> {
         }
     }
 
+    pub(super) fn dispatch_succeeded(&mut self, now: Instant, output: &str) {
+        self.dispatch_finished(now, successful_outcome(self.name, output));
+    }
+
     pub(super) fn dispatch_finished(&mut self, now: Instant, outcome: &'static str) {
         self.outcome = outcome;
         if let Some(started) = self.started {
@@ -148,6 +152,24 @@ impl ComputerCall<'_> {
     }
 }
 
+fn successful_outcome(name: &str, output: &str) -> &'static str {
+    match name {
+        "computer_act"
+            if serde_json::from_str::<Value>(output)
+                .is_ok_and(|result| result["stopped_at"].as_u64().is_some()) =>
+        {
+            "stopped"
+        }
+        "computer_control"
+            if serde_json::from_str::<Value>(output)
+                .is_ok_and(|result| result["rejected"].is_string()) =>
+        {
+            "rejected"
+        }
+        _ => "ok",
+    }
+}
+
 impl Drop for ComputerCall<'_> {
     fn drop(&mut self) {
         log::info!(target: LOG_TARGET, "{}", self.record());
@@ -157,6 +179,26 @@ impl Drop for ComputerCall<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_stops_are_visible_in_computer_timing() {
+        let start = Instant::now();
+        let mut timing = ComputerTiming::new(start);
+        for (tool, output, outcome) in [
+            ("computer_act", r#"{"sent":"","stopped_at":1}"#, "stopped"),
+            (
+                "computer_control",
+                r#"{"sent":"","rejected":"stale point"}"#,
+                "rejected",
+            ),
+            ("computer_act", r#"{"sent":"press Save"}"#, "ok"),
+        ] {
+            let mut call = timing.call(tool).unwrap();
+            call.dispatch_started(start);
+            call.dispatch_succeeded(start, output);
+            assert_eq!(call.record()["outcome"], outcome);
+        }
+    }
 
     #[test]
     fn computer_timing_separates_observation_age_approval_and_dispatch() {

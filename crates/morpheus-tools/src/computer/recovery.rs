@@ -1,11 +1,12 @@
 //! Bounded recovery for an observed semantic step.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
-use xa11y::{Element, EventKind, Locator, Role, SelectorGroup, Subscription};
+use xa11y::{Element, EventKind, Locator, Role, Selector, SelectorGroup, Subscription};
+use xa11y_core::selector::matches_simple;
 
 use super::{
     observation::{BoundTarget, Frame, Observations},
@@ -70,6 +71,7 @@ pub(super) fn validate(step: &ComputerAct, guard: &ActGuard) -> Result<(), Strin
 }
 
 pub(super) fn run(
+    cancelled: &AtomicBool,
     store: Option<&Observations>,
     step: &ComputerAct,
     target: &ObservedElement,
@@ -95,11 +97,24 @@ pub(super) fn run(
         }
     };
     let mut sent = None;
-    if let Err(error) = execute(store, step, target, guard, &bound, &mut sent, &mut report) {
+    let budget = Budget::new(step.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS), cancelled);
+    if let Err(error) = execute(
+        budget,
+        store,
+        step,
+        target,
+        guard,
+        &bound,
+        &mut sent,
+        &mut report,
+    ) {
         report.detail = Some(match report.detail.take() {
             Some(preceding) => format!("{preceding}. {error}"),
             None => error,
         });
+        if super::act::ensure_running(cancelled).is_err() {
+            return (sent, report);
+        }
         report.snapshot = fresh_subtree(store, &bound).or_else(|| {
             guard
                 .expect
@@ -121,6 +136,7 @@ fn fresh_subtree(store: &Observations, target: &BoundTarget) -> Option<SnapshotO
 }
 
 fn execute(
+    mut budget: Budget<'_>,
     store: &Observations,
     step: &ComputerAct,
     target: &ObservedElement,
@@ -129,7 +145,6 @@ fn execute(
     sent: &mut Option<String>,
     report: &mut GuardedStep,
 ) -> Result<(), String> {
-    let mut budget = Budget::new(step.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
     let expectations = guard
         .expect
         .iter()
@@ -160,15 +175,17 @@ fn execute(
         budget.events = bound.frame().subscribe();
     }
     budget.ensure_time()?;
-    let mut window = bound.frame().resolve()?;
+    let window = bound.frame().resolve_optional()?;
     check_precondition(precondition.as_ref())?;
-    if let Some(met) = met_outcome(&expectations)? {
+    if let Some(met) = met_outcome(&expectations, false)? {
         report.status = GuardedStatus::AlreadySatisfied;
         report.detail = Some(format!("outcome already satisfied by {met:?}"));
         return Ok(());
     }
+    let mut window =
+        window.ok_or("the observed window or surface changed. Take a fresh observation.")?;
     let mut element = target_in_window(bound, &window)?;
-    if recoverable(element.as_ref())
+    if recoverable(element.as_ref(), step)
         && let Some((opener, action)) = opener.as_ref()
     {
         window = bound.frame().resolve()?;
@@ -176,7 +193,7 @@ fn execute(
         // A menu can reappear between the first read and setup of the
         // subscription. Recheck before toggling or pressing its opener.
         element = target_in_window(bound, &window)?;
-        if recoverable(element.as_ref()) {
+        if recoverable(element.as_ref(), step) {
             let opener = opener.find(&window)?.ok_or_else(|| opener.missing())?;
             let action = navigation_action(*action, &opener)?;
             budget.ensure_time()?;
@@ -199,7 +216,7 @@ fn execute(
     // Poll a narrowly anchored subtree first. Full window resolution is
     // used on a miss to distinguish absence from an unexpected relocation.
     let element = loop {
-        if !recoverable(element.as_ref()) {
+        if !recoverable(element.as_ref(), step) {
             break element.ok_or_else(|| bound.missing())?;
         }
         budget.pause().map_err(|error| {
@@ -216,7 +233,7 @@ fn execute(
     };
 
     check_precondition(precondition.as_ref())?;
-    if let Some(met) = met_outcome(&expectations)? {
+    if let Some(met) = met_outcome(&expectations, false)? {
         report.status = GuardedStatus::AlreadySatisfied;
         report.detail = Some(format!("outcome already satisfied by {met:?}"));
         return Ok(());
@@ -253,12 +270,15 @@ fn execute(
     }
 
     loop {
-        if let Some(met) = met_outcome(&expectations)? {
+        if let Some(met) = met_outcome(&expectations, true)? {
             report.status = GuardedStatus::Confirmed;
             report.detail = Some(format!("confirmed by {met:?}"));
             return Ok(());
         }
-        budget.pause().map_err(|_| {
+        budget.pause().map_err(|error| {
+            if super::act::ensure_running(budget.cancelled).is_err() {
+                return error;
+            }
             let outcomes = expectations.iter().map(|check| check.condition.selector.as_str())
                 .collect::<Vec<_>>().join(", ");
             format!("no expected outcome was verified before the deadline ({outcomes}). The action may have taken effect. Inspect the result before repeating it.")
@@ -273,8 +293,16 @@ fn target_in_window(bound: &BoundTarget, window: &Element) -> Result<Option<Elem
     }
 }
 
-fn recoverable(element: Option<&Element>) -> bool {
-    element.is_none_or(|element| !element.states.visible && element.states.enabled)
+fn recoverable(element: Option<&Element>, step: &ComputerAct) -> bool {
+    element.is_none_or(|element| {
+        !element.states.visible
+            && element.states.enabled
+            && !touch::usable(
+                element,
+                step.action.unwrap_or_default(),
+                step.value.as_deref(),
+            )
+    })
 }
 
 fn navigation_action(action: ReopenAction, element: &Element) -> Result<ActAction, String> {
@@ -291,6 +319,7 @@ fn navigation_action(action: ReopenAction, element: &Element) -> Result<ActActio
 struct Check<'a> {
     condition: &'a UiCondition,
     frame: Arc<Frame>,
+    selector: Selector,
 }
 
 impl<'a> Check<'a> {
@@ -306,67 +335,131 @@ impl<'a> Check<'a> {
         if frame.scope() != target.frame().scope() {
             return Err("guard conditions must stay in the observed app or shell surface".into());
         }
-        Ok(Self { condition, frame })
+        let selector =
+            Selector::parse(condition.selector.trim()).map_err(|error| error.to_string())?;
+        Ok(Self {
+            condition,
+            frame,
+            selector,
+        })
     }
 
-    fn met_in(&self, window: &Element) -> Result<bool, String> {
+    fn evaluate(&self, window: Option<&Element>) -> Result<(bool, Option<Element>), String> {
+        let Some(window) = window else {
+            if !self.frame.can_disappear() {
+                return Err(
+                    "the observed window or surface changed. Take a fresh observation.".into(),
+                );
+            }
+            return Ok((
+                self.condition.value.is_none()
+                    && super::wait::wait_state(self.condition.state.unwrap_or_default())
+                        .is_absence_state(),
+                None,
+            ));
+        };
         let locator = Locator::new(
             window.provider().clone(),
             Some(window.data().clone()),
             self.condition.selector.trim(),
         );
-        let element = super::select_target(&locator, None, TOOL)?;
-        if let Some(expected) = &self.condition.value {
-            Ok(element.as_ref().and_then(|element| element.value.as_ref()) == Some(expected))
+        let mut matches = locator
+            .elements()
+            .map_err(|error| format!("resolve guard condition: {error}"))?;
+        if let [root] = self.selector.segments.as_slice()
+            && matches_simple(window.data(), &root.simple)
+        {
+            matches.push(window.clone());
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "guard selector {:?} matched {} elements",
+                self.condition.selector,
+                matches.len()
+            ));
+        }
+        let element = matches.pop();
+        let met = if let Some(expected) = &self.condition.value {
+            element.as_ref().and_then(|element| element.value.as_ref()) == Some(expected)
         } else {
             let check = super::wait::wait_state(self.condition.state.unwrap_or_default());
-            Ok(check.is_met(element.as_ref().map(Element::data)))
-        }
+            check.is_met(element.as_ref().map(Element::data))
+        };
+        Ok((met, element))
     }
 }
 
 fn check_precondition(precondition: Option<&Check<'_>>) -> Result<(), String> {
-    if let Some(check) = precondition
-        && !check.met_in(&check.frame.read()?)?
-    {
-        return Err(format!(
-            "precondition failed for {:?}",
-            check.condition.selector
-        ));
+    if let Some(check) = precondition {
+        let window = check
+            .frame
+            .read()?
+            .ok_or("the precondition's observed window disappeared")?;
+        check.frame.check_context(&window, &[])?;
+        if !check.evaluate(Some(&window))?.0 {
+            return Err(format!(
+                "precondition failed for {:?}",
+                check.condition.selector
+            ));
+        }
     }
     Ok(())
 }
 
-fn met_outcome<'a>(checks: &[Check<'a>]) -> Result<Option<&'a str>, String> {
-    let mut windows: Vec<(&Arc<Frame>, Element)> = Vec::new();
+struct OutcomeWindow<'a> {
+    frame: &'a Arc<Frame>,
+    window: Option<Element>,
+    expected_changes: Vec<Element>,
+}
+
+fn met_outcome<'a>(checks: &[Check<'a>], after_dispatch: bool) -> Result<Option<&'a str>, String> {
+    let mut windows: Vec<OutcomeWindow<'_>> = Vec::new();
     let mut met = None;
     for check in checks {
-        let window = match windows
+        let index = match windows
             .iter()
-            .position(|(frame, _)| Arc::ptr_eq(frame, &check.frame))
+            .position(|entry| Arc::ptr_eq(entry.frame, &check.frame))
         {
-            Some(index) => &windows[index].1,
+            Some(index) => index,
             None => {
-                windows.push((&check.frame, check.frame.read()?));
-                &windows.last().expect("just added the observed window").1
+                windows.push(OutcomeWindow {
+                    frame: &check.frame,
+                    window: check.frame.read()?,
+                    expected_changes: Vec::new(),
+                });
+                windows.len() - 1
             }
         };
-        if check.met_in(window)? {
+        let entry = &mut windows[index];
+        let (satisfied, element) = check.evaluate(entry.window.as_ref())?;
+        if satisfied {
             met.get_or_insert(check.condition.selector.as_str());
+            if after_dispatch {
+                entry.expected_changes.extend(element);
+            }
+        }
+    }
+    for entry in windows {
+        if let Some(window) = entry.window {
+            entry
+                .frame
+                .check_context(&window, &entry.expected_changes)?;
         }
     }
     Ok(met)
 }
 
-struct Budget {
+struct Budget<'a> {
+    cancelled: &'a AtomicBool,
     started: Instant,
     timeout: Duration,
     events: Option<Subscription>,
 }
 
-impl Budget {
-    fn new(timeout_ms: u64) -> Self {
+impl<'a> Budget<'a> {
+    fn new(timeout_ms: u64, cancelled: &'a AtomicBool) -> Self {
         Self {
+            cancelled,
             started: Instant::now(),
             timeout: Duration::from_millis(timeout_ms),
             events: None,
@@ -378,6 +471,7 @@ impl Budget {
     }
 
     fn ensure_time(&self) -> Result<(), String> {
+        super::act::ensure_running(self.cancelled)?;
         if self.remaining().is_zero() {
             Err("the guarded step reached its deadline.".into())
         } else {
@@ -411,7 +505,7 @@ impl Budget {
                 )
                 .is_ok()
         }) {
-            return Ok(());
+            return self.ensure_time();
         }
         std::thread::sleep(interval.saturating_sub(start.elapsed()));
         self.ensure_time()
@@ -421,6 +515,28 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use crate::computer::act::{ACT_CHAIN_MAX_DEPTH, validate_chain};
+
+    #[test]
+    fn hidden_element_can_be_scrolled_into_view() {
+        use super::{ActAction, ComputerAct, recoverable};
+        use std::time::Duration;
+        use xa11y::App;
+
+        let app =
+            App::by_name_with(xa11y::mock::build_provider(), "TestApp", Duration::ZERO).unwrap();
+        let locator = app.locator("window");
+        locator.minimize().unwrap();
+        let hidden = locator.element().unwrap();
+        assert!(!hidden.states.visible);
+        assert!(recoverable(Some(&hidden), &ComputerAct::default()));
+        assert!(!recoverable(
+            Some(&hidden),
+            &ComputerAct {
+                action: Some(ActAction::ScrollIntoView),
+                ..Default::default()
+            }
+        ));
+    }
 
     #[test]
     fn guard_validation_rejects_invalid_conditions_before_the_chain_runs() {

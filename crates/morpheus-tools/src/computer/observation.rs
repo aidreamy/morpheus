@@ -34,7 +34,10 @@ enum Observation {
 
 impl Observations {
     pub(super) fn tree(&self, tree: TreeCapture) -> Option<String> {
-        (!tree.targets.is_empty()).then(|| self.insert(Observation::Tree(tree.targets)))
+        tree.targets
+            .iter()
+            .any(|target| target.exposed)
+            .then(|| self.insert(Observation::Tree(tree.targets)))
     }
 
     pub(super) fn image(&self, image: Capture) -> Option<String> {
@@ -98,19 +101,21 @@ impl Observations {
             .element_id
             .checked_sub(1)
             .and_then(|index| targets.get(index as usize))
+            .filter(|target| target.exposed)
             .ok_or(
                 "element ID is absent from that observation. Use an ID from the same snapshot.",
             )?;
-        let unique_in_observation = targets
-            .iter()
-            .filter(|other| {
-                Arc::ptr_eq(&element.frame, &other.frame)
-                    && element.identity.label == other.identity.label
-                    && element.ancestors == other.ancestors
-            })
-            .take(2)
-            .count()
-            == 1;
+        let unique_in_observation = element.covered_window
+            && targets
+                .iter()
+                .filter(|other| {
+                    Arc::ptr_eq(&element.frame, &other.frame)
+                        && element.identity.label == other.identity.label
+                        && element.ancestors == other.ancestors
+                })
+                .take(2)
+                .count()
+                == 1;
         Ok(BoundTarget {
             target: element.clone(),
             unique_in_observation,
@@ -254,6 +259,7 @@ struct Identity {
     pid: Option<u32>,
     handle: u64,
     stable_id: Option<String>,
+    bus_name: Option<String>,
 }
 
 impl Identity {
@@ -263,6 +269,11 @@ impl Identity {
             pid: data.pid,
             handle: data.handle,
             stable_id: data.stable_id.clone(),
+            bus_name: data
+                .raw
+                .get("bus_name")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
         }
     }
 
@@ -272,7 +283,11 @@ impl Identity {
 
     fn same_identifier(&self, data: &ElementData) -> bool {
         match (&self.stable_id, &data.stable_id) {
-            (Some(a), Some(b)) => a == b,
+            (Some(a), Some(b)) => {
+                a == b
+                    && self.bus_name.as_deref()
+                        == data.raw.get("bus_name").and_then(|value| value.as_str())
+            }
             (None, None) => self.handle != 0 && self.handle == data.handle,
             _ => false,
         }
@@ -284,7 +299,7 @@ impl Identity {
 pub(super) struct Frame {
     scope: Scope,
     identity: Identity,
-    context: Vec<Label>,
+    context: Vec<Identity>,
 }
 
 impl Frame {
@@ -347,13 +362,27 @@ impl Frame {
     }
 
     fn current_window(&self, read_only: bool) -> Result<Element, String> {
+        self.find_window(read_only)?.ok_or_else(|| {
+            "the observed window or surface changed. Take a fresh observation.".into()
+        })
+    }
+
+    fn find_window(&self, read_only: bool) -> Result<Option<Element>, String> {
         let windows = self.scope.windows()?;
         let mut matches = windows
             .iter()
             .filter(|window| self.identity.same_object(window.data()));
-        let window = matches
-            .next()
-            .ok_or("the observed window or surface changed. Take a fresh observation.")?;
+        let Some(window) = matches.next() else {
+            if windows.iter().any(|window| {
+                window.pid == self.identity.pid && self.identity.same_identifier(window.data())
+            }) {
+                return Err(
+                    "the observed window changed identity or title. Take a fresh observation."
+                        .into(),
+                );
+            }
+            return Ok(None);
+        };
         if matches.next().is_some() {
             return Err(
                 "several windows match the observation. Take a window-scoped observation.".into(),
@@ -372,16 +401,36 @@ impl Frame {
                     .into(),
             );
         }
-        Ok(window.clone())
+        Ok(Some(window.clone()))
     }
 
-    fn check_context(&self, window: &Element) -> Result<(), String> {
+    pub(super) fn check_context(
+        &self,
+        window: &Element,
+        expected_changes: &[Element],
+    ) -> Result<(), String> {
+        let is_expected = |identity: &Identity| {
+            expected_changes.iter().any(|element| {
+                identity.pid == element.pid && identity.same_identifier(element.data())
+            })
+        };
         let current = context(window)?;
-        if current != self.context {
-            let changed = current
+        let before: Vec<_> = self
+            .context
+            .iter()
+            .filter(|identity| !is_expected(identity))
+            .map(|identity| &identity.label)
+            .collect();
+        let after: Vec<_> = current
+            .iter()
+            .filter(|identity| !is_expected(identity))
+            .map(|identity| &identity.label)
+            .collect();
+        if after != before {
+            let changed = after
                 .iter()
-                .find(|label| !self.context.contains(label))
-                .or_else(|| self.context.iter().find(|label| !current.contains(label)));
+                .find(|label| !before.contains(label))
+                .or_else(|| before.iter().find(|label| !after.contains(label)));
             let detail = changed
                 .map(|label| {
                     format!(
@@ -399,15 +448,25 @@ impl Frame {
     }
 
     pub(super) fn resolve(&self) -> Result<Element, String> {
-        let window = self.live_window()?;
-        self.check_context(&window)?;
+        self.resolve_optional()?.ok_or_else(|| {
+            "the observed window or surface changed. Take a fresh observation.".into()
+        })
+    }
+
+    pub(super) fn resolve_optional(&self) -> Result<Option<Element>, String> {
+        let window = self.find_window(false)?;
+        if let Some(window) = &window {
+            self.check_context(window, &[])?;
+        }
         Ok(window)
     }
 
-    pub(super) fn read(&self) -> Result<Element, String> {
-        let window = self.current_window(true)?;
-        self.check_context(&window)?;
-        Ok(window)
+    pub(super) fn read(&self) -> Result<Option<Element>, String> {
+        self.find_window(true)
+    }
+
+    pub(super) fn can_disappear(&self) -> bool {
+        matches!(self.scope, Scope::App { .. }) && self.identity.label.role == Role::Dialog
     }
 
     pub(super) fn refresh(&self) -> Option<Element> {
@@ -446,7 +505,7 @@ impl Frame {
     }
 }
 
-fn context(frame: &Element) -> Result<Vec<Label>, String> {
+fn context(frame: &Element) -> Result<Vec<Identity>, String> {
     let mut context = Vec::new();
     let mut queue = VecDeque::from([(frame.clone(), 0)]);
     let mut visited = 0;
@@ -470,7 +529,7 @@ fn context(frame: &Element) -> Result<Vec<Label>, String> {
         {
             let label = Label::from(element.data());
             if label.name.is_some() || is_window(label.role) {
-                context.push(label);
+                context.push(Identity::new(element.data()));
             }
         }
         if depth < MAX_CONTEXT_DEPTH && visited + queue.len() < MAX_CONTEXT_NODES {
@@ -494,6 +553,7 @@ pub(super) struct TreeCapture {
     windows: Vec<Identity>,
     frames: Vec<Arc<Frame>>,
     targets: Vec<TreeTarget>,
+    coverage: Option<Identity>,
 }
 
 impl TreeCapture {
@@ -513,6 +573,7 @@ impl TreeCapture {
             windows,
             frames: Vec::new(),
             targets: Vec::new(),
+            coverage: None,
         }
     }
 
@@ -523,15 +584,27 @@ impl TreeCapture {
             windows: vec![Identity::new(window.data())],
             frames: Vec::new(),
             targets: Vec::new(),
+            coverage: None,
         }
     }
 
-    pub(super) fn record(&mut self, path: &[Element]) -> Option<u32> {
+    pub(super) fn covering(mut self, root: &Element) -> Self {
+        self.coverage = Some(Identity::new(root.data()));
+        self
+    }
+
+    pub(super) fn record(&mut self, path: &[Element], exposed: bool) -> Option<u32> {
         let target = path.last()?;
         let anchor = match self.scope {
             Scope::App { .. } => window_in_path(path, &self.windows)?,
             Scope::Surface(_) => &self.root,
         };
+        let covered_window = self.coverage.as_ref().is_some_and(|coverage| {
+            coverage.label.role == Role::Application || coverage.same_object(anchor.data())
+        });
+        if !covered_window && !exposed {
+            return None;
+        }
         let frame = if let Some(existing) = self
             .frames
             .iter()
@@ -548,8 +621,12 @@ impl TreeCapture {
             frame,
             identity: Identity::new(target.data()),
             ancestors,
+            exposed,
+            covered_window,
         });
-        u32::try_from(self.targets.len()).ok()
+        exposed
+            .then(|| u32::try_from(self.targets.len()).ok())
+            .flatten()
     }
 }
 
@@ -604,6 +681,8 @@ struct TreeTarget {
     frame: Arc<Frame>,
     identity: Identity,
     ancestors: Vec<Label>,
+    exposed: bool,
+    covered_window: bool,
 }
 
 impl TreeTarget {
@@ -663,9 +742,7 @@ impl TreeTarget {
             .iter()
             .filter(|element| self.identity.same_object(element.data()))
             .collect();
-        if self.identity.stable_id.is_some()
-            && let [element] = original.as_slice()
-        {
+        if let [element] = original.as_slice() {
             return Ok(Some((**element).clone()));
         }
         if unique_in_observation && let [element] = matches.as_slice() {
@@ -700,4 +777,25 @@ fn ancestors_between<'a>(
         .take_while(|element| !frame.same_object(element.data()))
         .map(|element| element.data().into())
         .collect()
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn atspi_object_paths_are_scoped_to_the_bus_name() {
+        let node = |bus: &str| {
+            let mut data = ElementData::for_role(Role::Window);
+            data.name = Some("Editor".into());
+            data.pid = Some(42);
+            data.stable_id = Some("/org/a11y/atspi/accessible/1".into());
+            data.raw.insert("bus_name".into(), serde_json::json!(bus));
+            data
+        };
+        let first = node(":1.20");
+        let identity = Identity::new(&first);
+        assert!(identity.same_object(&node(":1.20")));
+        assert!(!identity.same_object(&node(":1.21")));
+    }
 }

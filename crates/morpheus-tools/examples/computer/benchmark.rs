@@ -6,7 +6,8 @@
 //! under Xvfb with a private session bus. Install Xvfb, xauth, dbus-run-session,
 //! and Python 3 with GTK 3/PyGObject to run it. Output is JSON Lines.
 //! Pass `--observations` for observation binding or `--recovery` for
-//! bounded recovery and effect verification scenarios.
+//! bounded recovery and effect verification scenarios. `--regressions`
+//! checks stale target, focus, cancellation and outcome errors.
 //!
 //! The scripted planner makes its next decision after observing a tool result.
 //! It supplies targets identified in the test observations, giving a
@@ -27,6 +28,8 @@ use morpheus_tools::computer::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+mod regressions;
 use xa11y::{App, AppExt, Point};
 
 const ADD: &str = "button[name='Add server']";
@@ -88,6 +91,14 @@ fn main() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if args.next_if_eq("--regressions").is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(regressions::run())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let samples = args.next().map_or(Ok(3), |value| value.parse::<usize>())?;
     let model_ms = args.next().map_or(Ok(350), |value| value.parse::<u64>())?;
     let approval_ms = args.next().map_or(Ok(75), |value| value.parse::<u64>())?;
@@ -112,6 +123,8 @@ struct Fixture {
 struct FixtureState {
     opened: usize,
     reopened: usize,
+    cover_clicked: usize,
+    add_center: Option<[i32; 2]>,
     saved: Vec<RecordedSave>,
 }
 

@@ -316,6 +316,11 @@ fn control_blocking(
                                     "the observed element is outside its window or surface".into(),
                                 );
                             }
+                            super::pointer_target::verify(
+                                &frame,
+                                point,
+                                super::pointer_target::PointSource::Element,
+                            )?;
                             Ok(point)
                         })
                     }

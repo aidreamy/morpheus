@@ -19,6 +19,8 @@ class Fixture:
         self.content.set_border_width(12)
         self.window.add(self.content)
         self.document_label = Gtk.Label()
+        self.status_label = Gtk.Label()
+        self.content.pack_end(self.status_label, False, False, 0)
         self.actions = Gtk.Button(label="Actions")
         self.actions.connect("clicked", self.show_menu)
         self.menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -26,6 +28,7 @@ class Fixture:
         for widget in (self.document_label, self.actions, self.menu, self.records):
             self.content.pack_start(widget, False, False, 0)
         self.dialog = None
+        self.cover = None
         self.reset()
 
     def show_menu(self, *event):
@@ -59,6 +62,8 @@ class Fixture:
         def finish(widget, response):
             if response == Gtk.ResponseType.OK:
                 name, endpoint = [field.get_text() for field in fields]
+                if self.status_label.get_text() == "Unsaved":
+                    self.status_label.set_text("Saved")
                 self.saved.append(
                     {"document": self.document, "name": name, "endpoint": endpoint}
                 )
@@ -66,6 +71,9 @@ class Fixture:
                     self.add_record(f"{self.document} saved {name}")
                 if self.persist_record:
                     GLib.timeout_add(120, self.add_record, f"Server {name}")
+                if self.switch_on_save:
+                    self.document = "B"
+                    self.document_label.set_text("Document B")
             self.dialog = None
             widget.destroy()
 
@@ -79,7 +87,34 @@ class Fixture:
         row.show()
         return False
 
+    def add_center(self):
+        controls = self.menu.get_children()
+        if not controls:
+            return None
+        control = controls[0]
+        cx, cy = control.translate_coordinates(
+            self.window, control.get_allocated_width() // 2, control.get_allocated_height() // 2
+        )
+        return list(self.window.get_window().get_root_coords(cx, cy))
+
+    def show_cover(self):
+        x, y = self.add_center()
+        self.cover = Gtk.Window(type=Gtk.WindowType.POPUP)
+        self.cover.set_accept_focus(False)
+        button = Gtk.Button(label="Cover")
+        def count_click(*_):
+            self.cover_clicked += 1
+        button.connect("clicked", count_click)
+        self.cover.add(button)
+        self.cover.set_default_size(90, 44)
+        self.cover.move(x - 45, y - 22)
+        self.cover.show_all()
+
     def reset(self):
+        if self.cover is not None:
+            self.cover.destroy()
+            self.cover = None
+        self.cover_clicked = 0
         if self.dialog is not None:
             self.dialog.destroy()
             self.dialog = None
@@ -89,7 +124,9 @@ class Fixture:
         self.reopened = 0
         self.saved = []
         self.hide_confirmation = False
+        self.status_label.set_text("")
         self.persist_record = False
+        self.switch_on_save = False
         for child in self.records.get_children():
             child.destroy()
         self.close_menu()
@@ -119,6 +156,14 @@ class Fixture:
             case "recreate_control":
                 self.close_menu()
                 self.show_menu()
+            case "show_cover":
+                self.show_cover()
+            case "drop_first_control":
+                self.menu.get_children()[0].destroy()
+            case "enable_status":
+                self.status_label.set_text("Unsaved")
+            case "switch_document_on_save":
+                self.switch_on_save = True
             case "close_menu":
                 self.close_menu()
             case "switch_document":
@@ -138,7 +183,7 @@ class Fixture:
                 raise ValueError(f"Unknown fixture command {command!r}")
 
     def respond(self):
-        print(json.dumps({"opened": self.opened, "reopened": self.reopened, "saved": self.saved}), flush=True)
+        print(json.dumps({"opened": self.opened, "reopened": self.reopened, "cover_clicked": self.cover_clicked, "add_center": self.add_center(), "saved": self.saved}), flush=True)
         return False
 
     def read_command(self, stream, _):

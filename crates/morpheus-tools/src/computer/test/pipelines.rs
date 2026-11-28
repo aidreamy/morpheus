@@ -608,7 +608,7 @@ mod touch_surface_tests {
             action: Some(ActAction::Press),
             ..ComputerAct::default()
         };
-        let report = run_step_on_surface(&step, taskbar(), Duration::ZERO, TOOL)
+        let report = run_step_on_surface(&step, taskbar(), Duration::ZERO, TOOL, None)
             .expect("mock taskbar carries buttons");
         assert!(
             report.starts_with("press `button` (Taskbar)"),

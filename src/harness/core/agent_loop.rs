@@ -1757,12 +1757,12 @@ impl Harness {
                         // dispatch_fut dropped here → &mut self released
                     };
                     if let Some(call) = &mut computer_call {
-                        let outcome = match &dispatch_out {
-                            DispatchOut::Ok(_) => "ok",
-                            DispatchOut::Err(_) => "error",
-                            DispatchOut::Stopped => "interrupted",
-                        };
-                        call.dispatch_finished(std::time::Instant::now(), outcome);
+                        let now = std::time::Instant::now();
+                        match &dispatch_out {
+                            DispatchOut::Ok(output) => call.dispatch_succeeded(now, output),
+                            DispatchOut::Err(_) => call.dispatch_finished(now, "error"),
+                            DispatchOut::Stopped => call.dispatch_finished(now, "interrupted"),
+                        }
                     }
                     // The dispatch is over - every stream it emitted carries
                     // the ref; drop it so a LATER non-dispatch emission can

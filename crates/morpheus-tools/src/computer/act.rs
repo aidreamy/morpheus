@@ -25,17 +25,18 @@
 //! chained typing keeps missing the field, click the field element there
 //! instead.
 //!
-//! Cancellation caveat: the blocking actions run on tokio's blocking pool
-//! and CANNOT be interrupted by dropping the future. If the caller aborts
-//! an `act` that is still auto-waiting, the underlying `spawn_blocking`
-//! task keeps running and the action may still fire once the element
-//! appears. Callers that need hard cancellation must gate the tool call
-//! itself (the harness-level authorization), not rely on future drops.
+//! Dropping the call cancels pending actions at the next input boundary.
+//! The OS may still finish an input operation already dispatched to it.
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use super::keyboard::{self, MAX_WAIT_MS};
 use super::observation::Observations;
 use super::recovery;
 use super::touch;
-use super::types::{ActOutput, ComputerAct, GuardedStatus};
+use super::types::{ActOutput, ComputerAct, GuardedStatus, ObservedElement};
 
 /// Maximum number of steps in a `then` pipeline (the root step included) -
 /// the same cap `computer_control` uses, so the two pipelines behave alike.
@@ -67,9 +68,27 @@ pub(super) async fn act_with(
     validate_chain(input, ACT_CHAIN_MAX_DEPTH)?;
     // `spawn_blocking` needs 'static - clone the (small) input struct in.
     let owned = input.clone();
-    tokio::task::spawn_blocking(move || act_blocking(&owned, observations.as_ref()))
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+    tokio::task::spawn_blocking(move || act_blocking(&owned, observations.as_ref(), &cancelled))
         .await
         .map_err(|e| format!("computer_act: blocking task failed: {e}"))?
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+pub(super) fn ensure_running(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        Err("computer_act: the call was canceled before sending input".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Validate the WHOLE chain up front (shape + per-step rules) before any
@@ -269,6 +288,7 @@ pub(crate) fn chain_needs_sim(step: &ComputerAct) -> bool {
 fn act_blocking(
     input: &ComputerAct,
     observations: Option<&Observations>,
+    cancelled: &AtomicBool,
 ) -> Result<ActOutput, String> {
     let sim = if chain_needs_sim(input) {
         Some(keyboard::shared_sim().map_err(|e| format!("computer_act: input backend: {e}"))?)
@@ -280,13 +300,16 @@ fn act_blocking(
     // the exact step and everything that completed.
     let mut completed = Vec::new();
     let mut guarded_steps = Vec::new();
+    let mut guarded_focus = None;
     let mut stopped_at = None;
     let mut error = None;
     let mut index = 1;
     let mut step = input;
     loop {
+        ensure_running(cancelled)?;
         if let (Some(guard), Some(target)) = (&step.guard, &step.observed) {
-            let (sent, report) = recovery::run(observations, step, target, guard, index);
+            let (sent, report) = recovery::run(cancelled, observations, step, target, guard, index);
+            guarded_focus = Some(target);
             completed.extend(sent);
             let stopped = matches!(
                 report.status,
@@ -298,7 +321,7 @@ fn act_blocking(
                 break;
             }
         } else {
-            let sent = match run_step(sim.as_ref(), step, observations) {
+            let sent = match run_step(sim.as_ref(), step, observations, guarded_focus, cancelled) {
                 Ok(sent) => sent,
                 Err(cause) if !guarded_steps.is_empty() => {
                     stopped_at = Some(index);
@@ -315,6 +338,11 @@ fn act_blocking(
                     });
                 }
             };
+            if guarded_focus.is_some()
+                && let Some(target) = &step.observed
+            {
+                guarded_focus = Some(target);
+            }
             completed.push(format!("{sent}{}", step_feedback(step)));
         }
         let Some(next) = &step.then else { break };
@@ -353,6 +381,8 @@ fn run_step(
     sim: Option<&xa11y::InputSim>,
     step: &ComputerAct,
     observations: Option<&Observations>,
+    guarded_focus: Option<&ObservedElement>,
+    cancelled: &AtomicBool,
 ) -> Result<String, String> {
     // Wait step: a plain pause (validated standalone).
     if let Some(ms) = step.wait {
@@ -371,6 +401,18 @@ fn run_step(
     let key = step.key.as_deref();
     let text = step.text.as_deref();
     if keyboard::is_keyboard_step(key, text) {
+        if let Some(target) = guarded_focus {
+            let (element, _) = observations
+                .ok_or("guarded actions require a Computer session")?
+                .element(target, true)?;
+            if !element.states.focused {
+                return Err(
+                    "keyboard input stopped because the observed element does not hold focus"
+                        .into(),
+                );
+            }
+        }
+        ensure_running(cancelled)?;
         let sim = sim.expect("chain_needs_sim: a keyboard step guarantees a simulator");
         keyboard::run_keyboard_step(
             sim,
@@ -385,8 +427,9 @@ fn run_step(
         let (element, _) = observations
             .ok_or("observed actions require a Computer session")?
             .element(target, false)?;
+        ensure_running(cancelled)?;
         touch::run_observed(step, &element, "computer_act")
     } else {
-        touch::run_step(step, "computer_act")
+        touch::run_cancellable(step, "computer_act", Some(cancelled))
     }
 }

@@ -150,13 +150,13 @@ fn render_root(
     };
     let mut capture = observation
         .as_ref()
-        .map(|(_, scope)| TreeCapture::new(scope.clone(), &scope_root));
+        .map(|(_, scope)| TreeCapture::new(scope.clone(), &scope_root).covering(&root));
     let mut ancestry = if capture.is_some() {
         parents(&root)
     } else {
         Vec::new()
     };
-    let mut budget = usize::MAX;
+    let mut budget = MAX_NODES + 1;
     let tree = build_state_tree(
         &root,
         max_depth,
@@ -214,8 +214,7 @@ fn build_state_tree(
     ancestry.push(element.clone());
     let element_id = capture
         .as_mut()
-        .filter(|_| actionable(data))
-        .and_then(|tree| tree.record(ancestry));
+        .and_then(|tree| tree.record(ancestry, actionable(data)));
     let states = ElementStates::from_state_set(&data.states);
     *budget -= 1;
     let mut children_not_read = max_depth.is_some_and(|d| depth >= d);

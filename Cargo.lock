@@ -7376,7 +7376,9 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tree-sitter",
+ "x11rb 0.14.0",
  "xa11y",
+ "xa11y-core",
 ]
 
 [[package]]

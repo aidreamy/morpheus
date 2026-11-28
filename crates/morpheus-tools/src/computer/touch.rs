@@ -12,7 +12,7 @@
 //! Exception kept from the former `computer_touch`: `scroll_into_view`
 //! waits only for the element to EXIST - its purpose is to bring a
 //! not-yet-visible element into view, so visibility would deadlock it.
-use std::time::Duration;
+use std::{sync::atomic::AtomicBool, time::Duration};
 
 use super::snapshot::DEFAULT_TIMEOUT_MS;
 use super::types::{ActAction, ComputerAct};
@@ -118,6 +118,14 @@ pub fn validate(step: &ComputerAct, tool: &str) -> Result<(), String> {
 /// surface), match the selector (auto-waiting for visible + enabled),
 /// invoke the action. Returns the step's report fragment.
 pub fn run_step(step: &ComputerAct, tool: &str) -> Result<String, String> {
+    run_cancellable(step, tool, None)
+}
+
+pub(super) fn run_cancellable(
+    step: &ComputerAct,
+    tool: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<String, String> {
     if step.observed.is_some() {
         return Err(format!(
             "{tool}: observed targets require a Computer session"
@@ -135,11 +143,11 @@ pub fn run_step(step: &ComputerAct, tool: &str) -> Result<String, String> {
     if let Some(surface_kind) = step.surface {
         let surface =
             super::surface::resolve(surface_kind, timeout).map_err(|e| format!("{tool}: {e}"))?;
-        return run_step_on_surface(step, surface, timeout, tool);
+        return run_step_on_surface(step, surface, timeout, tool, cancelled);
     }
     let app = super::resolve_app(step.name.as_deref(), step.pid, timeout, tool)?;
     let locator = app.locator(selector.trim());
-    dispatch_action(&locator, action, step, app.name, timeout, tool)
+    dispatch_action(&locator, action, step, app.name, timeout, tool, cancelled)
 }
 
 /// Run a validated semantic step against an ALREADY-RESOLVED surface -
@@ -150,6 +158,7 @@ pub(crate) fn run_step_on_surface(
     surface: xa11y::ShellSurface,
     timeout: Duration,
     tool: &str,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let selector = step
         .selector
@@ -157,7 +166,15 @@ pub(crate) fn run_step_on_surface(
         .expect("validated: semantic step carries a selector");
     let action = step.action.unwrap_or_default();
     let locator = surface.locator(selector.trim());
-    dispatch_action(&locator, action, step, surface.name, timeout, tool)
+    dispatch_action(
+        &locator,
+        action,
+        step,
+        surface.name,
+        timeout,
+        tool,
+        cancelled,
+    )
 }
 
 /// Invoke the action on an already-built locator and format the report
@@ -169,13 +186,16 @@ fn dispatch_action(
     target_name: String,
     timeout: Duration,
     tool: &str,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let selector = step
         .selector
         .as_deref()
         .expect("validated: semantic step carries a selector");
     let deadline = std::time::Instant::now();
+    let check_cancelled = || cancelled.map_or(Ok(()), super::act::ensure_running);
     let element = loop {
+        check_cancelled()?;
         if let Some(element) = super::select_target(locator, step.nth, tool)?
             && usable(&element, action, step.value.as_deref())
         {
@@ -189,6 +209,7 @@ fn dispatch_action(
         }
         std::thread::sleep(remaining.min(Duration::from_millis(50)));
     };
+    check_cancelled()?;
     dispatch(&element, action, step, tool, false)?;
     Ok(format!(
         "{} `{}` ({})",
@@ -362,6 +383,7 @@ mod tests {
             app.name,
             Duration::ZERO,
             "computer_act",
+            None,
         )
         .expect("restore must reach the hidden window");
         assert!(locator.element().unwrap().states.visible);

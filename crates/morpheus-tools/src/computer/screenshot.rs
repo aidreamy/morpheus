@@ -288,7 +288,7 @@ fn annotated_blocking(
                 .and_then(|element| {
                     let mut path = parents(element);
                     path.push(element.clone());
-                    tree.as_mut()?.record(&path)
+                    tree.as_mut()?.record(&path, true)
                 });
             LegendEntryOutput {
                 element_id,

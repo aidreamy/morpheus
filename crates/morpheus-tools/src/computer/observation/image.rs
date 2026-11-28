@@ -102,7 +102,7 @@ impl Capture {
                 crop,
             }
         };
-        if let Err(reason) = self.frame.check_context(&window) {
+        if let Err(reason) = self.frame.check_context(&window, &[]) {
             return Err(retry(&reason));
         }
         if bounds.width != self.bounds.width || bounds.height != self.bounds.height {
@@ -134,6 +134,11 @@ impl Capture {
                 "The pixels around the target changed or could not be verified.",
             ));
         }
+        super::super::pointer_target::verify(
+            &window,
+            translated,
+            super::super::pointer_target::PointSource::Image,
+        )?;
         Ok(translated)
     }
 }

@@ -1,7 +1,8 @@
 //! Registry of BACKGROUND sub-agent tasks (`subagent_call` with
 //! `run_in_background: true`).
 //!
-//! The registry is PROCESS-WIDE on purpose: the TUI builds a fresh
+//! The registry lives for the process so tasks can survive a turn. Each
+//! task belongs to the session that registered it. The frontends build a fresh
 //! [`Harness`](super::core::Harness) for every turn, while a background
 //! sub-agent outlives the turn that spawned it - a per-harness registry
 //! would lose every task the moment the spawning loop ends. Completion
@@ -45,6 +46,8 @@ impl BackgroundStatus {
 struct BackgroundTask {
     id: String,
     agent: String,
+    /// Stable chat ID across turns, or the default session for unscoped callers.
+    session: Option<String>,
     /// Routing identity of the `subagent_call` that spawned this task (the
     /// per-call ref the TUI bound the window with at `ToolCall` time). The
     /// completion notification carries it back so the report lands in ITS
@@ -113,12 +116,22 @@ fn now_ms() -> u64 {
 /// silently drop the push). Only fully-delivered finished tasks are reclaim
 /// candidates.
 pub fn register(agent: &str, input_preview: &str, call_ref: Option<String>) -> String {
+    register_for_session(None, agent, input_preview, call_ref)
+}
+
+pub(crate) fn register_for_session(
+    session: Option<&str>,
+    agent: &str,
+    input_preview: &str,
+    call_ref: Option<String>,
+) -> String {
     let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
     state.next_id += 1;
     let id = format!("bg-{}", state.next_id);
     state.tasks.push(BackgroundTask {
         id: id.clone(),
         agent: agent.to_string(),
+        session: session.map(str::to_owned),
         call_ref,
         input_preview: truncate_head(input_preview, INPUT_PREVIEW_CHARS),
         status: BackgroundStatus::Running,
@@ -154,24 +167,36 @@ pub fn register(agent: &str, input_preview: &str, call_ref: Option<String>) -> S
 /// second spawn for the same agent while one is running must not resume the
 /// SAME remote session (two interleaved turns in one session).
 pub fn running_task_for(agent: &str) -> Option<String> {
+    running_task_for_session(None, agent)
+}
+
+pub(crate) fn running_task_for_session(session: Option<&str>, agent: &str) -> Option<String> {
     let state = registry().lock().unwrap_or_else(|p| p.into_inner());
     state
         .tasks
         .iter()
-        .find(|t| t.agent == agent && t.status == BackgroundStatus::Running)
+        .find(|t| {
+            t.session.as_deref() == session
+                && t.agent == agent
+                && t.status == BackgroundStatus::Running
+        })
         .map(|t| t.id.clone())
 }
 
-/// Whether any background task is currently RUNNING (process-wide).
+/// Whether the session has a running background task.
 ///
 /// Read by the top-level agent loop at its natural-completion point: the
 /// turn does not end while work it spawned is still outstanding.
 pub fn has_running_tasks() -> bool {
+    has_running_tasks_for_session(None)
+}
+
+pub(crate) fn has_running_tasks_for_session(session: Option<&str>) -> bool {
     let state = registry().lock().unwrap_or_else(|p| p.into_inner());
     state
         .tasks
         .iter()
-        .any(|t| t.status == BackgroundStatus::Running)
+        .any(|t| t.session.as_deref() == session && t.status == BackgroundStatus::Running)
 }
 
 /// Record the outcome of a background task. Called by the sub-agent's own
@@ -194,15 +219,25 @@ pub fn complete(task_id: &str, output: Option<String>, error: Option<String>) {
 }
 
 /// The `subagent_status` tool result. With a `task_id`: that task's JSON
-/// record, or an error object naming the known ids. Without: every task's
-/// record (oldest first), `[]` when there are none.
+/// record, or an error listing the session's known IDs. Without an ID, returns
+/// the session's tasks oldest first.
 pub fn status_report(task_id: Option<&str>) -> String {
+    status_report_for_session(None, task_id)
+}
+
+pub(crate) fn status_report_for_session(session: Option<&str>, task_id: Option<&str>) -> String {
     let state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let tasks = || {
+        state
+            .tasks
+            .iter()
+            .filter(|task| task.session.as_deref() == session)
+    };
     match task_id {
-        Some(id) => match state.tasks.iter().find(|t| t.id == id) {
+        Some(id) => match tasks().find(|t| t.id == id) {
             Some(task) => entry_json(task).to_string(),
             None => {
-                let known: Vec<&str> = state.tasks.iter().map(|t| t.id.as_str()).collect();
+                let known: Vec<&str> = tasks().map(|t| t.id.as_str()).collect();
                 serde_json::json!({
                     "error": format!("no background task with id '{id}'"),
                     "known_tasks": known,
@@ -211,7 +246,7 @@ pub fn status_report(task_id: Option<&str>) -> String {
             }
         },
         None => {
-            let entries: Vec<serde_json::Value> = state.tasks.iter().map(entry_json).collect();
+            let entries: Vec<serde_json::Value> = tasks().map(entry_json).collect();
             serde_json::Value::Array(entries).to_string()
         }
     }
@@ -241,18 +276,22 @@ fn entry_json(task: &BackgroundTask) -> serde_json::Value {
     entry
 }
 
-/// Drain the completion notifications of every finished-but-undelivered
-/// task, marking them delivered. Called by the TOP-LEVEL agent loop at the
-/// start of each iteration (nested agents must not drain - a notification
-/// would otherwise be injected into the sub-agent's context instead of the
-/// main agent's). Empty when nothing finished since the last drain.
-/// Each ready note pairs with its task's spawn-time `call_ref` so the TUI
-/// can route the completion to the EXACT window that call opened.
+/// Drain the default session's finished-but-undelivered tasks, marking
+/// them delivered. Each note keeps the spawning tool call's routing reference.
 pub fn take_ready_notifications() -> Vec<(String, Option<String>)> {
+    take_ready_notifications_for_session(None)
+}
+
+pub(crate) fn take_ready_notifications_for_session(
+    session: Option<&str>,
+) -> Vec<(String, Option<String>)> {
     let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
     let mut notes = Vec::new();
     for task in &mut state.tasks {
-        if task.status == BackgroundStatus::Running || task.notified {
+        if task.session.as_deref() != session
+            || task.status == BackgroundStatus::Running
+            || task.notified
+        {
             continue;
         }
         task.notified = true;
@@ -530,6 +569,49 @@ mod tests {
         // Completion clears the busy state.
         complete(&id, Some("done".to_string()), None);
         assert_eq!(running_task_for("agent-busy"), None);
+    }
+
+    #[test]
+    fn background_reports_stay_with_the_originating_chat_across_turns() {
+        let _guard = registry_lock();
+        let left = Some("left-chat");
+        let right = Some("right-chat");
+        let left_task =
+            register_for_session(left, "same-agent", "left prompt", Some("left-call".into()));
+
+        assert!(has_running_tasks_for_session(left));
+        assert!(!has_running_tasks_for_session(right));
+        assert_eq!(running_task_for_session(right, "same-agent"), None);
+
+        let right_task = register_for_session(
+            right,
+            "same-agent",
+            "right prompt",
+            Some("right-call".into()),
+        );
+        complete(&left_task, Some("left report".into()), None);
+        complete(&right_task, Some("right report".into()), None);
+
+        let list = status_report_for_session(right, None);
+        assert!(list.contains("right report"));
+        assert!(!list.contains("left report"));
+        let unknown = status_report_for_session(right, Some(&left_task));
+        assert!(unknown.contains("no background task"));
+        assert!(!unknown.contains("left report"));
+
+        let other_notes = take_ready_notifications_for_session(right);
+        assert_eq!(other_notes.len(), 1);
+        assert!(other_notes[0].0.contains("right report"));
+        assert_eq!(other_notes[0].1.as_deref(), Some("right-call"));
+        assert!(take_ready_notifications_for_session(None).is_empty());
+
+        // A later turn uses the same stable chat ID.
+        let later_turn = String::from("left-chat");
+        let notes = take_ready_notifications_for_session(Some(later_turn.as_str()));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].0.contains("left report"));
+        assert_eq!(notes[0].1.as_deref(), Some("left-call"));
+        assert!(take_ready_notifications_for_session(left).is_empty());
     }
 
     #[test]

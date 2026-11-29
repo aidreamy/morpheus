@@ -519,12 +519,8 @@ impl Harness {
             // never drain: a notification belongs to the top-level agent's
             // context (see `as_nested`).
             //
-            // Single-main-loop assumption: the registry is process-wide and
-            // every non-nested loop drains it. morpheus runs one top-level agent
-            // loop per process, so ownership is unambiguous; if two
-            // top-level loops ever run concurrently, a notification can land
-            // in the other session's context - revisit then (e.g. an
-            // owner-session tag on each task).
+            // Only the chat that registered a task can drain its report, even
+            // when another chat is running or the originating turn has ended.
             // The manager loop (the /agents split's morpheus coworker) must not drain
             // the TOP-LEVEL background registry either: those notifications
             // belong to the main chat loop's context (the same rule a
@@ -534,7 +530,7 @@ impl Harness {
                 if self.nested || self.coworkers_requester != super::agent_coworkers::MAIN {
                     Vec::new()
                 } else {
-                    background::take_ready_notifications()
+                    background::take_ready_notifications_for_session(self.background_session())
                 };
             if !background_notes.is_empty() {
                 for (note, note_call_ref) in background_notes {
@@ -2401,15 +2397,14 @@ impl Harness {
                 // model responds to them; Esc interrupts the wait and ends
                 // the turn normally (undelivered notifications survive in
                 // the registry and drain on the next turn).
-                if !self.nested && background::has_running_tasks() {
+                let background_session = self.background_session();
+                if !self.nested && background::has_running_tasks_for_session(background_session) {
                     log::debug!(
                         "run_agent_loop WAITING for background sub-agent tasks before Done"
                     );
-                    let exit = Self::wait_for_outstanding(
-                        &stop_signal,
-                        &queued_input,
-                        background::has_running_tasks,
-                    )
+                    let exit = Self::wait_for_outstanding(&stop_signal, &queued_input, || {
+                        background::has_running_tasks_for_session(background_session)
+                    })
                     .await;
                     // Esc during the wait ends the turn normally: no
                     // injection, fall through to the standard Done path
@@ -2425,7 +2420,7 @@ impl Harness {
                     {
                         Vec::new()
                     } else {
-                        background::take_ready_notifications()
+                        background::take_ready_notifications_for_session(background_session)
                             .into_iter()
                             .map(|(note, call_ref)| ("subagent_status".to_string(), note, call_ref))
                             .collect()

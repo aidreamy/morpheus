@@ -362,6 +362,19 @@ impl Harness {
         self
     }
 
+    /// Route background reports to the same chat across successive harnesses.
+    #[must_use]
+    pub fn with_background_session(mut self, session_id: String) -> Self {
+        if let Some(tools) = &mut self.morpheus_tools {
+            tools.background_session = Some(session_id);
+        }
+        self
+    }
+
+    pub(super) fn background_session(&self) -> Option<&str> {
+        self.morpheus_tools.as_ref()?.background_session.as_deref()
+    }
+
     /// Mark this harness as an INTERNAL SUB-AGENT (a nested harness).
     ///
     /// Set by [`Self::run_internal_subagent`] on the nested harness. A

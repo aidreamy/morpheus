@@ -120,7 +120,8 @@ impl Harness {
                 })
                 .to_string(),
             }),
-            "subagent_status" => Some(background::status_report(
+            "subagent_status" => Some(background::status_report_for_session(
+                self.background_session(),
                 tc.arguments.get("task_id").and_then(|v| v.as_str()),
             )),
             // `agents_call` is an ASYNC harness tool: its `wait` mode awaits

@@ -148,7 +148,12 @@ impl Harness {
                 // model, then return the spawn receipt immediately. The
                 // foreground path is untouched (task_id = None).
                 let task_id = input.run_in_background.then(|| {
-                    background::register("internal", &call_input, self.active_call_ref.clone())
+                    background::register_for_session(
+                        self.background_session(),
+                        "internal",
+                        &call_input,
+                        self.active_call_ref.clone(),
+                    )
                 });
                 return self
                     .run_internal_subagent(

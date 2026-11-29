@@ -166,6 +166,7 @@ pub struct MorpheusTools {
     /// spawns of the same agent CLI share the agent name but never this
     /// ref (the input1↔output1 cross-pairing bug).
     active_call_ref: std::sync::Mutex<Option<String>>,
+    pub(super) background_session: Option<String>,
     /// Shared stop flag for interruptible tools (Phase 5): the agent loop's
     /// `stop_signal` reaches a running `subagent_call` through this, turning
     /// an ESC into a spec-conformant ACP `session/cancel` - the only way a
@@ -242,6 +243,7 @@ impl MorpheusTools {
             pending_images: Mutex::new(None),
             event_tx: None,
             active_call_ref: std::sync::Mutex::new(None),
+            background_session: None,
             stop_signal: None,
             #[cfg(feature = "embed")]
             local_base_urls: std::collections::HashMap::new(),
@@ -1669,7 +1671,10 @@ impl Tools for MorpheusTools {
                     // `continue_session: false` opens an independent session
                     // and skips the guard.
                     if input.continue_session
-                        && let Some(running) = super::background::running_task_for(&agent)
+                        && let Some(running) = super::background::running_task_for_session(
+                            self.background_session.as_deref(),
+                            &agent,
+                        )
                     {
                         return Err(format!(
                             "agent '{agent}' already has a background task running ({running}). \
@@ -1677,8 +1682,12 @@ impl Tools for MorpheusTools {
                              continue_session: false for an independent session."
                         ));
                     }
-                    let task_id =
-                        super::background::register(&agent, &call_input, call_ref.clone());
+                    let task_id = super::background::register_for_session(
+                        self.background_session.as_deref(),
+                        &agent,
+                        &call_input,
+                        call_ref.clone(),
+                    );
                     let recorder = self.subagent.session_recorder();
                     let event_tx_bg = self.event_tx.clone();
                     let cwd = self.project_root().clone();
@@ -1832,7 +1841,10 @@ impl Tools for MorpheusTools {
                 // but the detached background turn is not). Same opt-out:
                 // `continue_session: false` opens an independent session.
                 if input.continue_session
-                    && let Some(running) = super::background::running_task_for(&agent)
+                    && let Some(running) = super::background::running_task_for_session(
+                        self.background_session.as_deref(),
+                        &agent,
+                    )
                 {
                     return Err(format!(
                         "agent '{agent}' has a background task still running ({running}). \

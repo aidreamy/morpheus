@@ -120,7 +120,7 @@ impl Chat {
     pub(super) fn run_turn(&mut self, input: String, cx: &mut Context<Self>) {
         let config = self.config.clone();
         let context = self.context.clone();
-        let cache_key = self.session_id.clone();
+        let session_id = self.session_id.clone();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (answer, answer_rx) = mpsc::unbounded_channel();
         let (permission, perm_rx) = mpsc::unbounded_channel();
@@ -145,7 +145,7 @@ impl Chat {
                 Mode::Command | Mode::Yolo => Mode::Build,
                 mode => mode,
             };
-            let mut assembly = config.assembly(mode, context, Some(cache_key));
+            let mut assembly = config.assembly(mode, context, Some(session_id.clone()));
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));
@@ -156,7 +156,7 @@ impl Chat {
                 result = assemble(assembly, &event_tx) => result,
             };
             let mut harness = match assembled {
-                Ok(harness) => harness.with_hooks(
+                Ok(harness) => harness.with_background_session(session_id).with_hooks(
                     &enabled_hooks(&config.hooks, PRE_TOOL_USE_EVENT),
                     &enabled_hooks(&config.hooks, POST_TOOL_USE_EVENT),
                     &config.cwd,

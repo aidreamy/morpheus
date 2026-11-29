@@ -75,7 +75,8 @@ impl Chat {
             config,
             worktree: None,
             changing_worktree: false,
-            session_id: generate_session_id(),
+            // Tabs created in the same millisecond still need distinct session IDs.
+            session_id: format!("{}-{}", generate_session_id(), cx.entity_id()),
             title: String::new(),
             messages: Vec::new(),
             context: None,

@@ -7,6 +7,7 @@ use gpui::Context;
 use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
 use morpheus::harness::{
     ContextManagerState, HarnessEvent, Mode, PermissionAction, context::ContextItem,
+    events::ToastVariant,
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{Message, MessageRole, Part, ToolStatus};
@@ -273,6 +274,15 @@ impl Chat {
                         args,
                     });
                 }
+            }
+            HarnessEvent::Toast { message, variant } => {
+                // The desktop has no toast overlay: actionable warnings are
+                // surfaced in the chat's notice row, and stay there until the
+                // next prompt replaces them.
+                if matches!(variant, ToastVariant::Warning | ToastVariant::Error) {
+                    self.notice = Some(message);
+                }
+                return false;
             }
             HarnessEvent::QuestionRequest { .. } => {
                 let _ = turn

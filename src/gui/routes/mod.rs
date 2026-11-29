@@ -4,7 +4,10 @@ pub(crate) mod router;
 pub(crate) mod session;
 pub(crate) mod settings;
 
-use gpui::{Div, Stateful, div, prelude::*, px};
+use gpui::{
+    App, ClickEvent, Context, Div, KeyDownEvent, Modifiers, Stateful, WeakEntity, Window, div,
+    prelude::*, px,
+};
 
 use crate::{theme::Theme, ui::button};
 
@@ -17,6 +20,52 @@ pub(crate) struct Saved {
 pub(crate) struct ProviderChange {
     pub(crate) previous: String,
     pub(crate) replacement: Option<String>,
+}
+
+/// Move focus between the route's controls on Tab/Shift+Tab. The prompt
+/// fields do not consume Tab in single-line mode, so the route container
+/// handles it for every focusable control below.
+pub(super) fn handle_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    if event.keystroke.key != "tab" {
+        return;
+    }
+    let modifiers = event.keystroke.modifiers;
+    if modifiers == Modifiers::none() {
+        window.focus_next();
+        cx.stop_propagation();
+    } else if modifiers
+        == (Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        })
+    {
+        window.focus_prev();
+        cx.stop_propagation();
+    }
+}
+
+/// Attach a route action to a button. The shared button is focusable and a
+/// tab stop, and GPUI turns Enter/Space on a focused element with a click
+/// listener into a click, so the keyboard and mouse paths run this same
+/// closure.
+pub(super) fn activate<T: 'static>(
+    cx: &mut Context<T>,
+    button: Stateful<Div>,
+    action: impl Fn(&mut T, &mut Context<T>) + 'static,
+) -> Stateful<Div> {
+    button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx)))
+}
+
+/// [`activate`] for rows built inside a list whose render closure gets the
+/// view as a weak entity instead of a `Context`.
+pub(super) fn activate_weak<T: 'static>(
+    view: WeakEntity<T>,
+    button: Stateful<Div>,
+    action: impl Fn(&mut T, &mut Context<T>) + 'static,
+) -> Stateful<Div> {
+    button.on_click(move |_: &ClickEvent, _, cx: &mut App| {
+        let _ = view.update(cx, |this, cx| action(this, cx));
+    })
 }
 
 pub(super) fn content() -> Stateful<Div> {

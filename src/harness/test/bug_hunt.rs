@@ -307,7 +307,7 @@ async fn bug06_fallback_switch_loses_native_tools() {
         .with_mock_stream(Err("connector down"))
         .with_fallbacks(vec![("claude".into(), "claude-sonnet-4-5".into())]);
 
-    let (h, _events) = run_loop_and_collect(h, "hello").await;
+    let (h, events) = run_loop_and_collect(h, "hello").await;
 
     assert_eq!(
         h.connector_provider(),
@@ -317,6 +317,14 @@ async fn bug06_fallback_switch_loses_native_tools() {
     assert!(
         h.connector_has_tools(),
         "BUG-06: fallback connector has NO native tool definitions (init_native_tools not re-run after switch)"
+    );
+    // The failed attempt's partial reply must be discarded before the
+    // fallback re-streams, like every other retry path.
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::ClearAssistant)),
+        "the fallback switch must clear the failed attempt's partial reply"
     );
 }
 

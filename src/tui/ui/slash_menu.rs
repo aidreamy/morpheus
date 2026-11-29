@@ -562,6 +562,17 @@ mod tests {
             inventory_names.len(),
             "no duplicate scope rows: {inventory_names:?}"
         );
+        // The length comparison above cannot fail on a duplicate inside
+        // `Command::ALL` paired with a missing menu row; compare DISTINCT
+        // metadata names against the inventory size too.
+        let mut distinct = inventory_names.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            Command::ALL.len(),
+            "duplicate command metadata names: {inventory_names:?}"
+        );
     }
 
     /// The classification the product rules pin down: the TUI's own controls

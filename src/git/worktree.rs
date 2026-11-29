@@ -60,12 +60,24 @@ fn split_args(tail: &str) -> Option<Vec<String>> {
                 in_quotes = !in_quotes;
                 has_token = true;
             }
-            '\\' if in_quotes => {
-                if let Some(escaped) = chars.next() {
+            '\\' if in_quotes => match chars.next() {
+                // Only a quote or a backslash is an escape inside the quotes.
+                Some(escaped @ ('"' | '\\')) => {
                     current.push(escaped);
                     has_token = true;
                 }
-            }
+                // Any other character keeps its literal backslash, so a
+                // quoted Windows path (`C:\Users\Ada\my tree`) survives.
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                    has_token = true;
+                }
+                None => {
+                    current.push('\\');
+                    has_token = true;
+                }
+            },
             ch if ch.is_whitespace() && !in_quotes => {
                 if has_token {
                     out.push(std::mem::take(&mut current));
@@ -989,6 +1001,17 @@ mod tests {
         assert_eq!(
             split_args(r#"add "a\"b" feat"#).expect("well-formed"),
             vec!["add", "a\"b", "feat"]
+        );
+        // A backslash before an ordinary character is literal, so a quoted
+        // Windows path keeps its separators.
+        assert_eq!(
+            split_args(r#"add "C:\Users\Ada\my tree" feat"#).expect("well-formed"),
+            vec!["add", r"C:\Users\Ada\my tree", "feat"]
+        );
+        // An escaped backslash is still one literal backslash.
+        assert_eq!(
+            split_args(r#"add "a\\b" feat"#).expect("well-formed"),
+            vec!["add", r"a\b", "feat"]
         );
         // No quotes at all: the ordinary shape is unchanged.
         assert_eq!(

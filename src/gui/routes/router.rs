@@ -9,9 +9,27 @@ use morpheus::{
     setup::{FallbackEntry, Setup},
 };
 
-use super::{Saved, button, content, message, row, section};
+use super::{Saved, activate, activate_weak, button, content, handle_tab, message, row, section};
 use crate::component::prompt::{Prompt, Submitted};
 use crate::theme;
+
+/// The candidate list the router renders: entries matching the filter that
+/// are not already in the active chain. Both the rendered list and the Enter
+/// submission use it, so a keystroke can never add a model the list hid.
+fn visible_matches<'a>(
+    models: &'a [ModelEntry],
+    entries: &'a [FallbackEntry],
+    query: &'a str,
+) -> impl Iterator<Item = &'a ModelEntry> + 'a {
+    models
+        .iter()
+        .filter(move |entry| matches_filter(entry, query.trim()))
+        .filter(move |model| {
+            !entries
+                .iter()
+                .any(|entry| entry.provider == model.provider && entry.model == model.model)
+        })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Chain {
@@ -40,12 +58,13 @@ impl Router {
         let filter = cx.new(|cx| Prompt::field("Filter models", String::new(), false, cx));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&filter, |router, _, Submitted(query), cx| {
-            let mut matches = router
-                .models
-                .iter()
-                .filter(|entry| matches_filter(entry, query.trim()));
-            if let (Some(entry), None) = (matches.next(), matches.next()) {
-                router.add(entry.clone(), cx);
+            // Enter must target the same list the view shows: models already
+            // in the active chain are excluded from it, so they can never be
+            // "the only visible candidate".
+            let matches: Vec<_> =
+                visible_matches(&router.models, router.entries(), query.trim()).collect();
+            if let [entry] = matches.as_slice() {
+                router.add((*entry).clone(), cx);
             }
         })
         .detach();
@@ -173,20 +192,47 @@ impl Router {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(provider: &str, model: &str) -> ModelEntry {
+        ModelEntry {
+            provider: provider.into(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn enter_candidates_match_the_rendered_list() {
+        let models = [
+            entry("openai", "gpt-4"),
+            entry("openai", "gpt-4o"),
+            entry("anthropic", "claude"),
+        ];
+        let chain = [FallbackEntry {
+            provider: "openai".into(),
+            model: "gpt-4".into(),
+        }];
+
+        // A chain member is never a candidate, even when it matches.
+        let matches: Vec<_> = visible_matches(&models, &chain, "gpt-4").collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].model, "gpt-4o");
+
+        // Multiple visible candidates: Enter must not guess.
+        assert_eq!(visible_matches(&models, &chain, "o").count(), 2);
+        // A model already in the chain is not visible at all.
+        assert_eq!(visible_matches(&models, &chain, "gpt-4").count(), 1);
+    }
+}
+
 impl Render for Router {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
         let entries = self.entries();
         let query = self.filter.read(cx).value().trim();
-        let matches: Vec<_> = self
-            .models
-            .iter()
-            .filter(|entry| matches_filter(entry, query))
-            .filter(|model| {
-                !entries
-                    .iter()
-                    .any(|entry| entry.provider == model.provider && entry.model == model.model)
-            })
+        let matches: Vec<_> = visible_matches(&self.models, entries, query)
             .cloned()
             .collect();
         let view = cx.entity().downgrade();
@@ -203,82 +249,91 @@ impl Render for Router {
                 ]
                 .into_iter()
                 .map(|(chain, label)| {
-                    button(&theme, label, label)
-                        .when(self.chain == chain, |tab| tab.bg(theme.selected))
-                        .on_click(cx.listener(move |router, _, _, cx| {
+                    activate(
+                        cx,
+                        button(&theme, label, label)
+                            .when(self.chain == chain, |tab| tab.bg(theme.selected)),
+                        move |router, cx| {
                             router.chain = chain;
                             cx.notify();
-                        }))
+                        },
+                    )
                 }),
             )
-            .child(
-                button(&theme, "save-routes", "Save")
-                    .on_click(cx.listener(|router, _, _, cx| router.save(cx))),
-            );
+            .child(activate(
+                cx,
+                button(&theme, "save-routes", "Save"),
+                |router, cx| router.save(cx),
+            ));
 
-        content().child(
-            section()
-                .child(controls)
-                .children(self.feedback.clone().map(|text| message(&theme, text)))
-                .when(entries.is_empty(), |body| {
-                    body.child(message(&theme, "Uses the active model for summarization."))
-                })
-                .children(entries.iter().enumerate().map(|(index, entry)| {
-                    row(
-                        &theme,
-                        format!("{}. {} / {}", index + 1, entry.provider, entry.model),
-                    )
-                    .children((index > 0).then(|| {
-                        button(&theme, ("fallback-up", index), "↑").on_click(
-                            cx.listener(move |router, _, _, cx| router.move_entry(index, -1, cx)),
+        content()
+            .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {
+                handle_tab(event, window, cx);
+            }))
+            .child(
+                section()
+                    .child(controls)
+                    .children(self.feedback.clone().map(|text| message(&theme, text)))
+                    .when(entries.is_empty(), |body| {
+                        body.child(message(&theme, "Uses the active model for summarization."))
+                    })
+                    .children(entries.iter().enumerate().map(|(index, entry)| {
+                        row(
+                            &theme,
+                            format!("{}. {} / {}", index + 1, entry.provider, entry.model),
                         )
+                        .children((index > 0).then(|| {
+                            activate(
+                                cx,
+                                button(&theme, ("fallback-up", index), "↑"),
+                                move |router, cx| router.move_entry(index, -1, cx),
+                            )
+                        }))
+                        .children((index + 1 < entries.len()).then(|| {
+                            activate(
+                                cx,
+                                button(&theme, ("fallback-down", index), "↓"),
+                                move |router, cx| router.move_entry(index, 1, cx),
+                            )
+                        }))
+                        .child(activate(
+                            cx,
+                            button(&theme, ("fallback-remove", index), "Remove"),
+                            move |router, cx| router.remove(index, cx),
+                        ))
                     }))
-                    .children((index + 1 < entries.len()).then(|| {
-                        button(&theme, ("fallback-down", index), "↓").on_click(
-                            cx.listener(move |router, _, _, cx| router.move_entry(index, 1, cx)),
+                    .child(self.filter.clone())
+                    .when(matches.is_empty(), |body| {
+                        body.child(message(
+                            &theme,
+                            if self.loading {
+                                "Loading models…"
+                            } else {
+                                "No models available to add."
+                            },
+                        ))
+                    })
+                    .when(!matches.is_empty(), |body| {
+                        body.child(
+                            uniform_list("router-models", matches.len(), move |range, _, _| {
+                                range
+                                    .map(|index| {
+                                        let model = matches[index].clone();
+                                        let view = view.clone();
+                                        row(&theme, format!("{} / {}", model.provider, model.model))
+                                            .h(px(46.))
+                                            .child(activate_weak(
+                                                view.clone(),
+                                                button(&theme, ("add-fallback", index), "Add"),
+                                                move |router, cx| router.add(model.clone(), cx),
+                                            ))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .h(list_height)
+                            .w_full(),
                         )
-                    }))
-                    .child(
-                        button(&theme, ("fallback-remove", index), "Remove").on_click(
-                            cx.listener(move |router, _, _, cx| router.remove(index, cx)),
-                        ),
-                    )
-                }))
-                .child(self.filter.clone())
-                .when(matches.is_empty(), |body| {
-                    body.child(message(
-                        &theme,
-                        if self.loading {
-                            "Loading models…"
-                        } else {
-                            "No models available to add."
-                        },
-                    ))
-                })
-                .when(!matches.is_empty(), |body| {
-                    body.child(
-                        uniform_list("router-models", matches.len(), move |range, _, _| {
-                            range
-                                .map(|index| {
-                                    let model = matches[index].clone();
-                                    let view = view.clone();
-                                    row(&theme, format!("{} / {}", model.provider, model.model))
-                                        .h(px(46.))
-                                        .child(
-                                            button(&theme, ("add-fallback", index), "Add")
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = view.update(cx, |router, cx| {
-                                                        router.add(model.clone(), cx)
-                                                    });
-                                                }),
-                                        )
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .h(list_height)
-                        .w_full(),
-                    )
-                }),
-        )
+                    }),
+            )
     }
 }

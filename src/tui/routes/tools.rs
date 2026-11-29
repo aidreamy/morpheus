@@ -18,10 +18,11 @@ pub fn save_disabled_tools(
     disabled: &HashSet<String>,
     cwd: &str,
     global: bool,
-) {
-    if let Err(error) = morpheus::tools_config::save_disabled_tools(setup, disabled, cwd, global) {
+) -> Result<(), String> {
+    morpheus::tools_config::save_disabled_tools(setup, disabled, cwd, global).map_err(|error| {
         log::warn!("could not persist the tool blocklist in {cwd}: {error}");
-    }
+        format!("Could not save tools: {error}")
+    })
 }
 
 /// One entry point for both the keyboard and the mouse toggle paths.
@@ -37,13 +38,48 @@ pub fn save_disabled_tools(
 ///   global, `<cwd>/.morpheus-tools.json` otherwise).
 pub fn toggle_entry(view: &mut InternalToolsView, setup: &mut morpheus::setup::Setup, cwd: &str) {
     let scope_row = view.selection.selected_index == GLOBAL_ROW_INDEX;
-    view.toggle_current();
     if scope_row {
+        view.toggle_current();
         setup.tools.scope = if view.global { "global" } else { "project" }.to_string();
-        setup.save();
-        view.disabled = load_disabled_tools(setup, cwd, view.global);
+        if setup.save() {
+            view.disabled = load_disabled_tools(setup, cwd, view.global);
+            view.feedback = None;
+        } else {
+            view.global = !view.global;
+            view.feedback = Some("Could not save the tool scope.".into());
+        }
+        return;
+    }
+
+    // Re-read the stored set before applying the row's toggle: the view can
+    // be stale, and writing the stale set back would drop changes made
+    // elsewhere. A read failure aborts the edit instead of clobbering it.
+    let loaded = if view.global {
+        Ok(Some(setup.tools.disabled.iter().cloned().collect()))
     } else {
-        save_disabled_tools(setup, &view.disabled, cwd, view.global);
+        morpheus::tools_config::try_load_project_tools(cwd)
+    };
+    match loaded {
+        Ok(Some(loaded)) => view.disabled = loaded,
+        // No project file yet: keep the set the view was seeded with (the
+        // global fallback), so the first toggle does not materialize it.
+        Ok(None) => {}
+        Err(error) => {
+            view.feedback = Some(format!("Could not read tools: {error}"));
+            return;
+        }
+    }
+    let before = view.disabled.clone();
+    view.toggle_current();
+    match save_disabled_tools(setup, &view.disabled, cwd, view.global) {
+        Ok(()) => view.feedback = None,
+        Err(error) => {
+            // Keep the displayed selection aligned with the last value that
+            // actually reached storage.
+            view.disabled = before;
+            view.changed = false;
+            view.feedback = Some(error);
+        }
     }
 }
 
@@ -68,6 +104,9 @@ pub struct InternalToolsView {
     /// (differently sized) area.
     /// `pub(crate)` so tests can hover the same rows the render drew.
     pub(crate) list_start_y: u16,
+    /// Last persistence/read failure, rendered under the title so the save
+    /// path is never silent.
+    pub feedback: Option<String>,
 }
 
 /// Selection index of the Global scope toggle: it sits above every tool row.
@@ -87,6 +126,7 @@ impl InternalToolsView {
             changed: false,
             visible_count: 0,
             list_start_y: 0,
+            feedback: None,
         }
     }
 
@@ -197,6 +237,17 @@ impl InternalToolsView {
             area.right() - row_x,
             Style::default().fg(muted),
         );
+
+        if let Some(feedback) = &self.feedback {
+            draw_text_line(
+                buf,
+                feedback,
+                row_x,
+                start_y + 1,
+                area.right() - row_x,
+                Style::default().fg(rgba_color(theme.error)),
+            );
+        }
 
         // Clamp selection and scroll before rendering
         let count = visible_items(area).min(total_rows());
@@ -536,6 +587,73 @@ mod tests {
             !other_set.contains("bash_run"),
             "another project must NOT inherit this project's blocklist"
         );
+    }
+
+    /// A tool toggle must reload the stored set before applying itself: an
+    /// in-memory view that went stale must not overwrite changes made
+    /// elsewhere when it saves.
+    #[test]
+    fn tool_toggle_reloads_the_stored_set_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let mut setup = morpheus::setup::Setup::default();
+        morpheus::tools_config::save_disabled_tools(
+            &mut setup,
+            &HashSet::from(["web_fetch".to_string()]),
+            &cwd,
+            false,
+        )
+        .unwrap();
+
+        // The view missed the file write above and holds its own entry.
+        let mut view = InternalToolsView::new();
+        view.disabled.insert("fs_read".to_string());
+        view.selection.selected_index = 1; // bash_run
+        toggle_entry(&mut view, &mut setup, &cwd);
+
+        assert!(view.disabled.contains("bash_run"));
+        assert!(
+            view.disabled.contains("web_fetch"),
+            "the change made outside the view must survive"
+        );
+        assert!(
+            !view.disabled.contains("fs_read"),
+            "the stale in-memory entry must not be written back"
+        );
+        let stored = load_disabled_tools(&setup, &cwd, false);
+        assert!(stored.contains("bash_run"));
+        assert!(stored.contains("web_fetch"));
+    }
+
+    /// A project file that exists but cannot be read aborts the toggle with a
+    /// message; the displayed set is left as it was and nothing is written.
+    #[test]
+    fn unreadable_store_aborts_the_toggle_and_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        // A directory where the project file belongs is a read error that is
+        // not `NotFound`.
+        std::fs::create_dir(dir.path().join(".morpheus-tools.json")).unwrap();
+
+        let mut setup = morpheus::setup::Setup::default();
+        let mut view = InternalToolsView::new();
+        view.disabled.insert("fs_read".to_string());
+        view.selection.selected_index = 1; // bash_run
+        toggle_entry(&mut view, &mut setup, &cwd);
+
+        assert_eq!(
+            view.disabled.iter().collect::<Vec<_>>(),
+            ["fs_read"],
+            "the displayed set must not change"
+        );
+        assert!(
+            view.feedback
+                .as_deref()
+                .is_some_and(|text| text.contains("Could not read tools")),
+            "the read failure must be shown: {:?}",
+            view.feedback
+        );
+        assert!(!view.changed, "an aborted edit is not a change");
     }
 
     /// The Global row's symbol follows the same ✔/✗ contract as the tool

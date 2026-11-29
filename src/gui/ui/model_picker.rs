@@ -1,6 +1,9 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::{
-    App, ClickEvent, FontWeight, Pixels, ScrollStrategy, UniformListScrollHandle, Window, div,
-    prelude::*, px, uniform_list,
+    App, ClickEvent, FontWeight, MouseButton, Pixels, ScrollStrategy, UniformListScrollHandle,
+    Window, div, prelude::*, px, uniform_list,
 };
 use morpheus::{ModelEntry, models::matches_filter};
 
@@ -13,6 +16,16 @@ pub(crate) struct ModelPicker {
     current: Option<ModelEntry>,
     selected: usize,
     loading: bool,
+    /// Provider configuration (endpoints) the cached catalog and any in-flight
+    /// request belong to. A different configuration must never display or
+    /// select models discovered for the previous one.
+    config: Option<String>,
+    /// Monotonic id of the in-flight discovery. A completion carrying an
+    /// older id is discarded.
+    request: u64,
+    /// The model under the pointer at mouse-down. A release only selects it
+    /// when the row still shows that same model.
+    pressed: Rc<RefCell<Option<ModelEntry>>>,
     scroll: UniformListScrollHandle,
 }
 
@@ -23,21 +36,43 @@ impl Default for ModelPicker {
             current: None,
             selected: 0,
             loading: false,
+            config: None,
+            request: 0,
+            pressed: Rc::default(),
             scroll: UniformListScrollHandle::new(),
         }
     }
 }
 
 impl ModelPicker {
-    pub(crate) fn open(&mut self, current: Option<ModelEntry>) -> bool {
+    /// Open the picker for `current` under the provider configuration `config`.
+    ///
+    /// Returns the discovery request id when a fetch must start. A catalog (or
+    /// a request) discovered for the SAME configuration is reused; switching
+    /// configuration drops it and invalidates the in-flight request.
+    pub(crate) fn open(&mut self, current: Option<ModelEntry>, config: &str) -> Option<u64> {
         self.current = current;
+        self.pressed.borrow_mut().take();
         self.select_current("");
-        !std::mem::replace(&mut self.loading, true)
+        if self.config.as_deref() == Some(config) {
+            return None;
+        }
+        self.config = Some(config.to_owned());
+        self.models.truncate(1);
+        self.selected = 0;
+        self.request += 1;
+        self.loading = true;
+        Some(self.request)
     }
 
-    pub(crate) fn loaded(&mut self, models: Vec<ModelEntry>, query: &str) {
+    pub(crate) fn loaded(&mut self, models: Vec<ModelEntry>, query: &str, request: u64) {
+        if request != self.request {
+            // A completion from a configuration the picker already left.
+            return;
+        }
         let previously_selected = self.selected(query).cloned();
         let first_load = self.models.len() == 1 && self.selected == 0;
+        self.pressed.borrow_mut().take();
         self.loading = false;
         self.models.truncate(1);
         self.models.extend(models);
@@ -100,6 +135,7 @@ impl ModelPicker {
     {
         let choices: Vec<_> = self.matches(query).cloned().collect();
         let selected = self.selected;
+        let pressed = self.pressed.clone();
         let current = self.current.clone();
         let status = if self.loading {
             "Loading models…"
@@ -153,6 +189,7 @@ impl ModelPicker {
                             .map(|index| {
                                 let entry = choices[index].clone();
                                 let on_pick = on_pick.clone();
+                                let pressed = pressed.clone();
                                 let active = current
                                     .as_ref()
                                     .is_some_and(|current| same_model(current, &entry));
@@ -203,8 +240,20 @@ impl ModelPicker {
                                                 .child("Current"),
                                         )
                                     })
+                                    .on_mouse_down(MouseButton::Left, {
+                                        let pressed = pressed.clone();
+                                        let entry = entry.clone();
+                                        move |_, _, _| *pressed.borrow_mut() = Some(entry.clone())
+                                    })
                                     .on_click(move |event, window, cx| {
-                                        on_pick(entry.clone(), event, window, cx)
+                                        let down = pressed.borrow_mut().take();
+                                        if release_selects(
+                                            down.as_ref(),
+                                            &entry,
+                                            event.is_keyboard(),
+                                        ) {
+                                            on_pick(entry.clone(), event, window, cx)
+                                        }
                                     })
                             })
                             .collect()
@@ -232,9 +281,67 @@ fn same_model(left: &ModelEntry, right: &ModelEntry) -> bool {
     left.provider == right.provider && left.model == right.model
 }
 
+/// Whether a release may select `entry`: a mouse press is tied to the model
+/// that was under the pointer at mouse-down, so a catalog refresh or filter
+/// change between press and release cannot dispatch the model that merely
+/// occupies the row now. Keyboard activation has no press and stays valid.
+fn release_selects(pressed: Option<&ModelEntry>, entry: &ModelEntry, keyboard: bool) -> bool {
+    keyboard || pressed.is_some_and(|pressed| same_model(pressed, entry))
+}
+
 fn auto_model() -> ModelEntry {
     ModelEntry {
         provider: String::new(),
         model: "auto".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(provider: &str, name: &str) -> ModelEntry {
+        ModelEntry {
+            provider: provider.into(),
+            model: name.into(),
+        }
+    }
+
+    #[test]
+    fn release_selects_only_the_pressed_model() {
+        let pressed = model("openai", "gpt-4");
+        assert!(release_selects(Some(&pressed), &pressed, false));
+        assert!(!release_selects(
+            Some(&pressed),
+            &model("openai", "gpt-4o"),
+            false
+        ));
+        assert!(!release_selects(None, &pressed, false));
+        // Keyboard activation has no mouse press.
+        assert!(release_selects(None, &pressed, true));
+    }
+
+    #[test]
+    fn discovery_is_scoped_to_the_provider_configuration() {
+        let mut picker = ModelPicker::default();
+        let first = picker.open(None, "a=http://one").expect("first fetch");
+        picker.loaded(vec![model("a", "m1")], "", first);
+
+        // Same configuration: the cached catalog is reused, no new request.
+        assert_eq!(picker.open(None, "a=http://one"), None);
+        assert_eq!(picker.models.len(), 2);
+
+        // A different endpoint starts a fresh request and drops the old rows.
+        let second = picker.open(None, "a=http://two").expect("new fetch");
+        assert!(second > first);
+        assert_eq!(picker.models.len(), 1, "old catalog must be discarded");
+
+        // A late completion from the old configuration is ignored.
+        picker.loaded(vec![model("a", "stale")], "", first);
+        assert!(!picker.models.iter().any(|entry| entry.model == "stale"));
+
+        // The current completion is applied.
+        picker.loaded(vec![model("a", "fresh")], "", second);
+        assert!(picker.models.iter().any(|entry| entry.model == "fresh"));
     }
 }

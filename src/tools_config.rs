@@ -32,15 +32,38 @@ pub fn save_tool_call_mode(setup: &mut Setup, mode: ToolCallMode) -> bool {
 }
 
 pub fn load_disabled_tools(setup: &Setup, cwd: &str, global: bool) -> HashSet<String> {
+    try_load_disabled_tools(setup, cwd, global).unwrap_or_default()
+}
+
+/// Fallible variant of [`load_disabled_tools`].
+///
+/// A missing project file still falls back to the global blocklist (the
+/// migration contract). Any OTHER read failure is reported so callers that
+/// are about to WRITE the set can abort instead of clobbering a file they
+/// could not read (permissions, a directory in place of the file, I/O
+/// errors).
+pub fn try_load_disabled_tools(
+    setup: &Setup,
+    cwd: &str,
+    global: bool,
+) -> io::Result<HashSet<String>> {
     if global {
-        return setup.tools.disabled.iter().cloned().collect();
+        return Ok(setup.tools.disabled.iter().cloned().collect());
     }
+    match try_load_project_tools(cwd)? {
+        Some(disabled) => Ok(disabled),
+        None => Ok(setup.tools.disabled.iter().cloned().collect()),
+    }
+}
+
+/// The disabled set stored in `<cwd>/.morpheus-tools.json`, or `None` when
+/// the file does not exist. Other read failures are returned so a caller
+/// about to write the set can abort instead of clobbering it.
+pub fn try_load_project_tools(cwd: &str) -> io::Result<Option<HashSet<String>>> {
     match std::fs::read_to_string(Path::new(cwd).join(PROJECT_FILE)) {
-        Ok(text) => parse_project_tools(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            setup.tools.disabled.iter().cloned().collect()
-        }
-        Err(_) => HashSet::new(),
+        Ok(text) => Ok(Some(parse_project_tools(&text))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -60,9 +83,20 @@ pub fn save_disabled_tools(
             .ok_or_else(|| io::Error::other("could not save setup.json"));
     }
     let cwd = Path::new(cwd);
+    let target = cwd.join(PROJECT_FILE);
     let file = tempfile::NamedTempFile::new_in(cwd)?;
     serde_json::to_writer_pretty(file.as_file(), &ProjectTools { disabled: names })?;
-    file.persist(cwd.join(PROJECT_FILE))?;
+    // Replacing the file must not silently reset its permissions: keep the
+    // access mode the user set on the existing project file. A new file
+    // keeps the tempfile's restrictive default (0600).
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(&target) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    file.persist(target)?;
     Ok(())
 }
 
@@ -157,5 +191,64 @@ mod tests {
         );
         assert!(parse_project_tools("not json").is_empty());
         assert!(parse_project_tools("{}").is_empty());
+    }
+
+    #[test]
+    fn missing_project_file_falls_back_but_other_read_errors_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let mut setup = Setup::default();
+        setup.tools.disabled = vec!["web_fetch".to_string()];
+
+        // Missing file: the migration fallback still applies, no error.
+        assert_eq!(
+            try_load_disabled_tools(&setup, &cwd, false).unwrap(),
+            HashSet::from(["web_fetch".to_string()])
+        );
+
+        // A directory where the file belongs is a read failure that is NOT
+        // `NotFound`: the caller must see it instead of an empty set.
+        std::fs::create_dir(dir.path().join(PROJECT_FILE)).unwrap();
+        assert!(try_load_disabled_tools(&setup, &cwd, false).is_err());
+        // The infallible wrapper keeps its historical fail-open shape.
+        assert!(load_disabled_tools(&setup, &cwd, false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_the_project_file_preserves_its_access_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let path = dir.path().join(PROJECT_FILE);
+        let mut setup = Setup::default();
+
+        save_disabled_tools(
+            &mut setup,
+            &HashSet::from(["bash_run".to_string()]),
+            &cwd,
+            false,
+        )
+        .unwrap();
+        // A brand-new file keeps the restrictive default.
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        save_disabled_tools(
+            &mut setup,
+            &HashSet::from(["fs_write".to_string()]),
+            &cwd,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "replacing the project file must preserve its access mode"
+        );
     }
 }

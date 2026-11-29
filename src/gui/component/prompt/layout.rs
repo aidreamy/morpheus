@@ -158,6 +158,14 @@ impl Layout {
                     if start >= end && !has_newline {
                         return None;
                     }
+                    // A row scrolled out of the viewport cannot become a
+                    // visible highlight: skip its glyph lookups before they
+                    // happen. `row_start` was already advanced above, so the
+                    // next row's boundaries stay correct.
+                    let row_top = line.top + LINE_HEIGHT * row - self.scroll;
+                    if row_top + LINE_HEIGHT <= px(0.) || row_top >= self.bounds.size.height {
+                        return None;
+                    }
                     let x = |offset| {
                         shaped.unwrapped_layout.x_for_index(offset)
                             - shaped.unwrapped_layout.x_for_index(row_first)

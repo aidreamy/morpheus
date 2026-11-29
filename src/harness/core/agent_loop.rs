@@ -918,6 +918,11 @@ impl Harness {
                 }
 
                 if switched {
+                    // The failed model may have streamed a partial answer:
+                    // discard it before the fallback attempt starts, exactly
+                    // like an image-rejection or transient retry, instead of
+                    // concatenating the two responses.
+                    let _ = tx.send(HarnessEvent::ClearAssistant);
                     // The fallback changes the agent's budget and renews its
                     // automatic attempt. Route through the chosen summarizer
                     // before deciding whether MapReduce is necessary.

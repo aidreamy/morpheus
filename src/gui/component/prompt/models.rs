@@ -35,7 +35,19 @@ impl Prompt {
         self.reset_editing();
         cx.notify();
 
-        if self.model_picker.open(current) {
+        // The picker's catalog and in-flight request belong to this endpoint
+        // configuration; a change to it invalidates both.
+        let config = {
+            let mut endpoints: Vec<_> = base_urls.iter().collect();
+            endpoints.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            endpoints
+                .iter()
+                .map(|(provider, url)| format!("{provider}={url}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        if let Some(request) = self.model_picker.open(current, &config) {
             let worker = agent_runtime().spawn(async move {
                 let providers = models::active_providers(&base_urls);
                 models::list_models(providers, &base_urls, Some(Duration::from_secs(6))).await
@@ -48,7 +60,7 @@ impl Prompt {
                     } else {
                         ""
                     };
-                    prompt.model_picker.loaded(models, query);
+                    prompt.model_picker.loaded(models, query, request);
                     cx.notify();
                 });
             })

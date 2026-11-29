@@ -67,7 +67,13 @@ where
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .bg(theme.surface)
+                        // Reachable with Tab; GPUI turns Enter/Space on the
+                        // focused element into a click, so approval works from
+                        // the keyboard too (same request-id check downstream).
+                        .focusable()
+                        .tab_stop(true)
                         .hover(move |style| style.bg(theme.hover))
+                        .focus(move |style| style.bg(theme.focus))
                         .child(label)
                         .on_click(move |event, window, cx| on_answer(action, event, window, cx))
                 }),

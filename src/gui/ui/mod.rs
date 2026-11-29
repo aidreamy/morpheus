@@ -24,6 +24,7 @@ pub(crate) fn button(
     text: impl Into<SharedString>,
 ) -> Stateful<Div> {
     let hover = theme.hover;
+    let focus = theme.focus;
     div()
         .id(id)
         .flex_shrink_0()
@@ -31,7 +32,11 @@ pub(crate) fn button(
         .py(px(6.))
         .rounded(px(6.))
         .bg(theme.surface)
+        // A route control is reachable with Tab and shows the focus state.
+        .focusable()
+        .tab_stop(true)
         .hover(move |style| style.bg(hover))
+        .focus(move |style| style.bg(focus))
         .cursor_pointer()
         .text_size(px(13.))
         .child(text.into())

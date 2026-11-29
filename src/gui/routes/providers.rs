@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use aiface::connector::{get_provider, invalidate_api_key, is_local_provider, known_providers};
 use gpui::{Context, Entity, EventEmitter, ScrollHandle, Window, div, point, prelude::*, px};
 use morpheus::{
@@ -9,6 +12,51 @@ use morpheus::{
 use super::{Saved, button, content, message, row, section};
 use crate::component::prompt::{Prompt, Submitted};
 use crate::theme;
+
+/// Local endpoints are used verbatim as the request base, so a query or a
+/// fragment cannot be combined with the `/models` path the discovery appends.
+/// Reject them at save time instead of building a broken request later.
+fn valid_local_endpoint(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+/// Serializes writes to one provider's keyring entry across `Providers` view
+/// lifetimes and orders them by submission: a worker that was superseded
+/// before it ran skips its write, and a worker already writing finishes
+/// before the newer one starts - so an older pending save can never land on
+/// top of a newer submission.
+#[derive(Default)]
+struct KeyWrites {
+    entries: HashMap<&'static str, (u64, Arc<Mutex<()>>)>,
+}
+
+fn key_writes() -> &'static Mutex<KeyWrites> {
+    static WRITES: OnceLock<Mutex<KeyWrites>> = OnceLock::new();
+    WRITES.get_or_init(|| Mutex::new(KeyWrites::default()))
+}
+
+fn submit_key_write(provider: &'static str) -> (u64, Arc<Mutex<()>>) {
+    let mut writes = key_writes().lock().unwrap_or_else(|p| p.into_inner());
+    let entry = writes
+        .entries
+        .entry(provider)
+        .or_insert_with(|| (0, Arc::new(Mutex::new(()))));
+    entry.0 += 1;
+    (entry.0, entry.1.clone())
+}
+
+fn key_write_is_current(provider: &'static str, generation: u64) -> bool {
+    let writes = key_writes().lock().unwrap_or_else(|p| p.into_inner());
+    writes
+        .entries
+        .get(provider)
+        .is_some_and(|(current, _)| *current == generation)
+}
 
 pub(crate) struct Providers {
     filter: Entity<Prompt>,
@@ -108,11 +156,10 @@ impl Providers {
             return;
         }
         let provider = *provider;
+        let submitted = value.to_owned();
         let value = value.trim();
         if is_local_provider(provider) {
-            let valid = url::Url::parse(value)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some());
-            if valid {
+            if valid_local_endpoint(value) {
                 let mut next = Setup::load();
                 next.providers.local.insert(
                     provider.into(),
@@ -139,11 +186,17 @@ impl Providers {
             self.saving = true;
             self.feedback = Some("Saving to the system keyring…".into());
             cx.notify();
+            let (generation, gate) = submit_key_write(provider);
             let worker = agent_runtime().spawn_blocking(move || {
+                let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
+                if !key_write_is_current(provider, generation) {
+                    // A newer submission owns this entry.
+                    return Ok::<(), keyring::Error>(());
+                }
                 let name = provider_env_var_name(provider);
                 save_provider_api_key(&name, &key)?;
                 invalidate_api_key(&name);
-                Ok::<(), keyring::Error>(())
+                Ok(())
             });
             cx.spawn(async move |view, cx| {
                 let outcome = worker.await;
@@ -154,7 +207,15 @@ impl Providers {
                         Ok(Err(error)) => format!("Could not save the API key: {error}"),
                         Err(_) => "The keyring request failed.".into(),
                     });
+                    // Only clear the field when the user has not edited it
+                    // while the save was pending.
+                    let unchanged = matches!(&view.editing, Some((saved, _)) if *saved == provider)
+                        && view
+                            .editing
+                            .as_ref()
+                            .is_some_and(|(_, field)| field.read(cx).value() == submitted.as_str());
                     if matches!(outcome, Ok(Ok(())))
+                        && unchanged
                         && let Some((_, field)) = &view.editing
                     {
                         field.update(cx, |prompt, cx| prompt.clear_field(cx));
@@ -164,6 +225,32 @@ impl Providers {
             })
             .detach();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_endpoints_reject_query_and_fragment() {
+        assert!(valid_local_endpoint("http://localhost:11434"));
+        assert!(valid_local_endpoint("https://host.example/v1"));
+        assert!(!valid_local_endpoint("http://localhost:11434?x=1"));
+        assert!(!valid_local_endpoint("http://localhost:11434#top"));
+        assert!(!valid_local_endpoint("ftp://localhost"));
+        assert!(!valid_local_endpoint("not a url"));
+    }
+
+    #[test]
+    fn superseded_key_writes_are_skipped() {
+        // Unique to this test: the registry is process-global.
+        let provider = "test-ordering-provider";
+        let (first, _) = submit_key_write(provider);
+        let (second, _) = submit_key_write(provider);
+        assert!(second > first);
+        assert!(!key_write_is_current(provider, first));
+        assert!(key_write_is_current(provider, second));
     }
 }
 

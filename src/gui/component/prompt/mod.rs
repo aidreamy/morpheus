@@ -363,6 +363,11 @@ impl Render for Prompt {
                     (window.viewport_size().height - px(218.)).min(px(294.)),
                     move |command, _, window, cx| {
                         let _ = view.update(cx, |prompt, cx| {
+                            // A click during IME composition must not pick a
+                            // command, matching the `submit` guard.
+                            if prompt.marked.is_some() {
+                                return;
+                            }
                             let args = prompt
                                 .menu
                                 .submit(&prompt.text)

@@ -3,10 +3,12 @@ use std::collections::HashSet;
 use gpui::{Context, EventEmitter, FocusHandle, Window, prelude::*};
 use morpheus::{
     setup::Setup,
-    tools_config::{internal_tools, load_disabled_tools, save_disabled_tools},
+    tools_config::{
+        internal_tools, load_disabled_tools, save_disabled_tools, try_load_disabled_tools,
+    },
 };
 
-use super::{Saved, button, content, message, row, section};
+use super::{Saved, activate, button, content, handle_tab, message, row, section};
 use crate::theme;
 
 pub(crate) struct Preferences {
@@ -61,7 +63,10 @@ impl Preferences {
         cx.notify();
     }
 
-    fn toggle_tool(&mut self, name: &str, cx: &mut Context<Self>) {
+    /// Apply the row's INTENDED state (enabled/disabled), not a blind toggle:
+    /// the button label the user clicked is the source of truth, while the
+    /// disabled set is re-read so unrelated changes are preserved.
+    fn toggle_tool(&mut self, name: &str, enabled: bool, cx: &mut Context<Self>) {
         let Self {
             setup,
             cwd,
@@ -70,7 +75,15 @@ impl Preferences {
         } = self;
         let mut next = Box::new(Setup::load());
         let global = next.tools.is_global();
-        let mut names = load_disabled_tools(&next, cwd, global);
+        let mut names = match try_load_disabled_tools(&next, cwd, global) {
+            Ok(names) => names,
+            Err(error) => {
+                // Never write over a file we could not read.
+                self.feedback = Some(format!("Could not read tools: {error}"));
+                cx.notify();
+                return;
+            }
+        };
         if setup.tools.is_global() != global {
             *setup = next;
             *disabled = names;
@@ -78,7 +91,9 @@ impl Preferences {
             cx.notify();
             return;
         }
-        if !names.remove(name) {
+        if enabled {
+            names.remove(name);
+        } else {
             names.insert(name.into());
         }
         match save_disabled_tools(&mut next, &names, cwd, global) {
@@ -102,36 +117,36 @@ impl Render for Preferences {
             setup, disabled, ..
         } = self;
         let body = body
-            .child(
-                row(&theme, "Tool scope").child(
-                    button(
-                        &theme,
-                        "tool-scope",
-                        if setup.tools.is_global() {
-                            "Global"
-                        } else {
-                            "Project"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.change_scope(cx))),
+            .child(row(&theme, "Tool scope").child(activate(
+                cx,
+                button(
+                    &theme,
+                    "tool-scope",
+                    if setup.tools.is_global() {
+                        "Global"
+                    } else {
+                        "Project"
+                    },
                 ),
-            )
+                |this, cx| this.change_scope(cx),
+            )))
             .children(internal_tools().iter().filter_map(|&(name, details)| {
                 if super::session::UNAVAILABLE_TOOLS.contains(&name) {
                     return None;
                 }
-                Some(
-                    row(&theme, format!("{name} · {details}")).child(
-                        button(
-                            &theme,
-                            name,
-                            if disabled.contains(name) { "Off" } else { "On" },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(name, cx))),
-                    ),
-                )
+                let enabled = disabled.contains(name);
+                Some(row(&theme, format!("{name} · {details}")).child(activate(
+                    cx,
+                    button(&theme, name, if enabled { "Off" } else { "On" }),
+                    move |this, cx| this.toggle_tool(name, enabled, cx),
+                )))
             }));
 
-        content().track_focus(&self.focus).child(body)
+        content()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {
+                handle_tab(event, window, cx);
+            }))
+            .child(body)
     }
 }

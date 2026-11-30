@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Div, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Div, Pixels, SharedString, div, prelude::*, px};
 use morpheus::types::{Message, MessageRole, Part, ToolPart, ToolStatus, now_ms};
 use serde_json::Value;
 
@@ -75,17 +75,28 @@ pub(super) fn render(theme: &Theme, part: &ToolPart) -> Option<AnyElement> {
 }
 
 pub(super) fn bash(theme: &Theme, part: &ToolPart) -> Div {
-    let command = part.input["command"].as_str().unwrap_or_default();
-    let output = part
-        .output
+    bash_card(theme, "Bash", part, px(178.))
+}
+
+pub(super) fn bash_output(part: &ToolPart) -> Option<String> {
+    part.output
         .as_ref()
         .map(|output| morpheus::bash::strip_ansi(output.as_bytes()))
-        .filter(|output| !output.trim().is_empty());
-    card(theme, "Bash", status_text(&part.status))
+        .filter(|output| !output.trim().is_empty())
+}
+
+pub(super) fn bash_card(
+    theme: &Theme,
+    label: &'static str,
+    part: &ToolPart,
+    output_height: Pixels,
+) -> Div {
+    let command = part.input["command"].as_str().unwrap_or_default();
+    card(theme, label, status_text(&part.status))
         .when(!command.is_empty(), |card| {
             card.child(div().text_color(theme.text).child(format!("$ {command}")))
         })
-        .children(output.map(|output| output_block(theme, output)))
+        .children(bash_output(part).map(|output| output_block(theme, output, output_height)))
         .children(failure(theme, &part.status))
 }
 
@@ -137,11 +148,11 @@ pub(super) fn card(theme: &Theme, label: impl Into<SharedString>, status: &'stat
         )
 }
 
-fn output_block(theme: &Theme, output: String) -> impl IntoElement {
+fn output_block(theme: &Theme, output: String, height: Pixels) -> impl IntoElement {
     div()
         .id("bash-output")
         .min_w_0()
-        .max_h(px(178.))
+        .max_h(height)
         .overflow_y_scroll()
         .p(px(7.))
         .rounded(px(5.))

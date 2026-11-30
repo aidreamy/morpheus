@@ -1,6 +1,8 @@
 use gpui::{Action, App, KeyBinding, actions};
 use morpheus::{ModelEntry, commands::Command};
 
+use crate::routes::session::PanelView;
+
 actions!(
     desktop,
     [
@@ -11,9 +13,29 @@ actions!(
         ToggleSidebar,
         ToggleRightPanel,
         ToggleCommands,
+        ToggleApplicationMenu,
+        ShowSubagentList,
+        TogglePaneZoom,
+        StopAgentPane,
         Cancel
     ]
 );
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct ShowPanel(pub(crate) PanelView);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct StepPanel(pub(crate) bool);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct CycleSubagentQueue(pub(crate) bool);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct FocusAgentPane(pub(crate) usize);
 
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = desktop, no_json)]
@@ -37,8 +59,29 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Desktop")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("Desktop")),
         KeyBinding::new("ctrl-p", ToggleRightPanel, Some("Desktop")),
+        KeyBinding::new("f1", ShowPanel(PanelView::Subagents), Some("Desktop")),
+        KeyBinding::new("f2", ShowPanel(PanelView::Bash), Some("Desktop")),
+        KeyBinding::new("f3", ShowPanel(PanelView::Todo), Some("Desktop")),
+        KeyBinding::new("f4", ShowPanel(PanelView::Overview), Some("Desktop")),
+        KeyBinding::new("left", StepPanel(false), Some("PanelHistory")),
+        KeyBinding::new("right", StepPanel(true), Some("PanelHistory")),
+        KeyBinding::new("shift-b", CycleSubagentQueue(false), Some("PanelHistory")),
+        KeyBinding::new("shift-n", CycleSubagentQueue(true), Some("PanelHistory")),
+        KeyBinding::new("ctrl-alt-l", ShowSubagentList, Some("Session")),
+        KeyBinding::new("ctrl-o", TogglePaneZoom, Some("AgentPane")),
+        KeyBinding::new("ctrl-x", StopAgentPane, Some("AgentPane")),
         KeyBinding::new("ctrl-k", ToggleCommands, Some("Desktop")),
+        KeyBinding::new("f10", ToggleApplicationMenu, Some("Desktop")),
+        KeyBinding::new("f10", ToggleApplicationMenu, Some("ApplicationMenu")),
         KeyBinding::new("escape", Cancel, Some("Desktop")),
+        KeyBinding::new("escape", Cancel, Some("ApplicationMenu")),
         KeyBinding::new("escape", Cancel, Some("CommandDialog")),
     ]);
+    cx.bind_keys((0..=9).map(|index| {
+        KeyBinding::new(
+            &format!("alt-{index}"),
+            FocusAgentPane(index),
+            Some("Desktop"),
+        )
+    }));
 }

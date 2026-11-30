@@ -1,0 +1,689 @@
+//! Agent panes owned by one desktop chat. External panes retain a live transport.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use gpui::{
+    AnyView, App, AppContext as _, Context, Entity, EntityId, Render, ScrollHandle, Subscription,
+    Window, div, prelude::*, px,
+};
+use morpheus::{
+    assembly::{agent_runtime, config::AgentConfig},
+    coordinator::turn::turn_picks,
+    harness::PermissionAction,
+};
+use morpheus_agents::{
+    acp::{self, SessionHandle, TurnOutcome},
+    events::{AgentPermissionOption, PanePermissionAnswer, SubagentEvent},
+    model_picks::ModelPicks,
+};
+use tokio::sync::{mpsc, oneshot};
+
+use super::{Chat, right_panel::Activity};
+use crate::{
+    component::prompt::{Prompt, Submitted},
+    theme,
+    ui::button,
+};
+
+pub(super) const MORPHEUS: &str = "morpheus";
+pub(super) const MAX_PANES: usize = 9;
+
+#[derive(Default)]
+pub(super) struct AgentsSplit {
+    pub(super) panes: Vec<AgentPane>,
+    pub(super) selected: Option<EntityId>,
+    pub(super) zoomed: bool,
+    pub(super) picking: bool,
+    pub(super) picker_agents: Vec<&'static str>,
+}
+
+impl AgentsSplit {
+    pub(super) fn selected(&self) -> Option<&AgentPane> {
+        let id = self.selected?;
+        self.panes.iter().find(|pane| pane.id() == id)
+    }
+
+    pub(super) fn update_workspace(&self, config: &Arc<AgentConfig>, cx: &mut App) {
+        for pane in &self.panes {
+            match pane {
+                AgentPane::Morpheus(chat) => {
+                    chat.update(cx, |chat, _| chat.config = config.clone())
+                }
+                AgentPane::External(pane) => {
+                    pane.update(cx, |pane, _| pane.cwd = PathBuf::from(&config.cwd))
+                }
+            }
+        }
+    }
+}
+
+pub(super) enum AgentPane {
+    Morpheus(Entity<Chat>),
+    External(Entity<ExternalPane>),
+}
+
+impl AgentPane {
+    pub(super) fn id(&self) -> EntityId {
+        match self {
+            Self::Morpheus(chat) => chat.entity_id(),
+            Self::External(pane) => pane.entity_id(),
+        }
+    }
+
+    pub(super) fn name<'a>(&'a self, cx: &'a App) -> &'a str {
+        match self {
+            Self::Morpheus(_) => MORPHEUS,
+            Self::External(pane) => &pane.read(cx).agent,
+        }
+    }
+
+    pub(super) fn status(&self, cx: &App) -> &'static str {
+        match self {
+            Self::Morpheus(chat) => match chat.read(cx).turn.as_ref() {
+                Some(turn) if turn.stopping => "Stopping…",
+                Some(turn) if turn.approval.is_some() => "Needs approval",
+                Some(_) => "Running",
+                None => "Ready",
+            },
+            Self::External(pane) => pane.read(cx).status(),
+        }
+    }
+
+    pub(super) fn view(&self) -> AnyView {
+        match self {
+            Self::Morpheus(chat) => chat.clone().into(),
+            Self::External(pane) => pane.clone().into(),
+        }
+    }
+
+    pub(super) fn focus(&self, window: &mut Window, cx: &App) {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).focus_prompt(window, cx),
+            Self::External(pane) => pane.read(cx).prompt.read(cx).focus(window),
+        }
+    }
+
+    pub(super) fn stop(&self, cx: &mut App) {
+        match self {
+            Self::Morpheus(chat) => chat.update(cx, Chat::stop),
+            Self::External(pane) => pane.update(cx, ExternalPane::stop),
+        }
+    }
+
+    pub(super) fn cancel_permission(&self, cx: &mut App) -> bool {
+        match self {
+            Self::Morpheus(pane) => pane.update(cx, |pane, cx| {
+                let Some(id) = pane
+                    .turn
+                    .as_ref()
+                    .and_then(|turn| turn.approval.as_ref())
+                    .map(|approval| approval.id)
+                else {
+                    return false;
+                };
+                pane.approve(id, PermissionAction::Deny, cx);
+                true
+            }),
+            Self::External(pane) => pane.update(cx, |pane, cx| {
+                let Some(turn) = &mut pane.turn else {
+                    return false;
+                };
+                if turn.permission.take().is_none() {
+                    return false;
+                }
+                let _ = turn.answer.send(PanePermissionAnswer::Cancel);
+                cx.notify();
+                true
+            }),
+        }
+    }
+}
+
+struct LiveSession(SessionHandle);
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+#[derive(Debug)]
+struct Permission {
+    id: String,
+    title: String,
+    arguments: Option<serde_json::Value>,
+    options: Vec<AgentPermissionOption>,
+}
+
+struct ExternalTurn {
+    generation: usize,
+    stop: Arc<AtomicBool>,
+    answer: mpsc::UnboundedSender<PanePermissionAnswer>,
+    permission: Option<Permission>,
+}
+
+impl ExternalTurn {
+    fn request_stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if self.permission.take().is_some() {
+            let _ = self.answer.send(PanePermissionAnswer::Cancel);
+        }
+    }
+
+    fn respond(&mut self, generation: usize, id: &str, decision: PanePermissionAnswer) -> bool {
+        if self.generation != generation
+            || self
+                .permission
+                .as_ref()
+                .is_none_or(|permission| permission.id != id)
+        {
+            return false;
+        }
+        self.permission = None;
+        let _ = self.answer.send(decision);
+        true
+    }
+}
+
+pub(super) struct ExternalPane {
+    agent: String,
+    cwd: PathBuf,
+    prompt: Entity<Prompt>,
+    _submitted: Subscription,
+    session: Option<Arc<LiveSession>>,
+    session_id: Option<String>,
+    activity: Activity,
+    scroll: ScrollHandle,
+    turn: Option<ExternalTurn>,
+    generation: usize,
+    result: Option<String>,
+}
+
+impl ExternalPane {
+    pub(super) fn new(agent: String, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+        let prompt = cx.new(|cx| Prompt::field("Message the agent", String::new(), false, cx));
+        let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text), cx| {
+            pane.submit(text, cx)
+        });
+        Self {
+            agent,
+            cwd,
+            prompt,
+            _submitted: submitted,
+            session: None,
+            session_id: None,
+            activity: Activity::default(),
+            scroll: ScrollHandle::new(),
+            turn: None,
+            generation: 0,
+            result: None,
+        }
+    }
+
+    fn status(&self) -> &'static str {
+        match &self.turn {
+            Some(turn) if turn.stop.load(Ordering::Relaxed) => "Stopping…",
+            Some(turn) if turn.permission.is_some() => "Needs approval",
+            Some(_) => "Running",
+            None => "Ready",
+        }
+    }
+
+    fn submit(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.turn.is_some() || text.trim().is_empty() {
+            return;
+        }
+        let input = text.to_owned();
+        let agent = self.agent.clone();
+        let cwd = self.cwd.clone();
+        let resume = self.session_id.clone();
+        let existing = self.session.clone();
+        self.prompt.update(cx, Prompt::clear_field);
+        self.activity.apply(SubagentEvent::UserMessage {
+            text: input.clone(),
+        });
+        self.result = None;
+        self.scroll.scroll_to_bottom();
+        self.generation += 1;
+        let generation = self.generation;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (answer, permission_rx) = mpsc::unbounded_channel();
+        let (opened_tx, opened_rx) = oneshot::channel();
+        let (events, mut updates) = mpsc::unbounded_channel();
+        self.turn = Some(ExternalTurn {
+            generation,
+            stop: stop.clone(),
+            answer,
+            permission: None,
+        });
+        cx.notify();
+
+        let worker = agent_runtime().spawn(async move {
+            let (session, picks) = tokio::task::spawn_blocking(move || {
+                let picks = ModelPicks::new(&morpheus::setup::data_dir_override().join("agents"));
+                let picks = turn_picks(None, &[], picks.get(&agent));
+                let session = match existing {
+                    Some(session) if session.0.is_alive() && session.0.matches_cwd(&cwd) => session,
+                    other => {
+                        if let Some(old) = other {
+                            old.0.shutdown();
+                        }
+                        Arc::new(LiveSession(acp::open_session(&agent, resume, cwd)?))
+                    }
+                };
+                Ok::<_, String>((session, picks))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            if stop.load(Ordering::Relaxed) || opened_tx.send(session.clone()).is_err() {
+                return Err("Turn stopped before the agent started.".to_owned());
+            }
+            Ok(session
+                .0
+                .run_turn(input, &picks, None, Some(permission_rx), stop, events)
+                .await)
+        });
+
+        cx.spawn(async move |pane, cx| {
+            if let Ok(session) = opened_rx.await {
+                let installed = pane
+                    .update(cx, |pane, _| {
+                        if !pane.is_current(generation) {
+                            return false;
+                        }
+                        pane.session = Some(session.clone());
+                        true
+                    })
+                    .unwrap_or(false);
+                if !installed {
+                    session.0.shutdown();
+                    return;
+                }
+            }
+            while let Some(event) = updates.recv().await {
+                if pane
+                    .update(cx, |pane, cx| pane.receive(generation, event, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let outcome = worker
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|outcome| outcome);
+            let _ = pane.update(cx, |pane, cx| pane.finish(generation, outcome, cx));
+        })
+        .detach();
+    }
+
+    fn is_current(&self, generation: usize) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.generation == generation)
+    }
+
+    fn receive(&mut self, generation: usize, event: SubagentEvent, cx: &mut Context<Self>) {
+        let following = self.scroll.offset().y + self.scroll.max_offset().height <= px(24.);
+        let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.generation == generation)
+        else {
+            return;
+        };
+        match event {
+            SubagentEvent::PermissionRequest {
+                call_id,
+                title,
+                raw_input,
+                options,
+                ..
+            } => {
+                if turn.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                turn.permission = Some(Permission {
+                    id: call_id,
+                    title,
+                    arguments: raw_input,
+                    options,
+                });
+            }
+            event => {
+                if !self.activity.apply(event) {
+                    return;
+                }
+                if following {
+                    self.scroll.scroll_to_bottom();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish(
+        &mut self,
+        generation: usize,
+        outcome: Result<TurnOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_current(generation) {
+            return;
+        }
+        let stopping = self
+            .turn
+            .take()
+            .is_some_and(|turn| turn.stop.load(Ordering::Relaxed));
+        match outcome {
+            Ok(outcome) => {
+                if let Some(session_id) = outcome.session_id {
+                    self.session_id = Some(session_id);
+                }
+                if outcome.failed {
+                    if let Some(session) = self.session.take() {
+                        session.0.shutdown();
+                    }
+                    self.result = Some(outcome.output);
+                } else {
+                    if !outcome.output.trim().is_empty()
+                        && !self.activity.ends_with_message(&outcome.output)
+                    {
+                        self.activity.push_text(false, &outcome.output);
+                    }
+                    if outcome.stop_reason != "end_turn" {
+                        self.result = Some(outcome.stop_reason.replace('_', " "));
+                    }
+                }
+            }
+            Err(error) => self.result = Some(error),
+        }
+        if stopping && self.result.is_none() {
+            self.result = Some("Turn stopped.".into());
+        }
+        cx.notify();
+    }
+
+    fn answer(
+        &mut self,
+        generation: usize,
+        id: &str,
+        decision: PanePermissionAnswer,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let answered = self
+            .turn
+            .as_mut()
+            .is_some_and(|turn| turn.respond(generation, id, decision));
+        if answered {
+            cx.notify();
+        }
+        answered
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(turn) = &mut self.turn {
+            turn.request_stop();
+            cx.notify();
+        }
+    }
+}
+
+impl Drop for ExternalPane {
+    fn drop(&mut self) {
+        if let Some(turn) = &mut self.turn {
+            turn.request_stop();
+        }
+        if let Some(session) = &self.session {
+            session.0.shutdown();
+        }
+    }
+}
+
+impl Render for ExternalPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme::current(cx);
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .gap(px(8.));
+        if let Some((generation, permission)) = self.turn.as_ref().and_then(|turn| {
+            turn.permission
+                .as_ref()
+                .map(|permission| (turn.generation, permission))
+        }) {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(theme.surface)
+                    .child(format!("Allow {}?", permission.title))
+                    .children(permission.arguments.as_ref().map(|args| {
+                        div()
+                            .max_h(px(100.))
+                            .id("external-permission-arguments")
+                            .overflow_y_scroll()
+                            .text_color(theme.muted)
+                            .child(args.to_string())
+                    }))
+                    .child(
+                        div().flex().flex_wrap().gap(px(4.)).children(
+                            permission
+                                .options
+                                .iter()
+                                .map(|option| {
+                                    (
+                                        option.name.clone(),
+                                        PanePermissionAnswer::Selected(option.id.clone()),
+                                    )
+                                })
+                                .chain(std::iter::once((
+                                    "Cancel".into(),
+                                    PanePermissionAnswer::Cancel,
+                                )))
+                                .enumerate()
+                                .map(|(index, (label, decision))| {
+                                    let id = permission.id.clone();
+                                    button(theme, ("external-permission", index), label).on_click(
+                                        cx.listener(move |pane, _, window, cx| {
+                                            if pane.answer(generation, &id, decision.clone(), cx) {
+                                                pane.prompt.read(cx).focus(window);
+                                            }
+                                        }),
+                                    )
+                                }),
+                        ),
+                    ),
+            );
+        }
+        body.child(
+            div()
+                .id("agent-activity")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.))
+                        .children(self.activity.render(theme)),
+                ),
+        )
+        .children(
+            self.result
+                .clone()
+                .map(|result| div().text_color(theme.muted).child(result)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().min_w_0().child(self.prompt.clone()))
+                .child(if self.turn.is_some() {
+                    button(theme, "stop-external-agent", "Stop")
+                        .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx)))
+                } else {
+                    button(theme, "send-external-agent", "Send").on_click(cx.listener(
+                        |pane, _, window, cx| {
+                            pane.prompt
+                                .update(cx, |prompt, cx| prompt.submit(window, cx))
+                        },
+                    ))
+                }),
+        )
+    }
+}
+
+impl Chat {
+    pub(crate) fn open_agents(&mut self, args: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if args.is_empty() {
+            self.show_panel(super::PanelView::Overview, window, cx);
+            self.agents.picking = !self.agents.picking;
+            if self.agents.picking {
+                self.agents.picker_agents = acp::installed_agents_snapshot();
+            }
+            cx.notify();
+        } else {
+            self.add_agent(args, window, cx);
+        }
+    }
+
+    pub(super) fn add_agent(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents.panes.len() >= MAX_PANES {
+            self.notice("The session already has nine agent panes.", cx);
+            return;
+        }
+        let pane = if agent.eq_ignore_ascii_case(MORPHEUS) {
+            AgentPane::Morpheus(cx.new(|cx| Chat::new_agent_pane(self.config.clone(), cx)))
+        } else {
+            let Some(agent) = acp::all_agent_names()
+                .into_iter()
+                .find(|known| known.eq_ignore_ascii_case(agent))
+            else {
+                self.notice(
+                    format!("Unknown agent {agent}. Use /agents to open the picker."),
+                    cx,
+                );
+                return;
+            };
+            let cwd = PathBuf::from(self.cwd());
+            AgentPane::External(cx.new(|cx| ExternalPane::new(agent.to_owned(), cwd, cx)))
+        };
+        let id = pane.id();
+        self.agents.panes.push(pane);
+        self.agents.picking = false;
+        self.select_agent(id, window, cx);
+    }
+
+    pub(super) fn select_agent(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) else {
+            return;
+        };
+        self.agents.selected = Some(id);
+        self.right_panel.view = super::PanelView::Overview;
+        self.right_panel.visibility = Some(true);
+        pane.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_agent(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.agents.panes.iter().position(|pane| pane.id() == id) else {
+            return;
+        };
+        self.agents.panes.remove(index).stop(cx);
+        if self.agents.selected == Some(id) {
+            self.agents.selected = None;
+            self.agents.zoomed = false;
+            if super::right_panel::fits(window) {
+                self.focus_prompt(window, cx);
+            } else {
+                self.right_panel.focus.focus(window);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn focus_agent_slot(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = index.checked_sub(1) {
+            if let Some(pane) = self.agents.panes.get(index) {
+                self.select_agent(pane.id(), window, cx);
+            }
+        } else {
+            self.agents.zoomed = false;
+            if !super::right_panel::fits(window) {
+                self.right_panel.visibility = Some(false);
+            }
+            self.focus_prompt(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_agent_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self.agents.selected() {
+            pane.focus(window, cx);
+            self.agents.zoomed = !self.agents.zoomed;
+            if !self.agents.zoomed {
+                self.right_panel.view = super::PanelView::Overview;
+                self.right_panel.visibility = Some(true);
+            }
+            cx.notify();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_answers_are_bound_to_the_request_and_turn() {
+        let (answer, mut rx) = mpsc::unbounded_channel();
+        let mut turn = ExternalTurn {
+            generation: 2,
+            stop: Arc::new(AtomicBool::new(false)),
+            answer,
+            permission: Some(Permission {
+                id: "current".into(),
+                title: String::new(),
+                arguments: None,
+                options: Vec::new(),
+            }),
+        };
+        assert!(!turn.respond(1, "current", PanePermissionAnswer::Cancel));
+        assert!(!turn.respond(2, "other", PanePermissionAnswer::Cancel));
+        assert!(rx.try_recv().is_err());
+        turn.request_stop();
+        assert_eq!(rx.try_recv().unwrap(), PanePermissionAnswer::Cancel);
+        assert!(!turn.respond(2, "current", PanePermissionAnswer::Selected("allow".into())));
+    }
+}

@@ -1,4 +1,5 @@
 mod agent_loop;
+mod agents_split;
 mod commands;
 mod permission;
 mod right_panel;
@@ -10,9 +11,7 @@ mod transcript;
 use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
-use gpui::{
-    App, Entity, Pixels, ScrollHandle, Subscription, Window, div, prelude::*, px, relative,
-};
+use gpui::{App, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px, relative};
 use morpheus::types::{Message, MessageRole, Part, TextPart, now_ms};
 use morpheus::{
     ModelEntry, assembly::config::AgentConfig, git::worktree::PaneWorktree,
@@ -21,12 +20,16 @@ use morpheus::{
 
 use crate::{
     component::prompt::{Prompt, Submitted},
+    keymap::{
+        Cancel, CycleSubagentQueue, ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom,
+    },
     theme,
-    ui::panel::Side,
+    ui::button,
 };
 
 use self::agent_loop::Turn;
 use self::commands::Compaction;
+pub(crate) use right_panel::View as PanelView;
 
 const CONTENT_WIDTH: f32 = 760.;
 const CONTENT_PADDING: f32 = 24.;
@@ -36,6 +39,10 @@ pub(super) const UNAVAILABLE_TOOLS: &[&str] = &[
     "agents_call",
     "agents_compact",
     "agents_worktree",
+    "agents_task_create",
+    "agents_task_claim",
+    "agents_task_update",
+    "agents_task_list",
     #[cfg(feature = "embed")]
     "recall_search",
 ];
@@ -52,9 +59,10 @@ pub(crate) struct Chat {
     messages: Vec<Message>,
     context: Option<ContextManagerState>,
     transcript_scroll: ScrollHandle,
-    right_panel_override: Option<bool>,
-    right_panel_width: Pixels,
+    right_panel: right_panel::RightPanelState,
     subagents: right_panel::Subagents,
+    agents: agents_split::AgentsSplit,
+    is_agent_pane: bool,
     turn: Option<Turn>,
     compaction: Option<Compaction>,
     next_approval: u64,
@@ -65,7 +73,21 @@ pub(crate) struct Chat {
 
 impl Chat {
     pub(crate) fn new(config: Arc<AgentConfig>, cx: &mut Context<Self>) -> Self {
-        let prompt = cx.new(Prompt::new);
+        Self::with_prompt(config, false, cx)
+    }
+
+    fn new_agent_pane(config: Arc<AgentConfig>, cx: &mut Context<Self>) -> Self {
+        Self::with_prompt(config, true, cx)
+    }
+
+    fn with_prompt(config: Arc<AgentConfig>, is_agent_pane: bool, cx: &mut Context<Self>) -> Self {
+        let prompt = cx.new(|cx| {
+            if is_agent_pane {
+                Prompt::field("Message the agent", String::new(), false, cx)
+            } else {
+                Prompt::new(cx)
+            }
+        });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {
             chat.submit(text.clone(), cx);
         });
@@ -81,9 +103,10 @@ impl Chat {
             messages: Vec::new(),
             context: None,
             transcript_scroll: ScrollHandle::new(),
-            right_panel_override: None,
-            right_panel_width: px(240.),
+            right_panel: right_panel::RightPanelState::new(cx),
             subagents: right_panel::Subagents::default(),
+            agents: agents_split::AgentsSplit::default(),
+            is_agent_pane,
             turn: None,
             compaction: None,
             next_approval: 0,
@@ -97,14 +120,74 @@ impl Chat {
         self.prompt.read(cx).focus(window);
     }
 
-    pub(crate) fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
-        self.right_panel_override = Some(!self.right_panel_open());
+    pub(crate) fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.right_panel_open(window);
+        if self.agents.zoomed && !right_panel::fits(window) {
+            self.agents.zoomed = false;
+        }
+        self.right_panel.visibility = Some(!visible);
+        if visible {
+            self.focus_prompt(window, cx);
+        } else if !right_panel::fits(window) {
+            self.right_panel.focus.focus(window);
+        }
         cx.notify();
     }
 
-    fn right_panel_open(&self) -> bool {
-        self.right_panel_override
-            .unwrap_or_else(|| right_panel::has_content(&self.messages, &self.subagents))
+    fn right_panel_open(&self, window: &Window) -> bool {
+        !self.is_agent_pane
+            && (right_panel::fits(window) || !self.agents.zoomed)
+            && self
+                .right_panel
+                .visibility
+                .unwrap_or_else(|| right_panel::fits(window) && right_panel::has_content(self))
+    }
+
+    pub(crate) fn show_panel(
+        &mut self,
+        view: PanelView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_panel.visibility = Some(true);
+        self.right_panel.view = view;
+        if !right_panel::fits(window) {
+            self.agents.zoomed = false;
+        }
+        match view {
+            PanelView::Bash => &self.right_panel.bash_focus,
+            PanelView::Subagents => &self.right_panel.subagent_focus,
+            _ => &self.right_panel.focus,
+        }
+        .focus(window);
+        cx.notify();
+    }
+
+    fn panel_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let pane_focused = self.right_panel.agent_focus.contains_focused(window, cx);
+        if pane_focused
+            && self
+                .agents
+                .selected()
+                .is_some_and(|pane| pane.cancel_permission(cx))
+        {
+            return true;
+        }
+        if self.agents.zoomed {
+            self.toggle_agent_zoom(window, cx);
+        } else if self.right_panel.subagent_focus.contains_focused(window, cx)
+            && self.right_panel.subagent_selection.take().is_some()
+        {
+            self.right_panel.subagent_focus.focus(window);
+            cx.notify();
+        } else if !right_panel::fits(window) && self.right_panel_open(window) {
+            self.toggle_right_panel(window, cx);
+        } else if self.right_panel.focus.contains_focused(window, cx) {
+            self.focus_prompt(window, cx);
+        } else {
+            return false;
+        }
+        true
     }
 
     pub(crate) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -137,8 +220,11 @@ impl Chat {
     }
 
     fn submit(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || text.trim().is_empty() {
             return;
+        }
+        if self.is_agent_pane {
+            self.prompt.update(cx, Prompt::clear_field);
         }
 
         self.notice = None;
@@ -165,7 +251,12 @@ impl Chat {
         cx.notify();
     }
 
-    pub(crate) fn refresh_config(&mut self, setup: &Setup, shared: &AgentConfig) {
+    pub(crate) fn refresh_config(
+        &mut self,
+        setup: &Setup,
+        shared: &AgentConfig,
+        cx: &mut Context<Self>,
+    ) {
         let next = self.worktree.as_ref().map_or_else(
             || shared.clone(),
             |worktree| AgentConfig::from_setup(setup, &worktree.path.to_string_lossy()),
@@ -178,6 +269,7 @@ impl Chat {
             base_url: next.local_base_urls.get(&config.provider).cloned(),
             ..next
         });
+        self.agents.update_workspace(&self.config, cx);
     }
 
     pub(crate) fn update_provider(
@@ -259,9 +351,10 @@ impl Chat {
         worktree: Option<PaneWorktree>,
         setup: &Setup,
         shared: &AgentConfig,
+        cx: &mut Context<Self>,
     ) {
         self.worktree = worktree;
-        self.refresh_config(setup, shared);
+        self.refresh_config(setup, shared, cx);
     }
 
     fn push_text(&mut self, role: MessageRole, text: String) {
@@ -344,8 +437,16 @@ impl Render for Chat {
                     .flex()
                     .justify_center()
                     .max_h(relative(1.))
-                    .px(px(CONTENT_PADDING))
-                    .pb(px(CONTENT_PADDING))
+                    .px(px(if self.is_agent_pane {
+                        8.
+                    } else {
+                        CONTENT_PADDING
+                    }))
+                    .pb(px(if self.is_agent_pane {
+                        8.
+                    } else {
+                        CONTENT_PADDING
+                    }))
                     .child(
                         div()
                             .flex()
@@ -357,9 +458,11 @@ impl Render for Chat {
                             .children(approval.map(|approval| {
                                 let id = approval.id;
                                 let view = cx.entity().downgrade();
-                                permission::render(theme, approval, move |action, _, _, cx| {
-                                    let _ =
-                                        view.update(cx, |chat, cx| chat.approve(id, action, cx));
+                                permission::render(theme, approval, move |action, _, window, cx| {
+                                    let _ = view.update(cx, |chat, cx| {
+                                        chat.approve(id, action, cx);
+                                        chat.focus_prompt(window, cx);
+                                    });
                                 })
                             }))
                             .children([status, notice].into_iter().flatten().map(|status| {
@@ -371,30 +474,98 @@ impl Render for Chat {
                                     .text_color(theme.muted)
                                     .child(status)
                             }))
-                            .child(self.prompt.clone()),
+                            .child(if self.is_agent_pane {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().min_w_0().flex_1().child(self.prompt.clone()))
+                                    .child(if self.turn.is_some() {
+                                        button(&theme, "stop-morpheus-pane", "Stop")
+                                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                                    } else {
+                                        button(&theme, "send-morpheus-pane", "Send").on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.prompt.update(cx, |prompt, cx| {
+                                                    prompt.submit(window, cx)
+                                                });
+                                            }),
+                                        )
+                                    })
+                            } else {
+                                div().child(self.prompt.clone())
+                            }),
                     ),
             );
 
+        let zoomed = self
+            .agents
+            .zoomed
+            .then(|| self.agents.selected())
+            .flatten()
+            .map(|pane| right_panel::agent_details(&theme, self, pane, None, cx));
         div()
+            .relative()
             .flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(column)
-            .when(
-                self.right_panel_open() && right_panel::fits(window),
-                |chat| {
-                    chat.child(right_panel::render(
-                        &theme,
-                        Side::Right.clamp_width(self.right_panel_width, window),
-                        &self.messages,
-                        &self.subagents,
-                        cx.listener(|this, width: &Pixels, _, cx| {
-                            this.right_panel_width = *width;
-                            cx.notify();
+            .when(!self.is_agent_pane, |chat| {
+                chat.key_context("Session")
+                    .on_action(cx.listener(|this, action: &StepPanel, window, cx| {
+                        if this.right_panel.bash_focus.contains_focused(window, cx) {
+                            this.right_panel.bash_history = !action.0;
+                        } else if this.right_panel.subagent_focus.contains_focused(window, cx)
+                            && let Some(index) = this.right_panel.subagent_selection
+                        {
+                            this.right_panel.subagent_selection =
+                                Some(this.subagents.step(index, action.0));
+                        }
+                        cx.notify();
+                    }))
+                    .on_action(
+                        cx.listener(|this, action: &CycleSubagentQueue, window, cx| {
+                            if let Some(index) = this
+                                .subagents
+                                .cycle_queue(this.right_panel.subagent_selection, action.0)
+                            {
+                                this.right_panel.subagent_selection = Some(index);
+                                if this.right_panel.view == PanelView::Overview {
+                                    this.right_panel.subagent_focus.focus(window);
+                                    cx.notify();
+                                } else {
+                                    this.show_panel(PanelView::Subagents, window, cx);
+                                }
+                            }
                         }),
-                    ))
-                },
-            )
+                    )
+                    .on_action(cx.listener(|this, _: &ShowSubagentList, window, cx| {
+                        if this.right_panel.subagent_focus.contains_focused(window, cx) {
+                            this.right_panel.subagent_selection = None;
+                            this.right_panel.subagent_focus.focus(window);
+                            cx.notify();
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &TogglePaneZoom, window, cx| {
+                        this.toggle_agent_zoom(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &StopAgentPane, _, cx| {
+                        if let Some(pane) = this.agents.selected() {
+                            pane.stop(cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                        if !this.panel_escape(window, cx) {
+                            cx.propagate();
+                        }
+                    }))
+            })
+            .when(zoomed.is_none(), |chat| chat.child(column))
+            .children(zoomed)
+            .when(self.right_panel_open(window), |chat| {
+                chat.child(right_panel::render(&theme, self, window, cx))
+            })
     }
 }

@@ -1,0 +1,173 @@
+use gpui::{Context, Div, EntityId, Pixels, SharedString, Stateful, Window, div, prelude::*, px};
+
+use super::super::{
+    Chat,
+    agents_split::{AgentPane, MAX_PANES, MORPHEUS},
+};
+use crate::{theme::Theme, ui::button};
+
+pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Context<Chat>) -> Div {
+    let roster_height = px((chat.agents.panes.len() as f32 * 34.).min(102.));
+    let detail_height =
+        (window.viewport_size().height - px(170.) - roster_height).clamp(px(155.), px(380.));
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().flex().flex_wrap().gap(px(6.)).when(
+            chat.agents.panes.len() < MAX_PANES,
+            |heading| {
+                heading.child(
+                    button(
+                        theme,
+                        "add-agent-pane",
+                        if chat.agents.picking {
+                            "Close picker"
+                        } else {
+                            "Add agent"
+                        },
+                    )
+                    .on_click(cx.listener(|chat, _, window, cx| chat.open_agents("", window, cx))),
+                )
+            },
+        ))
+        .when(chat.agents.picking, |section| {
+            section.child(
+                div()
+                    .id("agent-picker")
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .max_h(px(136.))
+                    .overflow_y_scroll()
+                    .children(
+                        std::iter::once(MORPHEUS)
+                            .chain(chat.agents.picker_agents.iter().copied())
+                            .map(|agent| {
+                                button(
+                                    theme,
+                                    SharedString::from(format!("agent-choice-{agent}")),
+                                    agent,
+                                )
+                                .on_click(cx.listener(
+                                    move |chat, _, window, cx| chat.add_agent(agent, window, cx),
+                                ))
+                            }),
+                    ),
+            )
+        })
+        .when(!chat.agents.panes.is_empty(), |section| {
+            section.child(
+                div()
+                    .id("agent-roster")
+                    .max_h(px(102.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(chat.agents.panes.iter().enumerate().map(|(index, pane)| {
+                        row(theme, pane, index + 1, chat.agents.selected, cx)
+                    })),
+            )
+        })
+        .when(!chat.agents.zoomed, |section| {
+            section.children(
+                chat.agents
+                    .selected()
+                    .map(|pane| details(theme, chat, pane, Some(detail_height), cx)),
+            )
+        })
+}
+
+fn row(
+    theme: &Theme,
+    pane: &AgentPane,
+    position: usize,
+    selected: Option<EntityId>,
+    cx: &mut Context<Chat>,
+) -> Div {
+    let id = pane.id();
+    let label = format!("{position} · {}", pane.name(cx));
+    let status = pane.status(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .min_w_0()
+        .child(
+            button(theme, ("select-agent", id), label)
+                .when(selected == Some(id), |button| button.bg(theme.selected))
+                .on_click(
+                    cx.listener(move |chat, _, window, cx| chat.select_agent(id, window, cx)),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.muted)
+                .child(status),
+        )
+        .child(
+            button(theme, ("close-agent", id), "Close")
+                .on_click(cx.listener(move |chat, _, window, cx| chat.close_agent(id, window, cx))),
+        )
+}
+
+pub(in crate::routes::session) fn details(
+    theme: &Theme,
+    chat: &Chat,
+    pane: &AgentPane,
+    inline_height: Option<Pixels>,
+    cx: &mut Context<Chat>,
+) -> Stateful<Div> {
+    let label = pane.name(cx).to_owned();
+    let zoomed = inline_height.is_none();
+    div()
+        .id(("agent-pane-details", pane.id()))
+        .track_focus(&chat.right_panel.agent_focus)
+        .key_context("AgentPane")
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .min_w_0()
+        .min_h_0()
+        .p(px(8.))
+        .when(zoomed, |view| view.flex_1())
+        .when_some(inline_height, |view, height| {
+            view.h(height)
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(
+                    button(
+                        theme,
+                        "zoom-agent-pane",
+                        if zoomed {
+                            "Restore · Ctrl+O"
+                        } else {
+                            "Expand · Ctrl+O"
+                        },
+                    )
+                    .on_click(
+                        cx.listener(|chat, _, window, cx| chat.toggle_agent_zoom(window, cx)),
+                    ),
+                ),
+        )
+        .child(pane.view())
+}

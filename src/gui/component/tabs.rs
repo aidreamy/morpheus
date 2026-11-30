@@ -1,9 +1,13 @@
+use std::path::Path;
+
 use gpui::{
     App, ClickEvent, Div, EntityId, Hsla, PathBuilder, ScrollHandle, Stateful, Window, canvas, div,
-    point, prelude::*, px,
+    point, prelude::*, px, relative,
 };
 
 use crate::{theme::Theme, ui::header_divider};
+
+pub(crate) const HEADER_BUTTON_SIZE: gpui::Pixels = px(32.);
 
 pub(crate) fn bar(theme: &Theme) -> Div {
     div()
@@ -16,6 +20,47 @@ pub(crate) fn bar(theme: &Theme) -> Div {
         .flex_shrink_0()
         .bg(theme.panel)
         .child(header_divider(theme))
+}
+
+pub(crate) fn working_context(theme: &Theme, cwd: &str, branch: Option<&str>) -> Div {
+    let path = Path::new(cwd);
+    let directory = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .min_w_0()
+        .max_w(relative(0.45))
+        .pr(px(4.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(theme.text)
+        .child(
+            div()
+                .min_w_0()
+                .max_w(px(144.))
+                .truncate()
+                .child(directory.into_owned()),
+        )
+        .children(branch.map(|branch| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .min_w_0()
+                .text_color(theme.muted)
+                .child(icon(Icon::Branch, theme.muted))
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(144.))
+                        .truncate()
+                        .child(branch.to_owned()),
+                )
+        }))
 }
 
 pub(crate) fn strip(scroll: &ScrollHandle) -> Stateful<Div> {
@@ -84,7 +129,11 @@ pub(crate) fn tab(
 }
 
 pub(crate) fn new_button(theme: &Theme) -> Stateful<Div> {
-    icon_button(theme, "new-tab", Icon::Add).size(px(32.))
+    icon_button(theme, "new-tab", Icon::Add).size(HEADER_BUTTON_SIZE)
+}
+
+pub(crate) fn menu_button(theme: &Theme) -> Stateful<Div> {
+    icon_button(theme, "application-menu-button", Icon::Menu).size(HEADER_BUTTON_SIZE)
 }
 
 fn icon_button(theme: &Theme, id: &'static str, glyph: Icon) -> Stateful<Div> {
@@ -103,8 +152,10 @@ fn icon_button(theme: &Theme, id: &'static str, glyph: Icon) -> Stateful<Div> {
 
 enum Icon {
     Add,
+    Branch,
     Close,
     Chat,
+    Menu,
 }
 
 fn icon(glyph: Icon, color: Hsla) -> impl IntoElement {
@@ -120,6 +171,19 @@ fn icon(glyph: Icon, color: Hsla) -> impl IntoElement {
                     path.move_to(at(8., 3.));
                     path.line_to(at(8., 13.));
                 }
+                Icon::Branch => {
+                    path.move_to(at(5., 5.5));
+                    path.line_to(at(5., 10.5));
+                    path.move_to(at(5., 10.5));
+                    path.cubic_bezier_to(at(11., 5.5), at(5., 7.), at(11., 9.));
+                    let radius = point(px(1.5), px(1.5));
+                    for (x, y) in [(5., 4.), (5., 12.), (11., 4.)] {
+                        path.move_to(at(x - 1.5, y));
+                        path.arc_to(radius, px(0.), false, true, at(x + 1.5, y));
+                        path.arc_to(radius, px(0.), false, true, at(x - 1.5, y));
+                        path.close();
+                    }
+                }
                 Icon::Close => {
                     path.move_to(at(5., 5.));
                     path.line_to(at(11., 11.));
@@ -134,6 +198,12 @@ fn icon(glyph: Icon, color: Hsla) -> impl IntoElement {
                     path.line_to(at(2., 14.));
                     path.close();
                 }
+                Icon::Menu => {
+                    for y in [4., 8., 12.] {
+                        path.move_to(at(2., y));
+                        path.line_to(at(14., y));
+                    }
+                }
             }
             if let Ok(path) = path.build() {
                 window.paint_path(path, color);
@@ -141,4 +211,5 @@ fn icon(glyph: Icon, color: Hsla) -> impl IntoElement {
         },
     )
     .size(px(16.))
+    .flex_shrink_0()
 }

@@ -1,5 +1,6 @@
 use gpui::{Div, FontWeight, div, prelude::*, px};
 use morpheus::types::{ToolPart, ToolStatus};
+use morpheus_tools::plan::types::{TodoList, TodoStatus};
 use serde::Deserialize;
 
 use crate::theme::Theme;
@@ -8,23 +9,10 @@ use super::super::tool_render;
 
 #[derive(Deserialize)]
 struct Output {
-    list: List,
+    list: TodoList,
 }
 
-#[derive(Deserialize)]
-struct List {
-    items: Vec<Item>,
-}
-
-#[derive(Deserialize)]
-struct Item {
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    status: String,
-}
-
-fn parse(part: &ToolPart) -> Option<List> {
+fn parse(part: &ToolPart) -> Option<TodoList> {
     let output = serde_json::from_str::<Output>(part.output.as_deref()?).ok()?;
     Some(output.list)
 }
@@ -41,25 +29,40 @@ pub(in crate::routes::session) fn render_call(theme: &Theme, part: &ToolPart) ->
 
 pub(super) fn render_latest(theme: &Theme, part: &ToolPart) -> Option<Div> {
     let list = parse(part)?;
-    (!list.items.is_empty()).then(|| render(theme, "Todos", part, Some(list)))
+    Some(render(theme, "TODO", part, Some(list)))
 }
 
-pub(super) fn has_items(part: &ToolPart) -> bool {
-    parse(part).is_some_and(|list| !list.items.is_empty())
-}
-
-fn render(theme: &Theme, title: &str, part: &ToolPart, list: Option<List>) -> Div {
+fn render(theme: &Theme, title: &str, part: &ToolPart, list: Option<TodoList>) -> Div {
+    let completion = list.as_ref().map(|list| {
+        let done = list
+            .items
+            .iter()
+            .filter(|item| item.status == TodoStatus::Completed)
+            .count();
+        format!("{done}/{} completed", list.items.len())
+    });
     tool_render::card(
         theme,
         title.to_owned(),
         tool_render::status_text(&part.status),
     )
+    .children(completion.map(|summary| div().text_color(theme.muted).child(summary)))
+    .when(
+        list.as_ref().is_some_and(|list| list.items.is_empty()),
+        |card| {
+            card.child(
+                div()
+                    .text_color(theme.muted)
+                    .child("No tasks in this list."),
+            )
+        },
+    )
     .children(list.into_iter().flat_map(|list| list.items).map(|item| {
-        let (marker, dimmed) = match item.status.as_str() {
-            "completed" => ("[✓]", true),
-            "cancelled" => ("[-]", true),
-            "in_progress" => ("[•]", false),
-            _ => ("[ ]", false),
+        let (marker, dimmed) = match item.status {
+            TodoStatus::Completed => ("[✓]", true),
+            TodoStatus::Cancelled => ("[-]", true),
+            TodoStatus::InProgress => ("[•]", false),
+            TodoStatus::Pending => ("[ ]", false),
         };
         div()
             .flex()
@@ -71,10 +74,12 @@ fn render(theme: &Theme, title: &str, part: &ToolPart, list: Option<List>) -> Di
                     .flex_1()
                     .min_w_0()
                     .text_color(if dimmed { theme.muted } else { theme.text })
-                    .when(item.status == "in_progress", |item| {
+                    .when(item.status == TodoStatus::InProgress, |item| {
                         item.font_weight(FontWeight::SEMIBOLD)
                     })
-                    .when(item.status == "completed", |item| item.line_through())
+                    .when(item.status == TodoStatus::Completed, |item| {
+                        item.line_through()
+                    })
                     .child(item.description),
             )
     }))

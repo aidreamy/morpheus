@@ -1,11 +1,14 @@
 mod commands;
+mod menu;
 mod render;
 mod worktrees;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use gpui::{AppContext as _, Context, Entity, EntityId, Pixels, ScrollHandle, Window, px};
-use morpheus::{assembly::config::AgentConfig, setup::Setup};
+use gpui::{
+    App, AppContext as _, Context, Entity, EntityId, Pixels, ScrollHandle, Task, Window, px,
+};
+use morpheus::{assembly::config::AgentConfig, git::branch::BranchTracker, setup::Setup};
 
 use crate::routes::session::Chat;
 
@@ -16,6 +19,10 @@ pub(crate) struct Desktop {
     chats: Vec<Entity<Chat>>,
     active: usize,
     tab_scroll: ScrollHandle,
+    menu: menu::ApplicationMenu,
+    branch_tracker: BranchTracker,
+    branch: Option<String>,
+    _branch_refresh: Task<()>,
     sidebar_visible: bool,
     sidebar_width: Pixels,
     route: Option<commands::Route>,
@@ -30,16 +37,45 @@ impl Desktop {
         let config = Arc::new(AgentConfig::initialize(&setup, &cwd.to_string_lossy()));
         let chat = cx.new(|cx| Chat::new(config.clone(), cx));
         chat.read(cx).focus_prompt(window, cx);
+        let branch_refresh = cx.spawn(async |desktop, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if desktop
+                    .update(cx, |desktop, cx| {
+                        if desktop.refresh_branch(cx) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             config,
             chats: vec![chat],
             active: 0,
             tab_scroll: ScrollHandle::new(),
+            menu: menu::ApplicationMenu::new(cx),
+            branch_tracker: BranchTracker::default(),
+            branch: None,
+            _branch_refresh: branch_refresh,
             sidebar_visible: false,
             sidebar_width: px(208.),
             route: None,
             dialog: None,
         }
+    }
+
+    fn refresh_branch(&mut self, cx: &App) -> bool {
+        let cwd = self.chats[self.active].read(cx).cwd();
+        let branch = self.branch_tracker.current(cwd);
+        if branch == self.branch {
+            return false;
+        }
+        self.branch = branch;
+        true
     }
 
     fn open_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {

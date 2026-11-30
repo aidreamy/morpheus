@@ -11,6 +11,9 @@ use crate::{
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
+        self.refresh_branch(cx);
+        let cwd = self.chats[self.active].read(cx).cwd();
+        let working_context = tabs::working_context(&theme, cwd, self.branch.as_deref());
         let strip = tabs::strip(&self.tab_scroll).children(self.chats.iter().enumerate().map(
             |(index, chat)| {
                 let id = chat.entity_id();
@@ -99,6 +102,8 @@ impl Render for Desktop {
             .text_color(theme.text)
             .key_context(if self.dialog.is_some() {
                 "CommandDialog"
+            } else if self.menu.is_open() {
+                "ApplicationMenu"
             } else {
                 "Desktop"
             })
@@ -122,12 +127,30 @@ impl Render for Desktop {
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
-                this.chats[this.active].update(cx, |chat, cx| chat.toggle_right_panel(cx));
+            .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
+                if this.route.is_none() {
+                    this.chats[this.active]
+                        .update(cx, |chat, cx| chat.toggle_right_panel(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, action: &ShowPanel, window, cx| {
+                if this.route.is_none() {
+                    this.chats[this.active]
+                        .update(cx, |chat, cx| chat.show_panel(action.0, window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, action: &FocusAgentPane, window, cx| {
+                if this.route.is_none() {
+                    this.chats[this.active]
+                        .update(cx, |chat, cx| chat.focus_agent_slot(action.0, window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleCommands, window, cx| {
                 this.close_route(window, cx);
                 this.chats[this.active].update(cx, |chat, cx| chat.toggle_commands(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleApplicationMenu, window, cx| {
+                this.toggle_menu(window, cx);
             }))
             .on_action(cx.listener(|this, command: &RunCommand, window, cx| {
                 this.run_command(command.0, &command.1, window, cx);
@@ -136,17 +159,26 @@ impl Render for Desktop {
                 this.choose_model(model.0.clone(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
-                if !this.close_dialog(window, cx) && !this.close_route(window, cx) {
+                if !this.close_menu(window, cx)
+                    && !this.close_dialog(window, cx)
+                    && !this.close_route(window, cx)
+                {
                     this.chats[this.active].update(cx, |chat, cx| chat.cancel(cx));
                 }
             }))
             .child(
-                tabs::bar(&theme).child(strip).child(
-                    tabs::new_button(&theme)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_chat(window, cx))),
-                ),
+                tabs::bar(&theme)
+                    .child(self.menu_button(theme, cx))
+                    .child(working_context)
+                    .child(strip)
+                    .child(
+                        tabs::new_button(&theme).on_click(
+                            cx.listener(|this, _, window, cx| this.open_chat(window, cx)),
+                        ),
+                    ),
             )
             .child(body)
+            .children(self.menu_dismiss_layer(cx))
             .children(self.dialog.as_ref().map(|dialog| {
                 deferred(
                     div()

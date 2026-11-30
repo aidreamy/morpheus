@@ -212,14 +212,8 @@ mod tests {
         assert_eq!(menu.options("/CALL"), [Command::ToolCall]);
         assert_eq!(menu.options("/worktree"), [Command::Worktree]);
         assert_eq!(menu.options("/worktree list"), [Command::Worktree]);
-        for text in [
-            "/close",
-            "/stop",
-            "/sidebar",
-            "/right-panel",
-            "/wallpaper",
-            "/agents",
-        ] {
+        assert_eq!(menu.options("/agents"), [Command::Agents]);
+        for text in ["/close", "/stop", "/sidebar", "/right-panel", "/wallpaper"] {
             assert!(menu.options(text).is_empty());
         }
     }

@@ -28,9 +28,7 @@ pub(super) struct ActiveDialog {
 
 fn unavailable(command: Command) -> Option<&'static str> {
     match command {
-        Command::Agents | Command::Confidence => {
-            Some("External agent panes are available in the terminal.")
-        }
+        Command::Confidence => Some("External agent panes are available in the terminal."),
         Command::Undo => Some("Session revert points are available in the terminal."),
         Command::Download => Some("The local model installer is available in the terminal."),
         Command::Voice => Some("Automatic speech is available in voice-enabled terminal builds."),
@@ -40,6 +38,7 @@ fn unavailable(command: Command) -> Option<&'static str> {
         | Command::Bell
         | Command::Spinner => Some("This command controls the terminal interface."),
         Command::New
+        | Command::Agents
         | Command::Models
         | Command::Compact
         | Command::Export
@@ -75,6 +74,9 @@ impl Desktop {
             (Command::Models, "") => chat.update(cx, |chat, cx| chat.open_models(window, cx)),
             (Command::Models, args) => self.select_model(args, cx),
             (Command::Worktree, args) => self.run_worktree(args, window, cx),
+            (Command::Agents, args) => {
+                chat.update(cx, |chat, cx| chat.open_agents(args, window, cx))
+            }
             (_, args) if !args.is_empty() => {
                 let name = command.metadata().0;
                 chat.update(cx, |chat, cx| {
@@ -188,7 +190,7 @@ impl Desktop {
         morpheus::harness::lsp::set_lsp_enabled(setup.lsp);
         self.config = Arc::new(AgentConfig::from_setup(setup, &self.config.cwd));
         for chat in &self.chats {
-            chat.update(cx, |chat, _| chat.refresh_config(setup, &self.config));
+            chat.update(cx, |chat, cx| chat.refresh_config(setup, &self.config, cx));
         }
     }
 

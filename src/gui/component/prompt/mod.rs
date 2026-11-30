@@ -150,7 +150,7 @@ impl Prompt {
         dismissed
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked.is_some() {
             return;
         }

@@ -28,7 +28,7 @@ impl Desktop {
             Some(WorktreeCommand::Exit) => {
                 chat.update(cx, |chat, cx| {
                     if chat.worktree().is_some() {
-                        chat.set_worktree(None, &Setup::load(), &self.config);
+                        chat.set_worktree(None, &Setup::load(), &self.config, cx);
                         chat.notice(format!("Working directory restored to {}.", chat.cwd()), cx);
                     } else {
                         chat.notice("This chat already uses its original directory.", cx);
@@ -115,8 +115,8 @@ impl Desktop {
                         };
                         let message =
                             format!("{action} {} · {}", worktree.branch, worktree.path.display());
-                        owner.update(cx, |chat, _| {
-                            chat.set_worktree(Some(worktree), &Setup::load(), config)
+                        owner.update(cx, |chat, cx| {
+                            chat.set_worktree(Some(worktree), &Setup::load(), config, cx)
                         });
                         message
                     }

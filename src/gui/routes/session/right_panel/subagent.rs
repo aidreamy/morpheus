@@ -1,4 +1,4 @@
-use gpui::{Div, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, div, prelude::*, px};
 use morpheus::types::ToolStatus;
 use morpheus_agents::{
     SubAgentCallOutput,
@@ -6,9 +6,9 @@ use morpheus_agents::{
 };
 use serde_json::Value;
 
-use crate::theme::Theme;
+use crate::{theme::Theme, ui::button};
 
-use super::super::tool_render;
+use super::super::{Chat, tool_render};
 
 #[derive(Default)]
 pub(in crate::routes::session) struct Subagents {
@@ -24,10 +24,16 @@ struct Entry {
     background_task: Option<String>,
     final_stream_received: bool,
     report: String,
-    activity: Vec<Line>,
+    activity: Activity,
+}
+
+#[derive(Default)]
+pub(in crate::routes::session) struct Activity {
+    lines: Vec<Line>,
 }
 
 enum Line {
+    Prompt(String),
     Text {
         thought: bool,
         text: String,
@@ -59,7 +65,7 @@ impl Subagents {
             background_task: None,
             final_stream_received: false,
             report: String::new(),
-            activity: Vec::new(),
+            activity: Activity::default(),
         });
     }
 
@@ -82,7 +88,7 @@ impl Subagents {
         event: SubagentEvent,
     ) -> bool {
         self.running(call_ref, None)
-            .is_some_and(|entry| entry.apply(event))
+            .is_some_and(|entry| entry.activity.apply(event))
     }
 
     pub(in crate::routes::session) fn stream(
@@ -102,7 +108,7 @@ impl Subagents {
                 entry.status = ToolStatus::Completed;
             }
         } else {
-            entry.push_text(false, output);
+            entry.activity.push_text(false, output);
         }
         true
     }
@@ -196,35 +202,130 @@ impl Subagents {
         }
     }
 
-    pub(super) fn render(&self, theme: &Theme) -> Option<Div> {
-        (!self.entries.is_empty()).then(|| {
-            div()
+    pub(in crate::routes::session) fn step(&self, current: usize, forward: bool) -> usize {
+        let last = self.entries.len().saturating_sub(1);
+        if forward {
+            current.saturating_add(1).min(last)
+        } else {
+            current.saturating_sub(1)
+        }
+    }
+
+    pub(in crate::routes::session) fn cycle_queue(
+        &self,
+        current: Option<usize>,
+        forward: bool,
+    ) -> Option<usize> {
+        let mut names: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| entry.agent.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            return None;
+        }
+        let from = current.and_then(|index| self.entries.get(index));
+        let next = from
+            .and_then(|entry| names.iter().position(|name| *name == entry.agent))
+            .map_or_else(
+                || if forward { names.len() - 1 } else { 0 },
+                |index| (index + if forward { 1 } else { names.len() - 1 }) % names.len(),
+            );
+        if names.len() == 1 && from.is_some() {
+            return current;
+        }
+        self.entries
+            .iter()
+            .rposition(|entry| entry.agent == names[next])
+    }
+
+    pub(super) fn render(
+        &self,
+        theme: &Theme,
+        selection: Option<usize>,
+        cx: &mut Context<Chat>,
+    ) -> Div {
+        if let Some((index, entry)) =
+            selection.and_then(|index| self.entries.get(index).map(|entry| (index, entry)))
+        {
+            return div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .child(
+                    button(theme, "subagent-back", "Back to list").on_click(cx.listener(
+                        |chat, _, window, cx| {
+                            chat.right_panel.subagent_selection = None;
+                            chat.right_panel.subagent_focus.focus(window);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(entry.render(theme, index));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when(self.entries.is_empty(), |section| {
+                section.child(
                     div()
-                        .text_size(px(13.))
                         .text_color(theme.muted)
-                        .child("Subagents"),
+                        .child("No subagents have run."),
                 )
-                .children(
-                    self.entries
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .map(|(index, entry)| entry.render(theme, index)),
-                )
-        })
+            })
+            .children(self.entries.iter().enumerate().rev().map(|(index, entry)| {
+                div()
+                    .id(("subagent-row", index))
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .rounded(px(6.))
+                    .p(px(8.))
+                    .bg(theme.surface)
+                    .hover({
+                        let hover = theme.hover;
+                        move |style| style.bg(hover)
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(entry.agent.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.muted)
+                                    .child(tool_render::status_text(&entry.status)),
+                            ),
+                    )
+                    .child(div().truncate().text_color(theme.muted).child(
+                        if entry.description.is_empty() {
+                            entry.input.clone()
+                        } else {
+                            entry.description.clone()
+                        },
+                    ))
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.right_panel.subagent_selection = Some(index);
+                        chat.right_panel.subagent_focus.focus(window);
+                        cx.notify();
+                    }))
+            }))
     }
 }
 
-impl Entry {
-    fn push_text(&mut self, thought: bool, text: &str) {
+impl Activity {
+    pub(in crate::routes::session) fn push_text(&mut self, thought: bool, text: &str) {
         if let Some(Line::Text {
             thought: last,
             text: current,
-        }) = self.activity.last_mut()
+        }) = self.lines.last_mut()
             && *last == thought
         {
             current.push_str(text);
@@ -232,25 +333,22 @@ impl Entry {
         } else if !text.is_empty() {
             let mut text = text.to_owned();
             tool_render::trim_output(&mut text);
-            self.activity.push(Line::Text { thought, text });
+            self.lines.push(Line::Text { thought, text });
         }
     }
 
-    fn set_report(&mut self, output: &str) {
-        let (_, body) = morpheus_agents::severity::extract_severity(output);
-        self.report = body.trim().to_owned();
-        tool_render::trim_output(&mut self.report);
-    }
-
-    fn apply(&mut self, event: SubagentEvent) -> bool {
+    pub(in crate::routes::session) fn apply(&mut self, event: SubagentEvent) -> bool {
         match event {
+            SubagentEvent::UserMessage { text } | SubagentEvent::AgentMessage { text } => {
+                self.lines.push(Line::Prompt(text))
+            }
             SubagentEvent::Message { text } => self.push_text(false, &text),
             SubagentEvent::Thought { text } => self.push_text(true, &text),
             SubagentEvent::ToolCall {
                 id, title, status, ..
             } => {
                 if !self.update_tool(&id, Some(&title), Some(status)) {
-                    self.activity.push(Line::Tool { id, title, status });
+                    self.lines.push(Line::Tool { id, title, status });
                 }
             }
             SubagentEvent::ToolCallUpdate {
@@ -259,10 +357,10 @@ impl Entry {
                 self.update_tool(&id, title.as_deref(), status);
             }
             SubagentEvent::Plan { entries } => {
-                if let Some(Line::Plan(plan)) = self.activity.last_mut() {
+                if let Some(Line::Plan(plan)) = self.lines.last_mut() {
                     *plan = entries;
                 } else {
-                    self.activity.push(Line::Plan(entries));
+                    self.lines.push(Line::Plan(entries));
                 }
             }
             _ => return false,
@@ -276,7 +374,10 @@ impl Entry {
         title: Option<&str>,
         status: Option<ToolCallStatus>,
     ) -> bool {
-        for line in &mut self.activity {
+        for line in self.lines.iter_mut().rev() {
+            if matches!(line, Line::Prompt(_)) {
+                break;
+            }
             if let Line::Tool {
                 id: existing,
                 title: old_title,
@@ -296,12 +397,29 @@ impl Entry {
         false
     }
 
+    pub(in crate::routes::session) fn ends_with_message(&self, text: &str) -> bool {
+        matches!(self.lines.last(), Some(Line::Text { thought: false, text: last }) if last.trim() == text.trim())
+    }
+
+    pub(in crate::routes::session) fn render(
+        &self,
+        theme: &Theme,
+    ) -> impl Iterator<Item = Div> + '_ {
+        let theme = *theme;
+        self.lines.iter().map(move |line| line.render(&theme))
+    }
+}
+
+impl Entry {
+    fn set_report(&mut self, output: &str) {
+        let (_, body) = morpheus_agents::severity::extract_severity(output);
+        self.report = body.trim().to_owned();
+        tool_render::trim_output(&mut self.report);
+    }
+
     fn render(&self, theme: &Theme, index: usize) -> Div {
-        let report_is_new = !self.report.is_empty()
-            && !matches!(
-                self.activity.last(),
-                Some(Line::Text { thought: false, text }) if text.trim() == self.report
-            );
+        let report_is_new =
+            !self.report.is_empty() && !self.activity.ends_with_message(&self.report);
         tool_render::card(
             theme,
             self.agent.clone(),
@@ -328,7 +446,7 @@ impl Entry {
                             .child(self.input.clone()),
                     )
                 })
-                .children(self.activity.iter().map(|line| line.render(theme)))
+                .children(self.activity.render(theme))
                 .when(report_is_new, |body| {
                     body.child(div().child(self.report.clone()))
                 }),
@@ -340,6 +458,12 @@ impl Entry {
 impl Line {
     fn render(&self, theme: &Theme) -> Div {
         match self {
+            Self::Prompt(text) => div()
+                .border_l_1()
+                .border_color(theme.border)
+                .pl(px(8.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(text.clone()),
             Self::Text { thought, text } => div()
                 .text_color(if *thought { theme.muted } else { theme.text })
                 .child(text.clone()),
@@ -367,6 +491,20 @@ impl Line {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn queue_navigation_uses_agent_names_and_keeps_a_selection() {
+        let mut subagents = Subagents::default();
+        for agent in ["zulu", "alpha", "zulu", "beta", "alpha"] {
+            subagents.start(&json!({"agent": agent}), None);
+        }
+        assert_eq!(subagents.cycle_queue(None, false), Some(4));
+        assert_eq!(subagents.cycle_queue(Some(4), true), Some(3));
+        assert_eq!(subagents.cycle_queue(Some(4), false), Some(2));
+        subagents.start(&json!({"agent": "zulu"}), None);
+        assert_eq!(subagents.step(2, false), 1);
+        assert_eq!(subagents.cycle_queue(Some(4), false), Some(5));
+    }
 
     #[test]
     fn background_report_keeps_its_own_subagent_card() {

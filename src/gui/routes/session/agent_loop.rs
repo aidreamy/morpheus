@@ -122,6 +122,7 @@ impl Chat {
         let config = self.config.clone();
         let context = self.context.clone();
         let session_id = self.session_id.clone();
+        let is_agent_pane = self.is_agent_pane;
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (answer, answer_rx) = mpsc::unbounded_channel();
         let (permission, perm_rx) = mpsc::unbounded_channel();
@@ -150,6 +151,10 @@ impl Chat {
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));
+            if is_agent_pane {
+                assembly.disabled_tools =
+                    morpheus::coordinator::policy::pane_disabled_tools(&assembly.disabled_tools);
+            }
 
             let assembled = tokio::select! {
                 biased;

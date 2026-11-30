@@ -15,16 +15,16 @@ use gpui::{
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
     coordinator::turn::turn_picks,
-    harness::PermissionAction,
+    harness::{Mode, PermissionAction, agent_mode::map_mode_to_agent},
 };
 use morpheus_agents::{
     acp::{self, SessionHandle, TurnOutcome},
-    events::{AgentPermissionOption, PanePermissionAnswer, SubagentEvent},
+    events::{AgentPermissionOption, AgentSessionMode, PanePermissionAnswer, SubagentEvent},
     model_picks::ModelPicks,
 };
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Chat, right_panel::Activity};
+use super::{Chat, composer_frame, right_panel::Activity, transcript};
 use crate::{
     component::prompt::{Prompt, Submitted},
     theme,
@@ -49,6 +49,13 @@ impl AgentsSplit {
         self.panes.iter().find(|pane| pane.id() == id)
     }
 
+    pub(super) fn set_zoomed(&mut self, expanded: bool, cx: &mut App) {
+        self.zoomed = expanded;
+        if let Some(pane) = self.selected() {
+            pane.set_expanded(expanded, cx);
+        }
+    }
+
     pub(super) fn update_workspace(&self, config: &Arc<AgentConfig>, cx: &mut App) {
         for pane in &self.panes {
             match pane {
@@ -69,6 +76,18 @@ pub(super) enum AgentPane {
 }
 
 impl AgentPane {
+    fn set_expanded(&self, expanded: bool, cx: &mut App) {
+        let prompt = match self {
+            Self::Morpheus(chat) => chat.read(cx).prompt.clone(),
+            Self::External(pane) => pane.read(cx).prompt.clone(),
+        };
+        prompt.update(cx, |prompt, cx| prompt.set_agent_expanded(expanded, cx));
+        match self {
+            Self::Morpheus(chat) => chat.update(cx, |_, cx| cx.notify()),
+            Self::External(pane) => pane.update(cx, |_, cx| cx.notify()),
+        }
+    }
+
     pub(super) fn id(&self) -> EntityId {
         match self {
             Self::Morpheus(chat) => chat.entity_id(),
@@ -203,11 +222,12 @@ pub(super) struct ExternalPane {
     turn: Option<ExternalTurn>,
     generation: usize,
     result: Option<String>,
+    modes: Option<Vec<AgentSessionMode>>,
 }
 
 impl ExternalPane {
     pub(super) fn new(agent: String, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
-        let prompt = cx.new(|cx| Prompt::field("Message the agent", String::new(), false, cx));
+        let prompt = cx.new(|cx| Prompt::agent(&[Mode::Build, Mode::Ask], Mode::Build, cx));
         let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text), cx| {
             pane.submit(text, cx)
         });
@@ -223,6 +243,7 @@ impl ExternalPane {
             turn: None,
             generation: 0,
             result: None,
+            modes: None,
         }
     }
 
@@ -244,7 +265,11 @@ impl ExternalPane {
         let cwd = self.cwd.clone();
         let resume = self.session_id.clone();
         let existing = self.session.clone();
+        let mode = self.prompt.read(cx).mode();
+        let modes = self.modes.clone();
         self.prompt.update(cx, Prompt::clear_field);
+        self.prompt
+            .update(cx, |prompt, cx| prompt.set_busy(true, cx));
         self.activity.apply(SubagentEvent::UserMessage {
             text: input.clone(),
         });
@@ -265,16 +290,23 @@ impl ExternalPane {
         cx.notify();
 
         let worker = agent_runtime().spawn(async move {
+            let (open_agent, open_cwd, open_resume) = (agent.clone(), cwd.clone(), resume.clone());
             let (session, picks) = tokio::task::spawn_blocking(move || {
                 let picks = ModelPicks::new(&morpheus::setup::data_dir_override().join("agents"));
-                let picks = turn_picks(None, &[], picks.get(&agent));
+                let picks = turn_picks(None, &[], picks.get(&open_agent));
                 let session = match existing {
-                    Some(session) if session.0.is_alive() && session.0.matches_cwd(&cwd) => session,
+                    Some(session) if session.0.is_alive() && session.0.matches_cwd(&open_cwd) => {
+                        session
+                    }
                     other => {
                         if let Some(old) = other {
                             old.0.shutdown();
                         }
-                        Arc::new(LiveSession(acp::open_session(&agent, resume, cwd)?))
+                        Arc::new(LiveSession(acp::open_session(
+                            &open_agent,
+                            open_resume,
+                            open_cwd,
+                        )?))
                     }
                 };
                 Ok::<_, String>((session, picks))
@@ -284,9 +316,41 @@ impl ExternalPane {
             if stop.load(Ordering::Relaxed) || opened_tx.send(session.clone()).is_err() {
                 return Err("Turn stopped before the agent started.".to_owned());
             }
+            let mapped = if let Some(native) = session.0.native_modes(&stop).await? {
+                let ids = if mode == Mode::Ask {
+                    ["ask", "plan"]
+                } else {
+                    ["build", "code"]
+                };
+                ids.into_iter()
+                    .find_map(|id| native.iter().find(|entry| entry.id == id))
+                    .map(|entry| entry.id.clone())
+            } else {
+                let modes = match modes {
+                    Some(modes) => modes,
+                    None if mode == Mode::Ask && !stop.load(Ordering::Relaxed) => {
+                        acp::session_snapshot(&agent, resume, cwd).await?.modes
+                    }
+                    None => Vec::new(),
+                };
+                map_mode_to_agent(mode, &modes)
+            };
+            if stop.load(Ordering::Relaxed) {
+                return Err("Turn stopped before the prompt was sent.".to_owned());
+            }
+            if mode == Mode::Ask && mapped.is_none() {
+                return Err("This agent does not expose an Ask or Plan mode.".to_owned());
+            }
             Ok(session
                 .0
-                .run_turn(input, &picks, None, Some(permission_rx), stop, events)
+                .run_turn(
+                    input,
+                    &picks,
+                    mapped.as_deref(),
+                    Some(permission_rx),
+                    stop,
+                    events,
+                )
                 .await)
         });
 
@@ -339,6 +403,7 @@ impl ExternalPane {
             return;
         };
         match event {
+            SubagentEvent::Modes { modes, .. } => self.modes = Some(modes),
             SubagentEvent::PermissionRequest {
                 call_id,
                 title,
@@ -381,6 +446,8 @@ impl ExternalPane {
             .turn
             .take()
             .is_some_and(|turn| turn.stop.load(Ordering::Relaxed));
+        self.prompt
+            .update(cx, |prompt, cx| prompt.set_busy(false, cx));
         match outcome {
             Ok(outcome) => {
                 if let Some(session_id) = outcome.session_id {
@@ -449,19 +516,23 @@ impl Drop for ExternalPane {
 impl Render for ExternalPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
-        let mut body = div()
+        let expanded = self.prompt.read(cx).agent_expanded();
+        let body = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .gap(px(8.));
-        if let Some((generation, permission)) = self.turn.as_ref().and_then(|turn| {
-            turn.permission
-                .as_ref()
-                .map(|permission| (turn.generation, permission))
-        }) {
-            body = body.child(
+            .when(!expanded, |body| body.gap(px(8.)));
+        let permission = self
+            .turn
+            .as_ref()
+            .and_then(|turn| {
+                turn.permission
+                    .as_ref()
+                    .map(|permission| (turn.generation, permission))
+            })
+            .map(|(generation, permission)| {
                 div()
                     .flex()
                     .flex_col()
@@ -505,47 +576,80 @@ impl Render for ExternalPane {
                                     )
                                 }),
                         ),
-                    ),
-            );
+                    )
+            });
+        if expanded {
+            let status = self
+                .result
+                .as_deref()
+                .or_else(|| self.turn.as_ref().map(|_| self.status()));
+            return body
+                .child(transcript::frame(
+                    theme,
+                    &self.scroll,
+                    self.activity.render_chat(theme),
+                ))
+                .child(composer_frame(false, |footer| {
+                    footer
+                        .children(permission)
+                        .children(status.map(|status| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .mb(px(8.))
+                                .text_size(px(12.))
+                                .text_color(theme.muted)
+                                .child(status.to_owned())
+                                .when(self.turn.is_some(), |line| {
+                                    line.child(
+                                        button(theme, "stop-external-agent", "Stop")
+                                            .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
+                                    )
+                                })
+                        }))
+                        .child(self.prompt.clone())
+                }));
         }
-        body.child(
-            div()
-                .id("agent-activity")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(7.))
-                        .children(self.activity.render(theme)),
-                ),
-        )
-        .children(
-            self.result
-                .clone()
-                .map(|result| div().text_color(theme.muted).child(result)),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(div().flex_1().min_w_0().child(self.prompt.clone()))
-                .child(if self.turn.is_some() {
-                    button(theme, "stop-external-agent", "Stop")
-                        .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx)))
-                } else {
-                    button(theme, "send-external-agent", "Send").on_click(cx.listener(
-                        |pane, _, window, cx| {
-                            pane.prompt
-                                .update(cx, |prompt, cx| prompt.submit(window, cx))
-                        },
-                    ))
-                }),
-        )
+        body.children(permission)
+            .child(
+                div()
+                    .id("agent-activity")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.))
+                            .children(self.activity.render(theme)),
+                    ),
+            )
+            .children(
+                self.result
+                    .clone()
+                    .map(|result| div().text_color(theme.muted).child(result)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().min_w_0().child(self.prompt.clone()))
+                    .child(if self.turn.is_some() {
+                        button(theme, "stop-external-agent", "Stop")
+                            .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx)))
+                    } else {
+                        button(theme, "send-external-agent", "Send").on_click(cx.listener(
+                            |pane, _, window, cx| {
+                                pane.prompt
+                                    .update(cx, |prompt, cx| prompt.submit(window, cx))
+                            },
+                        ))
+                    }),
+            )
     }
 }
 
@@ -599,7 +703,13 @@ impl Chat {
         let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) else {
             return;
         };
-        self.agents.selected = Some(id);
+        if self.agents.selected != Some(id) {
+            if let Some(previous) = self.agents.selected() {
+                previous.set_expanded(false, cx);
+            }
+            self.agents.selected = Some(id);
+            pane.set_expanded(self.agents.zoomed, cx);
+        }
         self.right_panel.view = super::PanelView::Overview;
         self.right_panel.visibility = Some(true);
         pane.focus(window, cx);
@@ -618,7 +728,7 @@ impl Chat {
         self.agents.panes.remove(index).stop(cx);
         if self.agents.selected == Some(id) {
             self.agents.selected = None;
-            self.agents.zoomed = false;
+            self.agents.set_zoomed(false, cx);
             if super::right_panel::fits(window) {
                 self.focus_prompt(window, cx);
             } else {
@@ -639,7 +749,7 @@ impl Chat {
                 self.select_agent(pane.id(), window, cx);
             }
         } else {
-            self.agents.zoomed = false;
+            self.agents.set_zoomed(false, cx);
             if !super::right_panel::fits(window) {
                 self.right_panel.visibility = Some(false);
             }
@@ -649,9 +759,11 @@ impl Chat {
     }
 
     pub(super) fn toggle_agent_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pane) = self.agents.selected() {
-            pane.focus(window, cx);
-            self.agents.zoomed = !self.agents.zoomed;
+        if self.agents.selected().is_some() {
+            self.agents.set_zoomed(!self.agents.zoomed, cx);
+            if let Some(pane) = self.agents.selected() {
+                pane.focus(window, cx);
+            }
             if !self.agents.zoomed {
                 self.right_panel.view = super::PanelView::Overview;
                 self.right_panel.visibility = Some(true);

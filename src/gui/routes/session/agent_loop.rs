@@ -123,6 +123,11 @@ impl Chat {
         let context = self.context.clone();
         let session_id = self.session_id.clone();
         let is_agent_pane = self.is_agent_pane;
+        let selected_mode = if is_agent_pane {
+            self.prompt.read(cx).mode()
+        } else {
+            config.initial_mode
+        };
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (answer, answer_rx) = mpsc::unbounded_channel();
         let (permission, perm_rx) = mpsc::unbounded_channel();
@@ -142,7 +147,7 @@ impl Chat {
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
 
         let worker = agent_runtime().spawn(async move {
-            let mode = match config.initial_mode {
+            let mode = match selected_mode {
                 // Only the terminal exposes controls for these modes.
                 Mode::Command | Mode::Yolo => Mode::Build,
                 mode => mode,

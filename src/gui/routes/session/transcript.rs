@@ -17,6 +17,29 @@ pub(super) fn render(
         scroll.scroll_to_bottom();
     }
 
+    frame(
+        theme,
+        scroll,
+        messages.iter().filter_map(|entry| {
+            let body = message(theme, entry)?;
+            #[cfg(feature = "speak")]
+            let body = body.children(audio.get(&entry.id).map(|audio| {
+                let chat = chat.clone();
+                let id = entry.id.clone();
+                super::speech::control(theme, audio, move |_, _, cx| {
+                    let _ = chat.update(cx, |chat, cx| chat.use_audio(&id, cx));
+                })
+            }));
+            Some(body)
+        }),
+    )
+}
+
+pub(super) fn frame(
+    theme: &Theme,
+    scroll: &ScrollHandle,
+    entries: impl IntoIterator<Item = impl gpui::IntoElement>,
+) -> Stateful<Div> {
     div()
         .id("transcript")
         .flex_1()
@@ -36,18 +59,7 @@ pub(super) fn render(
                     .text_size(px(15.))
                     .line_height(px(23.))
                     .text_color(theme.text)
-                    .children(messages.iter().filter_map(|entry| {
-                        let body = message(theme, entry)?;
-                        #[cfg(feature = "speak")]
-                        let body = body.children(audio.get(&entry.id).map(|audio| {
-                            let chat = chat.clone();
-                            let id = entry.id.clone();
-                            super::speech::control(theme, audio, move |_, _, cx| {
-                                let _ = chat.update(cx, |chat, cx| chat.use_audio(&id, cx));
-                            })
-                        }));
-                        Some(body)
-                    })),
+                    .children(entries),
             ),
         )
 }
@@ -88,7 +100,7 @@ fn message(theme: &Theme, message: &Message) -> Option<Stateful<Div>> {
     )
 }
 
-fn sent(theme: &Theme, text: String) -> Div {
+pub(super) fn sent(theme: &Theme, text: String) -> Div {
     div().flex().justify_end().child(
         div()
             .min_w_0()

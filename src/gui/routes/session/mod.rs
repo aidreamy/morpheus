@@ -11,7 +11,8 @@ mod transcript;
 use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
-use gpui::{App, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px, relative};
+use gpui::{App, Div, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px, relative};
+use morpheus::harness::Mode;
 use morpheus::types::{Message, MessageRole, Part, TextPart, now_ms};
 use morpheus::{
     ModelEntry, assembly::config::AgentConfig, git::worktree::PaneWorktree,
@@ -83,7 +84,11 @@ impl Chat {
     fn with_prompt(config: Arc<AgentConfig>, is_agent_pane: bool, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| {
             if is_agent_pane {
-                Prompt::field("Message the agent", String::new(), false, cx)
+                Prompt::agent(
+                    &[Mode::Build, Mode::Ask, Mode::Manager],
+                    config.initial_mode,
+                    cx,
+                )
             } else {
                 Prompt::new(cx)
             }
@@ -117,13 +122,19 @@ impl Chat {
     }
 
     pub(crate) fn focus_prompt(&self, window: &mut Window, cx: &App) {
-        self.prompt.read(cx).focus(window);
+        if self.agents.zoomed
+            && let Some(pane) = self.agents.selected()
+        {
+            pane.focus(window, cx);
+        } else {
+            self.prompt.read(cx).focus(window);
+        }
     }
 
     pub(crate) fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible = self.right_panel_open(window);
         if self.agents.zoomed && !right_panel::fits(window) {
-            self.agents.zoomed = false;
+            self.agents.set_zoomed(false, cx);
         }
         self.right_panel.visibility = Some(!visible);
         if visible {
@@ -152,7 +163,7 @@ impl Chat {
         self.right_panel.visibility = Some(true);
         self.right_panel.view = view;
         if !right_panel::fits(window) {
-            self.agents.zoomed = false;
+            self.agents.set_zoomed(false, cx);
         }
         match view {
             PanelView::Bash => &self.right_panel.bash_focus,
@@ -388,9 +399,29 @@ fn text_message(id: String, role: MessageRole, text: String) -> Message {
     }
 }
 
+fn composer_frame(compact: bool, content: impl FnOnce(Div) -> Div) -> Div {
+    let padding = px(if compact { 8. } else { CONTENT_PADDING });
+    div()
+        .flex()
+        .justify_center()
+        .max_h(relative(1.))
+        .px(padding)
+        .pb(padding)
+        .child(content(
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .max_w(px(CONTENT_WIDTH)),
+        ))
+}
+
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
+        let compact = self.is_agent_pane && !self.prompt.read(cx).agent_expanded();
         let approval = self.turn.as_ref().and_then(|turn| turn.approval.as_ref());
         let status = self
             .turn
@@ -432,71 +463,48 @@ impl Render for Chat {
                 #[cfg(feature = "speak")]
                 &cx.entity().downgrade(),
             ))
-            .child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .max_h(relative(1.))
-                    .px(px(if self.is_agent_pane {
-                        8.
-                    } else {
-                        CONTENT_PADDING
+            .child(composer_frame(compact, |footer| {
+                footer
+                    .children(approval.map(|approval| {
+                        let id = approval.id;
+                        let view = cx.entity().downgrade();
+                        permission::render(theme, approval, move |action, _, window, cx| {
+                            let _ = view.update(cx, |chat, cx| {
+                                chat.approve(id, action, cx);
+                                chat.focus_prompt(window, cx);
+                            });
+                        })
                     }))
-                    .pb(px(if self.is_agent_pane {
-                        8.
-                    } else {
-                        CONTENT_PADDING
+                    .children([status, notice].into_iter().flatten().map(|status| {
+                        div()
+                            .flex_shrink_0()
+                            .mb(px(8.))
+                            .line_height(px(16.))
+                            .text_size(px(12.))
+                            .text_color(theme.muted)
+                            .child(status)
                     }))
-                    .child(
+                    .child(if compact {
                         div()
                             .flex()
-                            .flex_col()
-                            .min_h_0()
-                            .w_full()
-                            .min_w_0()
-                            .max_w(px(CONTENT_WIDTH))
-                            .children(approval.map(|approval| {
-                                let id = approval.id;
-                                let view = cx.entity().downgrade();
-                                permission::render(theme, approval, move |action, _, window, cx| {
-                                    let _ = view.update(cx, |chat, cx| {
-                                        chat.approve(id, action, cx);
-                                        chat.focus_prompt(window, cx);
-                                    });
-                                })
-                            }))
-                            .children([status, notice].into_iter().flatten().map(|status| {
-                                div()
-                                    .flex_shrink_0()
-                                    .mb(px(8.))
-                                    .line_height(px(16.))
-                                    .text_size(px(12.))
-                                    .text_color(theme.muted)
-                                    .child(status)
-                            }))
-                            .child(if self.is_agent_pane {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().min_w_0().flex_1().child(self.prompt.clone()))
-                                    .child(if self.turn.is_some() {
-                                        button(&theme, "stop-morpheus-pane", "Stop")
-                                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                                    } else {
-                                        button(&theme, "send-morpheus-pane", "Send").on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.prompt.update(cx, |prompt, cx| {
-                                                    prompt.submit(window, cx)
-                                                });
-                                            }),
-                                        )
-                                    })
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().min_w_0().flex_1().child(self.prompt.clone()))
+                            .child(if self.turn.is_some() {
+                                button(&theme, "stop-morpheus-pane", "Stop")
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                             } else {
-                                div().child(self.prompt.clone())
-                            }),
-                    ),
-            );
+                                button(&theme, "send-morpheus-pane", "Send").on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.prompt
+                                            .update(cx, |prompt, cx| prompt.submit(window, cx));
+                                    },
+                                ))
+                            })
+                    } else {
+                        div().child(self.prompt.clone())
+                    })
+            }));
 
         let zoomed = self
             .agents

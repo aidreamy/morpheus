@@ -39,6 +39,7 @@ pub(crate) struct Prompt {
     preview_mode: Mode,
     eye_preview: Rc<RefCell<mode_preview::PreviewState>>,
     field: Option<Field>,
+    agent_modes: Option<&'static [Mode]>,
 }
 
 struct Field {
@@ -69,6 +70,7 @@ impl Prompt {
             preview_mode: Mode::Build,
             eye_preview: Rc::default(),
             field: None,
+            agent_modes: None,
         }
     }
 
@@ -91,6 +93,38 @@ impl Prompt {
 
     pub(crate) fn set_tab_focus(&mut self, enabled: bool) {
         self.focus = self.focus.clone().tab_stop(enabled);
+    }
+
+    pub(crate) fn agent(modes: &'static [Mode], initial: Mode, cx: &mut Context<Self>) -> Self {
+        let mut prompt = Self::new(cx);
+        prompt.agent_modes = Some(modes);
+        prompt.preview_mode = if modes.contains(&initial) {
+            initial
+        } else {
+            modes[0]
+        };
+        prompt.field = Some(Field {
+            placeholder: "Message the agent",
+            masked: false,
+        });
+        prompt
+    }
+
+    pub(crate) fn set_agent_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.field = (!expanded).then_some(Field {
+            placeholder: "Message the agent",
+            masked: false,
+        });
+        self.layout = None;
+        cx.notify();
+    }
+
+    pub(crate) fn mode(&self) -> Mode {
+        self.preview_mode
+    }
+
+    pub(crate) fn agent_expanded(&self) -> bool {
+        self.agent_modes.is_some() && self.field.is_none()
     }
 
     pub(crate) fn value(&self) -> &str {
@@ -130,7 +164,15 @@ impl Prompt {
     }
 
     fn cycle_mode_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview_mode = mode_preview::next(self.preview_mode);
+        self.preview_mode = if let Some(modes) = self.agent_modes {
+            let index = modes
+                .iter()
+                .position(|mode| *mode == self.preview_mode)
+                .unwrap_or(0);
+            modes[(index + 1) % modes.len()]
+        } else {
+            mode_preview::next(self.preview_mode)
+        };
         cx.notify();
     }
 
@@ -167,7 +209,9 @@ impl Prompt {
             return;
         }
 
-        if let Some((command, args)) = self.menu.submit(&self.text) {
+        if self.agent_modes.is_none()
+            && let Some((command, args)) = self.menu.submit(&self.text)
+        {
             self.pick(command, args.to_owned(), window, cx);
             return;
         }
@@ -244,7 +288,8 @@ impl Prompt {
         let searching = self.model_draft.is_some();
         let focused = !searching && self.focus.is_focused(window);
         let can_send = !searching
-            && (!self.busy || self.menu.submit(&self.text).is_some())
+            && (!self.busy
+                || (self.agent_modes.is_none() && self.menu.submit(&self.text).is_some()))
             && !self.text.trim().is_empty();
         let frame_top = px(28.);
         // Apply italics to the resolved family so the system font fallback retains the style.
@@ -355,7 +400,7 @@ impl Render for Prompt {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .when(!searching, |prompt| {
+            .when(!searching && self.agent_modes.is_none(), |prompt| {
                 let view = cx.entity().downgrade();
                 prompt.children(self.menu.render(
                     theme,

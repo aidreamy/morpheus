@@ -22,7 +22,7 @@ impl Prompt {
             && modifiers == Modifiers::none()
             && self.marked.is_none()
             && !self.single_line()
-            && self.menu.options(&self.text).is_empty()
+            && (self.agent_modes.is_some() || self.menu.options(&self.text).is_empty())
         {
             if !event.is_held {
                 self.cycle_mode_preview(cx);
@@ -44,6 +44,7 @@ impl Prompt {
             && matches!(key.key.as_str(), "up" | "down")
             && self.marked.is_none()
             && self.field.is_none()
+            && self.agent_modes.is_none()
             && self.menu.move_selection(&self.text, key.key == "down")
         {
             cx.stop_propagation();

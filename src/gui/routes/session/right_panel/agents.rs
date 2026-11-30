@@ -148,13 +148,13 @@ pub(in crate::routes::session) fn details(
         .key_context("AgentPane")
         .flex()
         .flex_col()
-        .gap(px(8.))
         .min_w_0()
         .min_h_0()
-        .p(px(8.))
         .when(zoomed, |view| view.flex_1())
         .when_some(inline_height, |view, height| {
             view.h(height)
+                .p(px(8.))
+                .gap(px(8.))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(theme.border)
@@ -165,6 +165,7 @@ pub(in crate::routes::session) fn details(
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
+                .when(zoomed, |header| header.px(px(24.)).pt(px(8.)))
                 .child(
                     div()
                         .min_w_0()

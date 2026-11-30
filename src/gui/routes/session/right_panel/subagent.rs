@@ -408,6 +408,23 @@ impl Activity {
         let theme = *theme;
         self.lines.iter().map(move |line| line.render(&theme))
     }
+
+    pub(in crate::routes::session) fn render_chat(
+        &self,
+        theme: &Theme,
+    ) -> impl Iterator<Item = gpui::AnyElement> + '_ {
+        let theme = *theme;
+        self.lines.iter().map(move |line| match line {
+            Line::Prompt(text) => {
+                super::super::transcript::sent(&theme, text.clone()).into_any_element()
+            }
+            Line::Text {
+                thought: false,
+                text,
+            } => crate::util::markdown::render(&theme, text),
+            _ => line.render(&theme).into_any_element(),
+        })
+    }
 }
 
 impl Entry {

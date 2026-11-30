@@ -11,7 +11,7 @@ use std::{
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use xa11y::{App, AppExt, Element, Role};
 use xa11y_core::selector::matches_simple;
 
@@ -93,8 +93,46 @@ pub(super) fn description() -> Value {
             "If a stopped call returns a resume token, repair can replace the unfinished suffix ",
             "in the same live context. The replacement is written only after verification."
         ),
-        "inputSchema": schemars::schema_for!(ComputerRoutine),
+        "inputSchema": input_schema(),
     })
+}
+
+fn input_schema() -> Value {
+    let mut schema = Value::from(schemars::schema_for!(ComputerRoutine));
+    let Some(variants) = schema["oneOf"].as_array() else {
+        return schema;
+    };
+
+    // The native connector strips oneOf. Expose the fields at the root too,
+    // and keep the variants for operation-specific validation in the extractor.
+    let mut properties = Map::new();
+    let mut operations = Vec::with_capacity(variants.len());
+    for fields in variants
+        .iter()
+        .filter_map(|variant| variant["properties"].as_object())
+    {
+        if let Some(operation) = fields.get("operation").and_then(|field| field.get("const")) {
+            operations.push(operation.clone());
+        }
+        for (name, field) in fields {
+            properties
+                .entry(name.clone())
+                .or_insert_with(|| field.clone());
+        }
+    }
+    properties.insert(
+        "operation".into(),
+        json!({
+            "type": "string",
+            "enum": operations,
+            "description": "For learn, provide observed, definition, and parameters. For run, provide id and parameters. For repair, provide resume and steps."
+        }),
+    );
+    schema["type"] = json!("object");
+    schema["properties"] = Value::Object(properties);
+    schema["required"] = json!(["operation"]);
+    schema["additionalProperties"] = json!(false);
+    schema
 }
 
 pub(super) fn list_description() -> Value {

@@ -8,6 +8,7 @@ use super::events::HarnessEvent;
 use super::truncate::{
     WEB_FETCH_MAX_TOKENS, truncate_tool_output, truncate_tool_output_with_budget,
 };
+use aiface::connector::{ToolDefinition, ToolFunction};
 use morpheus_sdk::extract_action::ToolSchema;
 use morpheus_sdk::find::{GlobMatch, GrepMatch};
 use morpheus_tools::{
@@ -833,6 +834,17 @@ fn extract_schema(desc: &serde_json::Value) -> ToolSchema {
         // `ask_questions`) that the extractor shows in rejection hints.
         example_args: desc.get("exampleArgs").filter(|v| v.is_object()).cloned(),
     }
+}
+
+pub(super) fn native_tool_definition(desc: &serde_json::Value) -> Option<ToolDefinition> {
+    let name = desc["name"].as_str().unwrap_or_default();
+    let description = desc["description"].as_str().unwrap_or_default();
+    let input_schema = desc.get("inputSchema")?.clone();
+    Some(ToolDefinition::new(
+        ToolFunction::new(name)
+            .with_description(description)
+            .with_parameters(input_schema),
+    ))
 }
 
 /// Write one tool as `- **name**: description`, optionally followed by the
@@ -2095,6 +2107,63 @@ impl Tools for MorpheusTools {
             }
 
             _ => Err(format!("unknown morpheus tool: {name}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_tool_schema_tests {
+    use super::{Computer, Lsp, MorpheusTools, Tools, native_tool_definition};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[test]
+    fn every_morpheus_tool_serializes_with_object_parameters() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let mut tools = MorpheusTools::new(root.to_str().unwrap());
+        // Include the optional LSP definitions without starting a language server.
+        tools.lsp = Some(Arc::new(Lsp::new(root)));
+
+        for description in tools.tool_descriptions() {
+            let name = &description["name"];
+            let tool = native_tool_definition(&description)
+                .unwrap_or_else(|| panic!("{name} is missing inputSchema"));
+            let definition = serde_json::to_value(tool).unwrap();
+            assert_eq!(
+                definition["function"]["parameters"]["type"], "object",
+                "{name} must send a root type of object in its native parameters"
+            );
+        }
+    }
+
+    #[test]
+    fn computer_routine_keeps_operation_and_arguments_in_native_parameters() {
+        let description = Computer::new().description_routine;
+        let tool = native_tool_definition(&description).unwrap();
+        let definition = serde_json::to_value(tool).unwrap();
+        let parameters = &definition["function"]["parameters"];
+
+        assert_eq!(parameters["required"], json!(["operation"]));
+        assert_eq!(
+            parameters["properties"]["operation"]["enum"],
+            json!(["learn", "run", "repair"])
+        );
+        let properties = parameters["properties"].as_object().unwrap();
+        for argument in [
+            "observed",
+            "definition",
+            "parameters",
+            "app_version",
+            "id",
+            "resume",
+            "steps",
+            "navigation",
+        ] {
+            assert!(
+                properties.get(argument).is_some_and(Value::is_object),
+                "native computer_routine schema is missing {argument}"
+            );
         }
     }
 }

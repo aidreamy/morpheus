@@ -4,7 +4,7 @@
 use aiface::connector::ToolDefinition;
 
 use super::{Harness, Mode, looks_like_argument_error};
-use crate::harness::tools::{Tools, is_tool_disabled};
+use crate::harness::tools::{Tools, is_tool_disabled, native_tool_definition};
 
 /// The Manager mode's tool deny-list: the tools that WRITE/EDIT files.
 /// Everything else stays - `fs_rollback` only restores a previously recorded
@@ -319,17 +319,7 @@ impl Harness {
                 }
             };
 
-            for desc in descriptions {
-                let name = desc["name"].as_str().unwrap_or_default();
-                let description = desc["description"].as_str().unwrap_or_default();
-                if let Some(input_schema) = desc.get("inputSchema").cloned() {
-                    defs.push(ToolDefinition::new(
-                        TFunc::new(name)
-                            .with_description(description)
-                            .with_parameters(input_schema),
-                    ));
-                }
-            }
+            defs.extend(descriptions.iter().filter_map(native_tool_definition));
         }
 
         // MCP server tools (hidden in Ask mode, like the header).

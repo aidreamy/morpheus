@@ -1,3 +1,5 @@
+mod icons;
+
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -5,15 +7,20 @@ use std::{
 };
 
 use gpui::{
-    Div, Hsla, SharedString, UniformListScrollHandle, div, prelude::*, px, rgb, uniform_list,
+    Div, FontWeight, Hsla, Pixels, SharedString, Stateful, UniformListScrollHandle, WeakEntity,
+    div, prelude::*, px, rgb, uniform_list,
 };
 use morpheus::project::{
-    explorer_status::{GitFileStatus, GitWatcher, LspFileStatus, StatusIndex},
+    explorer_status::{EntryStatus, GitFileStatus, GitWatcher, LspFileStatus, StatusIndex},
     file_tree::ExplorerEntry,
 };
 
+use self::icons::{Glyph, disclosure};
 use super::{empty, tooltip};
 use crate::{app::Desktop, theme::Theme};
+
+const INDENT_STEP: f32 = 14.;
+const ROW_PADDING: f32 = 5.;
 
 pub(crate) type Tree = Result<Arc<[ExplorerEntry]>, String>;
 
@@ -29,7 +36,13 @@ pub(crate) struct Explorer {
 }
 
 impl Explorer {
-    pub(crate) fn render(&self, theme: Theme, cwd: &str, cx: &mut Context<Desktop>) -> Div {
+    pub(crate) fn render(
+        &self,
+        theme: Theme,
+        width: Pixels,
+        cwd: &str,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
         let path = Path::new(cwd);
         let project = path
             .file_name()
@@ -43,16 +56,20 @@ impl Explorer {
                 .mx(px(8.))
                 .mb(px(6.))
                 .px(px(7.))
-                .py(px(5.))
+                .py(px(6.))
                 .rounded(px(5.))
                 .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .flex()
+                .items_center()
+                .gap(px(7.))
                 .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
                 .text_size(px(11.))
-                .text_color(theme.muted)
+                .font_weight(FontWeight::MEDIUM)
                 .tooltip(move |_, cx| tooltip(theme, full_path.clone(), cx))
-                .child(project),
+                .child(Glyph::OpenFolder.render(theme))
+                .child(div().flex_1().min_w_0().truncate().child(project)),
         );
         if path != self.root {
             return body.child(empty(theme, "Loading files…"));
@@ -67,89 +84,15 @@ impl Explorer {
         };
         let desktop = cx.weak_entity();
         let statuses = self.statuses.clone();
+        // Keep the icon and filename visible in deeply nested rows.
+        let max_depth = ((f32::from(width) - 112.) / INDENT_STEP).clamp(1., 14.) as usize;
         body.child(
             uniform_list("project-tree", rows.len(), move |range, _, _| {
                 range
                     .map(|index| {
-                        let row = &rows[index];
-                        let path = row.path.clone();
-                        let is_dir = row.is_dir;
-                        let status = statuses.entry_status(&path, is_dir);
-                        let name = path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy()
-                            .into_owned();
-                        let tip = SharedString::from(path.to_string_lossy().into_owned());
-                        let desktop = desktop.clone();
-                        div()
-                            .id(Arc::<Path>::from(path.clone()))
-                            .h(px(26.))
-                            .px(px(7.))
-                            .child(
-                                div()
-                                    .id("tree-entry")
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .pl(px((row.depth.min(8) * 10 + 5) as f32))
-                                    .pr(px(5.))
-                                    .rounded(px(5.))
-                                    .text_size(px(12.))
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .cursor_pointer()
-                                    .hover(move |style| style.bg(theme.hover))
-                                    .focus(move |style| style.bg(theme.focus))
-                                    .tooltip(move |_, cx| tooltip(theme, tip.clone(), cx))
-                                    .child(
-                                        div()
-                                            .w(px(9.))
-                                            .flex_shrink_0()
-                                            .text_center()
-                                            .text_color(theme.muted)
-                                            .child(match (is_dir, row.expanded) {
-                                                (true, true) => "⌄",
-                                                (true, false) => "›",
-                                                _ => "·",
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(if is_dir {
-                                                theme.text
-                                            } else {
-                                                status
-                                                    .git
-                                                    .map_or(theme.muted, |git| git_marker(git).1)
-                                            })
-                                            .child(name),
-                                    )
-                                    .children(status.git.filter(|_| is_dir).map(|git| {
-                                        let (label, color) = git_marker(git);
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(10.))
-                                            .text_color(color)
-                                            .child(label)
-                                    }))
-                                    .children(status.lsp.map(|lsp| {
-                                        let (label, color) = match lsp {
-                                            LspFileStatus::Error => ("×", rgb(0xe89191)),
-                                            LspFileStatus::Warning => ("!", rgb(0xddbd7c)),
-                                        };
-                                        div().flex_shrink_0().text_color(color).child(label)
-                                    }))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = desktop.update(cx, |desktop, cx| {
-                                            desktop.activate_tree_entry(path.clone(), is_dir, cx);
-                                        });
-                                    }),
-                            )
+                        let entry = &rows[index];
+                        let status = statuses.entry_status(&entry.path, entry.is_dir);
+                        render_entry(theme, entry, status, max_depth, desktop.clone())
                     })
                     .collect::<Vec<_>>()
             })
@@ -163,6 +106,103 @@ impl Explorer {
                 .map(|notice| empty(theme, notice.to_owned())),
         )
     }
+}
+
+fn render_entry(
+    theme: Theme,
+    entry: &ExplorerEntry,
+    status: EntryStatus,
+    max_depth: usize,
+    desktop: WeakEntity<Desktop>,
+) -> Stateful<Div> {
+    let path = entry.path.clone();
+    let is_dir = entry.is_dir;
+    let depth = entry.depth.min(max_depth);
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    let tip = SharedString::from(path.to_string_lossy().into_owned());
+    let glyph = match (is_dir, entry.expanded) {
+        (true, true) => Glyph::OpenFolder,
+        (true, false) => Glyph::Folder,
+        _ => Glyph::file(&name),
+    };
+    let git = status.git.map(git_marker);
+    let name_color = if is_dir {
+        theme.text
+    } else {
+        git.map_or(theme.muted, |(_, color)| color)
+    };
+
+    div()
+        .id(Arc::<Path>::from(path.clone()))
+        .h(px(26.))
+        .px(px(6.))
+        .child(
+            div()
+                .id("tree-entry")
+                .relative()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .pl(px(ROW_PADDING + depth as f32 * INDENT_STEP))
+                .pr(px(6.))
+                .rounded(px(4.))
+                .text_size(px(12.))
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.hover))
+                .focus(move |style| style.bg(theme.selected))
+                .tooltip(move |_, cx| tooltip(theme, tip.clone(), cx))
+                .children((0..depth).map(|level| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(ROW_PADDING + 6. + level as f32 * INDENT_STEP))
+                        .w(px(1.))
+                        .bg(theme.muted.opacity(0.20))
+                }))
+                .child(
+                    div()
+                        .w(px(12.))
+                        .flex_shrink_0()
+                        .children(is_dir.then(|| disclosure(entry.expanded, theme.muted))),
+                )
+                .child(glyph.render(theme))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(name_color)
+                        .child(name),
+                )
+                .children(git.map(|(label, color)| status_marker(label, color)))
+                .children(status.lsp.map(|lsp| match lsp {
+                    LspFileStatus::Error => status_marker("×", rgb(0xe89191).into()),
+                    LspFileStatus::Warning => status_marker("!", rgb(0xddbd7c).into()),
+                }))
+                .on_click(move |_, _, cx| {
+                    let _ = desktop.update(cx, |desktop, cx| {
+                        desktop.activate_tree_entry(path.clone(), is_dir, cx);
+                    });
+                }),
+        )
+}
+
+fn status_marker(label: &'static str, color: Hsla) -> Div {
+    div()
+        .flex_shrink_0()
+        .min_w(px(9.))
+        .text_center()
+        .text_size(px(10.))
+        .text_color(color)
+        .child(label)
 }
 
 fn git_marker(status: GitFileStatus) -> (&'static str, Hsla) {

@@ -80,7 +80,7 @@ impl LeftPanel {
     ) -> Div {
         let body = match self.mode {
             Mode::History => self.history.render(theme, chat_id, opened, cx),
-            Mode::Explorer => self.explorer.render(theme, cwd, cx),
+            Mode::Explorer => self.explorer.render(theme, width, cwd, cx),
             Mode::Dashboard => self.dashboard.render(theme, chat_id, cx),
         };
         div()

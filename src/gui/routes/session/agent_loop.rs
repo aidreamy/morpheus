@@ -34,6 +34,19 @@ pub(super) struct Approval {
     pub(super) args: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnFinish {
+    Done,
+    Stopped,
+    Error,
+}
+
+impl TurnFinish {
+    fn should_drain_queue(self) -> bool {
+        matches!(self, Self::Done | Self::Stopped)
+    }
+}
+
 #[derive(Default)]
 struct ReplyStream {
     slot: Option<ReplySlot>,
@@ -124,11 +137,7 @@ impl Chat {
         let session_id = self.session.id.clone();
         let is_agent_pane = self.is_agent_pane;
         let usage_session = session_id.clone();
-        let selected_mode = if is_agent_pane {
-            self.prompt.read(cx).mode()
-        } else {
-            config.initial_mode
-        };
+        let selected_mode = turn_mode(self.prompt.read(cx).mode());
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (answer, answer_rx) = mpsc::unbounded_channel();
         let (permission, perm_rx) = mpsc::unbounded_channel();
@@ -148,12 +157,7 @@ impl Chat {
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
 
         let worker = agent_runtime().spawn(async move {
-            let mode = match selected_mode {
-                // Only the terminal exposes controls for these modes.
-                Mode::Command | Mode::Yolo => Mode::Build,
-                mode => mode,
-            };
-            let mut assembly = config.assembly(mode, context, Some(session_id.clone()));
+            let mut assembly = config.assembly(selected_mode, context, Some(session_id.clone()));
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));
@@ -231,7 +235,7 @@ impl Chat {
                 }
             };
             let _ = chat.update(cx, |chat, cx| {
-                chat.finish_turn(None, Some(error.to_owned()), cx);
+                chat.finish_turn(None, Some(error.to_owned()), TurnFinish::Error, cx);
             });
         })
         .detach();
@@ -353,17 +357,17 @@ impl Chat {
                 {
                     self.prepare_audio(content, cx);
                 }
-                self.finish_turn(Some(context), None, cx);
+                self.finish_turn(Some(context), None, TurnFinish::Done, cx);
                 return true;
             }
             HarnessEvent::Stopped { context } => {
-                self.finish_turn(Some(context), None, cx);
+                self.finish_turn(Some(context), None, TurnFinish::Stopped, cx);
                 return true;
             }
             HarnessEvent::Error {
                 message, context, ..
             } => {
-                self.finish_turn(context, Some(message), cx);
+                self.finish_turn(context, Some(message), TurnFinish::Error, cx);
                 return true;
             }
             _ => return false,
@@ -390,16 +394,23 @@ impl Chat {
         match result {
             Ok(mut output) => {
                 part.status = ToolStatus::Completed;
+                // TODO snapshots stay whole for parsing; ordinary outputs are bounded before storage.
                 match part.tool.as_str() {
                     tool_render::BASH => {
                         tool_render::trim_output(&mut output);
                         part.output = Some(output);
                     }
                     tool_render::TODO => part.output = Some(output),
-                    _ => {}
+                    _ => {
+                        tool_render::trim_output(&mut output);
+                        part.output = Some(output);
+                    }
                 }
             }
-            Err(error) => part.status = ToolStatus::Failed(error),
+            Err(mut error) => {
+                tool_render::trim_output(&mut error);
+                part.status = ToolStatus::Failed(error);
+            }
         }
         if part.tool == tool_render::TODO && todo::is_snapshot(part) {
             let mut snapshots = self
@@ -473,6 +484,7 @@ impl Chat {
         &mut self,
         context: Option<ContextManagerState>,
         error: Option<String>,
+        finish: TurnFinish,
         cx: &mut Context<Self>,
     ) {
         let stopping = self.turn.take().is_some_and(|mut turn| {
@@ -502,7 +514,17 @@ impl Chat {
         self.persist(context);
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(false, cx));
+        if finish.should_drain_queue() {
+            self.start_queued_input(cx);
+        }
         cx.notify();
+    }
+}
+
+fn turn_mode(selected: Mode) -> Mode {
+    match selected {
+        Mode::Command | Mode::Yolo => Mode::Build,
+        mode => mode,
     }
 }
 
@@ -552,5 +574,21 @@ mod tests {
         assert!(reply.slot.is_none());
         assert_eq!(messages.len(), 1);
         assert_eq!(text(&messages[0]), "Previous iteration");
+    }
+
+    #[test]
+    fn desktop_turn_clamps_unattended_modes() {
+        for mode in [Mode::Build, Mode::Ask, Mode::Manager] {
+            assert_eq!(turn_mode(mode), mode);
+        }
+        assert_eq!(turn_mode(Mode::Yolo), Mode::Build);
+        assert_eq!(turn_mode(Mode::Command), Mode::Build);
+    }
+
+    #[test]
+    fn queued_turns_drain_only_after_clean_completion_or_stop() {
+        assert!(TurnFinish::Done.should_drain_queue());
+        assert!(TurnFinish::Stopped.should_drain_queue());
+        assert!(!TurnFinish::Error.should_drain_queue());
     }
 }

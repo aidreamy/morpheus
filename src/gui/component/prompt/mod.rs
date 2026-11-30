@@ -52,6 +52,12 @@ pub(crate) struct Submitted(pub(crate) String);
 impl EventEmitter<Submitted> for Prompt {}
 
 impl Prompt {
+    pub(crate) fn for_chat(initial: Mode, cx: &mut Context<Self>) -> Self {
+        let mut prompt = Self::new(cx);
+        prompt.preview_mode = mode_preview::safe_initial(initial);
+        prompt
+    }
+
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         cx.on_release(|prompt, cx| prompt.eye_preview.borrow_mut().release(cx))
             .detach();
@@ -215,7 +221,7 @@ impl Prompt {
             self.pick(command, args.to_owned(), window, cx);
             return;
         }
-        if self.busy || self.text.trim().is_empty() {
+        if self.text.trim().is_empty() {
             return;
         }
 
@@ -287,10 +293,7 @@ impl Prompt {
         let theme = *theme::current(cx);
         let searching = self.model_draft.is_some();
         let focused = !searching && self.focus.is_focused(window);
-        let can_send = !searching
-            && (!self.busy
-                || (self.agent_modes.is_none() && self.menu.submit(&self.text).is_some()))
-            && !self.text.trim().is_empty();
+        let can_send = !searching && !self.text.trim().is_empty();
         let frame_top = px(28.);
         // Apply italics to the resolved family so the system font fallback retains the style.
         let font = window.text_style().font();
@@ -312,7 +315,11 @@ impl Prompt {
                     .text_size(px(13.))
                     .font(label_font)
                     .text_color(theme::mode_label(self.preview_mode))
-                    .child(mode_preview::label(self.preview_mode)),
+                    .child(if self.busy {
+                        format!("{} · busy", mode_preview::label(self.preview_mode))
+                    } else {
+                        mode_preview::label(self.preview_mode).to_owned()
+                    }),
             )
             .when(can_send, |footer| {
                 footer.child(send_button::render(

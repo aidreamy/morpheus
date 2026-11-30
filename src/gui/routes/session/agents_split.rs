@@ -1,6 +1,7 @@
 //! Agent panes owned by one desktop chat. External panes retain a live transport.
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc,
@@ -220,6 +221,7 @@ pub(super) struct ExternalPane {
     activity: Activity,
     scroll: ScrollHandle,
     turn: Option<ExternalTurn>,
+    queued: VecDeque<String>,
     generation: usize,
     result: Option<String>,
     modes: Option<Vec<AgentSessionMode>>,
@@ -241,10 +243,15 @@ impl ExternalPane {
             activity: Activity::default(),
             scroll: ScrollHandle::new(),
             turn: None,
+            queued: VecDeque::new(),
             generation: 0,
             result: None,
             modes: None,
         }
+    }
+
+    pub(super) fn restore_session_id(&mut self, session_id: Option<&str>) {
+        self.session_id = session_id.map(str::to_owned);
     }
 
     fn status(&self) -> &'static str {
@@ -257,7 +264,13 @@ impl ExternalPane {
     }
 
     fn submit(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.turn.is_some() || text.trim().is_empty() {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.prompt.update(cx, Prompt::clear_field);
+        if queue_if_running(self.turn.is_some(), &mut self.queued, text) {
+            self.result = Some(format!("{} message(s) queued.", self.queued.len()));
+            cx.notify();
             return;
         }
         let input = text.to_owned();
@@ -267,7 +280,6 @@ impl ExternalPane {
         let existing = self.session.clone();
         let mode = self.prompt.read(cx).mode();
         let modes = self.modes.clone();
-        self.prompt.update(cx, Prompt::clear_field);
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
         self.activity.apply(SubagentEvent::UserMessage {
@@ -442,6 +454,7 @@ impl ExternalPane {
         if !self.is_current(generation) {
             return;
         }
+        let drain_queue = pane_finish_drains(&outcome);
         let stopping = self
             .turn
             .take()
@@ -473,6 +486,9 @@ impl ExternalPane {
         }
         if stopping && self.result.is_none() {
             self.result = Some("Turn stopped.".into());
+        }
+        if drain_queue && let Some(input) = self.queued.pop_front() {
+            self.submit(&input, cx);
         }
         cx.notify();
     }
@@ -773,6 +789,18 @@ impl Chat {
     }
 }
 
+fn queue_if_running(running: bool, queue: &mut VecDeque<String>, text: &str) -> bool {
+    if !running {
+        return false;
+    }
+    queue.push_back(text.to_owned());
+    true
+}
+
+fn pane_finish_drains(outcome: &Result<TurnOutcome, String>) -> bool {
+    matches!(outcome, Ok(outcome) if !outcome.failed && outcome.stop_reason != "error")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,5 +825,31 @@ mod tests {
         turn.request_stop();
         assert_eq!(rx.try_recv().unwrap(), PanePermissionAnswer::Cancel);
         assert!(!turn.respond(2, "current", PanePermissionAnswer::Selected("allow".into())));
+    }
+
+    #[test]
+    fn busy_pane_prompts_wait_in_submission_order() {
+        let mut queued = VecDeque::new();
+        assert!(queue_if_running(true, &mut queued, "first"));
+        assert!(queue_if_running(true, &mut queued, "second"));
+        assert!(!queue_if_running(false, &mut queued, "third"));
+        assert_eq!(queued.pop_front().as_deref(), Some("first"));
+        assert_eq!(queued.pop_front().as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn pane_queue_does_not_drain_after_transport_or_protocol_errors() {
+        let outcome = |stop_reason: &str, failed| {
+            Ok(TurnOutcome {
+                output: String::new(),
+                stop_reason: stop_reason.into(),
+                session_id: None,
+                failed,
+            })
+        };
+        assert!(pane_finish_drains(&outcome("end_turn", false)));
+        assert!(pane_finish_drains(&outcome("cancelled", false)));
+        assert!(!pane_finish_drains(&outcome("error", true)));
+        assert!(!pane_finish_drains(&Err("transport failed".into())));
     }
 }

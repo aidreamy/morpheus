@@ -4,6 +4,14 @@ use morpheus::harness::PermissionAction;
 use super::agent_loop::Approval;
 use crate::theme::Theme;
 
+fn actions() -> [(&'static str, PermissionAction); 3] {
+    [
+        ("Allow", PermissionAction::Allow),
+        ("Allow once", PermissionAction::AllowOnce),
+        ("Deny", PermissionAction::Deny),
+    ]
+}
+
 pub(super) fn render<F>(theme: Theme, approval: &Approval, on_answer: F) -> impl IntoElement
 where
     F: Fn(PermissionAction, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
@@ -50,33 +58,36 @@ where
             .justify_end()
             .gap(px(6.))
             .mt(px(8.))
-            .children(
-                [
-                    ("Deny", PermissionAction::Deny),
-                    ("Allow once", PermissionAction::AllowOnce),
-                ]
-                .into_iter()
-                .map(|(label, action)| {
-                    let on_answer = on_answer.clone();
-                    div()
-                        .id(label)
-                        .px(px(9.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .bg(theme.surface)
-                        // Reachable with Tab; GPUI turns Enter/Space on the
-                        // focused element into a click, so approval works from
-                        // the keyboard too (same request-id check downstream).
-                        .focusable()
-                        .tab_stop(true)
-                        .hover(move |style| style.bg(theme.hover))
-                        .focus(move |style| style.bg(theme.focus))
-                        .child(label)
-                        .on_click(move |event, window, cx| on_answer(action, event, window, cx))
-                }),
-            ),
+            .children(actions().into_iter().map(|(label, action)| {
+                let on_answer = on_answer.clone();
+                div()
+                    .id(label)
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .bg(theme.surface)
+                    // Reachable with Tab; GPUI turns Enter/Space on the
+                    // focused element into a click, so approval works from
+                    // the keyboard too (same request-id check downstream).
+                    .focusable()
+                    .tab_stop(true)
+                    .hover(move |style| style.bg(theme.hover))
+                    .focus(move |style| style.bg(theme.focus))
+                    .child(label)
+                    .on_click(move |event, window, cx| on_answer(action, event, window, cx))
+            })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_card_offers_an_allow_action() {
+        assert!(actions().contains(&("Allow", PermissionAction::Allow)));
+    }
 }

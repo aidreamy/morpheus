@@ -6,7 +6,7 @@ use std::{
 use gpui::Context;
 use morpheus::{
     assembly::{agent_runtime, build_manual_compaction_harness},
-    harness::ManualCompactionOutcome,
+    harness::{ContextManagerState, ManualCompactionOutcome},
     session::export::write_transcript,
 };
 use tokio::sync::{Notify, mpsc};
@@ -90,6 +90,7 @@ impl Chat {
                     Ok(Err(error)) => format!("Could not compact context: {error}"),
                     _ => "Could not compact context.".into(),
                 });
+                chat.start_queued_input(cx);
                 cx.notify();
             });
         })
@@ -97,16 +98,27 @@ impl Chat {
     }
 
     pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
-        let Some(context) = self.context.clone() else {
+        let store = self.session_store.clone();
+        let session_id = self.session.id.clone();
+        if self.context.is_none() && store.is_none() {
             self.notice = Some("Nothing to export yet.".into());
             cx.notify();
             return;
-        };
+        }
         let cwd = PathBuf::from(&self.config.cwd);
         let title = self.session.title.clone();
+        let context = self.context.clone();
         let in_progress = self.turn.is_some() || self.compaction.is_some();
-        let worker =
-            agent_runtime().spawn_blocking(move || write_transcript(&context, &title, &cwd));
+        let worker = agent_runtime().spawn_blocking(move || {
+            let context =
+                context_for_export(context, store.as_ref(), &session_id).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the session has no recorded agent context yet",
+                    )
+                })?;
+            write_transcript(&context, &title, &cwd)
+        });
         cx.spawn(async move |chat, cx| {
             let result = worker.await;
             let _ = chat.update(cx, |chat, cx| {
@@ -122,5 +134,49 @@ impl Chat {
             });
         })
         .detach();
+    }
+}
+
+fn context_for_export(
+    context: Option<ContextManagerState>,
+    store: Option<&morpheus::session::store::SessionStore>,
+    session_id: &str,
+) -> Option<ContextManagerState> {
+    context.or_else(|| store.and_then(|store| store.load_context(session_id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morpheus::types::Session;
+
+    #[test]
+    fn export_loads_persisted_context_when_no_live_snapshot_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = morpheus::session::store::SessionStore::with_dir(
+            dir.path().join("sessions"),
+            "test".into(),
+        );
+        let session = Session {
+            id: "export-session".into(),
+            title: "Export".into(),
+            messages: Vec::new(),
+            created_at: 0,
+            title_generated: false,
+            provider: None,
+            model: None,
+            reasoning: None,
+            agents_panes: None,
+            agents_mode_open: false,
+            agents_hidden: Vec::new(),
+            input_history: Vec::new(),
+            ctx_ids: Default::default(),
+            main_agent_worktree: None,
+        };
+        let state = ContextManagerState::default();
+        store.save_session_with_context(&session, &state);
+
+        assert!(context_for_export(None, Some(&store), &session.id).is_some());
+        assert!(context_for_export(None, None, &session.id).is_none());
     }
 }

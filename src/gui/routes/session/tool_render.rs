@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Div, IntoElement, Pixels, div, prelude::*, px};
+use gpui::{AnyElement, Div, IntoElement, Pixels, SharedString, div, prelude::*, px};
 use morpheus::types::{Message, MessageRole, Part, ToolPart, ToolStatus, now_ms};
 use serde_json::Value;
 
@@ -8,7 +8,7 @@ use crate::theme::Theme;
 pub(super) const BASH: &str = "bash_run";
 pub(super) const TODO: &str = "plan_todo_write";
 pub(super) const SUBAGENT: &str = "subagent_call";
-const MAX_OUTPUT: usize = 32 * 1024;
+pub(super) const MAX_OUTPUT: usize = 32 * 1024;
 
 pub(super) fn record(
     messages: &mut Vec<Message>,
@@ -62,16 +62,53 @@ pub(super) fn trim_output(output: &mut String) {
         let cut = output[start..]
             .find('\n')
             .map_or(start, |end| start + end + 1);
-        output.drain(..cut);
+        // Replace rather than drain so histories release the original large allocation.
+        *output = output[cut..].to_owned();
     }
 }
 
-pub(super) fn render(theme: &Theme, part: &ToolPart) -> Option<AnyElement> {
+pub(super) fn render(theme: &Theme, part: &ToolPart, key: &str) -> Option<AnyElement> {
     match part.tool.as_str() {
         BASH => Some(bash(theme, part).into_any_element()),
         TODO => Some(todo::render_call(theme, part).into_any_element()),
-        _ => None,
+        _ => Some(generic(theme, part, key).into_any_element()),
     }
+}
+
+fn generic(theme: &Theme, part: &ToolPart, key: &str) -> Div {
+    let (label, input, output) = generic_details(part);
+    card(theme, label, status_text(&part.status))
+        .child(
+            div()
+                .id(SharedString::from(format!("generic-tool-input-{key}")))
+                .max_h(px(100.))
+                .overflow_y_scroll()
+                .text_color(theme.muted)
+                .child(input),
+        )
+        .children(output.map(|output| {
+            div()
+                .id(SharedString::from(format!("generic-tool-output-{key}")))
+                .max_h(px(178.))
+                .overflow_y_scroll()
+                .p(px(7.))
+                .rounded(px(5.))
+                .bg(theme.canvas)
+                .text_color(theme.markdown.code_block)
+                .child(output.clone())
+        }))
+        .children(failure(theme, &part.status))
+}
+
+fn generic_details(part: &ToolPart) -> (String, String, Option<String>) {
+    let mut input = part.input.to_string();
+    trim_output(&mut input);
+    let output = part.output.as_ref().map(|output| {
+        let mut output = output.clone();
+        trim_output(&mut output);
+        output
+    });
+    (part.tool.replace('_', " "), input, output)
 }
 
 pub(super) fn bash(theme: &Theme, part: &ToolPart) -> Div {
@@ -112,7 +149,9 @@ pub(super) fn failure(theme: &Theme, status: &ToolStatus) -> Option<Div> {
     let ToolStatus::Failed(error) = status else {
         return None;
     };
-    Some(div().text_color(theme.error).child(error.clone()))
+    let mut error = error.clone();
+    trim_output(&mut error);
+    Some(div().text_color(theme.error).child(error))
 }
 
 pub(super) fn card(theme: &Theme, label: impl IntoElement, status: &'static str) -> Div {
@@ -182,5 +221,46 @@ mod tests {
         plan.status = ToolStatus::Completed;
         assert!(running(&mut messages, Some("plan"), None).is_none());
         assert_eq!(running(&mut messages, None, None).unwrap().tool, BASH);
+    }
+
+    #[test]
+    fn unrecognized_tools_are_renderable_instead_of_disappearing() {
+        let part = ToolPart {
+            tool: "mcp_search".into(),
+            input: serde_json::json!({"query": "needle"}),
+            output: Some("found".into()),
+            status: ToolStatus::Completed,
+            tool_call_id: None,
+            is_start: true,
+            is_streaming: false,
+            cached_line_count: None,
+            lsp_notes: None,
+        };
+        assert_eq!(
+            generic_details(&part),
+            (
+                "mcp search".into(),
+                r#"{"query":"needle"}"#.into(),
+                Some("found".into())
+            )
+        );
+    }
+
+    #[test]
+    fn generic_tool_details_bound_large_input_and_output() {
+        let part = ToolPart {
+            tool: "mcp_search".into(),
+            input: serde_json::json!({"query": "x".repeat(MAX_OUTPUT * 2)}),
+            output: Some("é".repeat(MAX_OUTPUT)),
+            status: ToolStatus::Completed,
+            tool_call_id: Some("search".into()),
+            is_start: true,
+            is_streaming: false,
+            cached_line_count: None,
+            lsp_notes: None,
+        };
+        let (_, input, output) = generic_details(&part);
+        assert!(input.len() <= MAX_OUTPUT);
+        assert!(output.unwrap().len() <= MAX_OUTPUT);
     }
 }

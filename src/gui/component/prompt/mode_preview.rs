@@ -73,10 +73,15 @@ impl PreviewState {
 pub(super) fn next(mode: Mode) -> Mode {
     match mode {
         Mode::Build => Mode::Ask,
-        Mode::Ask => Mode::Yolo,
-        Mode::Yolo => Mode::Manager,
-        Mode::Manager => Mode::Command,
-        Mode::Command => Mode::Build,
+        Mode::Ask | Mode::Yolo | Mode::Command => Mode::Manager,
+        Mode::Manager => Mode::Build,
+    }
+}
+
+pub(super) fn safe_initial(mode: Mode) -> Mode {
+    match mode {
+        Mode::Command | Mode::Yolo => Mode::Build,
+        mode => mode,
     }
 }
 
@@ -166,4 +171,18 @@ fn texture(eye: &Eye, pupil: u32) -> Arc<RenderImage> {
         Rgba([b, g, r, (paint.opacity * 255.).round() as u8])
     });
     Arc::new(RenderImage::new(vec![Frame::new(image)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_mode_cycle_excludes_unattended_modes() {
+        assert_eq!(next(Mode::Build), Mode::Ask);
+        assert_eq!(next(Mode::Ask), Mode::Manager);
+        assert_eq!(next(Mode::Manager), Mode::Build);
+        assert_eq!(safe_initial(Mode::Yolo), Mode::Build);
+        assert_eq!(safe_initial(Mode::Command), Mode::Build);
+    }
 }

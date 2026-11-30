@@ -10,7 +10,7 @@ mod tool_render;
 mod transcript;
 mod usage;
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use aiface::connector::ToolCallMode;
 use gpui::{App, Div, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px, relative};
@@ -65,6 +65,7 @@ pub(crate) struct Chat {
     agents: agents_split::AgentsSplit,
     is_agent_pane: bool,
     turn: Option<Turn>,
+    queued_inputs: VecDeque<String>,
     compaction: Option<Compaction>,
     next_approval: u64,
     notice: Option<String>,
@@ -90,7 +91,7 @@ impl Chat {
                     cx,
                 )
             } else {
-                Prompt::new(cx)
+                Prompt::for_chat(config.initial_mode, cx)
             }
         });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {
@@ -110,6 +111,7 @@ impl Chat {
             agents: agents_split::AgentsSplit::default(),
             is_agent_pane,
             turn: None,
+            queued_inputs: VecDeque::new(),
             compaction: None,
             next_approval: 0,
             notice: None,
@@ -228,11 +230,24 @@ impl Chat {
     }
 
     fn submit(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.is_busy() || text.trim().is_empty() {
+        if text.trim().is_empty() {
             return;
         }
         if self.is_agent_pane {
             self.prompt.update(cx, Prompt::clear_field);
+        }
+        if queue_if_busy(self.is_busy(), &mut self.queued_inputs, &text) {
+            self.notice = Some(format!(
+                "{} message{} queued.",
+                self.queued_inputs.len(),
+                if self.queued_inputs.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
+            cx.notify();
+            return;
         }
 
         if !self.is_agent_pane && !self.claim_session(cx) {
@@ -368,7 +383,18 @@ impl Chat {
         }
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(busy, cx));
+        if !busy {
+            self.start_queued_input(cx);
+        }
         cx.notify();
+    }
+
+    fn start_queued_input(&mut self, cx: &mut Context<Self>) {
+        if !self.is_busy()
+            && let Some(input) = self.queued_inputs.pop_front()
+        {
+            self.submit(input, cx);
+        }
     }
 
     pub(crate) fn set_worktree(
@@ -397,6 +423,31 @@ impl Chat {
             MessageRole::Assistant,
             format!("Error: {error}"),
         ));
+    }
+}
+
+fn queue_if_busy(busy: bool, queue: &mut VecDeque<String>, input: &str) -> bool {
+    if busy {
+        queue.push_back(input.to_owned());
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_submissions_are_queued_in_order() {
+        let mut queued = VecDeque::new();
+        assert!(queue_if_busy(true, &mut queued, "first"));
+        assert!(queue_if_busy(true, &mut queued, "second"));
+        assert!(!queue_if_busy(false, &mut queued, "third"));
+        assert_eq!(queued.pop_front().as_deref(), Some("first"));
+        assert_eq!(queued.pop_front().as_deref(), Some("second"));
+        assert!(queued.is_empty());
     }
 }
 

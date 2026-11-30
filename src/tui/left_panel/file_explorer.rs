@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use morpheus::project::file_tree::{ExplorerEntry, read_tree};
 use morpheus_tui::core::renderable::Renderable;
 use morpheus_tui::core::renderables::r#box::BoxRenderable;
 use morpheus_tui::core::types::MouseEvent;
@@ -27,25 +28,9 @@ use crate::theme::{Theme, rgba_color};
 use crate::util::draw::draw_text_line;
 use crate::util::list_selection::ListSelection;
 
-/// Safety cap on the flattened row list: a pathological tree (deeply
-/// nested directories, or directory symlinks expanded by the user) must
-/// never be able to grow it (and memory) without bound per refresh.
-const MAX_ROWS: usize = 100_000;
-
 /// Columns shifted per Right/Left press while scrolling horizontally
 /// (aligned with the 2-column indent so content lands predictably).
 const H_SCROLL_STEP: usize = 4;
-
-/// One flattened, visible row of the explorer tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExplorerEntry {
-    pub path: PathBuf,
-    pub is_dir: bool,
-    /// Whether the directory is currently expanded (files: `false`).
-    pub expanded: bool,
-    /// Nesting level (0 = direct child of the root).
-    pub depth: usize,
-}
 
 /// Action returned by the explorer after a key press or mouse click.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,69 +78,8 @@ impl FileExplorerView {
     /// Rebuild the flattened row list from the expansion state. Cheap for
     /// lazily expanded trees (only expanded directories are read).
     pub fn refresh(&mut self) {
-        self.entries = Self::build_entries(&self.root, &self.expanded);
+        self.entries = read_tree(&self.root, &self.expanded).unwrap_or_default();
         self.selection.clamp(self.entries.len());
-    }
-
-    fn build_entries(root: &Path, expanded: &HashSet<PathBuf>) -> Vec<ExplorerEntry> {
-        let mut entries = Vec::new();
-        Self::walk(root, 0, expanded, &mut entries);
-        entries
-    }
-
-    /// Depth-first walk of expanded directories. Directories sort before
-    /// files, each group case-insensitively by name - the convention every
-    /// file explorer user already knows.
-    fn walk(
-        dir: &Path,
-        depth: usize,
-        expanded: &HashSet<PathBuf>,
-        entries: &mut Vec<ExplorerEntry>,
-    ) {
-        if entries.len() >= MAX_ROWS {
-            return;
-        }
-        let Ok(read) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut children: Vec<(PathBuf, String, bool)> = read
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                // Only directories and regular files are shown: opening a
-                // FIFO/socket/device could block the editor (and the whole
-                // TUI) indefinitely. metadata() follows symlinks, so a
-                // symlink is classified by its target.
-                let Ok(md) = e.metadata() else {
-                    return None;
-                };
-                let is_dir = md.is_dir();
-                if !is_dir && !md.is_file() {
-                    return None;
-                }
-                let name = e.file_name().to_string_lossy().into_owned();
-                Some((e.path(), name, is_dir))
-            })
-            .collect();
-        children.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        for (path, _, is_dir) in children {
-            let is_expanded = is_dir && expanded.contains(&path);
-            entries.push(ExplorerEntry {
-                path: path.clone(),
-                is_dir,
-                expanded: is_expanded,
-                depth,
-            });
-            if entries.len() >= MAX_ROWS {
-                return;
-            }
-            if is_expanded {
-                Self::walk(&path, depth + 1, expanded, entries);
-            }
-        }
     }
 
     /// Toggle a directory's expansion (and re-build the rows).

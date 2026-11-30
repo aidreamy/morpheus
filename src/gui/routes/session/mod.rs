@@ -1,22 +1,24 @@
 mod agent_loop;
 mod agents_split;
 mod commands;
+mod history;
 mod permission;
 mod right_panel;
 #[cfg(feature = "speak")]
 mod speech;
 mod tool_render;
 mod transcript;
+mod usage;
 
 use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
 use gpui::{App, Div, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px, relative};
 use morpheus::harness::Mode;
-use morpheus::types::{Message, MessageRole, Part, TextPart, now_ms};
+use morpheus::types::{Message, MessageRole, Part, Session, TextPart, now_ms};
 use morpheus::{
     ModelEntry, assembly::config::AgentConfig, git::worktree::PaneWorktree,
-    harness::ContextManagerState, session::store::generate_session_id, setup::Setup,
+    harness::ContextManagerState, session::store::SessionStore, setup::Setup,
 };
 
 use crate::{
@@ -53,11 +55,9 @@ pub(crate) struct Chat {
     prompt: Entity<Prompt>,
     _prompt_submission: Subscription,
     config: Arc<AgentConfig>,
-    worktree: Option<PaneWorktree>,
     changing_worktree: bool,
-    session_id: String,
-    title: String,
-    messages: Vec<Message>,
+    session: Session,
+    session_store: Option<SessionStore>,
     context: Option<ContextManagerState>,
     transcript_scroll: ScrollHandle,
     right_panel: right_panel::RightPanelState,
@@ -100,12 +100,9 @@ impl Chat {
             prompt,
             _prompt_submission: prompt_submission,
             config,
-            worktree: None,
             changing_worktree: false,
-            // Tabs created in the same millisecond still need distinct session IDs.
-            session_id: format!("{}-{}", generate_session_id(), cx.entity_id()),
-            title: String::new(),
-            messages: Vec::new(),
+            session: history::empty_session(cx.entity_id()),
+            session_store: None,
             context: None,
             transcript_scroll: ScrollHandle::new(),
             right_panel: right_panel::RightPanelState::new(cx),
@@ -238,18 +235,35 @@ impl Chat {
             self.prompt.update(cx, Prompt::clear_field);
         }
 
+        if !self.is_agent_pane && !self.claim_session(cx) {
+            return;
+        }
+        if self.session.title.is_empty() {
+            self.session.title = text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(72)
+                .collect();
+        }
         self.notice = None;
+        self.session.input_history.push(text.clone());
         self.push_text(MessageRole::User, text.clone());
         self.transcript_scroll.scroll_to_bottom();
         self.run_turn(text, cx);
     }
 
     pub(crate) fn title(&self) -> &str {
-        &self.title
+        &self.session.title
     }
 
     pub(crate) fn rename(&mut self, title: String, cx: &mut Context<Self>) {
-        self.title = title;
+        self.session.title = title;
+        self.session.title_generated = true;
+        if let Some(store) = &self.session_store {
+            store.update_title(&self.session.id, &self.session.title);
+        }
         cx.notify();
     }
 
@@ -268,7 +282,7 @@ impl Chat {
         shared: &AgentConfig,
         cx: &mut Context<Self>,
     ) {
-        let next = self.worktree.as_ref().map_or_else(
+        let next = self.session.main_agent_worktree.as_ref().map_or_else(
             || shared.clone(),
             |worktree| AgentConfig::from_setup(setup, &worktree.path.to_string_lossy()),
         );
@@ -336,7 +350,7 @@ impl Chat {
     }
 
     pub(crate) fn worktree(&self) -> Option<&PaneWorktree> {
-        self.worktree.as_ref()
+        self.session.main_agent_worktree.as_ref()
     }
 
     pub(crate) fn cwd(&self) -> &str {
@@ -364,21 +378,22 @@ impl Chat {
         shared: &AgentConfig,
         cx: &mut Context<Self>,
     ) {
-        self.worktree = worktree;
+        self.session.main_agent_worktree = worktree;
         self.refresh_config(setup, shared, cx);
+        self.persist(None);
     }
 
     fn push_text(&mut self, role: MessageRole, text: String) {
-        self.messages.push(text_message(
-            format!("msg-gui-{}", self.messages.len()),
+        self.session.messages.push(text_message(
+            format!("msg-gui-{}", self.session.messages.len()),
             role,
             text,
         ));
     }
 
     fn error(&mut self, error: String) {
-        self.messages.push(text_message(
-            format!("msg-err-gui-{}", self.messages.len()),
+        self.session.messages.push(text_message(
+            format!("msg-err-gui-{}", self.session.messages.len()),
             MessageRole::Assistant,
             format!("Error: {error}"),
         ));
@@ -444,7 +459,8 @@ impl Render for Chat {
             })
             .or_else(|| self.changing_worktree.then(|| "Opening worktree…".into()));
         let notice = self.notice.clone().or_else(|| {
-            self.worktree
+            self.session
+                .main_agent_worktree
                 .as_ref()
                 .map(|worktree| format!("Worktree · {}", worktree.branch))
         });
@@ -456,7 +472,7 @@ impl Render for Chat {
             .min_h_0()
             .child(transcript::render(
                 &theme,
-                &self.messages,
+                &self.session.messages,
                 &self.transcript_scroll,
                 #[cfg(feature = "speak")]
                 &self.speech.audio,

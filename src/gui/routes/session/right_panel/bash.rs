@@ -22,7 +22,7 @@ fn selected_run<'a>(
 pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div {
     let state = &chat.right_panel;
     let selected = selected_run(
-        &chat.messages,
+        &chat.session.messages,
         state
             .bash_selection
             .as_deref()
@@ -37,7 +37,7 @@ pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div 
         .flex_col()
         .gap(px(3.))
         .when(history, |list| {
-            list.children(runs(&chat.messages).rev().map(|(id, part)| {
+            list.children(runs(&chat.session.messages).rev().map(|(id, part)| {
                 let id = id.to_owned();
                 let command = part.input["command"].as_str().unwrap_or("Bash");
                 div()

@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui::Context;
+use gpui::{AppContext as _, Context};
 use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
 use morpheus::harness::{
     ContextManagerState, HarnessEvent, Mode, PermissionAction, context::ContextItem,
@@ -14,7 +14,7 @@ use morpheus::types::{Message, MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc};
 
-use super::{Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_render};
+use super::{Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_render, usage};
 
 pub(super) struct Turn {
     stop: Arc<AtomicBool>,
@@ -121,8 +121,9 @@ impl Chat {
     pub(super) fn run_turn(&mut self, input: String, cx: &mut Context<Self>) {
         let config = self.config.clone();
         let context = self.context.clone();
-        let session_id = self.session_id.clone();
+        let session_id = self.session.id.clone();
         let is_agent_pane = self.is_agent_pane;
+        let usage_session = session_id.clone();
         let selected_mode = if is_agent_pane {
             self.prompt.read(cx).mode()
         } else {
@@ -195,7 +196,16 @@ impl Chat {
 
         cx.spawn(async move |chat, cx| {
             let mut finished = false;
+            let mut closed = false;
             while let Some(event) = event_rx.recv().await {
+                if let Some(record) = usage::record(&usage_session, &event) {
+                    cx.background_spawn(async move { usage::append(&record) })
+                        .detach();
+                    continue;
+                }
+                if closed {
+                    continue;
+                }
                 if chat
                     .update(cx, |chat, cx| {
                         if finished {
@@ -207,10 +217,10 @@ impl Chat {
                     })
                     .is_err()
                 {
-                    return;
+                    closed = true;
                 }
             }
-            if finished {
+            if finished || closed {
                 return;
             }
             let error = match worker.await {
@@ -258,7 +268,7 @@ impl Chat {
         };
         match event {
             HarnessEvent::Token { text } => {
-                if !turn.reply.append(&text, &mut self.messages) {
+                if !turn.reply.append(&text, &mut self.session.messages) {
                     return false;
                 }
             }
@@ -305,13 +315,13 @@ impl Chat {
                 input,
                 call_ref,
             } => {
-                turn.reply.discard_retry(&mut self.messages);
+                turn.reply.discard_retry(&mut self.session.messages);
                 turn.reply.begin();
                 if tool == tool_render::SUBAGENT {
                     self.subagents.start(&input, call_ref.clone());
                 }
                 turn.tool = Some(tool.clone());
-                tool_render::record(&mut self.messages, tool, input, call_ref);
+                tool_render::record(&mut self.session.messages, tool, input, call_ref);
             }
             HarnessEvent::ToolResult { output, call_ref } => {
                 self.complete_tool(call_ref.as_deref(), Ok(output));
@@ -323,12 +333,16 @@ impl Chat {
                 self.handle_tool_stream(event, true, cx);
                 return false;
             }
+            HarnessEvent::ContextSnapshot { context } => {
+                self.persist(Some(context));
+                return false;
+            }
             HarnessEvent::Done { context, .. } => {
-                turn.reply.discard_retry(&mut self.messages);
+                turn.reply.discard_retry(&mut self.session.messages);
                 if turn.reply.slot.is_none()
                     && let Some(ContextItem::Closure { content, .. }) = context.items.back()
                     && !content.trim().is_empty()
-                    && !self.messages.last().is_some_and(|message| message.role == MessageRole::Assistant
+                    && !self.session.messages.last().is_some_and(|message| message.role == MessageRole::Assistant
                         && matches!(message.parts.first(), Some(morpheus::types::Part::Text(part)) if part.text == *content))
                 {
                     self.push_text(MessageRole::Assistant, content.clone());
@@ -359,7 +373,7 @@ impl Chat {
     }
 
     fn complete_tool(&mut self, call_ref: Option<&str>, result: Result<String, String>) {
-        let Some(part) = tool_render::running(&mut self.messages, call_ref, None) else {
+        let Some(part) = tool_render::running(&mut self.session.messages, call_ref, None) else {
             return;
         };
         if part.tool == tool_render::SUBAGENT {
@@ -389,6 +403,7 @@ impl Chat {
         }
         if part.tool == tool_render::TODO && todo::is_snapshot(part) {
             let mut snapshots = self
+                .session
                 .messages
                 .iter_mut()
                 .rev()
@@ -408,8 +423,8 @@ impl Chat {
             }
         }
         if let Some(turn) = &mut self.turn {
-            turn.tool =
-                tool_render::running(&mut self.messages, None, None).map(|part| part.tool.clone());
+            turn.tool = tool_render::running(&mut self.session.messages, None, None)
+                .map(|part| part.tool.clone());
         }
     }
 
@@ -434,7 +449,7 @@ impl Chat {
                 }
                 tool_render::BASH if main_turn => {
                     let Some(part) = tool_render::running(
-                        &mut self.messages,
+                        &mut self.session.messages,
                         call_ref.as_deref(),
                         Some(tool_render::BASH),
                     ) else {
@@ -460,16 +475,14 @@ impl Chat {
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(context) = context {
-            self.context = Some(context);
-        }
         let stopping = self.turn.take().is_some_and(|mut turn| {
-            turn.reply.discard_retry(&mut self.messages);
+            turn.reply.discard_retry(&mut self.session.messages);
             turn.stopping
         });
         let interrupted = error.as_deref().unwrap_or("Interrupted");
         self.subagents.interrupt(interrupted);
         for part in self
+            .session
             .messages
             .iter_mut()
             .flat_map(|message| &mut message.parts)
@@ -483,6 +496,10 @@ impl Chat {
         if let Some(error) = error.filter(|_| !stopping) {
             self.error(error);
         }
+        if let Some(state) = &context {
+            self.context = Some(state.clone());
+        }
+        self.persist(context);
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(false, cx));
         cx.notify();

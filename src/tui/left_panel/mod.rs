@@ -6,7 +6,7 @@
 //! the panel owns its identity; the App only consumes it.
 
 pub mod dashboard;
-pub mod explorer_status;
+pub use morpheus::project::explorer_status;
 pub mod file_explorer;
 pub mod layout;
 pub mod sessions;

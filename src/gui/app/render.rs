@@ -4,7 +4,8 @@ use super::Desktop;
 use crate::{
     component::tabs,
     keymap::*,
-    left_panel, theme,
+    left_panel::tooltip,
+    theme,
     ui::{header_divider, panel::Side},
 };
 
@@ -12,7 +13,8 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
         self.refresh_branch(cx);
-        let cwd = self.chats[self.active].read(cx).cwd();
+        let active_chat = self.chats[self.active].read(cx);
+        let cwd = active_chat.cwd();
         let working_context = tabs::working_context(&theme, cwd, self.branch.as_deref());
         let strip = tabs::strip(&self.tab_scroll).children(self.chats.iter().enumerate().map(
             |(index, chat)| {
@@ -76,20 +78,27 @@ impl Render for Desktop {
                 )
                 .child(route.view.clone())
         } else {
+            let sidebar = self.sidebar.visible.then(|| {
+                let chat = self.chats[self.active].read(cx);
+                let id = chat.session_id().to_owned();
+                let cwd = chat.cwd().to_owned();
+                self.sidebar.render(
+                    theme,
+                    Side::Left.clamp_width(self.sidebar.width, window),
+                    &id,
+                    &cwd,
+                    self.chats
+                        .iter()
+                        .map(|chat| chat.read(cx).session_id().to_owned())
+                        .collect(),
+                    cx,
+                )
+            });
             div()
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .when(self.sidebar_visible, |body| {
-                    body.child(left_panel::render(
-                        &theme,
-                        Side::Left.clamp_width(self.sidebar_width, window),
-                        cx.listener(|this, width: &gpui::Pixels, _, cx| {
-                            this.sidebar_width = *width;
-                            cx.notify();
-                        }),
-                    ))
-                })
+                .children(sidebar)
                 .child(self.chats[self.active].clone())
         };
 
@@ -123,9 +132,11 @@ impl Render for Desktop {
                     cx,
                 );
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.sidebar_visible = !this.sidebar_visible;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.toggle_sidebar(window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &ShowSidebar, window, cx| {
+                this.show_sidebar(action.0, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
                 if this.route.is_none() {
@@ -169,6 +180,13 @@ impl Render for Desktop {
             .child(
                 tabs::bar(&theme)
                     .child(self.menu_button(theme, cx))
+                    .child(
+                        tabs::sidebar_button(&theme, self.sidebar.visible && self.route.is_none())
+                            .tooltip(move |_, cx| tooltip(theme, "Toggle sidebar · Ctrl+B", cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_sidebar(window, cx);
+                            })),
+                    )
                     .child(working_context)
                     .child(strip)
                     .child(

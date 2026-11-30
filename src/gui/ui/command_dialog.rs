@@ -16,6 +16,7 @@ pub(crate) enum Confirmed {
     Rename(String),
     ToolCall(ToolCallMode),
     Model(ModelEntry, Option<String>),
+    DeleteSessions(Vec<String>),
     Close,
 }
 
@@ -33,6 +34,10 @@ enum Body {
         selected: usize,
     },
     Worktrees(Vec<String>),
+    DeleteSessions {
+        ids: Vec<String>,
+        detail: String,
+    },
 }
 
 pub(crate) struct CommandDialog {
@@ -138,6 +143,24 @@ impl CommandDialog {
         dialog
     }
 
+    pub(crate) fn delete_sessions(ids: Vec<String>, cx: &mut Context<Self>) -> Self {
+        let (title, detail) = if ids.len() == 1 {
+            (
+                "Delete session?",
+                "This session will be permanently deleted.".into(),
+            )
+        } else {
+            (
+                "Delete saved sessions?",
+                format!(
+                    "Permanently delete {} closed sessions in this project.",
+                    ids.len()
+                ),
+            )
+        };
+        Self::new(title, Body::DeleteSessions { ids, detail }, cx)
+    }
+
     pub(crate) fn worktrees(cx: &mut Context<Self>) -> Self {
         Self::new(
             "Git worktrees",
@@ -195,6 +218,7 @@ impl Render for CommandDialog {
             .track_scroll(&self.scroll);
         let body = match &self.body {
             Body::Rename(field) => field.clone().into_any_element(),
+            Body::DeleteSessions { detail, .. } => hint(&theme, detail.clone()).into_any_element(),
             Body::Choices {
                 items,
                 current,
@@ -306,6 +330,16 @@ impl Render for CommandDialog {
                             })),
                     )
                 }
+                Body::DeleteSessions { ids, .. } => {
+                    let ids = ids.clone();
+                    Some(
+                        button(&theme, "confirm-delete-sessions", "Delete")
+                            .bg(theme.selected)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(Confirmed::DeleteSessions(ids.clone()));
+                            })),
+                    )
+                }
                 _ => None,
             });
 
@@ -333,26 +367,32 @@ impl Render for CommandDialog {
                     .rounded(px(16.))
                     .shadow_lg()
             })
-            .on_key_down(cx.listener(|dialog, event: &gpui::KeyDownEvent, _, cx| {
-                let Body::Choices {
-                    items, selected, ..
-                } = &mut dialog.body
-                else {
-                    return;
-                };
-                if event.keystroke.modifiers != Modifiers::none() {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "up" => *selected = (*selected + items.len() - 1) % items.len(),
-                    "down" => *selected = (*selected + 1) % items.len(),
-                    "enter" if !event.is_held => cx.emit(items[*selected].value.clone()),
-                    _ => return,
-                }
-                dialog.scroll.scroll_to_item(*selected);
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            .on_key_down(
+                cx.listener(|dialog, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(dialog.body, Body::DeleteSessions { .. }) {
+                        crate::routes::handle_tab(event, window, cx);
+                        return;
+                    }
+                    let Body::Choices {
+                        items, selected, ..
+                    } = &mut dialog.body
+                    else {
+                        return;
+                    };
+                    if event.keystroke.modifiers != Modifiers::none() {
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "up" => *selected = (*selected + items.len() - 1) % items.len(),
+                        "down" => *selected = (*selected + 1) % items.len(),
+                        "enter" if !event.is_held => cx.emit(items[*selected].value.clone()),
+                        _ => return,
+                    }
+                    dialog.scroll.scroll_to_item(*selected);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .text_size(px(if is_picker { 18. } else { 16. }))

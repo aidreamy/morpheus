@@ -1004,6 +1004,16 @@ impl SessionStore {
         (!branch.deleted).then(|| branch.session.clone())
     }
 
+    /// Read both projections of a session from the same replay.
+    pub fn load_session_with_context(
+        &self,
+        session_id: &str,
+    ) -> Option<(Session, Option<ContextManagerState>)> {
+        let (_, _, projection) = self.load_history_for_branch(session_id)?;
+        let branch = projection.branches.get(session_id)?;
+        (!branch.deleted).then(|| (branch.session.clone(), branch.context.clone()))
+    }
+
     /// Derive the context-manager state for a logical branch and restore it
     /// into the harness on resume.
     ///
@@ -1082,13 +1092,13 @@ impl SessionStore {
     /// Append a logical deletion event. The history stays on disk while any
     /// other branch of the same JSONL file is still active; when the deleted
     /// branch was the last active one, the file is removed from disk.
-    pub fn delete_session(&self, session_id: &str) {
+    pub fn delete_session(&self, session_id: &str) -> bool {
         self.enqueue_job(
             StoreJob::Tombstone {
                 session_id: session_id.to_string(),
             },
             true,
-        );
+        )
     }
 
     // ── Session open-locks ────────────────────────────────────────────────

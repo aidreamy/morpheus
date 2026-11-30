@@ -142,17 +142,6 @@ fn missing_root_yields_empty_tree() {
     assert_eq!(view.selected_entry(), None);
 }
 
-/// Build a `StatusIndex` with explicit per-file statuses (the unit-tested
-/// aggregation in `explorer_status` handles the roll-up; here we only
-/// need the render mapping).
-fn status_index_with(entries: Vec<(PathBuf, EntryStatus)>) -> StatusIndex {
-    let mut index = StatusIndex::default();
-    for (path, status) in entries {
-        index.insert_for_test(path, status);
-    }
-    index
-}
-
 /// Row content (after the tree gutter) as (char, style) pairs.
 fn row_cells(buf: &Buffer, y: u16, x_start: u16, x_end: u16) -> Vec<(char, Style)> {
     (x_start..x_end)
@@ -171,16 +160,21 @@ fn modified_file_renders_in_warning_color_with_lsp_error_marker() {
 
     let mut view = FileExplorerView::new(root.clone());
     let theme = crate::theme::ThemeRegistry::new().default_theme().clone();
-    let statuses = status_index_with(vec![
-        (
-            root.join("a.rs"),
-            EntryStatus {
-                git: Some(GitFileStatus::Modified),
-                lsp: Some(LspFileStatus::Error),
-            },
-        ),
-        (root.join("b.rs"), EntryStatus::default()),
-    ]);
+    let statuses = StatusIndex::from_entries(
+        &root,
+        [
+            (
+                root.join("a.rs"),
+                EntryStatus {
+                    git: Some(GitFileStatus::Modified),
+                    lsp: Some(LspFileStatus::Error),
+                },
+            ),
+            (root.join("b.rs"), EntryStatus::default()),
+        ]
+        .into_iter()
+        .collect(),
+    );
 
     let area = Rect::new(0, 0, 24, 6);
     let mut buf = Buffer::empty(area);
@@ -225,13 +219,18 @@ fn directory_renders_aggregated_state_before_expansion() {
     let theme = crate::theme::ThemeRegistry::new().default_theme().clone();
     // Only the FILE has the status; the directory row must reflect it
     // through aggregation.
-    let statuses = status_index_with(vec![(
-        root.join("src/err.rs"),
-        EntryStatus {
-            git: None,
-            lsp: Some(LspFileStatus::Error),
-        },
-    )]);
+    let statuses = StatusIndex::from_entries(
+        &root,
+        [(
+            root.join("src/err.rs"),
+            EntryStatus {
+                git: None,
+                lsp: Some(LspFileStatus::Error),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
 
     let area = Rect::new(0, 0, 24, 6);
     let mut buf = Buffer::empty(area);

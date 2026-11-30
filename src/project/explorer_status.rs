@@ -5,9 +5,9 @@
 //! introduced:
 //!
 //! * **LSP diagnostics** - the process-wide singleton engine
-//!   ([`morpheus::harness::lsp::global_lsp`], the same store the `lsp_*` tools and
+//!   ([`crate::harness::lsp::global_lsp`], the same store the `lsp_*` tools and
 //!   the passive tool findings read). Peeked read-only via
-//!   [`morpheus::harness::lsp::peek_global_lsp`]: the explorer never starts a
+//!   [`crate::harness::lsp::peek_global_lsp`]: the explorer never starts a
 //!   server, it only shows what servers have already published.
 //! * **Git status** - one `git status --porcelain=v1 -z` call per second in a
 //!   background thread. The project's git utilities read branch state
@@ -209,18 +209,19 @@ impl GitWatcher {
                 snapshot: Mutex::new(GitSnapshot::default()),
             }),
         };
-        let inner = Arc::clone(&watcher.inner);
+        let inner = Arc::downgrade(&watcher.inner);
         let spawned = std::thread::Builder::new()
             .name("morpheus-explorer-git".into())
             .spawn(move || {
                 let mut last = GitSnapshot::default();
-                loop {
+                while let Some(state) = inner.upgrade() {
                     let snapshot = git_status(&root);
                     if snapshot != last {
                         last = snapshot.clone();
-                        *inner.snapshot.lock().expect("git watcher lock") = snapshot;
-                        inner.revision.fetch_add(1, Ordering::Release);
+                        *state.snapshot.lock().expect("git watcher lock") = snapshot;
+                        state.revision.fetch_add(1, Ordering::Release);
                     }
+                    drop(state);
                     std::thread::sleep(GIT_POLL_INTERVAL);
                 }
             });
@@ -249,15 +250,15 @@ impl GitWatcher {
 /// revision moves.
 #[derive(Default, Clone)]
 pub struct StatusIndex {
-    files: HashMap<PathBuf, EntryStatus>,
-    dirs: HashMap<PathBuf, EntryStatus>,
+    files: Arc<HashMap<PathBuf, EntryStatus>>,
+    dirs: Arc<HashMap<PathBuf, EntryStatus>>,
     /// The root the index was built for (directory aggregation stops
     /// below it; the root itself is not an explorer row).
     explorer_root: PathBuf,
     /// Git axis cache, keyed by the root it was scoped to - re-read only
     /// when the git snapshot revision or the root moves, so an LSP-only
     /// change never pays for another pass over the git state.
-    git_files: HashMap<PathBuf, EntryStatus>,
+    git_files: Arc<HashMap<PathBuf, EntryStatus>>,
     git_root: PathBuf,
     lsp_version: u64,
     git_revision: u64,
@@ -285,13 +286,16 @@ impl StatusIndex {
     pub fn refresh(&mut self, explorer_root: &Path, watcher: &GitWatcher) -> bool {
         // One peek per refresh: the engine is resolved once and used both
         // for its version (change detection) and its snapshot below.
-        let lsp = morpheus::harness::lsp::peek_global_lsp(&explorer_root.to_string_lossy());
+        let lsp = crate::harness::lsp::peek_global_lsp(&explorer_root.to_string_lossy());
         let lsp_version = lsp
             .as_ref()
             .map(|lsp| lsp.diagnostics_engine().version())
             .unwrap_or(0);
         let git_revision = watcher.revision();
-        if lsp_version == self.lsp_version && git_revision == self.git_revision {
+        if explorer_root == self.explorer_root
+            && lsp_version == self.lsp_version
+            && git_revision == self.git_revision
+        {
             return false;
         }
 
@@ -300,12 +304,12 @@ impl StatusIndex {
         // the cached entries.
         if git_revision != self.git_revision || self.git_root != explorer_root {
             let git = watcher.snapshot();
-            self.git_files = scope_git_entries(git.entries, explorer_root);
+            self.git_files = Arc::new(scope_git_entries(git.entries, explorer_root));
             self.git_root = explorer_root.to_path_buf();
         }
 
         let mut files: HashMap<PathBuf, EntryStatus> = HashMap::with_capacity(self.git_files.len());
-        for (path, status) in &self.git_files {
+        for (path, status) in self.git_files.iter() {
             files.insert(path.clone(), *status);
         }
 
@@ -333,12 +337,23 @@ impl StatusIndex {
             }
         }
 
-        self.explorer_root = explorer_root.to_path_buf();
-        self.files = files;
+        self.set_entries(explorer_root, files);
         self.lsp_version = lsp_version;
         self.git_revision = git_revision;
-        self.aggregate();
         true
+    }
+
+    /// Build an index from an existing snapshot of file statuses.
+    pub fn from_entries(root: &Path, files: HashMap<PathBuf, EntryStatus>) -> Self {
+        let mut index = Self::default();
+        index.set_entries(root, files);
+        index
+    }
+
+    fn set_entries(&mut self, root: &Path, files: HashMap<PathBuf, EntryStatus>) {
+        self.explorer_root = root.to_path_buf();
+        self.files = Arc::new(files);
+        self.aggregate();
     }
 
     /// Roll directory states up from file states: every non-clean file
@@ -347,13 +362,14 @@ impl StatusIndex {
     /// descendants are absent from the map.
     fn aggregate(&mut self) {
         let mut dirs: HashMap<PathBuf, EntryStatus> = HashMap::new();
-        for (path, status) in &self.files {
+        for (path, status) in self.files.iter() {
             if status.git.is_none() && status.lsp.is_none() {
                 continue;
             }
             let mut ancestor = path.parent();
             while let Some(dir) = ancestor
                 && dir != self.explorer_root
+                && dir.starts_with(&self.explorer_root)
             {
                 let cur = dirs.entry(dir.to_path_buf()).or_default();
                 cur.git = cur.git.max(status.git);
@@ -361,18 +377,10 @@ impl StatusIndex {
                 ancestor = dir.parent();
             }
         }
-        self.dirs = dirs;
-    }
-
-    /// Test seam: set one file's status directly and re-aggregate, so the
-    /// render tests can exercise the mapping without a real git/LSP source.
-    #[cfg(test)]
-    pub(crate) fn insert_for_test(&mut self, path: PathBuf, status: EntryStatus) {
-        self.files.insert(path, status);
-        self.aggregate();
+        self.dirs = Arc::new(dirs);
     }
 }
 
 #[cfg(test)]
-#[path = "test/explorer_status.rs"]
+#[path = "explorer_status_test.rs"]
 mod tests;

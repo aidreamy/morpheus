@@ -284,6 +284,7 @@ impl Desktop {
                 };
                 self.chats[self.active].update(cx, |chat, cx| chat.notice(message, cx));
             }
+            Confirmed::DeleteSessions(ids) => self.delete_history_sessions(ids.clone(), cx),
             Confirmed::Close => {}
         }
         self.close_dialog(window, cx);

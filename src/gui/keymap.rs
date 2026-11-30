@@ -1,7 +1,7 @@
 use gpui::{Action, App, KeyBinding, actions};
 use morpheus::{ModelEntry, commands::Command};
 
-use crate::routes::session::PanelView;
+use crate::{left_panel, routes::session::PanelView};
 
 actions!(
     desktop,
@@ -20,6 +20,10 @@ actions!(
         Cancel
     ]
 );
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct ShowSidebar(pub(crate) left_panel::Mode);
 
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = desktop, no_json)]
@@ -58,6 +62,21 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextTab, Some("Desktop")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Desktop")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("Desktop")),
+        KeyBinding::new(
+            "ctrl-s",
+            ShowSidebar(left_panel::Mode::History),
+            Some("Desktop"),
+        ),
+        KeyBinding::new(
+            "ctrl-f",
+            ShowSidebar(left_panel::Mode::Explorer),
+            Some("Desktop"),
+        ),
+        KeyBinding::new(
+            "ctrl-u",
+            ShowSidebar(left_panel::Mode::Dashboard),
+            Some("Desktop"),
+        ),
         KeyBinding::new("ctrl-p", ToggleRightPanel, Some("Desktop")),
         KeyBinding::new("f1", ShowPanel(PanelView::Subagents), Some("Desktop")),
         KeyBinding::new("f2", ShowPanel(PanelView::Bash), Some("Desktop")),

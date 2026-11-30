@@ -65,39 +65,50 @@ pub(super) fn frame(
 }
 
 fn message(theme: &Theme, message: &Message) -> Option<Stateful<Div>> {
-    if let [Part::Tool(part)] = message.parts.as_slice() {
-        return Some(
-            div()
-                .id(SharedString::from(message.id.clone()))
-                .w_full()
-                .child(tool_render::render(theme, part)?),
-        );
+    let mut blocks = Vec::new();
+    let mut text = String::new();
+    for part in &message.parts {
+        match part {
+            Part::Text(part) if !part.synthetic && !part.text.trim().is_empty() => {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&part.text);
+            }
+            Part::Tool(part) => {
+                if let Some(tool) = tool_render::render(theme, part) {
+                    if !text.is_empty() {
+                        blocks.push(text_block(theme, message, std::mem::take(&mut text)));
+                    }
+                    blocks.push(tool);
+                }
+            }
+            _ => {}
+        }
     }
-    let mut parts = message.parts.iter().filter_map(|part| match part {
-        Part::Text(part) if !part.synthetic && !part.text.trim().is_empty() => Some(&part.text),
-        _ => None,
-    });
-    let first = parts.next()?;
-    let mut text = first.clone();
-    for part in parts {
-        text.push_str("\n\n");
-        text.push_str(part);
+    if !text.is_empty() {
+        blocks.push(text_block(theme, message, text));
     }
+    (!blocks.is_empty()).then(|| {
+        div()
+            .id(SharedString::from(message.id.clone()))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .children(blocks)
+    })
+}
 
-    let body = match message.role {
+fn text_block(theme: &Theme, message: &Message, text: String) -> gpui::AnyElement {
+    match message.role {
         MessageRole::User => sent(theme, text).into_any_element(),
         // Stored sessions represent errors as assistant messages with this ID prefix.
         MessageRole::Assistant if message.id.starts_with("msg-err-") => {
             error(theme, text).into_any_element()
         }
         MessageRole::Assistant => markdown::render(theme, &text),
-    };
-    Some(
-        div()
-            .id(SharedString::from(message.id.clone()))
-            .w_full()
-            .child(body),
-    )
+    }
 }
 
 pub(super) fn sent(theme: &Theme, text: String) -> Div {

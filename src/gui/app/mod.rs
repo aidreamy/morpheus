@@ -1,16 +1,18 @@
 mod commands;
 mod menu;
 mod render;
+mod sidebar;
 mod worktrees;
 
 use std::{sync::Arc, time::Duration};
 
-use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, Pixels, ScrollHandle, Task, Window, px,
+use gpui::{App, AppContext as _, Context, Entity, EntityId, ScrollHandle, Task, Window};
+use morpheus::{
+    assembly::config::AgentConfig, git::branch::BranchTracker, session::store::SessionStore,
+    setup::Setup,
 };
-use morpheus::{assembly::config::AgentConfig, git::branch::BranchTracker, setup::Setup};
 
-use crate::routes::session::Chat;
+use crate::{left_panel::LeftPanel, routes::session::Chat};
 
 pub(crate) use commands::offers_command;
 
@@ -23,8 +25,8 @@ pub(crate) struct Desktop {
     branch_tracker: BranchTracker,
     branch: Option<String>,
     _branch_refresh: Task<()>,
-    sidebar_visible: bool,
-    sidebar_width: Pixels,
+    sidebar: LeftPanel,
+    session_store: SessionStore,
     route: Option<commands::Route>,
     dialog: Option<commands::ActiveDialog>,
 }
@@ -42,6 +44,7 @@ impl Desktop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 if desktop
                     .update(cx, |desktop, cx| {
+                        desktop.refresh_sidebar(false, cx);
                         if desktop.refresh_branch(cx) {
                             cx.notify();
                         }
@@ -61,8 +64,8 @@ impl Desktop {
             branch_tracker: BranchTracker::default(),
             branch: None,
             _branch_refresh: branch_refresh,
-            sidebar_visible: false,
-            sidebar_width: px(208.),
+            sidebar: LeftPanel::new(cx),
+            session_store: SessionStore::new(),
             route: None,
             dialog: None,
         }
@@ -90,6 +93,7 @@ impl Desktop {
         self.dialog = None;
         self.tab_scroll.scroll_to_item(index);
         self.chats[index].read(cx).focus_prompt(window, cx);
+        self.refresh_sidebar(true, cx);
         cx.notify();
     }
 

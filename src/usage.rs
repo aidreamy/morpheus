@@ -111,6 +111,12 @@ impl UsageStore {
         }
     }
 
+    /// Detect changes to the log without reading all records.
+    pub fn revision(&self) -> Option<(std::time::SystemTime, u64)> {
+        let metadata = std::fs::metadata(&self.file).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    }
+
     /// Read every record currently in the log (reverse-chronological callers
     /// sort themselves).
     ///

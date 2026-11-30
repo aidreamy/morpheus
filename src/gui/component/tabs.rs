@@ -136,6 +136,16 @@ pub(crate) fn menu_button(theme: &Theme) -> Stateful<Div> {
     icon_button(theme, "application-menu-button", Icon::Menu).size(HEADER_BUTTON_SIZE)
 }
 
+pub(crate) fn sidebar_button(theme: &Theme, active: bool) -> Stateful<Div> {
+    let focus = theme.focus;
+    icon_button(theme, "toggle-sidebar", Icon::Sidebar)
+        .size(HEADER_BUTTON_SIZE)
+        .focusable()
+        .tab_stop(true)
+        .focus(move |style| style.bg(focus))
+        .when(active, |button| button.bg(theme.selected))
+}
+
 fn icon_button(theme: &Theme, id: &'static str, glyph: Icon) -> Stateful<Div> {
     let hover = theme.hover;
     div()
@@ -156,6 +166,7 @@ enum Icon {
     Close,
     Chat,
     Menu,
+    Sidebar,
 }
 
 fn icon(glyph: Icon, color: Hsla) -> impl IntoElement {
@@ -197,6 +208,15 @@ fn icon(glyph: Icon, color: Hsla) -> impl IntoElement {
                     path.line_to(at(6., 11.));
                     path.line_to(at(2., 14.));
                     path.close();
+                }
+                Icon::Sidebar => {
+                    path.move_to(at(1.5, 3.));
+                    path.line_to(at(14.5, 3.));
+                    path.line_to(at(14.5, 13.));
+                    path.line_to(at(1.5, 13.));
+                    path.close();
+                    path.move_to(at(6., 3.));
+                    path.line_to(at(6., 13.));
                 }
                 Icon::Menu => {
                     for y in [4., 8., 12.] {

@@ -25,7 +25,7 @@ pub(super) enum Audio {
 
 impl Chat {
     pub(super) fn prepare_audio(&mut self, answer: &str, cx: &mut Context<Self>) {
-        let Some(message) = self.messages.last().filter(|message| {
+        let Some(message) = self.session.messages.last().filter(|message| {
             message.role == MessageRole::Assistant
                 && message.parts.iter().any(|part| matches!(part, Part::Text(part) if !part.synthetic && !part.text.trim().is_empty()))
         }) else {

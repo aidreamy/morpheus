@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Div, Pixels, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Div, IntoElement, Pixels, div, prelude::*, px};
 use morpheus::types::{Message, MessageRole, Part, ToolPart, ToolStatus, now_ms};
 use serde_json::Value;
 
@@ -115,7 +115,7 @@ pub(super) fn failure(theme: &Theme, status: &ToolStatus) -> Option<Div> {
     Some(div().text_color(theme.error).child(error.clone()))
 }
 
-pub(super) fn card(theme: &Theme, label: impl Into<SharedString>, status: &'static str) -> Div {
+pub(super) fn card(theme: &Theme, label: impl IntoElement, status: &'static str) -> Div {
     div()
         .flex()
         .flex_col()
@@ -140,7 +140,7 @@ pub(super) fn card(theme: &Theme, label: impl Into<SharedString>, status: &'stat
                         .truncate()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child(label.into()),
+                        .child(label),
                 )
                 .when(!status.is_empty(), |header| {
                     header.child(div().text_color(theme.muted).child(status))

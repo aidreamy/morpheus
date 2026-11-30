@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{theme::Theme, ui::button};
 
-use super::super::{Chat, tool_render};
+use super::{super::Chat, super::tool_render, agent_logo};
 
 #[derive(Default)]
 pub(in crate::routes::session) struct Subagents {
@@ -296,7 +296,7 @@ impl Subagents {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(entry.agent.clone()),
+                                    .child(agent_logo::display(theme, &entry.agent, px(16.))),
                             )
                             .child(
                                 div()
@@ -422,7 +422,7 @@ impl Entry {
             !self.report.is_empty() && !self.activity.ends_with_message(&self.report);
         tool_render::card(
             theme,
-            self.agent.clone(),
+            agent_logo::display(theme, &self.agent, px(18.)),
             tool_render::status_text(&self.status),
         )
         .when(!self.description.is_empty(), |card| {

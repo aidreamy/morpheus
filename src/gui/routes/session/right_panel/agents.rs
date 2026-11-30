@@ -1,10 +1,16 @@
 use gpui::{Context, Div, EntityId, Pixels, SharedString, Stateful, Window, div, prelude::*, px};
 
-use super::super::{
-    Chat,
-    agents_split::{AgentPane, MAX_PANES, MORPHEUS},
+use super::{
+    super::{
+        Chat,
+        agents_split::{AgentPane, MAX_PANES, MORPHEUS},
+    },
+    agent_logo,
 };
-use crate::{theme::Theme, ui::button};
+use crate::{
+    theme::Theme,
+    ui::{button, button_with_content},
+};
 
 pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Context<Chat>) -> Div {
     let roster_height = px((chat.agents.panes.len() as f32 * 34.).min(102.));
@@ -44,10 +50,13 @@ pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Conte
                         std::iter::once(MORPHEUS)
                             .chain(chat.agents.picker_agents.iter().copied())
                             .map(|agent| {
-                                button(
-                                    theme,
-                                    SharedString::from(format!("agent-choice-{agent}")),
+                                agent_logo::with_tooltip(
                                     agent,
+                                    button_with_content(
+                                        theme,
+                                        SharedString::from(format!("agent-choice-{agent}")),
+                                        agent_logo::display(theme, agent, px(18.)),
+                                    ),
                                 )
                                 .on_click(cx.listener(
                                     move |chat, _, window, cx| chat.add_agent(agent, window, cx),
@@ -87,19 +96,28 @@ fn row(
     cx: &mut Context<Chat>,
 ) -> Div {
     let id = pane.id();
-    let label = format!("{position} · {}", pane.name(cx));
+    let name = pane.name(cx).to_owned();
     let status = pane.status(cx);
+    let select = button_with_content(
+        theme,
+        ("select-agent", id),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(format!("{position} ·"))
+            .child(agent_logo::display(theme, &name, px(18.))),
+    )
+    .when(selected == Some(id), |button| button.bg(theme.selected));
     div()
         .flex()
         .items_center()
         .gap(px(4.))
         .min_w_0()
         .child(
-            button(theme, ("select-agent", id), label)
-                .when(selected == Some(id), |button| button.bg(theme.selected))
-                .on_click(
-                    cx.listener(move |chat, _, window, cx| chat.select_agent(id, window, cx)),
-                ),
+            agent_logo::with_tooltip(&name, select).on_click(
+                cx.listener(move |chat, _, window, cx| chat.select_agent(id, window, cx)),
+            ),
         )
         .child(
             div()
@@ -152,7 +170,7 @@ pub(in crate::routes::session) fn details(
                         .min_w_0()
                         .truncate()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(label),
+                        .child(agent_logo::display(theme, &label, px(18.))),
                 )
                 .child(
                     button(

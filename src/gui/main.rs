@@ -1,4 +1,5 @@
 mod app;
+mod assets;
 mod component;
 mod keymap;
 mod left_panel;
@@ -14,7 +15,7 @@ fn main() {
     if let Err(error) = morpheus::util::logger::try_init("gui_main") {
         eprintln!("morpheus-gui: logging disabled: {error}");
     }
-    Application::new().run(|cx| {
+    Application::new().with_assets(assets::Source).run(|cx| {
         cx.set_global(theme::morpheus());
         keymap::bind(cx);
         cx.on_window_closed(|cx| {

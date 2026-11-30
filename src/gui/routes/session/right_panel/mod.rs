@@ -1,5 +1,6 @@
 //! Dock for the active session's tasks, commands and agent activity.
 
+mod agent_logo;
 mod agents;
 mod bash;
 mod subagent;

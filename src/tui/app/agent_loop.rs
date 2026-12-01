@@ -236,10 +236,11 @@ impl App {
         // Free gateway recommendation gate: a keyless send that would hit
         // a provider without credentials asks ONCE whether to use the free
         // gateway. The message is parked and only replayed on opt-in;
-        // Esc closes without recording anything.
+        // Esc closes without recording anything. The offer marker is burned
+        // on display, so it never reappears on a later send.
         if let Some(offers) = self.gateway_recommendation_offers(false) {
             self.pending_gateway_message = Some(msg);
-            self.free_gateway_dialog.show_offers(offers);
+            self.show_gateway_offer(offers);
             return;
         }
 

@@ -77,24 +77,18 @@ impl App {
         matches!(self.mode(), AppMode::Session)
     }
 
-    /// Whether the one-time gateway offer was already answered on this
-    /// install - and, when it was, WHICH answer was given. The marker file
-    /// stores the answer itself (`declined` / `authorized`): a plain
-    /// existence check cannot distinguish "never ask again" from "already
-    /// using the gateway, may re-offer if its credential dies".
+    /// The one-time gateway offer marker. Its EXISTENCE is the contract:
+    /// once the box was shown, the offer is spent for this install, no
+    /// matter what answer (if any) followed. The stored bytes (`shown`,
+    /// `declined`, `authorized`) are diagnostics only - a later answer
+    /// overwrites the earlier value without re-arming anything.
     ///
-    /// The marker is INSTALL-WIDE and provider-neutral by contract: one
-    /// offer per install, whichever gateway the user picked. Authorizing
-    /// GitHub Copilot mutes the first-run offer for Charm too - the tabs
-    /// exist so the user picks freely at offer time, not so the offer
-    /// replays once per gateway. The `gateway_died` gate re-opens the offer
-    /// for ANY offered provider whose credential dies (the current
-    /// provider's sign-in is the repair). One accepted edge: an install
-    /// that authorized a gateway but then points a KEYLESS non-gateway
-    /// provider gets raw send failures, not a re-offer - the one-time
-    /// contract wins over re-prompting.
+    /// The marker is INSTALL-WIDE and provider-neutral: one offer per
+    /// install, whichever gateway the user picked. Only reinstalling
+    /// morpheus or clearing its data directory re-arms it.
     const GATEWAY_MARKER_DECLINED: &[u8] = b"declined";
     const GATEWAY_MARKER_AUTHORIZED: &[u8] = b"authorized";
+    const GATEWAY_MARKER_SHOWN: &[u8] = b"shown";
 
     fn gateway_offer_marker() -> Option<Vec<u8>> {
         let dirs = directories::BaseDirs::new()?;
@@ -124,12 +118,12 @@ impl App {
 
     /// Which gateway recommendations to offer (one per tab), if any.
     ///
-    /// Two offer paths: (1) the active provider is keyless - the primary
-    /// first-run scenario; (2) the provider HAS credentials but just failed
-    /// with an auth-shaped error (`auth_failure`) - a broken or revoked key
-    /// makes the free gateway the sensible fallback. The user's own key is
-    /// NEVER touched on path 2; a sign-in only replaces the tokens of the
-    /// provider it signed in to.
+    /// The offer is strictly ONE per install: once the marker exists (the
+    /// box was shown, declined or authorized) no later send or provider
+    /// error can surface it again. Only reinstalling morpheus or clearing
+    /// its data directory re-arms it. While the marker is absent the offer
+    /// fires for a keyless provider or, when `auth_failure` says so, for a
+    /// provider whose configured credential just failed.
     pub(in crate::app) fn gateway_recommendation_offers(
         &self,
         auth_failure: bool,
@@ -137,12 +131,9 @@ impl App {
         if self.gateway_signing_in || self.gateway_declined {
             return None;
         }
-        // The one-time offer is ONE per install: an answered dialog (decline
-        // or opt-in) burned the marker, and it must never come back - not
-        // on the next launch, not on a later error. Auth-shaped failures
-        // re-offer ONLY when the gateway credential itself is dead (cleared
-        // below); a healthy install stays silent.
-        if Self::gateway_offer_marker_exists() && !auth_failure {
+        // One-time marker: shown/declined/authorized all silence the offer
+        // forever. Existence is what matters, not the stored answer.
+        if Self::gateway_offer_marker_exists() {
             return None;
         }
         let provider = &self.llm_config.provider;
@@ -153,6 +144,17 @@ impl App {
             return Some(OFFERS);
         }
         None
+    }
+
+    /// Show the offer and burn the one-time marker IMMEDIATELY.
+    ///
+    /// Burning on display (not on answer) is what guarantees the box appears
+    /// at most once per install: an Esc'd or ignored dialog must not be
+    /// re-offered on the next provider error. A decline/authorization later
+    /// overwrites `shown` with the actual answer, for diagnostics only.
+    pub(in crate::app) fn show_gateway_offer(&mut self, offers: &'static [GatewayOffer]) {
+        self.burn_gateway_offer_marker(Self::GATEWAY_MARKER_SHOWN);
+        self.free_gateway_dialog.show_offers(offers);
     }
 
     /// Put a parked message back into the prompt input - used whenever the
@@ -547,46 +549,23 @@ impl App {
         }
     }
 
-    /// Offer a free-gateway recommendation after a FAILED send.
+    /// Offer the free-gateway recommendation after a FAILED send.
     ///
-    /// Two offer paths:
-    /// 1. The FIRST failure of the install (marker not yet burned) - offer
-    ///    whatever the error shape. This is the "at least once during the
-    ///    app's life" guarantee: a user whose very first send fails sees the
-    ///    recommendation, not just a raw error.
-    /// 2. A DEAD gateway credential on an install already using one of the
-    ///    offered gateways - a revoked/expired token is exactly what
-    ///    re-running that provider's sign-in fixes, so the offer may come
-    ///    back ONLY for that. Transient errors (network, 5xx) must not nag,
-    ///    and heuristics NEVER delete stored credentials: a "billing"
-    ///    substring in an error must not wipe a valid keyring entry (that
-    ///    regression silently destroyed working Charm credentials).
-    ///    Re-running the opt-in overwrites the keyring entries - that IS
-    ///    the recovery path, destructive cleanup is not.
+    /// At most ONCE per install: the marker is burned the moment the box is
+    /// shown, so a second (or tenth) provider error - even the same
+    /// auth-shaped 401 - can never bring it back. Only reinstalling morpheus
+    /// or clearing its data directory re-arms the offer.
     ///
-    /// A running local server needs no credentials and must never be offered
-    /// a cloud replacement because of one bad response. The user's own key
-    /// is NEVER deleted here; a sign-in's save step replaces only its own
-    /// provider's tokens.
+    /// While the offer is still due, it fires for a keyless provider or for
+    /// one whose configured credential just failed in an auth-shaped way.
+    /// The user's own key is NEVER deleted here; a sign-in's save step
+    /// replaces only its own provider's tokens. A running local server needs
+    /// no credentials and is never offered a cloud replacement.
     pub(in crate::app) fn maybe_offer_gateway_on_error(&mut self, error: &str) {
         if !self.gateway_dialog_route() || self.free_gateway_dialog.visible {
             return;
         }
         if is_local_provider(&self.llm_config.provider) {
-            return;
-        }
-        let auth_failure = is_auth_shaped_error(error);
-        // An already-answered install stays quiet UNLESS this install uses
-        // one of the offered gateways itself (marker = authorized) AND the
-        // error looks like its credential died - the one state re-running
-        // that sign-in fixes.
-        let marker = Self::gateway_offer_marker();
-        let gateway_died = marker.as_deref() == Some(Self::GATEWAY_MARKER_AUTHORIZED)
-            && OFFERS
-                .iter()
-                .any(|offer| offer.provider == self.llm_config.provider)
-            && auth_failure;
-        if marker.is_some() && !gateway_died {
             return;
         }
         // A sign-in still polling owns the flow: never re-offer underneath
@@ -596,22 +575,9 @@ impl App {
         if self.gateway_signing_in {
             return;
         }
-        // `first_offer` widens the keyless-only gate: the one-time offer is
-        // about REACHING the user once, not about their key state. A dead
-        // gateway credential re-opens the offer through the same gate.
-        let force_open = auth_failure && marker.is_none() || gateway_died;
-        if let Some(offers) = self.gateway_recommendation_offers(force_open) {
-            // The marker burns on the ANSWER (decline → `declined`, opt-in
-            // success → `authorized`), never on merely showing the box: a
-            // dialog closed by Esc/disk-error leaves the offer due.
-            self.free_gateway_dialog.show_offers(offers);
-            // A dead-credential re-offer lands on the tab of the gateway
-            // that just died - the one the user needs to re-run - not on
-            // whichever tab happens to be first.
-            if gateway_died {
-                self.free_gateway_dialog
-                    .select_provider_tab(&self.llm_config.provider);
-            }
+        let auth_failure = is_auth_shaped_error(error);
+        if let Some(offers) = self.gateway_recommendation_offers(auth_failure) {
+            self.show_gateway_offer(offers);
         }
     }
 }

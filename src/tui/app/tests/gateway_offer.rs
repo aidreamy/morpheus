@@ -1,7 +1,6 @@
 use super::{App, HOME_LOCK, isolate_home};
 use crate::app::gateway_recommendation::{DeviceSignInEvent, SignInOrigin};
 use aiface::connector::has_api_key;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 fn new_cmd() -> crate::ui::slash_menu::SlashCommand {
     crate::ui::slash_menu::SlashCommand {
@@ -98,32 +97,66 @@ async fn first_failure_without_marker_still_offers() {
     );
 }
 
-/// REGRESSION (bug 2 - the heuristic DELETED working credentials): an
-/// auth-shaped error on the gateway provider used to wipe the keyring
-/// entries (access AND refresh) before asking anyone. Heuristics must
-/// never be destructive: the offer may re-open, but whatever credential
-/// the machine had before the error must still be there after it. The test
-/// is keyring-neutral: it snapshots `has_api_key("charm")` and asserts the
-/// offer path changed NOTHING - on machines with a stored token (the
-/// regression's victim) or without one (CI), before == after.
+/// REGRESSION (repeated offer): the box used to reappear on every
+/// auth-shaped provider error because the marker only burned on an ANSWER.
+/// Showing it now burns the marker, so an Esc'd (or ignored) offer is spent
+/// and the same error can never bring it back.
 #[tokio::test]
-async fn auth_error_reoffers_but_never_deletes_gateway_credentials() {
+async fn offer_shows_once_and_never_returns_after_dismissal() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
-    // An install already using the gateway (marker = authorized).
-    write_marker("authorized");
-    let had_credential = has_api_key("charm", Some(morpheus::KEYRING_SERVICE));
 
-    let mut app = session_app("charm");
+    let mut app = session_app("openai");
     app.maybe_offer_gateway_on_error("401 unauthorized");
     assert!(
         app.free_gateway_dialog.visible,
-        "a dead gateway credential is exactly what re-running the sign-in fixes"
+        "the first failure must show the offer"
+    );
+
+    // Dismiss without answering: the marker is already burned on display.
+    // (`hide` is the answer-less close path; Esc is ignored mid-stream.)
+    app.free_gateway_dialog.hide();
+    assert!(!app.free_gateway_dialog.visible);
+    assert_eq!(
+        read_marker().as_deref(),
+        Some(b"shown".as_slice()),
+        "showing the box must burn the one-time marker"
+    );
+
+    // The SAME error repeats: the offer must stay down.
+    app.maybe_offer_gateway_on_error("401 unauthorized");
+    assert!(
+        !app.free_gateway_dialog.visible,
+        "a dismissed offer must never reappear on a later provider error"
+    );
+}
+
+/// REGRESSION (bug 2 - the heuristic DELETED working credentials): an
+/// auth-shaped error must never wipe the keyring entries (access AND
+/// refresh) before asking anyone. Heuristics must never be destructive: the
+/// stored credential a machine had before the error must still be there
+/// after it. The test is keyring-neutral: it snapshots
+/// `has_api_key("copilot")` and asserts the error path changed NOTHING - on
+/// machines with a stored token (the regression's victim) or without one
+/// (CI), before == after. An already-answered install also stays silent.
+#[tokio::test]
+async fn auth_error_never_deletes_gateway_credentials_and_stays_silent() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    // An install already shown/answered the one-time offer.
+    write_marker("authorized");
+    let had_credential = has_api_key("copilot", Some(morpheus::KEYRING_SERVICE));
+
+    let mut app = session_app("copilot");
+    app.maybe_offer_gateway_on_error("401 unauthorized");
+    assert!(
+        !app.free_gateway_dialog.visible,
+        "the one-time offer must never reappear after it was shown"
     );
     assert_eq!(
-        has_api_key("charm", Some(morpheus::KEYRING_SERVICE)),
+        has_api_key("copilot", Some(morpheus::KEYRING_SERVICE)),
         had_credential,
-        "the error heuristic must not change stored credentials - re-running the opt-in overwrites them instead"
+        "the error heuristic must not change stored credentials"
     );
 }
 
@@ -239,11 +272,10 @@ async fn gateway_hit_tests_yield_to_a_stacked_modal() {
     );
 }
 
-/// The offer opens TABBED (question-dialog design): one tab per offered
-/// gateway, Charm first, and the active tab is what the sign-in dispatch
-/// reads. Switching the active tab must retarget the dispatch.
+/// The shipped offer recommends GitHub Copilot only: it opens with the
+/// copilot provider active (the single gateway the dispatch signs in to).
 #[tokio::test]
-async fn the_offer_opens_tabbed_and_the_dispatch_follows_the_active_tab() {
+async fn the_offer_opens_on_the_single_github_recommendation() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
 
@@ -252,17 +284,8 @@ async fn the_offer_opens_tabbed_and_the_dispatch_follows_the_active_tab() {
     assert!(app.free_gateway_dialog.visible);
     assert_eq!(
         app.free_gateway_dialog.active_offer().unwrap().provider,
-        "charm",
-        "tab order = OFFERS order; Charm is the default tab"
-    );
-
-    // The user flips to the GitHub tab: the dispatch must follow.
-    app.free_gateway_dialog
-        .handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    assert_eq!(
-        app.free_gateway_dialog.active_offer().unwrap().provider,
         "copilot",
-        "Right switches to the next gateway tab"
+        "GitHub Copilot is the only offered gateway"
     );
 }
 
@@ -320,11 +343,10 @@ async fn failed_completion_restores_the_message_and_never_burns_the_marker() {
     );
 }
 
-/// The dead-credential re-offer works for the COPILOT gateway too (the
-/// `OFFERS.any` arm), and the box opens PRE-SELECTED on the copilot tab -
-/// the gateway the user needs to re-run, not the first tab.
+/// An `authorized` marker re-arms nothing: even a dead gateway credential
+/// must not bring the box back. The offer is shown at most once per install.
 #[tokio::test]
-async fn dead_copilot_credential_reoffers_on_the_copilot_tab() {
+async fn dead_gateway_credential_never_reoffers() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     write_marker("authorized");
@@ -332,12 +354,7 @@ async fn dead_copilot_credential_reoffers_on_the_copilot_tab() {
     let mut app = session_app("copilot");
     app.maybe_offer_gateway_on_error("401 unauthorized");
     assert!(
-        app.free_gateway_dialog.visible,
-        "a dead copilot credential is exactly what re-running its sign-in fixes"
-    );
-    assert_eq!(
-        app.free_gateway_dialog.active_offer().unwrap().provider,
-        "copilot",
-        "the re-offer must land on the tab of the gateway that died"
+        !app.free_gateway_dialog.visible,
+        "the one-time offer must never reappear, not even for a dead credential"
     );
 }

@@ -21,8 +21,8 @@ use crate::util::field_selection::DragSelection;
 pub struct GatewayRecommendationContent {
     /// Short tab label (question-dialog tab bar).
     pub tab_label: &'static str,
-    /// Bold question displayed in the offer phase (e.g. "Use the free
-    /// Charm gateway with OAuth?").
+    /// Bold question displayed in the offer phase (e.g. "Sign in to GitHub
+    /// Copilot with OAuth?").
     pub title: &'static str,
     /// Markdown text revealed progressively during the fake streaming phase.
     /// Rendered via `MarkdownRenderable` as it grows, simulating an agent
@@ -36,7 +36,7 @@ pub struct GatewayRecommendationContent {
 /// dispatches on (the same id the provider registry resolves) plus that
 /// gateway's copy. The slice order IS the tab order.
 pub struct GatewayOffer {
-    /// Provider id (`"charm"`, `"copilot"`).
+    /// Provider id (`"copilot"`).
     pub provider: &'static str,
     pub content: &'static GatewayRecommendationContent,
 }
@@ -63,30 +63,15 @@ pub const PLACEHOLDER: GatewayRecommendationContent = GatewayRecommendationConte
     stream_text: "",
 };
 
-/// The streamed body, shared by every offered gateway. Generic on purpose:
-/// the tabs (not the prose) carry which gateway is which, so one reveal
-/// covers Charm and GitHub alike and switching tabs mid-stream is seamless.
+/// The streamed body. Generic on purpose: the dialog chrome (not the prose)
+/// carries which gateway is which.
 const GATEWAY_PITCH: &str = "No provider key is configured, so this model cannot be reached. \
-Two gateways are offered as alternatives - select a tab and choose Yes to sign in.\n\n\
-**Charm** is free and ready to use. **GitHub Copilot** is available if you already have a \
-Copilot subscription. These are recommendations only: morpheus has no sponsorship, affiliation \
-or agreement with either provider.\n\n\
+GitHub Copilot is offered as an alternative - choose Yes to sign in if you already have a \
+Copilot subscription.\n\n\
+This is a recommendation only: morpheus has no sponsorship, affiliation or agreement with \
+GitHub.\n\n\
 Choosing Yes opens your browser to authorize morpheus with a device code. The token is stored \
-in your OS keyring. Choosing No closes this dialog; \u{2190} \u{2192} switch tabs to \
-compare the gateways.";
-
-/// Charm Hyper - the free gateway morpheus recommends.
-///
-/// The recommendation is editorial, not sponsored: Charm is recommended
-/// because it is good, practical, fairly priced for what it offers and,
-/// above all, honest about its contracts - the device protocol morpheus speaks
-/// is the same one Charm's own CLI uses, in the open, with no surprise
-/// deprecations or silent contract changes.
-pub const CHARM: GatewayRecommendationContent = GatewayRecommendationContent {
-    tab_label: "Charm",
-    title: "Sign in to the Charm gateway with OAuth?",
-    stream_text: GATEWAY_PITCH,
-};
+in your OS keyring. Choosing No closes this dialog.";
 
 /// GitHub Copilot - for users who already carry a Copilot subscription.
 /// The device flow is GitHub's standard RFC 8628 endpoints (see the SDK's
@@ -101,16 +86,10 @@ pub const GITHUB: GatewayRecommendationContent = GatewayRecommendationContent {
 /// The offered gateways, in tab order. One list drives the whole offer:
 /// the dialog renders a tab per entry, and the sign-in dispatch reads the
 /// active entry's `provider`.
-pub const OFFERS: &[GatewayOffer] = &[
-    GatewayOffer {
-        provider: "charm",
-        content: &CHARM,
-    },
-    GatewayOffer {
-        provider: "copilot",
-        content: &GITHUB,
-    },
-];
+pub const OFFERS: &[GatewayOffer] = &[GatewayOffer {
+    provider: "copilot",
+    content: &GITHUB,
+}];
 
 /// Characters revealed per second during the fake streaming phase.
 const CHARS_PER_SECOND: f64 = 120.0;
@@ -1262,6 +1241,26 @@ mod tests {
             It spans several sentences so streaming advances over multiple frames.",
     };
 
+    /// A second test-only content so the tabbed machinery stays covered even
+    /// though the shipped offer has a single gateway.
+    const SECOND_SAMPLE: GatewayRecommendationContent = GatewayRecommendationContent {
+        tab_label: "Second",
+        title: "Use the second free gateway?",
+        stream_text: "Sample recommendation body used to exercise the generic dialog. \
+            It spans several sentences so streaming advances over multiple frames.",
+    };
+
+    const TEST_OFFERS: &[GatewayOffer] = &[
+        GatewayOffer {
+            provider: "sample",
+            content: &SAMPLE,
+        },
+        GatewayOffer {
+            provider: "second",
+            content: &SECOND_SAMPLE,
+        },
+    ];
+
     #[test]
     fn hidden_dialog_has_zero_height() {
         let d = FreeGatewayRecommendationDialog::new();
@@ -1492,7 +1491,7 @@ mod tests {
 
     #[test]
     fn offer_title_is_drag_copyable() {
-        // Last gap: the offer-phase question ("Sign in to the Charm gateway
+        // Last gap: the offer-phase question ("Sign in to GitHub Copilot
         // with OAuth?") had no copy region - a drag over it selected the
         // chat instead. It must anchor the Title region and copy verbatim.
         let mut d = FreeGatewayRecommendationDialog::new();
@@ -1629,12 +1628,12 @@ mod tests {
     #[test]
     fn tabbed_offer_switches_tabs_without_touching_the_stream() {
         let mut d = FreeGatewayRecommendationDialog::new();
-        d.show_offers(OFFERS);
-        assert!(d.has_tabs(), "fixture: OFFERS must render a tab bar");
+        d.show_offers(TEST_OFFERS);
+        assert!(d.has_tabs(), "fixture: TEST_OFFERS must render a tab bar");
         assert_eq!(
             d.active_offer().unwrap().provider,
-            "charm",
-            "tab order = OFFERS order"
+            "sample",
+            "tab order = offers order"
         );
         d.stream_chars = 40; // mid-stream reveal
         d.phase = Phase::WaitingForResponse;
@@ -1642,8 +1641,8 @@ mod tests {
         // Right → next tab; the reveal carries over, the selection resets.
         d.selected = 1;
         assert!(d.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)));
-        assert_eq!(d.active_offer().unwrap().provider, "copilot");
-        assert_eq!(d.active_offer().unwrap().content.title, GITHUB.title);
+        assert_eq!(d.active_offer().unwrap().provider, "second");
+        assert_eq!(d.active_offer().unwrap().content.title, SECOND_SAMPLE.title);
         assert_eq!(
             d.stream_chars, 40,
             "the shared body must not rewind on a switch"
@@ -1655,7 +1654,7 @@ mod tests {
 
         // Left wraps back around.
         assert!(d.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
-        assert_eq!(d.active_offer().unwrap().provider, "charm");
+        assert_eq!(d.active_offer().unwrap().provider, "sample");
 
         // Up/Down drive the COLUMN; Left/Right no longer touch it.
         d.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -1665,7 +1664,7 @@ mod tests {
         d.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
         assert_eq!(
             d.active_offer().unwrap().provider,
-            "copilot",
+            "second",
             "Right switches tabs, never the Yes/No selection"
         );
         assert_eq!(d.selected, 0);
@@ -1677,7 +1676,7 @@ mod tests {
     #[test]
     fn tab_switch_drops_the_drag_selection() {
         let mut d = FreeGatewayRecommendationDialog::new();
-        d.show_offers(OFFERS);
+        d.show_offers(TEST_OFFERS);
         d.stream_chars = d.content.stream_text.chars().count();
         d.phase = Phase::WaitingForResponse;
 
@@ -1726,13 +1725,17 @@ mod tests {
         use morpheus_tui::core::types::{MouseButton, MouseEventType, MouseModifiers};
 
         let mut d = FreeGatewayRecommendationDialog::new();
-        d.show_offers(OFFERS);
+        d.show_offers(TEST_OFFERS);
         d.stream_chars = 30; // mid-stream reveal
         d.phase = Phase::Streaming;
 
         let area = Rect::new(0, 0, 80, 24);
-        // The second tab's chip: first inner row, after " Charm " + gap.
-        let tab_x = 3 + format!(" {} ", OFFERS[0].content.tab_label).chars().count() as u16 + 1;
+        // The second tab's chip: first inner row, after " Sample " + gap.
+        let tab_x = 3
+            + format!(" {} ", TEST_OFFERS[0].content.tab_label)
+                .chars()
+                .count() as u16
+            + 1;
         let click = MouseEvent::new(
             MouseEventType::Up,
             MouseButton::Left,
@@ -1746,8 +1749,8 @@ mod tests {
         );
         assert_eq!(
             d.active_offer().unwrap().provider,
-            "copilot",
-            "a mid-stream click on the GitHub chip must switch tabs"
+            "second",
+            "a mid-stream click on the second chip must switch tabs"
         );
         assert_eq!(d.stream_chars, 30, "the shared body must not rewind");
         assert!(d.visible, "a tab click is navigation, never dismissal");
@@ -1781,37 +1784,20 @@ mod tests {
         assert!(d.visible, "…and it never dismisses the box either");
     }
 
-    /// The streamed body is ONE generic message shared by every offered
-    /// gateway - the tabs (not the prose) carry which gateway is which, so
-    /// a mid-stream switch is seamless and the copy mentions both by name.
+    /// The shipped offer recommends GitHub Copilot only - Charm is gone.
     #[test]
-    fn the_streamed_pitch_is_shared_and_covers_every_offered_gateway() {
-        assert!(
-            OFFERS.len() >= 2,
-            "the tabbed offer needs at least two gateways"
-        );
+    fn the_streamed_pitch_recommends_github_only() {
+        assert_eq!(OFFERS.len(), 1, "only GitHub Copilot is offered");
+        assert_eq!(OFFERS[0].provider, "copilot");
+        assert_eq!(OFFERS[0].content.tab_label, "GitHub");
         let pitch = OFFERS[0].content.stream_text;
-        for offer in OFFERS {
-            assert_eq!(
-                offer.content.stream_text, pitch,
-                "every tab shares the same body - a switch must never restart the reveal"
-            );
-            assert!(
-                !offer.content.tab_label.is_empty(),
-                "every tab needs a label for the tab bar"
-            );
-        }
-        for name in ["Charm", "GitHub Copilot"] {
-            assert!(
-                pitch.contains(name),
-                "the generic pitch must cover {name} by name"
-            );
-        }
-        for pair in OFFERS.windows(2) {
-            assert_ne!(
-                pair[0].provider, pair[1].provider,
-                "two tabs must never dispatch the same provider"
-            );
-        }
+        assert!(
+            pitch.contains("GitHub Copilot"),
+            "the pitch must name GitHub Copilot"
+        );
+        assert!(
+            !pitch.contains("Charm"),
+            "the pitch must not mention Charm anymore"
+        );
     }
 }

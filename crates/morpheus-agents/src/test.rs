@@ -3934,7 +3934,7 @@ async fn persistent_session_applies_picks_and_mode_only_on_change() {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: SetSessionModeRequest,
+                async move |_request: SetSessionModeRequest,
                             responder: Responder<
                     agent_client_protocol::schema::v1::SetSessionModeResponse,
                 >,
@@ -4138,10 +4138,10 @@ async fn persistent_session_cancel_yields_cancelled_and_reuses_session() {
 async fn persistent_session_protocol_failure_fails_and_drops_handle() {
     use agent_client_protocol::schema::v1::{
         AgentCapabilities, InitializeRequest, InitializeResponse, NewSessionRequest,
-        NewSessionResponse, PromptRequest, PromptResponse, SessionId, StopReason,
+        NewSessionResponse, PromptRequest, PromptResponse, SessionId,
     };
     use agent_client_protocol::{Agent as AgentRole, Channel, Responder};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     let (client_side, agent_side) = Channel::duplex();
     let agent_task = tokio::spawn(async move {
@@ -4241,11 +4241,11 @@ async fn persistent_session_caches_chrome_and_drops_stray_content() {
     use agent_client_protocol::schema::v1::{
         AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, ContentBlock, ContentChunk,
         InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
-        PromptRequest, PromptResponse, SessionConfigOption, SessionId, SessionNotification,
+        PromptRequest, PromptResponse, SessionId, SessionNotification,
         SessionUpdate, StopReason, TextContent,
     };
     use agent_client_protocol::{Agent as AgentRole, Channel, Responder};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     let (client_side, agent_side) = Channel::duplex();
     let agent_task = tokio::spawn(async move {
@@ -4264,7 +4264,7 @@ async fn persistent_session_caches_chrome_and_drops_stray_content() {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: NewSessionRequest,
+                async move |_request: NewSessionRequest,
                             responder: Responder<NewSessionResponse>,
                             cx| {
                     let sid = SessionId::new("chrome-session");
@@ -4389,10 +4389,10 @@ async fn persistent_session_caches_chrome_and_drops_stray_content() {
 async fn persistent_session_shutdown_closes_handle() {
     use agent_client_protocol::schema::v1::{
         AgentCapabilities, InitializeRequest, InitializeResponse, NewSessionRequest,
-        NewSessionResponse, PromptResponse, SessionId,
+        NewSessionResponse, SessionId,
     };
     use agent_client_protocol::{Agent as AgentRole, Channel, Responder};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     let (client_side, agent_side) = Channel::duplex();
     let agent_task = tokio::spawn(async move {

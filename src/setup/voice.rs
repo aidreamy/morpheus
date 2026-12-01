@@ -43,7 +43,8 @@ impl VoiceChoice {
 }
 
 /// The catalog entries for the configured bundle (empty = the `speak`
-/// default) PLUS every other complete Kokoro bundle installed beside it.
+/// default) PLUS every other complete Kokoro bundle installed beside it or in
+/// another known model root (including the pre-rename `cosh` locations).
 ///
 /// Listing the neighbours is what keeps the picker balanced across languages:
 /// the recommended v1.1 bundle only has Chinese and English voices, so
@@ -61,10 +62,15 @@ impl VoiceChoice {
 #[cfg(feature = "speak")]
 pub fn voice_choices(model_dir: &str) -> Vec<VoiceChoice> {
     let configured = model_dir_path(model_dir);
-    let installed = configured
+    let mut installed = configured
         .parent()
         .map(crate::speak::installed_bundles)
         .unwrap_or_default();
+    for found in crate::speak::all_installed_bundles() {
+        if !installed.contains(&found) {
+            installed.push(found);
+        }
+    }
     // A configured bundle that is not on disk (deleted after setup) only
     // yields dead rows whose ids may not exist in the bundle the engine will
     // actually load; list the real bundles instead. With nothing installed the

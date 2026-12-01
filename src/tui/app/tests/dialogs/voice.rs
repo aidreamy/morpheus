@@ -120,3 +120,52 @@ async fn picking_a_voice_from_another_installed_bundle_switches_the_bundle() {
         first.to_string_lossy().into_owned()
     );
 }
+
+/// Models installed by the pre-rename binary under `~/.cache/cosh` or
+/// `~/.local/share/cosh/speak` are still complete installs: `/download` must
+/// report them installed and the picker must list their voices.
+#[cfg(feature = "speak")]
+#[test]
+fn legacy_cosh_bundles_stay_visible_to_the_picker_and_router() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+    let cache = home.join(".cache");
+    let data = home.join(".local").join("share");
+    // BaseDirs honors XDG over HOME; pin both to the scratch home so the
+    // legacy roots are the ones this test creates.
+    unsafe {
+        std::env::set_var("XDG_CACHE_HOME", &cache);
+        std::env::set_var("XDG_DATA_HOME", &data);
+    }
+    let bundle = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        for file in [
+            "model.onnx",
+            "tokens.txt",
+            "voices.bin",
+            "lexicon-us-en.txt",
+        ] {
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+        dir.to_path_buf()
+    };
+    let current_v11 = bundle(&cache.join("morpheus/models/kokoro-multi-lang-v1_1"));
+    let legacy_v10 = bundle(&cache.join("cosh/models/kokoro-multi-lang-v1_0"));
+    let legacy_int8_v10 = bundle(&data.join("cosh/speak/models/kokoro-int8-multi-lang-v1_0"));
+
+    let found = morpheus::speak::all_installed_bundles();
+    assert_eq!(
+        found,
+        vec![current_v11.clone(), legacy_v10.clone(), legacy_int8_v10]
+    );
+
+    use morpheus::speak::install::BUNDLES;
+    assert_eq!(BUNDLES[0].installed_dir().as_ref(), Some(&current_v11));
+    assert_eq!(BUNDLES[1].installed_dir().as_ref(), Some(&legacy_v10));
+
+    let voices = morpheus::setup::voice::voice_choices("");
+    assert_eq!(voices.len(), 103 + 54);
+    assert!(voices.iter().any(|voice| voice.name == "pf_dora"));
+    assert!(voices.iter().any(|voice| voice.name == "af_maple"));
+}

@@ -244,6 +244,15 @@ pub fn espeak_language(model_dir: &Path, speaker: i32) -> Option<&'static str> {
     voice.needs_phonemize().then_some(voice.language)
 }
 
+/// The published bundle id a directory resolves to (`kokoro-multi-lang-v1_0`).
+///
+/// Int8 variants resolve to the same id as the full-precision release, so the
+/// picker and download router treat them as one model.
+#[must_use]
+pub fn bundle_id(dir: &Path) -> Option<&'static str> {
+    bundle(dir).map(|(_, id, _)| id)
+}
+
 /// Kokoro bundles installed directly under `root`, newest release first.
 ///
 /// A directory is listed only when its name identifies a known release and it
@@ -274,6 +283,25 @@ pub fn installed_bundles(root: &Path) -> Vec<PathBuf> {
             .cmp(&newest(left))
             .then_with(|| left.file_name().cmp(&right.file_name()))
     });
+    found
+}
+
+/// Every complete Kokoro bundle in all [`model_roots`](crate::speak::model_roots),
+/// preferred roots first.
+///
+/// The current cache is searched before the pre-rename `cosh` locations, so a
+/// model installed by the older binary keeps being offered to the picker and
+/// the download router.
+#[must_use]
+pub fn all_installed_bundles() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for root in crate::speak::model_roots() {
+        for path in installed_bundles(&root) {
+            if !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
     found
 }
 
@@ -1016,6 +1044,19 @@ mod tests {
         assert_eq!(catalog(Path::new("some-model"), 54).len(), 54);
         assert_eq!(catalog(Path::new("some-model"), 103).len(), 103);
         assert!(catalog(Path::new("some-model"), 7).is_empty());
+    }
+
+    #[test]
+    fn int8_variants_share_the_published_bundle_id() {
+        assert_eq!(
+            bundle_id(Path::new("/models/kokoro-int8-multi-lang-v1_0")),
+            Some("kokoro-multi-lang-v1_0")
+        );
+        assert_eq!(
+            bundle_id(Path::new("/models/kokoro-int8-multi-lang-v1_1")),
+            Some("kokoro-multi-lang-v1_1")
+        );
+        assert_eq!(bundle_id(Path::new("/models/renamed")), None);
     }
 
     #[test]

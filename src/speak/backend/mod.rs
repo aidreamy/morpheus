@@ -24,7 +24,7 @@ use super::engine::Speech;
 use super::voice::Voice;
 
 pub use kokoro::{
-    DEFAULT_MODEL_DIR_NAME, KokoroConfig, MODEL_DIR_ENV, default_model_dir, models_dir,
+    DEFAULT_MODEL_DIR_NAME, KokoroConfig, MODEL_DIR_ENV, default_model_dir, model_roots, models_dir,
 };
 
 /// Which model family a [`Speak`](super::Speak) loads, with that family's

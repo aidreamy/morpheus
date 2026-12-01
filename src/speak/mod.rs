@@ -40,10 +40,11 @@
 //!
 //! The directory must contain `model.onnx` (or the int8 `model.int8.onnx`),
 //! `tokens.txt`, `voices.bin` and (for the lexicon frontend) at least one
-//! `lexicon-*.txt`. When the recommended v1.1 bundle is not installed,
-//! [`default_model_dir`] falls back to another complete bundle found beside
-//! it - v1.0 is the only release with Brazilian Portuguese, Spanish, French,
-//! Hindi, Italian and Japanese voices.
+//! `lexicon-*.txt`. When the recommended v1.1 bundle is not complete,
+//! [`default_model_dir`] falls back to another complete bundle in a known
+//! model root - including the pre-rename `cosh` locations - because v1.0 is
+//! the only release with Brazilian Portuguese, Spanish, French, Hindi, Italian
+//! and Japanese voices.
 //!
 //! # Languages
 //!
@@ -67,9 +68,10 @@
 //! `"speaker": 42` alone selects `pf_dora` with `pt-br`. An explicit
 //! `voice.language` (as the TUI writes) always takes precedence.
 //!
-//! [`installed_bundles`] lists the complete Kokoro bundles found next to the
-//! default model directory, the same discovery the TUI picker uses to offer
-//! the v1.0 languages without a manual `model_dir`.
+//! [`installed_bundles`] lists the complete Kokoro bundles found in one root;
+//! [`all_installed_bundles`] does the same across every known root, the
+//! discovery the TUI picker uses to offer the v1.0 languages without a manual
+//! `model_dir`.
 //!
 //! # Example
 //!
@@ -110,13 +112,15 @@ mod player;
 mod voice;
 
 pub use backend::{
-    Backend, DEFAULT_MODEL_DIR_NAME, KokoroConfig, MODEL_DIR_ENV, default_model_dir, models_dir,
+    Backend, DEFAULT_MODEL_DIR_NAME, KokoroConfig, MODEL_DIR_ENV, default_model_dir, model_roots,
+    models_dir,
 };
 pub use bass::{BassEnvelope, bass_envelope};
 pub use config::{Phonemizer, SpeakConfig, SpeakError};
 pub use engine::{Speak, Speech};
 pub use player::Playback;
 pub use voice::{
-    LANGUAGES, LanguageSupport, Voice, VoiceEntry, entries as voice_entries, entry as voice_entry,
-    espeak_language, find as find_voice, frontend, has_lexicon, installed_bundles, is_complete,
+    LANGUAGES, LanguageSupport, Voice, VoiceEntry, all_installed_bundles, bundle_id,
+    entries as voice_entries, entry as voice_entry, espeak_language, find as find_voice, frontend,
+    has_lexicon, installed_bundles, is_complete,
 };

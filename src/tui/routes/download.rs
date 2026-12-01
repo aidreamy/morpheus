@@ -453,7 +453,6 @@ fn build_categories(_setup: &Setup) -> Vec<DownloadCategory> {
 
 #[cfg(feature = "speak")]
 fn text_to_speech_category() -> DownloadCategory {
-    let models_dir = morpheus::speak::models_dir();
     DownloadCategory {
         title: "Text-to-speech",
         description: "Kokoro bundles with model weights and speaker data",
@@ -462,7 +461,7 @@ fn text_to_speech_category() -> DownloadCategory {
             .map(|bundle| DownloadModel {
                 label: bundle.label.into(),
                 detail: format!("{} voices, {}", bundle.voices, bundle.languages),
-                installed: bundle.is_installed(&models_dir),
+                installed: bundle.is_installed_anywhere(),
                 kind: DownloadKind::TextToSpeech(bundle),
             })
             .collect(),

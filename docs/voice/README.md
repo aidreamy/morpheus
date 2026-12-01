@@ -72,13 +72,17 @@ The directory must contain `model.onnx` (or `model.int8.onnx`), `tokens.txt`,
    safest; `~` is *not* expanded);
 2. otherwise `$MORPHEUS_KOKORO_MODEL_DIR`, when set;
 3. otherwise `<cache>/morpheus/models/kokoro-multi-lang-v1_1`. If that
-   directory does not exist but another complete bundle is installed beside it,
-   that bundle is used instead (v1.1 first, then v1.0). This keeps a v1.0-only
-   installation - the only one with Portuguese - working without an env var.
+   directory is not a complete bundle, another complete bundle in a known model
+   root is used instead (v1.1 first, then v1.0). This keeps a v1.0-only
+   installation - the only one with Portuguese - working without an env var,
+   including one left in the pre-rename `cosh` cache.
 
 The TUI's voice picker lists the configured bundle **and every other complete
-bundle beside it**, so picking a v1.0 Portuguese voice automatically points
-`voice.model_dir` at the v1.0 directory.
+bundle beside it or in another known model root**, so picking a v1.0 Portuguese
+voice automatically points `voice.model_dir` at the v1.0 directory. Known roots
+are `<cache>/morpheus/models`, `<cache>/cosh/models` and
+`<data>/cosh/speak/models`; `/download` installs new bundles only into the
+first.
 
 Only the *automatic* path falls back. An explicit `voice.model_dir` (or
 `MORPHEUS_KOKORO_MODEL_DIR`) that points at a deleted directory fails with
@@ -422,7 +426,8 @@ with `MORPHEUS_TTSD_IDLE_SECS`.
 | Speech pace | `voice.speed` |
 
 The **Speaker** row lists the configured bundle plus every other complete
-bundle found beside it, grouped by language and bundle. The detail after each
+bundle found beside it or in another known model root, grouped by language and
+bundle. The detail after each
 name is `id · gender · frontend`, where `frontend` is `lexicon` (English and
 Chinese), `Japanese dictionary` (Japanese) or `espeak-ng` (Spanish, French,
 Hindi, Italian and Brazilian Portuguese).

@@ -51,6 +51,24 @@ impl Bundle {
     pub fn is_installed(&self, models: &Path) -> bool {
         voice::is_complete(&models.join(self.dir))
     }
+
+    /// The installed directory for this release in any searched model root.
+    ///
+    /// Int8 variants count as the same release. The pre-rename `cosh` roots
+    /// are included, so `/download` marks a v1.0 bundle installed even when
+    /// the older binary put it there.
+    #[must_use]
+    pub fn installed_dir(&self) -> Option<PathBuf> {
+        crate::speak::all_installed_bundles()
+            .into_iter()
+            .find(|dir| voice::bundle_id(dir) == Some(self.dir))
+    }
+
+    /// Whether this release is installed in any searched model root.
+    #[must_use]
+    pub fn is_installed_anywhere(&self) -> bool {
+        self.installed_dir().is_some()
+    }
 }
 
 /// Fetch `bundle` into `models` and return the installed directory.

@@ -31,11 +31,12 @@ pub const DEFAULT_MODEL_DIR_NAME: &str = "kokoro-multi-lang-v1_1";
 /// `$MORPHEUS_KOKORO_MODEL_DIR` when set, otherwise
 /// `<user cache>/morpheus/models/kokoro-multi-lang-v1_1`.
 ///
-/// When the recommended v1.1 bundle is not installed, another complete bundle
-/// beside it is used instead (newest first). That keeps the historical v1.0
-/// install working without an env var: v1.0 is the only release with
-/// Brazilian Portuguese, Spanish, French, Hindi, Italian and Japanese voices,
-/// while v1.1 only adds Chinese and English ones. With no bundle installed the
+/// When the recommended v1.1 bundle is not complete, another complete bundle
+/// is used instead (v1.1 first, then newest first). The pre-rename `cosh`
+/// locations are searched too, so a v1.0 install made by the older binary is
+/// still found without an env var: v1.0 is the only release with Brazilian
+/// Portuguese, Spanish, French, Hindi, Italian and Japanese voices, while v1.1
+/// only adds Chinese and English ones. With no complete bundle installed the
 /// v1.1 path is returned unchanged, so the error message still names the
 /// directory the user is expected to create.
 #[must_use]
@@ -43,15 +44,27 @@ pub fn default_model_dir() -> PathBuf {
     if let Some(dir) = env::var_os(MODEL_DIR_ENV).filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
     }
-    let root = directories::BaseDirs::new()
-        .map(|dirs| dirs.cache_dir().to_path_buf())
-        .unwrap_or_else(env::temp_dir);
-    let models = root.join("morpheus").join("models");
-    let preferred = models.join(DEFAULT_MODEL_DIR_NAME);
-    if preferred.is_dir() {
-        return preferred;
+    let preferred = models_dir().join(DEFAULT_MODEL_DIR_NAME);
+    let installed = crate::speak::all_installed_bundles();
+    let is_release = |path: &Path, name: &str| {
+        path.file_name()
+            .and_then(|file| file.to_str())
+            .is_some_and(|file| file == name)
+    };
+    if let Some(found) = installed
+        .iter()
+        .find(|path| is_release(path, DEFAULT_MODEL_DIR_NAME))
+    {
+        return found.clone();
     }
-    if let Some(found) = crate::speak::installed_bundles(&models).into_iter().next() {
+    if let Some(found) = installed.iter().find(|path| {
+        path.file_name()
+            .and_then(|file| file.to_str())
+            .is_some_and(|file| file.contains("v1_1"))
+    }) {
+        return found.clone();
+    }
+    if let Some(found) = installed.into_iter().next() {
         log::debug!(
             "kokoro: {} is not installed; using the installed bundle {}",
             preferred.display(),
@@ -62,14 +75,57 @@ pub fn default_model_dir() -> PathBuf {
     preferred
 }
 
-/// Root the download router installs bundles into: the parent of the bundle
-/// [`default_model_dir`] resolves, so an env override keeps its directory
-/// layout.
+/// Directories searched for installed bundles, preferred first.
+///
+/// The current cache root comes first. The `cosh` roots are the locations the
+/// application used before it was renamed to morpheus; scanning them keeps an
+/// existing v1.0 install visible to `/download` and the voice picker. An
+/// explicit [`MODEL_DIR_ENV`] also contributes its parent so manual installs
+/// stay discoverable.
+#[must_use]
+pub fn model_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = env::var_os(MODEL_DIR_ENV).filter(|value| !value.is_empty())
+        && let Some(parent) = Path::new(&dir).parent()
+    {
+        roots.push(parent.to_path_buf());
+    }
+    let base = directories::BaseDirs::new();
+    let cache = base
+        .as_ref()
+        .map(|dirs| dirs.cache_dir().to_path_buf())
+        .unwrap_or_else(env::temp_dir);
+    let current = cache.join("morpheus").join("models");
+    if !roots.contains(&current) {
+        roots.push(current);
+    }
+    let legacy = [
+        Some(cache.join("cosh").join("models")),
+        base.as_ref()
+            .map(|dirs| dirs.data_dir().join("cosh").join("speak").join("models")),
+    ];
+    for root in legacy.into_iter().flatten() {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+/// Root the download router installs new bundles into: the current
+/// `<cache>/morpheus/models`, or the parent of an explicit [`MODEL_DIR_ENV`]
+/// override. Legacy `cosh` roots are read-only discovery roots; a fallback to
+/// them never redirects a new download.
 #[must_use]
 pub fn models_dir() -> PathBuf {
-    default_model_dir()
-        .parent()
-        .map_or_else(default_model_dir, Path::to_path_buf)
+    if let Some(dir) = env::var_os(MODEL_DIR_ENV).filter(|value| !value.is_empty()) {
+        let dir = PathBuf::from(dir);
+        return dir.parent().map_or_else(|| dir.clone(), Path::to_path_buf);
+    }
+    let root = directories::BaseDirs::new()
+        .map(|dirs| dirs.cache_dir().to_path_buf())
+        .unwrap_or_else(env::temp_dir);
+    root.join("morpheus").join("models")
 }
 
 /// Settings for the Kokoro backend.

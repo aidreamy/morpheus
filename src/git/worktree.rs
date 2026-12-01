@@ -4,7 +4,9 @@
 //! `/worktree` slash command and the `agents_worktree` tool) decide WHICH
 //! pane gets isolated and with whose authority; this module only knows how
 //! to create git worktrees. It never removes worktrees or their branches -
-//! those are permanent artifacts of the user's repository.
+//! those are permanent artifacts of the user's repository. Aligning a
+//! worktree with the base branch ([`sync`], [`reset`]) moves the branch's
+//! own commits and touches its checkout, never any OTHER worktree.
 //!
 //! Design constraints (from the approved plan):
 //!
@@ -213,6 +215,47 @@ pub enum WorktreeError {
         expected: String,
         actual: String,
     },
+    /// The checkout has uncommitted tracked changes. Switching its branch or
+    /// merging into it would mix the agent's in-flight edits with the other
+    /// branch - refused instead of resolved by guesswork.
+    #[error(
+        "the worktree at `{path}` has uncommitted changes - commit or discard them first, then \
+         retry"
+    )]
+    Dirty { path: String },
+    /// The checkout is no longer on the branch its binding names (someone
+    /// switched it outside `/worktree`). Aligning the WRONG branch would be
+    /// silent damage, so the operation is refused and the binding must be
+    /// re-made.
+    #[error(
+        "the worktree at `{path}` is on {actual}, not the bound branch `{expected}` - re-assign \
+         the pane to rebind it"
+    )]
+    BranchDrift {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+    /// A merge is already in progress in the checkout (someone left it
+    /// half-resolved). Refused instead of merging over it or aborting a
+    /// resolution the caller knows nothing about.
+    #[error(
+        "the worktree at `{path}` has a merge in progress - finish or abort it before aligning"
+    )]
+    MergeInProgress { path: String },
+    /// A merge was refused by a conflict. The merge is ABORTED before this
+    /// error is returned, so the worktree keeps its pre-merge state; the
+    /// files are what the agent (or user) has to resolve.
+    #[error(
+        "merging `{base}` into `{branch}` conflicts in: {files} - the merge was aborted, so `{path}` \
+         is unchanged"
+    )]
+    MergeConflict {
+        path: String,
+        branch: String,
+        base: String,
+        files: String,
+    },
 }
 
 /// One entry of `git worktree list --porcelain`: a registered checkout and,
@@ -231,15 +274,22 @@ pub struct WorktreeEntry {
     pub is_main: bool,
 }
 
-/// Which of the two things [`create_or_adopt`] did. The caller must say so:
-/// a silent adoption makes `/worktree add` claim it built something it
-/// found.
+/// What a binding operation did. The caller must say so: a silent adoption
+/// makes `/worktree add` claim it built something it found, and a silent
+/// reuse makes an agent ask look like it produced a new checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binding {
     /// A new checkout was created at the path.
     Created,
     /// An existing worktree of this repository was re-entered.
     Adopted,
+    /// The pane was already bound to that exact checkout and branch: no
+    /// side effect at all (the idempotent `assign`).
+    Reused,
+    /// The pane kept its own checkout but now works on another branch: it
+    /// switched in place, or the checkout had already drifted onto the asked
+    /// branch. The caller must re-stamp the binding.
+    Switched,
 }
 
 /// Parse `git worktree list --porcelain` output into entries.
@@ -395,6 +445,214 @@ pub fn create_or_adopt(
     ))
 }
 
+/// Bind a pane to `branch`, reusing whatever already exists instead of
+/// creating a checkout per task (the `agents_worktree assign` engine):
+///
+/// 1. a worktree of this repo already on `branch` is the answer - the pane's
+///    own checkout ([`Binding::Reused`] when its binding already names that
+///    branch, [`Binding::Switched`] when it does not) or another one
+///    ([`Binding::Adopted`], the "new agent continues in this environment"
+///    case, files included);
+/// 2. otherwise the pane's own checkout switches branch in place
+///    ([`Binding::Switched`]), keeping one directory per pane;
+/// 3. otherwise a new managed-root checkout is created ([`Binding::Created`]).
+///
+/// The MAIN checkout is never a candidate: a pane there would share the
+/// session's own working tree, which is exactly what isolation prevents.
+///
+/// # Errors
+///
+/// An invalid name, a dirty checkout to switch, or any git refusal
+/// (a branch checked out elsewhere, …) surfaced verbatim.
+pub fn attach(
+    repo: &Path,
+    branch: &str,
+    current: Option<&PaneWorktree>,
+    assigned_by: AssignedBy,
+) -> Result<(PaneWorktree, Binding), WorktreeError> {
+    validate_name(branch)?;
+    if let Some(entry) = worktree_on(repo, branch)? {
+        let binding = match current {
+            // The binding already names this checkout AND this branch: the
+            // idempotent ask, nothing to re-stamp.
+            Some(bound) if same_path(&bound.path, &entry.path) && bound.branch == branch => {
+                Binding::Reused
+            }
+            // The pane's own checkout is on the requested branch, but its
+            // binding still names the one it drifted from: the caller MUST
+            // re-stamp the binding, or every later `sync`/`reset` keeps
+            // refusing it as drift - including the re-assign they prescribe.
+            Some(bound) if same_path(&bound.path, &entry.path) => Binding::Switched,
+            _ => Binding::Adopted,
+        };
+        return Ok((
+            PaneWorktree {
+                path: entry.path,
+                branch: branch.to_string(),
+                name: branch.to_string(),
+                assigned_by,
+            },
+            binding,
+        ));
+    }
+    if let Some(bound) = current
+        && bound.path.is_dir()
+        && !same_path(&bound.path, repo)
+    {
+        switch_branch(repo, &bound.path, branch)?;
+        return Ok((
+            PaneWorktree {
+                path: bound.path.clone(),
+                branch: branch.to_string(),
+                name: branch.to_string(),
+                assigned_by,
+            },
+            Binding::Switched,
+        ));
+    }
+    Ok((create(repo, branch, None, assigned_by)?, Binding::Created))
+}
+
+/// Whether [`attach`] would move the pane's OWN checkout to `branch`: no
+/// worktree of the repo is on that branch yet, so the third rung (switch in
+/// place) is the one that would run.
+///
+/// The App's worktree drain asks this to hold the ask while the pane's turn
+/// is live: a branch switch edits the very directory the running agent is
+/// reading, and `require_clean` cannot prevent a turn that starts halfway
+/// through it. Answers `false` for a pane with no checkout to switch - the
+/// remaining outcomes (`Adopted`, `Created`) never touch a live tree.
+///
+/// # Errors
+///
+/// An invalid name, or any git refusal from listing the worktrees.
+pub fn would_switch_own_checkout(
+    repo: &Path,
+    branch: &str,
+    current: Option<&PaneWorktree>,
+) -> Result<bool, WorktreeError> {
+    validate_name(branch)?;
+    if worktree_on(repo, branch)?.is_some() {
+        return Ok(false);
+    }
+    Ok(current.is_some_and(|bound| bound.path.is_dir() && !same_path(&bound.path, repo)))
+}
+
+/// The worktree of `repo` checked out on `branch`, if any. Never the MAIN
+/// checkout: a pane there would share the session's own working tree.
+///
+/// One lookup, shared by [`attach`] and [`would_switch_own_checkout`], so
+/// "is there already a checkout for this branch?" cannot answer two ways.
+fn worktree_on(repo: &Path, branch: &str) -> Result<Option<WorktreeEntry>, WorktreeError> {
+    Ok(list(repo)?.into_iter().find(|entry| {
+        !entry.is_main && !same_path(&entry.path, repo) && entry.branch.as_deref() == Some(branch)
+    }))
+}
+
+/// What [`sync`] found: the base it aligned to, and whether the pane was
+/// already up to date (no merge ran).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncOutcome {
+    /// The branch (or detached commit) the pane was aligned to.
+    pub base: String,
+    /// The pane's branch already contained the base - nothing to merge.
+    pub up_to_date: bool,
+}
+
+/// Align a bound worktree with the session repo's CURRENT branch: merge it
+/// into the pane's branch (fast-forward when possible), the direction that
+/// keeps the pane's own commits.
+///
+/// Merge, never rebase: the pane's branch is shared history (it may already
+/// be pushed or referenced), and rewriting it would be a destructive answer
+/// to a synchronization request.
+///
+/// A conflict ABORTS the merge and reports the files, so the caller's
+/// worktree is left exactly as it was - a half-merged checkout that the
+/// agent keeps editing is the failure this refusal exists to prevent.
+///
+/// # Errors
+///
+/// A missing/drifted checkout ([`WorktreeError::BranchDrift`]), a dirty
+/// checkout, or a merge refusal/conflict.
+pub fn sync(repo: &Path, pane: &PaneWorktree) -> Result<SyncOutcome, WorktreeError> {
+    bound_checkout(repo, pane)?;
+    // Before `require_clean`: a checkout mid-merge is "dirty" too, and the
+    // specific sentence is the one that tells the caller what to do.
+    require_no_merge(&pane.path)?;
+    require_clean(&pane.path)?;
+    let base = current_base(repo)?;
+    if base == pane.branch || contains(&pane.path, &base) {
+        return Ok(SyncOutcome {
+            base,
+            up_to_date: true,
+        });
+    }
+    match git(&pane.path, &["merge", "--no-edit", &base]) {
+        Ok(_) => Ok(SyncOutcome {
+            base,
+            up_to_date: false,
+        }),
+        Err(error) => {
+            let files = conflicted(&pane.path);
+            let _ = git(&pane.path, &["merge", "--abort"]);
+            if files.is_empty() {
+                Err(error)
+            } else {
+                Err(WorktreeError::MergeConflict {
+                    path: pane.path.display().to_string(),
+                    branch: pane.branch.clone(),
+                    base,
+                    files: files.join(", "),
+                })
+            }
+        }
+    }
+}
+
+/// What [`reset`] did: the base the branch was moved to and how many of its
+/// own commits left the branch because of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetOutcome {
+    /// The branch (or detached commit) the pane was aligned to.
+    pub base: String,
+    /// Commits that were only on the pane's branch. They are not deleted:
+    /// the branch's reflog still reaches them.
+    pub discarded: usize,
+}
+
+/// Move a bound worktree's branch onto the session repo's CURRENT branch,
+/// discarding the commits that were only on it.
+///
+/// The destructive twin of [`sync`], for the case a merge cannot express: the
+/// work landed elsewhere (squash merge) and merging the base back would
+/// replay it. The caller supervises it (the App asks the user), the engine
+/// only enforces the two things that make it recoverable: a CLEAN checkout,
+/// and a report of how many commits left the branch.
+///
+/// # Errors
+///
+/// A missing/drifted checkout, a dirty checkout, or a git refusal.
+pub fn reset(repo: &Path, pane: &PaneWorktree) -> Result<ResetOutcome, WorktreeError> {
+    bound_checkout(repo, pane)?;
+    require_no_merge(&pane.path)?;
+    require_clean(&pane.path)?;
+    let base = current_base(repo)?;
+    // Always counted, never short-circuited: the reset below runs either way,
+    // and a base that is merely an ANCESTOR of HEAD still takes the commits
+    // above it off the branch - reporting zero there would hide a destructive
+    // move the caller is about to describe as a no-op.
+    let discarded = git(
+        &pane.path,
+        &["rev-list", "--count", &format!("{base}..HEAD")],
+    )
+    .ok()
+    .and_then(|out| out.trim().parse::<usize>().ok())
+    .unwrap_or(0);
+    git(&pane.path, &["reset", "--hard", &base])?;
+    Ok(ResetOutcome { base, discarded })
+}
+
 /// Slugify a name into a directory-safe component: lowercased ASCII, every
 /// non-alphanumeric run collapsed to one dash, trimmed, capped at 64 chars.
 /// `"fix issue #42"` → `fix-issue-42`; a name that slugs to nothing falls
@@ -460,6 +718,120 @@ fn absolute_against(repo: &Path, explicit: &Path) -> PathBuf {
         repo.join(explicit)
     };
     lexical_normalize(&joined)
+}
+
+/// Whether `checkout` has uncommitted TRACKED changes.
+///
+/// Untracked files are allowed on purpose: scratch files are normal, and git
+/// itself refuses only the ones a checkout/merge would overwrite (surfaced
+/// verbatim). Refusing every untracked file would block the common case for
+/// a hazard that git already handles.
+fn require_clean(checkout: &Path) -> Result<(), WorktreeError> {
+    let status = git(checkout, &["status", "--porcelain", "--untracked-files=no"])?;
+    if status.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(WorktreeError::Dirty {
+            path: checkout.display().to_string(),
+        })
+    }
+}
+
+/// Whether `base` is already contained in `checkout`'s HEAD - the question
+/// `--is-ancestor` answers with its exit code (no output either way). A
+/// genuinely bad ref also answers "no" here; the operation that follows
+/// surfaces git's own error for it.
+fn contains(checkout: &Path, base: &str) -> bool {
+    git(checkout, &["merge-base", "--is-ancestor", base, "HEAD"]).is_ok()
+}
+
+/// The branch the session's MAIN checkout has checked out right now - what
+/// "align with the current branch" means. A detached HEAD is reported as the
+/// commit it sits on, so alignment still works and the caller can print
+/// exactly what was used.
+fn current_base(repo: &Path) -> Result<String, WorktreeError> {
+    let name = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?
+        .trim()
+        .to_string();
+    if name != "HEAD" {
+        return Ok(name);
+    }
+    Ok(git(repo, &["rev-parse", "--short", "HEAD"])?
+        .trim()
+        .to_string())
+}
+
+/// The paths still unmerged in `checkout` (empty when there is no merge in
+/// progress).
+fn conflicted(checkout: &Path) -> Vec<String> {
+    git(checkout, &["diff", "--name-only", "--diff-filter=U"])
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Refuse to align a checkout that is already mid-merge: merging would fail
+/// or, worse, the abort below would throw away a resolution someone else
+/// started. Only the two ops that run `git merge`/`git reset` need this.
+fn require_no_merge(checkout: &Path) -> Result<(), WorktreeError> {
+    if conflicted(checkout).is_empty() {
+        Ok(())
+    } else {
+        Err(WorktreeError::MergeInProgress {
+            path: checkout.display().to_string(),
+        })
+    }
+}
+
+/// Refuse to align a checkout whose binding no longer matches reality:
+/// missing directory, detached HEAD, or a branch someone else moved it to.
+/// Everything here is a state the caller must report, never repair silently.
+fn bound_checkout(repo: &Path, pane: &PaneWorktree) -> Result<(), WorktreeError> {
+    let shown = pane.path.display().to_string();
+    if !pane.path.is_dir() {
+        return Err(WorktreeError::NotAWorktree {
+            path: shown,
+            repo: repo.display().to_string(),
+        });
+    }
+    let head = git(&pane.path, &["rev-parse", "--abbrev-ref", "HEAD"])?
+        .trim()
+        .to_string();
+    if head != pane.branch {
+        return Err(WorktreeError::BranchDrift {
+            path: shown,
+            expected: pane.branch.clone(),
+            actual: if head == "HEAD" {
+                "a detached HEAD".to_string()
+            } else {
+                format!("branch `{head}`")
+            },
+        });
+    }
+    Ok(())
+}
+
+/// Move an existing checkout onto `branch`, reusing the directory.
+///
+/// A missing branch is created from the session repo's current HEAD - the
+/// same base a fresh `worktree add -b` would use, NOT the tip of the branch
+/// the pane is leaving (that would silently stack unrelated work).
+fn switch_branch(repo: &Path, checkout: &Path, branch: &str) -> Result<(), WorktreeError> {
+    require_clean(checkout)?;
+    if branch_exists(repo, branch)? {
+        // git's own refusal ("already checked out at …") is the authority on
+        // a branch busy in another worktree: surfaced verbatim.
+        git(checkout, &["checkout", branch])?;
+    } else {
+        let head = git(repo, &["rev-parse", "HEAD"])?.trim().to_string();
+        git(checkout, &["checkout", "-b", branch, &head])?;
+    }
+    Ok(())
 }
 
 /// Run `git` inside `repo` and return its stdout. A non-zero exit surfaces
@@ -935,6 +1307,358 @@ mod tests {
             create(&repo, "feat", Some(&occupied), AssignedBy::User),
             Err(WorktreeError::PathExists(_))
         ));
+    }
+
+    /// Write, stage and commit one file on the current branch of `repo`.
+    /// Returns the new HEAD sha.
+    fn commit_file(repo: &Path, name: &str, contents: &str, message: &str) -> String {
+        std::fs::write(repo.join(name), contents).expect("write");
+        git(repo, &["add", name]).expect("add");
+        git(repo, &["commit", "-m", message, "--quiet"]).expect("commit");
+        git(repo, &["rev-parse", "HEAD"])
+            .expect("head")
+            .trim()
+            .to_string()
+    }
+
+    /// The branch the fixture repo has checked out (`main` or `master`,
+    /// depending on the git default).
+    fn base_branch(repo: &Path) -> String {
+        git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .expect("branch")
+            .trim()
+            .to_string()
+    }
+
+    /// The engine's whole reuse ladder, in one pass: create, re-bind (no-op),
+    /// adopt from a second pane, then move the pane to another branch without
+    /// creating a second checkout.
+    #[test]
+    fn attach_creates_reuses_adopts_and_switches() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("attach");
+        let (created, binding) = attach(&repo, &branch, None, AssignedBy::Agent).expect("creates");
+        assert_eq!(binding, Binding::Created);
+        assert_eq!(created.branch, branch);
+        assert_eq!(created.path.parent(), Some(worktrees_root().as_path()));
+
+        // Same pane, same branch: a no-op, not a second checkout.
+        let (again, binding) =
+            attach(&repo, &branch, Some(&created), AssignedBy::Agent).expect("reuses");
+        assert_eq!(binding, Binding::Reused);
+        assert_eq!(again.path, created.path);
+
+        // A DIFFERENT pane asking for the same branch lands in the SAME
+        // checkout - the "second agent continues this environment" case.
+        let before = list(&repo).expect("list").len();
+        let (adopted, binding) = attach(&repo, &branch, None, AssignedBy::Agent).expect("adopts");
+        assert_eq!(binding, Binding::Adopted);
+        assert_eq!(adopted.path, created.path);
+        assert_eq!(list(&repo).expect("list").len(), before);
+
+        // Moving the pane to a new branch keeps its directory.
+        let other = unique_slug("attach-moved");
+        let (switched, binding) =
+            attach(&repo, &other, Some(&created), AssignedBy::Agent).expect("switches");
+        assert_eq!(binding, Binding::Switched);
+        assert_eq!(switched.path, created.path, "one directory per pane");
+        assert_eq!(switched.branch, other);
+        let listed = list(&repo).expect("list");
+        assert_eq!(listed.len(), before, "switching creates no checkout");
+        assert!(
+            listed
+                .iter()
+                .any(|entry| entry.branch.as_deref() == Some(other.as_str())),
+            "the checkout really moved to the new branch"
+        );
+        let _ = git(
+            &repo,
+            &["worktree", "remove", &switched.path.display().to_string()],
+        );
+        let _ = std::fs::remove_dir_all(&switched.path);
+    }
+
+    /// Switching a checkout with in-flight edits would mix them with the
+    /// other branch: refused with the engine's own sentence.
+    #[test]
+    fn attach_refuses_to_switch_a_dirty_checkout() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("dirty");
+        let (bound, _) = attach(&repo, &branch, None, AssignedBy::Agent).expect("created");
+        commit_file(&bound.path, "in-flight.txt", "work", "wip");
+        std::fs::write(bound.path.join("in-flight.txt"), "edited").expect("edit");
+        let error = attach(
+            &repo,
+            &unique_slug("dirty-next"),
+            Some(&bound),
+            AssignedBy::Agent,
+        )
+        .expect_err("dirty tree");
+        assert!(matches!(error, WorktreeError::Dirty { .. }), "{error}");
+        assert!(error.to_string().contains("uncommitted changes"), "{error}");
+        let _ = git(
+            &repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &bound.path.display().to_string(),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&bound.path);
+    }
+
+    /// `sync` merges the session's current branch INTO the pane's branch, and
+    /// reports being up to date instead of merging twice.
+    #[test]
+    fn sync_merges_the_current_branch_and_reports_up_to_date() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("sync");
+        let (bound, _) = attach(&repo, &branch, None, AssignedBy::Agent).expect("created");
+        commit_file(&bound.path, "agent.txt", "agent work", "agent commit");
+        commit_file(&repo, "base.txt", "base work", "base commit");
+
+        let outcome = sync(&repo, &bound).expect("merges");
+        assert_eq!(outcome.base, base_branch(&repo));
+        assert!(!outcome.up_to_date);
+        assert!(
+            bound.path.join("base.txt").is_file(),
+            "the pane received the base branch's commit"
+        );
+        assert!(
+            bound.path.join("agent.txt").is_file(),
+            "the pane KEEPS its own work - sync merges, never resets"
+        );
+
+        let again = sync(&repo, &bound).expect("second sync");
+        assert!(again.up_to_date, "a second sync has nothing to do");
+
+        let _ = git(
+            &repo,
+            &["worktree", "remove", &bound.path.display().to_string()],
+        );
+        let _ = std::fs::remove_dir_all(&bound.path);
+    }
+
+    /// A conflict aborts the merge and names the files: the worktree must be
+    /// exactly as it was, never a half-merged tree.
+    #[test]
+    fn sync_aborts_a_conflicted_merge_and_names_the_files() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("conflict");
+        let (bound, _) = attach(&repo, &branch, None, AssignedBy::Agent).expect("created");
+        commit_file(&repo, "shared.txt", "base\n", "base");
+        sync(&repo, &bound).expect("align first, so both sides share the file");
+        commit_file(&bound.path, "shared.txt", "pane\n", "pane edit");
+        commit_file(&repo, "shared.txt", "base edit\n", "base edit");
+        let head_before = git(&bound.path, &["rev-parse", "HEAD"]).expect("head");
+
+        let error = sync(&repo, &bound).expect_err("conflict");
+        match &error {
+            WorktreeError::MergeConflict { files, base, .. } => {
+                assert_eq!(files, "shared.txt", "{error}");
+                assert_eq!(base, &base_branch(&repo));
+            }
+            other => panic!("expected MergeConflict, got {other}"),
+        }
+        assert_eq!(
+            git(&bound.path, &["rev-parse", "HEAD"]).expect("head"),
+            head_before,
+            "the merge was aborted: HEAD did not move"
+        );
+        assert!(
+            git(&bound.path, &["status", "--porcelain"])
+                .expect("status")
+                .trim()
+                .is_empty(),
+            "no merge in progress, nothing taken from the base"
+        );
+        let _ = git(
+            &repo,
+            &["worktree", "remove", &bound.path.display().to_string()],
+        );
+        let _ = std::fs::remove_dir_all(&bound.path);
+    }
+
+    /// A merge left in progress by someone else is refused, never aborted:
+    /// the alignment ops must not destroy a resolution they did not start.
+    #[test]
+    fn sync_refuses_a_checkout_that_is_already_mid_merge() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("mid-merge");
+        let (bound, _) = attach(&repo, &branch, None, AssignedBy::Agent).expect("created");
+        commit_file(&repo, "shared.txt", "base\n", "base");
+        sync(&repo, &bound).expect("align first");
+        commit_file(&bound.path, "shared.txt", "pane\n", "pane edit");
+        commit_file(&repo, "shared.txt", "base edit\n", "base edit");
+        // Leave the conflict IN PROGRESS on purpose (no abort).
+        let base = base_branch(&repo);
+        let _ = git(&bound.path, &["merge", "--no-edit", &base]);
+        assert!(
+            !conflicted(&bound.path).is_empty(),
+            "precondition: the merge is mid-conflict"
+        );
+        let error = sync(&repo, &bound).expect_err("mid-merge");
+        assert!(
+            matches!(error, WorktreeError::MergeInProgress { .. }),
+            "{error}"
+        );
+        assert!(
+            !conflicted(&bound.path).is_empty(),
+            "the pre-existing merge is untouched"
+        );
+        let _ = git(
+            &repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &bound.path.display().to_string(),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&bound.path);
+    }
+
+    /// `reset` moves the pane's branch onto the base and reports how much of
+    /// its own history left the branch.
+    #[test]
+    fn reset_moves_the_branch_onto_the_base_and_counts_the_discarded_commits() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("reset");
+        let (bound, _) = attach(&repo, &branch, None, AssignedBy::Agent).expect("created");
+        commit_file(&bound.path, "one.txt", "1", "one");
+        commit_file(&bound.path, "two.txt", "2", "two");
+        commit_file(&repo, "base.txt", "base", "base");
+
+        let outcome = reset(&repo, &bound).expect("resets");
+        assert_eq!(outcome.base, base_branch(&repo));
+        assert_eq!(outcome.discarded, 2, "the two pane commits left the branch");
+        assert!(bound.path.join("base.txt").is_file());
+        assert!(
+            !bound.path.join("one.txt").exists() && !bound.path.join("two.txt").exists(),
+            "a reset aligns the working tree, it does not keep the discarded work"
+        );
+        assert_eq!(
+            git(&bound.path, &["status", "--porcelain"])
+                .expect("status")
+                .trim(),
+            "",
+            "a hard reset leaves a clean tree"
+        );
+
+        // Already aligned: nothing is discarded.
+        let again = reset(&repo, &bound).expect("second reset");
+        assert_eq!(again.discarded, 0);
+        let _ = git(
+            &repo,
+            &["worktree", "remove", &bound.path.display().to_string()],
+        );
+        let _ = std::fs::remove_dir_all(&bound.path);
+    }
+
+    /// A reset whose base is ALREADY an ancestor of the pane's HEAD still
+    /// moves the branch - that is what `reset` does - so the commits it drops
+    /// must be counted. Reporting zero would tell the caller nothing was
+    /// discarded while the pane's whole history left the branch.
+    #[test]
+    fn reset_counts_the_commits_it_drops_when_the_base_is_already_an_ancestor() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("reset-ahead");
+        let (bound, _) = attach(&repo, &branch, None, AssignedBy::Agent).expect("created");
+        commit_file(&bound.path, "one.txt", "1", "one");
+        commit_file(&bound.path, "two.txt", "2", "two");
+        // The base branch did NOT move: the ordinary "the agent worked ahead
+        // of the session" case, where the base is an ancestor of the pane's
+        // HEAD.
+        assert!(
+            contains(&bound.path, &base_branch(&repo)),
+            "precondition: the base is an ancestor of the pane's HEAD"
+        );
+
+        let outcome = reset(&repo, &bound).expect("resets");
+        assert_eq!(
+            outcome.discarded, 2,
+            "the two commits that left the branch are reported"
+        );
+        assert!(
+            !bound.path.join("one.txt").exists() && !bound.path.join("two.txt").exists(),
+            "the reset really moved the branch: the work is gone from it"
+        );
+        let _ = git(
+            &repo,
+            &["worktree", "remove", &bound.path.display().to_string()],
+        );
+        let _ = std::fs::remove_dir_all(&bound.path);
+    }
+
+    /// A checkout that drifted to another branch leaves the binding naming the
+    /// branch it came from. Rebinding must report a CHANGE so the caller
+    /// re-stamps the binding: reporting `Reused` ("no side effect at all")
+    /// leaves the stale branch recorded forever, and every later `sync` or
+    /// `reset` refuses it as `BranchDrift` - including the re-assign the
+    /// refusal tells the caller to make.
+    #[test]
+    fn attach_rebinding_a_drifted_checkout_reports_a_changed_binding() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("drift-bind");
+        let (bound, _) = attach(&repo, &branch, None, AssignedBy::Agent).expect("created");
+        git(&bound.path, &["checkout", "-b", "moved"]).expect("drift");
+
+        let (rebound, binding) =
+            attach(&repo, "moved", Some(&bound), AssignedBy::Agent).expect("rebinds");
+        assert_eq!(rebound.path, bound.path, "one directory per pane");
+        assert_eq!(rebound.branch, "moved");
+        assert_ne!(
+            binding,
+            Binding::Reused,
+            "the binding changed branch, so the caller must re-stamp it"
+        );
+        // The re-stamped binding is what makes the pane alignable again.
+        sync(&repo, &rebound).expect("the fresh binding matches the checkout");
+        let _ = git(
+            &repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &bound.path.display().to_string(),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&bound.path);
+    }
+
+    /// A binding whose checkout drifted to another branch is refused instead
+    /// of aligned: the operation would otherwise touch the wrong branch.
+    #[test]
+    fn sync_and_reset_refuse_a_drifted_checkout() {
+        let (_dir, repo) = repo();
+        let branch = unique_slug("drift");
+        let (bound, _) = attach(&repo, &branch, None, AssignedBy::Agent).expect("created");
+        git(&bound.path, &["checkout", "-b", "elsewhere"]).expect("drift");
+        for error in [
+            sync(&repo, &bound).expect_err("sync refuses"),
+            reset(&repo, &bound).expect_err("reset refuses"),
+        ] {
+            match &error {
+                WorktreeError::BranchDrift {
+                    expected, actual, ..
+                } => {
+                    assert_eq!(expected, &branch);
+                    assert_eq!(actual, "branch `elsewhere`");
+                }
+                other => panic!("expected BranchDrift, got {other}"),
+            }
+        }
+        let _ = git(
+            &repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &bound.path.display().to_string(),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&bound.path);
     }
 
     /// A unique slug per test to avoid touching the shared real temp root.

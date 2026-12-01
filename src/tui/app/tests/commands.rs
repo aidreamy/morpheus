@@ -3980,6 +3980,321 @@ async fn agents_worktree_assign_executes_on_the_app_drain() {
     // The branch survives; morpheus never deletes branches.
 }
 
+/// The idempotent `assign`: asking again for the branch the pane already has
+/// is a no-op - same checkout, no new worktree, and NO handoff (the cwd did
+/// not move). This is what lets the coordinator keep one worktree per agent
+/// for the agent's whole life instead of creating one per task.
+#[tokio::test]
+async fn agents_worktree_assign_is_idempotent_for_the_same_branch() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let (_dir, repo) = worktree_test_repo();
+    let app_repo = repo.clone();
+    let mut app = worktree_split_app(&app_repo);
+    app.sync_agents_pane_registry();
+
+    let branch = format!("agent-keep-{}", std::process::id());
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Assign,
+        Some(&branch),
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the ask parks");
+    app.serve_agents_pane_worktree_ops();
+    let first = app.agents_split.as_ref().unwrap().panes[0]
+        .worktree
+        .clone()
+        .expect("the pane got pinned");
+    assert_eq!(
+        morpheus::harness::agent_coworkers::take_ready_deliveries(
+            morpheus::harness::agent_coworkers::MAIN
+        )
+        .len(),
+        1
+    );
+    // The dispatched turn consumes the handoff; the second assign must not
+    // raise it again, because nothing moved.
+    app.agents_split.as_mut().unwrap().panes[0].worktree_handoff_pending = false;
+
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Assign,
+        Some(&branch),
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the second ask parks");
+    app.serve_agents_pane_worktree_ops();
+
+    let pane = &app.agents_split.as_ref().unwrap().panes[0];
+    assert_eq!(
+        pane.worktree.as_ref().expect("still pinned").path,
+        first.path,
+        "the SAME checkout is reused"
+    );
+    assert!(
+        !pane.worktree_handoff_pending,
+        "nothing moved, so the next turn needs no handoff"
+    );
+    let deliveries = morpheus::harness::agent_coworkers::take_ready_deliveries(
+        morpheus::harness::agent_coworkers::MAIN,
+    );
+    assert_eq!(deliveries.len(), 1);
+    let note = deliveries[0].output.clone().unwrap();
+    assert!(note.contains("nothing changed"), "{note}");
+}
+
+/// `agents_worktree sync`: merging the session's current branch into the
+/// pane's worktree executes on the drain with no box (the binding is the
+/// agent's) and the pane really receives the base branch's commits.
+#[tokio::test]
+async fn agents_worktree_sync_merges_the_current_branch_into_the_pane() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let (_dir, repo) = worktree_test_repo();
+    let app_repo = repo.clone();
+    let mut app = worktree_split_app(&app_repo);
+    app.sync_agents_pane_registry();
+
+    let branch = format!("agent-sync-{}", std::process::id());
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Assign,
+        Some(&branch),
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the ask parks");
+    app.serve_agents_pane_worktree_ops();
+    let pin = app.agents_split.as_ref().unwrap().panes[0]
+        .worktree
+        .clone()
+        .expect("the pane got pinned");
+    assert_eq!(
+        morpheus::harness::agent_coworkers::take_ready_deliveries(
+            morpheus::harness::agent_coworkers::MAIN
+        )
+        .len(),
+        1,
+        "drain the assign outcome before the sync ask"
+    );
+
+    // The base branch moves AFTER the pane started: exactly the situation
+    // `sync` exists for.
+    std::fs::write(repo.join("landed.txt"), "landed").expect("write");
+    for args in [
+        vec!["add", "landed.txt"],
+        vec!["commit", "-m", "landed", "--quiet"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&repo)
+            .status()
+            .expect("git status");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Sync,
+        None,
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the sync ask parks");
+    app.serve_agents_pane_worktree_ops();
+
+    assert!(
+        !app.permission_dialog.visible,
+        "an agent binding needs no box for a merge"
+    );
+    assert!(
+        pin.path.join("landed.txt").is_file(),
+        "the pane received the base branch's commit"
+    );
+    let deliveries = morpheus::harness::agent_coworkers::take_ready_deliveries(
+        morpheus::harness::agent_coworkers::MAIN,
+    );
+    assert_eq!(deliveries.len(), 1);
+    let note = deliveries[0].output.clone().unwrap();
+    assert!(note.contains("Merged"), "{note}");
+}
+
+/// `reset` is the one worktree op that ALWAYS asks: it moves the pane's
+/// branch ref and can drop commits, even for a binding the agent made.
+#[tokio::test]
+async fn agents_worktree_reset_always_asks_the_user() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let (_dir, repo) = worktree_test_repo();
+    let app_repo = repo.clone();
+    let mut app = worktree_split_app(&app_repo);
+    app.sync_agents_pane_registry();
+
+    let branch = format!("agent-reset-{}", std::process::id());
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Assign,
+        Some(&branch),
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the ask parks");
+    app.serve_agents_pane_worktree_ops();
+    let _ = morpheus::harness::agent_coworkers::take_ready_deliveries(
+        morpheus::harness::agent_coworkers::MAIN,
+    );
+
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Reset,
+        None,
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the ask parks");
+    app.serve_agents_pane_worktree_ops();
+
+    assert!(
+        app.permission_dialog.visible,
+        "a reset always goes through the user's box"
+    );
+    assert!(app.pending_worktree_confirmation.is_some());
+    // Deny keeps the binding and closes the op with a plain refusal.
+    app.resolve_pending_worktree_permission(
+        crate::routes::session::permission::PermissionAction::Deny,
+    );
+    let pane = &app.agents_split.as_ref().unwrap().panes[0];
+    assert!(
+        pane.worktree
+            .as_ref()
+            .is_some_and(|pin| pin.branch == branch),
+        "a denied reset changes nothing"
+    );
+    let deliveries = morpheus::harness::agent_coworkers::take_ready_deliveries(
+        morpheus::harness::agent_coworkers::MAIN,
+    );
+    assert_eq!(deliveries.len(), 1);
+    assert!(deliveries[0].output.is_err());
+}
+
+/// A live turn OWNS the pane's checkout: the drain must not merge into it
+/// while the pane runs (`require_clean` only proves the tree was clean when
+/// it ran - it cannot stop the agent writing files mid-merge). The ask stays
+/// PARKED and executes on the first frame the pane is idle: it never fails,
+/// and it never prompts the user about a pane that cannot run the op yet.
+#[tokio::test]
+async fn agents_worktree_sync_waits_for_the_pane_turn_to_end() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let (_dir, repo) = worktree_test_repo();
+    let app_repo = repo.clone();
+    let mut app = worktree_split_app(&app_repo);
+    app.sync_agents_pane_registry();
+
+    let branch = format!("agent-busy-sync-{}", std::process::id());
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Assign,
+        Some(&branch),
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the ask parks");
+    app.serve_agents_pane_worktree_ops();
+    let pin = app.agents_split.as_ref().unwrap().panes[0]
+        .worktree
+        .clone()
+        .expect("the pane got pinned");
+    let _ = morpheus::harness::agent_coworkers::take_ready_deliveries(
+        morpheus::harness::agent_coworkers::MAIN,
+    );
+
+    // The base branch moves AFTER the pane started.
+    std::fs::write(repo.join("landed.txt"), "landed").expect("write");
+    for args in [
+        vec!["add", "landed.txt"],
+        vec!["commit", "-m", "landed", "--quiet"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&repo)
+            .status()
+            .expect("git status");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    app.agents_split.as_mut().unwrap().panes[0].running = true;
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Sync,
+        None,
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the sync ask parks");
+    app.serve_agents_pane_worktree_ops();
+
+    assert!(
+        !pin.path.join("landed.txt").exists(),
+        "a running pane's checkout must not be merged under it"
+    );
+    assert!(
+        morpheus::harness::agent_coworkers::take_ready_deliveries(
+            morpheus::harness::agent_coworkers::MAIN
+        )
+        .is_empty(),
+        "the ask is still parked, not failed"
+    );
+    assert!(!app.permission_dialog.visible, "no box for a busy pane");
+
+    // The turn ends: the parked ask runs on the next drain.
+    app.agents_split.as_mut().unwrap().panes[0].running = false;
+    app.serve_agents_pane_worktree_ops();
+
+    assert!(
+        pin.path.join("landed.txt").is_file(),
+        "the merge runs once the pane is idle"
+    );
+    let deliveries = morpheus::harness::agent_coworkers::take_ready_deliveries(
+        morpheus::harness::agent_coworkers::MAIN,
+    );
+    assert_eq!(deliveries.len(), 1);
+    let note = deliveries[0].output.clone().unwrap();
+    assert!(note.contains("Merged"), "{note}");
+}
+
+/// The idle gate is NARROW: an `assign` that lands on a worktree the repo
+/// already has (adopting it) or creates a fresh one never touches the
+/// pane's own checkout, so it runs immediately even while the pane is busy.
+/// Only the in-place branch switch has to wait.
+#[tokio::test]
+async fn agents_worktree_assign_that_creates_proceeds_while_the_pane_runs() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let (_dir, repo) = worktree_test_repo();
+    let app_repo = repo.clone();
+    let mut app = worktree_split_app(&app_repo);
+    app.sync_agents_pane_registry();
+    app.agents_split.as_mut().unwrap().panes[0].running = true;
+
+    let branch = format!("agent-busy-new-{}", std::process::id());
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Assign,
+        Some(&branch),
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the ask parks");
+    app.serve_agents_pane_worktree_ops();
+
+    let pane = &app.agents_split.as_ref().unwrap().panes[0];
+    assert_eq!(
+        pane.worktree.as_ref().expect("the pane got pinned").branch,
+        branch,
+        "a fresh worktree touches no live checkout, so it does not wait"
+    );
+    let deliveries = morpheus::harness::agent_coworkers::take_ready_deliveries(
+        morpheus::harness::agent_coworkers::MAIN,
+    );
+    assert_eq!(deliveries.len(), 1);
+    assert!(deliveries[0].output.is_ok());
+}
+
 /// The SUPREMACY rule: the pane's binding was `AssignedBy::User`, so the
 /// agent's clear ask opens the Confirm dialog - even though nothing in
 /// Yolo mode otherwise asks - and parks. The USER's answer resolves it:

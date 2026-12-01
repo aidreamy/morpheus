@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `/agents` panes now keep ONE git worktree per agent instead of a new one per
+  task. `agents_worktree assign` reuses what already exists - the pane's own
+  worktree, an existing worktree on that branch (so a second agent continues
+  that checkout, files included), or its own directory switched to the branch -
+  and only creates a checkout when none of those do. Two new actions keep a
+  bound pane aligned with the session's current branch: `sync` merges it into
+  the pane's branch (aborting cleanly on conflicts and keeping the pane's own
+  commits), and `reset` moves the branch onto it, dropping the commits that
+  were only on it after the user approves. The manager instructions now say to
+  assign once per agent and sync after a merge, instead of leaving the rule
+  ambiguous.
+
 - WhatsApp replies can be humanized with `/human on`: the chat shows a
   simulated “typing…” state for about 1–2.5 seconds before each answer. It is
   per chat, off by default, and commands stay immediate. The default for chats

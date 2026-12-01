@@ -335,16 +335,18 @@ impl Harness {
                 .unwrap_or("")
             {
                 "assign" => super::agent_coworkers::WorktreeAction::Assign,
+                "sync" => super::agent_coworkers::WorktreeAction::Sync,
+                "reset" => super::agent_coworkers::WorktreeAction::Reset,
                 "clear" => super::agent_coworkers::WorktreeAction::Clear,
                 other => {
                     return Err(format!(
-                        "`agents_worktree` action must be \"assign\" or \"clear\" - got \
-                         \"{other}\"."
+                        "`agents_worktree` action must be one of \"assign\", \"sync\", \"reset\" \
+                         or \"clear\" - got \"{other}\"."
                     ));
                 }
             };
-            let name = args_map
-                .get("name")
+            let branch = args_map
+                .get("branch")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             // Coworker-call guard (defense in depth): `with_own_coworker_id` strips
@@ -361,7 +363,7 @@ impl Harness {
             let op_id = match super::agent_coworkers::enqueue_worktree_op(
                 &coworker,
                 action,
-                name.as_deref(),
+                branch.as_deref(),
                 self.coworkers_requester,
             ) {
                 Ok(id) => id,

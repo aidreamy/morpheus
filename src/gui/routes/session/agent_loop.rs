@@ -39,11 +39,12 @@ enum TurnFinish {
     Done,
     Stopped,
     Error,
+    Fallback,
 }
 
 impl TurnFinish {
     fn should_drain_queue(self) -> bool {
-        matches!(self, Self::Done | Self::Stopped)
+        matches!(self, Self::Done | Self::Stopped | Self::Fallback)
     }
 }
 
@@ -235,7 +236,7 @@ impl Chat {
                 }
             };
             let _ = chat.update(cx, |chat, cx| {
-                chat.finish_turn(None, Some(error.to_owned()), TurnFinish::Error, cx);
+                chat.finish_turn(None, Some(error.to_owned()), TurnFinish::Fallback, cx);
             });
         })
         .detach();
@@ -586,9 +587,10 @@ mod tests {
     }
 
     #[test]
-    fn queued_turns_drain_only_after_clean_completion_or_stop() {
+    fn queued_turns_drain_only_after_clean_completion_stop_or_fallback() {
         assert!(TurnFinish::Done.should_drain_queue());
         assert!(TurnFinish::Stopped.should_drain_queue());
+        assert!(TurnFinish::Fallback.should_drain_queue());
         assert!(!TurnFinish::Error.should_drain_queue());
     }
 }

@@ -1,5 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
+use morpheus::git::worktree::PaneWorktree;
+
 use gpui::{AppContext as _, Context, EntityId};
 use morpheus::{
     assembly::config::AgentConfig,
@@ -16,6 +18,7 @@ struct PaneRestore {
     agent: String,
     session_id: Option<String>,
     cwd: Option<PathBuf>,
+    worktree: Option<PaneWorktree>,
 }
 
 pub(super) fn empty_session(entity_id: EntityId) -> Session {
@@ -53,6 +56,7 @@ fn panes_to_restore(session: &Session) -> Vec<PaneRestore> {
             agent: pane.agent().to_owned(),
             session_id: pane.session_id().map(str::to_owned),
             cwd: pane.worktree().map(|worktree| worktree.path.clone()),
+            worktree: pane.worktree().cloned(),
         })
         .collect()
 }
@@ -133,6 +137,44 @@ mod tests {
     }
 
     #[test]
+    fn pane_restoration_preserves_morpheus_worktree_pin() {
+        use morpheus::git::worktree::AssignedBy;
+
+        let worktree = PaneWorktree {
+            path: PathBuf::from("/tmp/worktree-morpheus"),
+            branch: "wt-branch".into(),
+            name: "wt".into(),
+            assigned_by: AssignedBy::User,
+        };
+        let session = Session {
+            id: "resume".into(),
+            title: String::new(),
+            messages: Vec::new(),
+            created_at: 0,
+            title_generated: false,
+            provider: None,
+            model: None,
+            reasoning: None,
+            agents_panes: Some(vec![AgentPaneRef::Bound {
+                agent: super::super::agents_split::MORPHEUS.into(),
+                session_id: "child-session".into(),
+                worktree: Some(worktree.clone()),
+            }]),
+            agents_mode_open: true,
+            agents_hidden: Vec::new(),
+            input_history: Vec::new(),
+            ctx_ids: Default::default(),
+            main_agent_worktree: None,
+        };
+
+        let restored = panes_to_restore(&session);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].agent, super::super::agents_split::MORPHEUS);
+        assert_eq!(restored[0].cwd.as_deref(), Some(worktree.path.as_path()));
+        assert_eq!(restored[0].worktree.as_ref(), Some(&worktree));
+    }
+
+    #[test]
     fn morpheus_pane_reloads_its_persisted_child_session() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::with_dir(directory.path().join("sessions"), "test".into());
@@ -197,14 +239,23 @@ impl Chat {
             for pane_ref in panes_to_restore(&chat.session) {
                 let agent = pane_ref.agent;
                 let cwd = pane_ref.cwd.unwrap_or_else(|| PathBuf::from(chat.cwd()));
+                let worktree = pane_ref.worktree;
                 let pane = if agent.eq_ignore_ascii_case(super::agents_split::MORPHEUS) {
                     let pane_session_id = pane_ref.session_id;
                     super::agents_split::AgentPane::Morpheus(cx.new(|cx| {
                         let mut pane = Chat::new_agent_pane(chat.config.clone(), cx);
+                        if let Some(worktree) = worktree.as_ref() {
+                            Arc::make_mut(&mut pane.config).cwd =
+                                worktree.path.to_string_lossy().to_string();
+                            pane.session.main_agent_worktree = Some(worktree.clone());
+                        }
                         if let Some(session_id) = pane_session_id {
-                            if let Some((session, context)) =
+                            if let Some((mut session, context)) =
                                 morpheus_session_to_restore(&store, &session_id)
                             {
+                                if let Some(worktree) = worktree.as_ref() {
+                                    session.main_agent_worktree = Some(worktree.clone());
+                                }
                                 pane.session = session;
                                 pane.session_store = Some(store.clone());
                                 pane.context = context;

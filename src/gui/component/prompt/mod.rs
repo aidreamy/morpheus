@@ -172,6 +172,9 @@ impl Prompt {
     }
 
     fn cycle_mode_preview(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.preview_mode = if let Some(modes) = self.agent_modes {
             let index = modes
                 .iter()
@@ -179,7 +182,9 @@ impl Prompt {
                 .unwrap_or(0);
             modes[(index + 1) % modes.len()]
         } else {
-            mode_preview::next(self.preview_mode)
+            let next = mode_preview::next(self.preview_mode);
+            morpheus::setup::Setup::load().set_mode_selection(next);
+            next
         };
         cx.notify();
     }

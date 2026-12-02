@@ -92,7 +92,10 @@ impl Chat {
                 )
             } else {
                 let mut prompt = Prompt::new(cx);
-                prompt.set_initial_mode(config.initial_mode);
+                let mode = Setup::load()
+                    .persisted_mode()
+                    .unwrap_or(config.initial_mode);
+                prompt.set_initial_mode(mode);
                 prompt
             }
         });

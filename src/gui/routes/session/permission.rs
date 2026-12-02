@@ -54,6 +54,7 @@ where
                 [
                     ("Deny", PermissionAction::Deny),
                     ("Allow once", PermissionAction::AllowOnce),
+                    ("Allow", PermissionAction::Allow),
                 ]
                 .into_iter()
                 .map(|(label, action)| {

@@ -382,7 +382,7 @@ fn assign_focused_pane_worktree(app: &mut App, path: Option<&str>, branch: &str)
             pane.observed_tools.clear();
             pane.worktree_handoff_pending = true;
             app.sync_agents_pane_registry();
-            persist_worktree_change(app);
+            persist_pane_refs(app);
             if let Some(message) = adopted {
                 app.toast_state.show(ToastOptions {
                     title: Some("Worktree".into()),
@@ -626,7 +626,7 @@ fn clear_focused_pane_worktree(app: &mut App) {
     pane.observed_tools.clear();
     pane.worktree_handoff_pending = was_pinned;
     app.sync_agents_pane_registry();
-    persist_worktree_change(app);
+    persist_pane_refs(app);
     if !was_pinned {
         // The only thing worth saying: the command did nothing, and why.
         app.toast_state.show(ToastOptions {
@@ -694,7 +694,7 @@ impl App {
         };
         if outcome.is_ok() {
             self.sync_agents_pane_registry();
-            persist_worktree_change(self);
+            persist_pane_refs(self);
         } else if let Err(error) = &outcome {
             // Only the REFUSAL speaks (same rule as the user's command): the
             // outcome text itself is the delivery the asking loop receives.
@@ -722,7 +722,7 @@ impl App {
         pane.observed_tools.clear();
         pane.worktree_handoff_pending = was_pinned;
         self.sync_agents_pane_registry();
-        persist_worktree_change(self);
+        persist_pane_refs(self);
         if !was_pinned {
             // A no-op clear is the only case worth a toast.
             self.toast_state.show(ToastOptions {
@@ -841,12 +841,12 @@ fn focused_agent_pane_at_mut(app: &mut App, pane: usize) -> Option<(usize, &mut 
     Some((pane, split))
 }
 
-/// Persist the session's pane metadata after a worktree binding change:
-/// the SAME write-back the picker/teardown paths use (`to_ref` carries the
-/// `PaneWorktree` through `AgentPaneRef::Bound`, so a cold restore
-/// re-attaches the pane already pinned). The hidden stack rides along
-/// unchanged - the delta is the pane set's worktree fields only.
-fn persist_worktree_change(app: &mut App) {
+/// Persist the session's pane metadata after a per-pane change (worktree pin
+/// or the pane's own harness mode): the SAME write-back the picker/teardown
+/// paths use - `to_ref` carries both, so a cold restore re-attaches the pane
+/// already pinned and already running under its own mode. The hidden stack
+/// rides along unchanged.
+pub(super) fn persist_pane_refs(app: &mut App) {
     let mode_open = app.agents_split.is_some();
     let panes = either_split(&app.agents_split, &app.parked_agents_split).map(|split| {
         split
@@ -1430,7 +1430,14 @@ impl App {
         // counterpart). Yolo deliberately maps to nothing: the split's
         // auto-approve IS the Yolo contract, and the permission-widening
         // agent modes are the same thing for free.
-        let own_mode = self.state.mode;
+        // The pane's own mode (its override, else the session's). Everything
+        // below - the permission gate, the instructions, the mapped ACP mode -
+        // reads THIS, so a pane never runs under a mode set for another.
+        let own_mode = either_split(&self.agents_split, &self.parked_agents_split)
+            .and_then(|split| split.panes.get(pane))
+            .map_or(self.state.mode, |pane| {
+                pane.effective_mode(self.state.mode)
+            });
         let mapped_mode = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.panes.get(pane))
             .and_then(|p| p.agent_modes.as_ref())

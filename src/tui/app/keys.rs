@@ -22,6 +22,29 @@ impl App {
         if !matches!(self.mode(), AppMode::Session) {
             return;
         }
+        // Tab belongs to the FOCUSED pane while the split is open: each pane
+        // runs its own mode, so cycling the session-wide one would change
+        // nothing it does. A pane's cycle never enters Manager/Command - those
+        // describe the workspace, not an agent turn.
+        let session_mode = self.state.mode;
+        let cycled = match self
+            .agents_split
+            .as_mut()
+            .and_then(|split| split.focused.and_then(|index| split.panes.get_mut(index)))
+        {
+            Some(pane) => {
+                pane.cycle_mode(session_mode);
+                true
+            }
+            None => false,
+        };
+        if cycled {
+            // The mode is part of the pane's durable identity, so the pane set
+            // is written back at once: a restart resumes the pane under the
+            // mode the user chose, not the session's.
+            super::agents_dispatch::persist_pane_refs(self);
+            return;
+        }
         let has_panes = self
             .state
             .current_session()

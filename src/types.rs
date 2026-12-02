@@ -12,6 +12,26 @@ pub enum AgentPaneRef {
     /// A freshly picked pane that never ran yet: just the agent name. The
     /// next turn creates a new session and the pane promotes to `Bound`.
     Name(String),
+    /// A pane that carries its OWN harness mode (the user pressed Tab on it).
+    /// The mode is per-pane state that has to outlive the process, so it rides
+    /// the pane identity exactly like the worktree pin does - a restart
+    /// otherwise dropped every pane back to the session mode.
+    ///
+    /// Declared AFTER [`Self::Name`] and BEFORE [`Self::Bound`]: the untagged
+    /// representation takes the first variant that fits, and `mode` here is
+    /// REQUIRED - so a legacy `Bound` object (no mode) fails this shape and
+    /// still lands in `Bound`, while a mode-carrying object can never be
+    /// swallowed by its `Bound` twin.
+    WithMode {
+        agent: String,
+        /// The bound ACP session, when the pane already ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        /// The worktree pin, when the pane is isolated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<crate::git::worktree::PaneWorktree>,
+        mode: crate::harness::Mode,
+    },
     /// A pane with a durable agent context: `session_id` is the ACP session
     /// id the pane resumes on its next dispatch (its independent instance -
     /// two Claude panes carry two distinct ids).
@@ -61,7 +81,9 @@ impl AgentPaneRef {
     pub fn agent(&self) -> &str {
         match self {
             Self::Name(agent) => agent,
-            Self::Bound { agent, .. } | Self::Unbound { agent, .. } => agent,
+            Self::Bound { agent, .. }
+            | Self::Unbound { agent, .. }
+            | Self::WithMode { agent, .. } => agent,
         }
     }
 
@@ -71,6 +93,17 @@ impl AgentPaneRef {
         match self {
             Self::Name(_) | Self::Unbound { .. } => None,
             Self::Bound { session_id, .. } => Some(session_id),
+            Self::WithMode { session_id, .. } => session_id.as_deref(),
+        }
+    }
+
+    /// The pane's OWN harness mode, when the user gave it one. `None` = the
+    /// pane inherits the session mode.
+    #[must_use]
+    pub fn mode(&self) -> Option<crate::harness::Mode> {
+        match self {
+            Self::Name(_) | Self::Bound { .. } | Self::Unbound { .. } => None,
+            Self::WithMode { mode, .. } => Some(*mode),
         }
     }
 
@@ -84,6 +117,7 @@ impl AgentPaneRef {
             Self::Name(_) => None,
             Self::Bound { worktree, .. } => worktree.as_ref(),
             Self::Unbound { worktree, .. } => Some(worktree),
+            Self::WithMode { worktree, .. } => worktree.as_ref(),
         }
     }
 }

@@ -38,6 +38,7 @@ use crate::component::prompt_message_box;
 use crate::component::scroll_pill::ScrollPill;
 use crate::component::spinner::SpinnerState;
 use crate::component::spinner_highlight::HighlightSpinner;
+use morpheus::harness::Mode;
 use crate::routes::session::right_panel::subagent_theme_key;
 use crate::routes::session::right_panel::types::{
     INPUT_BOX_PAD_ROWS, SubagentActivity, SubagentActivityLine, SubagentBlockRenderer,
@@ -244,6 +245,11 @@ pub struct AgentPane {
     /// The id of the mode the session currently runs in, from the same
     /// `Modes` report (or a later `CurrentModeUpdate`). Empty without modes.
     pub mode_current: String,
+    /// The pane's OWN harness mode. `None` = inherit the session's mode, so a
+    /// pane follows Tab until the user gives it one of its own. This is the
+    /// mode the pane's permissions and instructions run under - the session
+    /// mode is only the default.
+    pub harness_mode: Option<Mode>,
     /// A tool call of this pane AWAITING the user's permission decision
     /// (the non-Yolo modes route `session/request_permission` to the TUI's
     /// box). `None` = nothing pending. The box's answer flows back through
@@ -398,6 +404,7 @@ impl AgentPane {
             rewind_context: None,
             rewound: false,
             mode_current: String::new(),
+            harness_mode: None,
             pending_permission: None,
             permission_tx: None,
             queued: crate::state::PendingQueues::default(),
@@ -416,6 +423,24 @@ impl AgentPane {
         }
     }
 
+    /// The mode this pane actually runs in: its own override when set, the
+    /// session's mode otherwise.
+    #[must_use]
+    pub fn effective_mode(&self, session_mode: Mode) -> Mode {
+        self.harness_mode.unwrap_or(session_mode)
+    }
+
+    /// Cycle THIS pane's mode over the modes an agent runs in. Manager and
+    /// Command describe the workspace (no agent turn runs in them), so a pane
+    /// never holds one: its cycle stays among Build/Ask/Yolo.
+    pub fn cycle_mode(&mut self, session_mode: Mode) {
+        self.harness_mode = Some(match self.effective_mode(session_mode) {
+            Mode::Ask => Mode::Yolo,
+            Mode::Yolo => Mode::Build,
+            _ => Mode::Ask,
+        });
+    }
+
     /// Build a pane from its persisted reference: the agent CLI plus, when
     /// the pane already ran once, the ACP session id it RESUMES (the
     /// `Bound` variant). A `Name` pane starts unbound - its first turn
@@ -426,6 +451,7 @@ impl AgentPane {
         let mut pane = Self::new(pane_ref.agent().to_string());
         pane.session_id = pane_ref.session_id().map(str::to_string);
         pane.worktree = pane_ref.worktree().cloned();
+        pane.harness_mode = pane_ref.mode();
         pane
     }
 
@@ -436,6 +462,17 @@ impl AgentPane {
     /// written back to metadata.
     #[must_use]
     pub fn to_ref(&self) -> crate::types::AgentPaneRef {
+        // A pane with a mode of its OWN carries it in the ref: the mode is
+        // per-pane state, so it persists with the rest of the pane identity
+        // instead of living only in this process.
+        if let Some(mode) = self.harness_mode {
+            return crate::types::AgentPaneRef::WithMode {
+                agent: self.agent.clone(),
+                session_id: self.session_id.clone(),
+                worktree: self.worktree.clone(),
+                mode,
+            };
+        }
         match &self.session_id {
             Some(session_id) => crate::types::AgentPaneRef::Bound {
                 agent: self.agent.clone(),
@@ -1957,6 +1994,28 @@ fn render_pane(
     }
     let name_w = name_end.saturating_sub(name_x);
     draw_agent_name(buf, &label, name_x, rect.y, name_w, theme, focused);
+    // The pane's OWN harness mode, painted only while it deviates from the
+    // session's: this badge is what tells the user Tab stopped moving the
+    // shared mode and which pane it moved instead. Parentheses keep it
+    // readable as an annotation rather than a second name.
+    if let Some(mode) = pane.harness_mode {
+        let badge = format!("({mode:?})").to_lowercase();
+        let start = name_x
+            .saturating_add(label_w.min(name_w))
+            .saturating_add(1);
+        let style = Style::default().fg(rgba_color(theme.text_muted));
+        for (i, ch) in badge.chars().enumerate() {
+            let Ok(i) = u16::try_from(i) else { break };
+            let Some(x) = start.checked_add(i) else { break };
+            if x >= name_end {
+                break;
+            }
+            if let Some(cell) = buf.cell_mut((x, rect.y)) {
+                cell.set_char(ch);
+                cell.set_style(style);
+            }
+        }
+    }
     if pane.rehydrating {
         // The cold-restore state: the pane's bound history is streaming
         // back from the agent's `session/load` replay. Just the simple
@@ -4998,5 +5057,27 @@ mod hide_tests {
 
         let name = AgentPaneRef::Name("kilo".into());
         assert_eq!(AgentPane::from_ref(&name).to_ref(), name);
+    }
+
+    /// A pane's OWN mode survives the persisted ref - unbound and bound alike -
+    /// and a legacy ref still restores as inheriting the session mode.
+    #[test]
+    fn to_ref_round_trips_the_pane_mode() {
+        let mut pane = AgentPane::new("claude".into());
+        pane.cycle_mode(morpheus::harness::Mode::Build);
+        let reference = pane.to_ref();
+        assert_eq!(reference.mode(), Some(morpheus::harness::Mode::Ask));
+        assert_eq!(AgentPane::from_ref(&reference).to_ref(), reference);
+
+        let mut bound = AgentPane::from_ref(&AgentPaneRef::Bound {
+            agent: "claude".into(),
+            session_id: "s-1".into(),
+            worktree: None,
+        });
+        bound.harness_mode = Some(morpheus::harness::Mode::Yolo);
+        let reference = bound.to_ref();
+        assert_eq!(reference.session_id(), Some("s-1"));
+        assert_eq!(reference.mode(), Some(morpheus::harness::Mode::Yolo));
+        assert_eq!(AgentPane::from_ref(&reference).harness_mode, reference.mode());
     }
 }

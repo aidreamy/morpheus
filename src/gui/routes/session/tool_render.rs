@@ -70,8 +70,38 @@ pub(super) fn render(theme: &Theme, part: &ToolPart) -> Option<AnyElement> {
     match part.tool.as_str() {
         BASH => Some(bash(theme, part).into_any_element()),
         TODO => Some(todo::render_call(theme, part).into_any_element()),
-        _ => None,
+        SUBAGENT => None,
+        _ => Some(generic(theme, part).into_any_element()),
     }
+}
+
+fn generic(theme: &Theme, part: &ToolPart) -> Div {
+    let input = serde_json::to_string_pretty(&part.input).unwrap_or_default();
+    card(theme, part.tool.clone(), status_text(&part.status))
+        .when(part.input != Value::Null, |card| {
+            card.child(
+                div()
+                    .id("tool-input")
+                    .max_h(px(178.))
+                    .overflow_y_scroll()
+                    .text_color(theme.muted)
+                    .child(input),
+            )
+        })
+        .children(
+            part.output
+                .as_ref()
+                .filter(|output| !output.is_empty())
+                .map(|output| {
+                    div()
+                        .id("tool-output")
+                        .max_h(px(178.))
+                        .overflow_y_scroll()
+                        .text_color(theme.text)
+                        .child(output.clone())
+                }),
+        )
+        .children(failure(theme, &part.status))
 }
 
 pub(super) fn bash(theme: &Theme, part: &ToolPart) -> Div {

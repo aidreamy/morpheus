@@ -386,7 +386,8 @@ impl Chat {
                         part.output = Some(output);
                     }
                     tool_render::TODO => part.output = Some(output),
-                    _ => {}
+                    tool_render::SUBAGENT => {}
+                    _ => part.output = Some(output),
                 }
             }
             Err(error) => part.status = ToolStatus::Failed(error),

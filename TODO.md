@@ -1,7 +1,7 @@
 # Paridade da GUI com a TUI
 
-Caixas marcadas indicam código implementado que passou na verificação de
-compilação. As validações funcionais e visuais pendentes aparecem separadamente.
+Caixas marcadas indicam código implementado e compilado. As validações
+funcionais e visuais pendentes aparecem separadamente.
 
 ## Aparência
 
@@ -20,7 +20,8 @@ compilação. As validações funcionais e visuais pendentes aparecem separadame
   incluindo visualização e edição ou remoção.
 - [x] Habilitar `ask_questions` com perguntas obrigatórias e opcionais,
   escolha única ou múltipla, respostas livres e cancelamento.
-- [ ] Validar visualmente e executar os testes do formulário de perguntas.
+- [x] Executar os testes automatizados do formulário de perguntas.
+- [ ] Validar visualmente o formulário de perguntas.
 - [x] Exibir raciocínio transmitido e restaurado do histórico, com controle
   de expansão e substituição ao reiniciar uma tentativa.
 - [ ] Validar visualmente o raciocínio, inclusive durante streaming e retomada.

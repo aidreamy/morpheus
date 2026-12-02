@@ -18,8 +18,9 @@ compilação. As validações funcionais e visuais pendentes aparecem separadame
   Command da TUI.
 - [ ] Implementar filas de mensagens para a próxima requisição e o próximo ciclo,
   incluindo visualização e edição ou remoção.
-- [ ] Habilitar `ask_questions` e apresentar perguntas obrigatórias e opcionais,
+- [x] Habilitar `ask_questions` com perguntas obrigatórias e opcionais,
   escolha única ou múltipla, respostas livres e cancelamento.
+- [ ] Validar visualmente e executar os testes do formulário de perguntas.
 - [x] Exibir raciocínio transmitido e restaurado do histórico, com controle
   de expansão e substituição ao reiniciar uma tentativa.
 - [ ] Validar visualmente o raciocínio, inclusive durante streaming e retomada.

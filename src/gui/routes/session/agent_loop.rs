@@ -18,9 +18,10 @@ use super::{Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_rende
 pub(super) struct Turn {
     stop: Arc<AtomicBool>,
     cancel_assembly: Arc<Notify>,
-    answer: mpsc::UnboundedSender<Result<Vec<AnswerItem>, String>>,
+    pub(super) answer: mpsc::UnboundedSender<Result<Vec<AnswerItem>, String>>,
     permission: mpsc::UnboundedSender<PermissionAction>,
     pub(super) approval: Option<Approval>,
+    pub(super) question: Option<super::question::Form>,
     pub(super) tool: Option<String>,
     pub(super) stopping: bool,
     reply: ReplyStream,
@@ -161,6 +162,7 @@ impl Chat {
             answer,
             permission,
             approval: None,
+            question: None,
             tool: None,
             stopping: false,
             reply: ReplyStream::default(),
@@ -260,6 +262,7 @@ impl Chat {
         if let Some(turn) = &mut self.turn {
             turn.stopping = true;
             turn.approval = None;
+            turn.question = None;
             turn.request_stop();
             cx.notify();
         }
@@ -325,11 +328,15 @@ impl Chat {
                 }
                 return false;
             }
-            HarnessEvent::QuestionRequest { .. } => {
-                let _ = turn
-                    .answer
-                    .send(Err("The desktop interface has no question form.".into()));
-                return false;
+            HarnessEvent::QuestionRequest { questions } => {
+                if !turn.stopping {
+                    self.next_approval += 1;
+                    turn.question = Some(super::question::Form::new(
+                        self.next_approval,
+                        questions,
+                        cx,
+                    ));
+                }
             }
             HarnessEvent::ToolCall {
                 tool,

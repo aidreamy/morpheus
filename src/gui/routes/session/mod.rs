@@ -3,6 +3,7 @@ mod agents_split;
 mod commands;
 mod history;
 mod permission;
+mod question;
 mod right_panel;
 #[cfg(feature = "speak")]
 mod speech;
@@ -38,7 +39,6 @@ const CONTENT_WIDTH: f32 = 760.;
 const CONTENT_PADDING: f32 = 24.;
 
 pub(super) const UNAVAILABLE_TOOLS: &[&str] = &[
-    "ask_questions",
     "agents_call",
     "agents_compact",
     "agents_worktree",
@@ -446,6 +446,8 @@ impl Render for Chat {
             .map(|turn| {
                 if turn.stopping {
                     "Stopping…".into()
+                } else if turn.question.is_some() {
+                    "Waiting for answers".into()
                 } else if turn.approval.is_some() {
                     "Waiting for approval".into()
                 } else if let Some(tool) = &turn.tool {
@@ -482,6 +484,12 @@ impl Render for Chat {
             ))
             .child(composer_frame(compact, |footer| {
                 footer
+                    .children(
+                        self.turn
+                            .as_ref()
+                            .and_then(|turn| turn.question.as_ref())
+                            .map(|form| question::render(&theme, form, cx)),
+                    )
                     .children(approval.map(|approval| {
                         let id = approval.id;
                         let view = cx.entity().downgrade();

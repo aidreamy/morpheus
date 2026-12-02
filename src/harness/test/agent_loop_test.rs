@@ -2904,3 +2904,49 @@ async fn a_capability_verdict_never_discards_the_users_own_disabled_tools() {
         "the effective set still carries the user's choice"
     );
 }
+
+#[tokio::test]
+async fn cancelled_question_is_recorded_as_a_paired_tool_result() {
+    let mut harness = Harness::new_test()
+        .with_test_tool(
+            "ask_questions",
+            serde_json::json!({"type": "object", "properties": {"questions": {"type": "array"}}, "required": ["questions"]}),
+        )
+        .with_mock_streams(vec![
+            Ok(vec![r#"{"name":"ask_questions","arguments":{"questions":[{"question":"What now?"}]}}"#]),
+            Ok(vec!["Understood."]),
+        ]);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+    answer_tx
+        .send(Err("User cancelled the questions.".into()))
+        .unwrap();
+    let (_permission_tx, permission_rx) = tokio::sync::mpsc::unbounded_channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        harness.run_agent_loop("ask me", tx, answer_rx, permission_rx, stop),
+    )
+    .await
+    .expect("question cancellation must not hang the loop");
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(events.iter().any(|event| matches!(event,
+        HarnessEvent::ToolError { error, .. } if error == "User cancelled the questions."
+    )));
+    let items = harness.context_manager.items_snapshot();
+    let call_id = items
+        .iter()
+        .find_map(|item| match item {
+            ContextItem::ToolCall { name, call_id, .. } if name == "ask_questions" => Some(call_id),
+            _ => None,
+        })
+        .expect("cancelled question must remain in the model history");
+    assert!(
+        items.iter().any(|item| matches!(item,
+            ContextItem::ToolResult { call_id: result_id, content, .. }
+                if result_id == call_id && content == "User cancelled the questions."
+        )),
+        "cancellation must be paired with its tool call: {items:?}"
+    );
+}

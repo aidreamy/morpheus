@@ -60,6 +60,7 @@ pub(crate) struct Chat {
     session_store: Option<SessionStore>,
     context: Option<ContextManagerState>,
     transcript_scroll: ScrollHandle,
+    tool_cache: tool_render::Cache,
     right_panel: right_panel::RightPanelState,
     subagents: right_panel::Subagents,
     agents: agents_split::AgentsSplit,
@@ -107,6 +108,7 @@ impl Chat {
             session_store: None,
             context: None,
             transcript_scroll: ScrollHandle::new(),
+            tool_cache: tool_render::Cache::new(),
             right_panel: right_panel::RightPanelState::new(cx),
             subagents: right_panel::Subagents::default(),
             agents: agents_split::AgentsSplit::default(),
@@ -478,6 +480,7 @@ impl Render for Chat {
                 &theme,
                 &self.session.messages,
                 &self.transcript_scroll,
+                &mut self.tool_cache,
                 #[cfg(feature = "speak")]
                 &self.speech.audio,
                 &cx.entity().downgrade(),

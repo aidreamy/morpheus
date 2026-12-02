@@ -8,6 +8,7 @@ pub(super) fn render(
     theme: &Theme,
     messages: &[Message],
     scroll: &ScrollHandle,
+    cache: &mut tool_render::Cache,
     #[cfg(feature = "speak")] audio: &std::collections::HashMap<String, super::speech::Audio>,
     chat: &gpui::WeakEntity<super::Chat>,
 ) -> Stateful<Div> {
@@ -21,7 +22,7 @@ pub(super) fn render(
         theme,
         scroll,
         messages.iter().filter_map(|entry| {
-            let body = message(theme, entry, chat)?;
+            let body = message(theme, entry, chat, cache)?;
             #[cfg(feature = "speak")]
             let body = body.children(audio.get(&entry.id).map(|audio| {
                 let chat = chat.clone();
@@ -68,6 +69,7 @@ fn message(
     theme: &Theme,
     message: &Message,
     chat: &gpui::WeakEntity<super::Chat>,
+    cache: &mut tool_render::Cache,
 ) -> Option<Stateful<Div>> {
     let mut blocks = Vec::new();
     let mut text = String::new();
@@ -123,11 +125,16 @@ fn message(
                 blocks.push(thought.into_any_element());
             }
             Part::Tool(part) => {
-                if let Some(tool) = tool_render::render(theme, part) {
+                if let Some(tool) = tool_render::render(theme, part, &message.id, index, cache) {
                     if !text.is_empty() {
                         blocks.push(text_block(theme, message, std::mem::take(&mut text)));
                     }
-                    blocks.push(tool);
+                    blocks.push(
+                        div()
+                            .id(("tool-card", index))
+                            .child(tool)
+                            .into_any_element(),
+                    );
                 }
             }
             _ => {}

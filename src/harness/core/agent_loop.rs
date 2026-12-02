@@ -1216,7 +1216,9 @@ impl Harness {
                                         .map_err(|error| error.to_string())
                                 }
                                 Some(Err(error)) => Err(error),
-                                None if stop_signal.load(Ordering::Relaxed) => break,
+                                None if stop_signal.load(Ordering::Relaxed) => Err(
+                                    "The question was interrupted by the user before it was answered.".to_string(),
+                                ),
                                 None => Err("Internal error: question channel closed".to_string()),
                             }
                         }
@@ -1248,6 +1250,9 @@ impl Harness {
                         },
                     };
                     let _ = tx.send(event);
+                    if stop_signal.load(Ordering::Relaxed) {
+                        break;
+                    }
                 } else {
                     // Normal dispatch for all other tools
                     // log::debug!("run_agent_loop dispatch_next start");

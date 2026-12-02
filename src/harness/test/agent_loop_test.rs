@@ -2950,3 +2950,64 @@ async fn cancelled_question_is_recorded_as_a_paired_tool_result() {
         "cancellation must be paired with its tool call: {items:?}"
     );
 }
+
+#[tokio::test]
+async fn stopped_question_keeps_a_paired_tool_result_even_if_cancel_arrives() {
+    for send_cancel in [false, true] {
+        let mut harness = Harness::new_test()
+            .with_test_tool(
+                "ask_questions",
+                serde_json::json!({"type":"object", "properties":{"questions":{"type":"array"}}, "required":["questions"]}),
+            )
+            .with_mock_stream(Ok(vec![r#"{"name":"ask_questions","arguments":{"questions":[{"question":"What now?"}]}}"#]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_permission_tx, permission_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker = tokio::spawn(async move {
+            harness
+                .run_agent_loop("ask me", tx, answer_rx, permission_rx, worker_stop)
+                .await;
+            harness
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if matches!(event, HarnessEvent::QuestionRequest { .. }) {
+                    return;
+                }
+            }
+            panic!("question request was never emitted");
+        })
+        .await
+        .expect("question request timed out");
+        stop.store(true, Ordering::Relaxed);
+        if send_cancel {
+            let _ = answer_tx.send(Err("User cancelled the questions.".into()));
+        }
+        let harness = tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("stop must not block while awaiting an answer")
+            .expect("worker must not panic");
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Stopped { .. }))
+        );
+        let items = harness.context_manager.items_snapshot();
+        let call_id = items
+            .iter()
+            .find_map(|item| match item {
+                ContextItem::ToolCall { name, call_id, .. } if name == "ask_questions" => {
+                    Some(call_id)
+                }
+                _ => None,
+            })
+            .expect("interrupted question must be in the persisted context");
+        assert!(items.iter().any(|item| matches!(item,
+            ContextItem::ToolResult { call_id: result_id, content, .. }
+                if result_id == call_id && (content.contains("interrupted") || content.contains("cancelled"))
+        )), "stopped question must have a paired result: {items:?}");
+    }
+}

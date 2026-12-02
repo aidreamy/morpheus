@@ -38,6 +38,7 @@ pub(super) struct Approval {
 struct ReplyStream {
     slot: Option<ReplySlot>,
     leading_text: String,
+    leading_reasoning: String,
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +53,7 @@ impl ReplyStream {
             self.slot = None;
         }
         self.leading_text.clear();
+        self.leading_reasoning.clear();
     }
 
     fn retry(&mut self) {
@@ -60,6 +62,7 @@ impl ReplyStream {
             self.slot = Some(ReplySlot::Retrying(index));
         }
         self.leading_text.clear();
+        self.leading_reasoning.clear();
     }
 
     fn target(&mut self, messages: &mut Vec<Message>) -> usize {
@@ -89,11 +92,14 @@ impl ReplyStream {
         if text.is_empty() {
             return false;
         }
-        if !matches!(self.slot, Some(ReplySlot::Streaming(_))) {
+        let streaming = matches!(self.slot, Some(ReplySlot::Streaming(_)));
+        if !streaming {
             self.leading_text.push_str(text);
             if text.trim().is_empty() {
                 return false;
             }
+        } else if !self.leading_text.is_empty() {
+            self.leading_text.push_str(text);
         }
         let text = if self.leading_text.is_empty() {
             text.to_owned()
@@ -114,11 +120,23 @@ impl ReplyStream {
     }
 
     fn reasoning(&mut self, text: &str, messages: &mut Vec<Message>) -> bool {
-        if text.trim().is_empty() {
+        if text.is_empty() {
             return false;
         }
+        let has_reasoning = matches!(self.slot, Some(ReplySlot::Streaming(index)) if messages[index].parts.iter().any(|part| matches!(part, Part::Reasoning(_))));
+        if !has_reasoning {
+            self.leading_reasoning.push_str(text);
+            if text.trim().is_empty() {
+                return false;
+            }
+        }
+        let text = if self.leading_reasoning.is_empty() {
+            text.to_owned()
+        } else {
+            std::mem::take(&mut self.leading_reasoning)
+        };
         let index = self.target(messages);
-        messages[index].push_reasoning(text);
+        messages[index].push_reasoning(&text);
         true
     }
 
@@ -589,6 +607,22 @@ mod tests {
             matches!(&messages[0].parts[0], Part::Reasoning(part) if part.text == "replacement")
         );
         assert!(matches!(&messages[0].parts[1], Part::Text(part) if part.text == "new answer"));
+    }
+
+    #[test]
+    fn preserves_whitespace_and_text_across_reasoning_deltas() {
+        let mut reply = ReplyStream::default();
+        let mut messages = Vec::new();
+        assert!(!reply.append(" ", &mut messages));
+        assert!(!reply.reasoning("\n", &mut messages));
+        reply.reasoning("hello", &mut messages);
+        reply.reasoning(" ", &mut messages);
+        reply.reasoning("world", &mut messages);
+        reply.append("answer", &mut messages);
+        assert!(
+            matches!(&messages[0].parts[0], Part::Reasoning(part) if part.text == "\nhello world")
+        );
+        assert!(matches!(&messages[0].parts[1], Part::Text(part) if part.text == " answer"));
     }
 
     #[test]

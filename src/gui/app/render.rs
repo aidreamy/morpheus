@@ -24,6 +24,15 @@ impl Render for Desktop {
                     id,
                     chat.read(cx).title().to_owned(),
                     index == self.active,
+                    chat.read(cx).attention(),
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(index) = this.chat_index(id) {
+                            this.activate(index, window, cx);
+                            this.chats[index]
+                                .update(cx, |chat, cx| chat.reveal_attention(window, cx));
+                        }
+                    }),
                     cx.listener(move |this, _, window, cx| {
                         if let Some(index) = this.chat_index(id) {
                             this.activate(index, window, cx);
@@ -154,6 +163,12 @@ impl Render for Desktop {
                 if this.route.is_none() {
                     this.chats[this.active]
                         .update(cx, |chat, cx| chat.focus_agent_slot(action.0, window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RevealAttention, window, cx| {
+                if this.route.is_none() && this.dialog.is_none() {
+                    this.chats[this.active]
+                        .update(cx, |chat, cx| chat.reveal_attention(window, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleCommands, window, cx| {

@@ -13,7 +13,9 @@ use morpheus::types::{Message, MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc};
 
-use super::{Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_render, usage};
+use super::{
+    AttentionChanged, Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_render, usage,
+};
 
 pub(super) struct Turn {
     stop: Arc<AtomicBool>,
@@ -277,11 +279,15 @@ impl Chat {
         if let Some(compaction) = &self.compaction {
             compaction.cancel.notify_one();
         }
+        let had_attention = self.attention().is_some();
         if let Some(turn) = &mut self.turn {
             turn.stopping = true;
             turn.approval = None;
             turn.question = None;
             turn.request_stop();
+            if had_attention {
+                cx.emit(AttentionChanged);
+            }
             cx.notify();
         }
     }
@@ -295,6 +301,7 @@ impl Chat {
         {
             turn.approval = None;
             let _ = turn.permission.send(action);
+            cx.emit(AttentionChanged);
             cx.notify();
         }
     }
@@ -335,6 +342,7 @@ impl Chat {
                         description,
                         args,
                     });
+                    cx.emit(AttentionChanged);
                 }
             }
             HarnessEvent::Toast { message, variant } => {
@@ -354,6 +362,7 @@ impl Chat {
                         questions,
                         cx,
                     ));
+                    cx.emit(AttentionChanged);
                 }
             }
             HarnessEvent::ToolCall {
@@ -522,10 +531,14 @@ impl Chat {
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let had_attention = self.attention().is_some();
         let stopping = self.turn.take().is_some_and(|mut turn| {
             turn.reply.discard_retry(&mut self.session.messages);
             turn.stopping
         });
+        if had_attention {
+            cx.emit(AttentionChanged);
+        }
         let interrupted = error.as_deref().unwrap_or("Interrupted");
         self.subagents.interrupt(interrupted);
         for part in self

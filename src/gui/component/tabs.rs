@@ -5,7 +5,7 @@ use gpui::{
     point, prelude::*, px, relative,
 };
 
-use crate::{theme::Theme, ui::header_divider};
+use crate::{left_panel::tooltip, routes::session::Attention, theme::Theme, ui::header_divider};
 
 pub(crate) const HEADER_BUTTON_SIZE: gpui::Pixels = px(32.);
 
@@ -79,6 +79,8 @@ pub(crate) fn tab(
     id: EntityId,
     title: String,
     active: bool,
+    attention: Option<Attention>,
+    reveal: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -119,6 +121,32 @@ pub(crate) fn tab(
                             .child(title),
                     )
                 })
+                .children(attention.map(|attention| {
+                    let (label, detail) = match attention {
+                        Attention::Question => (
+                            "?",
+                            "Waiting for an answer · Open this chat, then press Ctrl+Shift+A",
+                        ),
+                        Attention::Permission => (
+                            "!",
+                            "Waiting for permission · Open this chat, then press Ctrl+Shift+A",
+                        ),
+                    };
+                    div()
+                        .id("attention")
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .bg(theme.action)
+                        .text_color(theme.action_text)
+                        .text_size(px(11.))
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(reveal)
+                        .tooltip(move |_, cx| tooltip(theme, detail, cx))
+                }))
                 .on_click(select),
         )
         .child(

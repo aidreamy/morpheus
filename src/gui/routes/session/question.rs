@@ -6,7 +6,7 @@ use std::{
 use gpui::{Context, Entity, Window, div, prelude::*, px};
 use morpheus_tools::question::types::{AnswerItem, QuestionItem};
 
-use super::Chat;
+use super::{AttentionChanged, Chat};
 use crate::{component::prompt::Prompt, theme::Theme, ui::button};
 
 pub(super) struct Form {
@@ -160,6 +160,7 @@ impl Chat {
         };
         let answer = turn.answer.clone();
         turn.question = None;
+        cx.emit(AttentionChanged);
         if cancel {
             self.stop(cx);
         }

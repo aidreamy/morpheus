@@ -11,12 +11,12 @@ mod tool_render;
 mod transcript;
 mod usage;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use aiface::connector::ToolCallMode;
 use gpui::{
-    App, Div, Entity, FocusHandle, ScrollHandle, Subscription, Window, div, prelude::*, px,
-    relative,
+    App, Div, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window, div,
+    prelude::*, px, relative,
 };
 use morpheus::harness::Mode;
 use morpheus::types::{Message, MessageRole, Part, Session, TextPart, now_ms};
@@ -37,6 +37,30 @@ use crate::{
 use self::agent_loop::Turn;
 use self::commands::Compaction;
 pub(crate) use right_panel::View as PanelView;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attention {
+    Question,
+    Permission,
+}
+
+fn resolve_attention(
+    stopping: bool,
+    question: bool,
+    permission: bool,
+    pane_attention: Option<Attention>,
+) -> Option<Attention> {
+    if (!stopping && question) || pane_attention == Some(Attention::Question) {
+        Some(Attention::Question)
+    } else if (!stopping && permission) || pane_attention.is_some() {
+        Some(Attention::Permission)
+    } else {
+        None
+    }
+}
+
+pub(crate) struct AttentionChanged;
+impl EventEmitter<AttentionChanged> for Chat {}
 
 const CONTENT_WIDTH: f32 = 760.;
 const CONTENT_PADDING: f32 = 24.;
@@ -71,6 +95,7 @@ pub(crate) struct Chat {
     turn: Option<Turn>,
     compaction: Option<Compaction>,
     next_approval: u64,
+    pane_attention: HashMap<gpui::EntityId, Attention>,
     permission_focus: FocusHandle,
     notice: Option<String>,
     #[cfg(feature = "speak")]
@@ -123,6 +148,7 @@ impl Chat {
             turn: None,
             compaction: None,
             next_approval: 0,
+            pane_attention: HashMap::new(),
             permission_focus: cx.focus_handle().tab_stop(true),
             notice: None,
             #[cfg(feature = "speak")]
@@ -264,6 +290,89 @@ impl Chat {
         self.push_text(MessageRole::User, text.clone());
         self.transcript_scroll.scroll_to_bottom();
         self.run_turn(text, cx);
+    }
+
+    pub(crate) fn attention(&self) -> Option<Attention> {
+        let turn = self.turn.as_ref();
+        resolve_attention(
+            turn.is_some_and(|turn| turn.stopping),
+            turn.is_some_and(|turn| turn.question.is_some()),
+            turn.is_some_and(|turn| turn.approval.is_some()),
+            self.pane_attention(),
+        )
+    }
+
+    pub(crate) fn pane_attention(&self) -> Option<Attention> {
+        if self
+            .pane_attention
+            .values()
+            .any(|value| *value == Attention::Question)
+        {
+            Some(Attention::Question)
+        } else if self.pane_attention.is_empty() {
+            None
+        } else {
+            Some(Attention::Permission)
+        }
+    }
+
+    fn focus_attention(&self, window: &mut Window, cx: &App) {
+        if let Some(turn) = &self.turn {
+            if let Some(form) = &turn.question {
+                form.focus_first(window, cx);
+                return;
+            }
+            if turn.approval.is_some() {
+                self.permission_focus.focus(window);
+                return;
+            }
+        }
+        self.focus_prompt(window, cx);
+    }
+
+    pub(crate) fn reveal_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(attention) = self.attention() else {
+            return;
+        };
+        let own = self
+            .turn
+            .as_ref()
+            .filter(|turn| !turn.stopping)
+            .is_some_and(|turn| match attention {
+                Attention::Question => turn.question.is_some(),
+                Attention::Permission => turn.approval.is_some(),
+            });
+        if own {
+            self.focus_agent_slot(0, window, cx);
+            self.focus_attention(window, cx);
+        } else if let Some(id) = self
+            .agents
+            .panes
+            .iter()
+            .map(|pane| pane.id())
+            .find(|id| self.pane_attention.get(id) == Some(&attention))
+        {
+            self.select_agent(id, window, cx);
+            if let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) {
+                pane.focus_attention(window, cx);
+            }
+        }
+    }
+
+    fn update_pane_attention(
+        &mut self,
+        id: gpui::EntityId,
+        pending: Option<Attention>,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = match pending {
+            Some(attention) => self.pane_attention.insert(id, attention),
+            None => self.pane_attention.remove(&id),
+        };
+        if previous != pending {
+            cx.emit(AttentionChanged);
+            cx.notify();
+        }
     }
 
     pub(crate) fn title(&self) -> &str {
@@ -642,5 +751,32 @@ impl Render for Chat {
             .when(self.right_panel_open(window), |chat| {
                 chat.child(right_panel::render(&theme, self, window, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+
+    #[test]
+    fn attention_prioritizes_main_questions_and_keeps_pane_permissions() {
+        assert_eq!(resolve_attention(false, false, false, None), None);
+        assert_eq!(
+            resolve_attention(false, true, false, Some(Attention::Permission)),
+            Some(Attention::Question)
+        );
+        assert_eq!(
+            resolve_attention(false, false, true, None),
+            Some(Attention::Permission)
+        );
+        assert_eq!(
+            resolve_attention(true, true, true, Some(Attention::Permission)),
+            Some(Attention::Permission)
+        );
+        assert_eq!(resolve_attention(true, true, true, None), None);
+        assert_eq!(
+            resolve_attention(false, false, true, Some(Attention::Question)),
+            Some(Attention::Question)
+        );
     }
 }

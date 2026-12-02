@@ -17,6 +17,7 @@ actions!(
         ShowSubagentList,
         TogglePaneZoom,
         StopAgentPane,
+        RevealAttention,
         Cancel
     ]
 );
@@ -62,6 +63,7 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextTab, Some("Desktop")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Desktop")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("Desktop")),
+        KeyBinding::new("ctrl-shift-a", RevealAttention, Some("Desktop")),
         KeyBinding::new(
             "ctrl-s",
             ShowSidebar(left_panel::Mode::History),

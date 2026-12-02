@@ -3,6 +3,16 @@
 Caixas marcadas indicam código implementado e compilado. As validações
 funcionais e visuais pendentes aparecem separadamente.
 
+## Revisão de cada entrega
+
+1. Enviar o diff a um subagente para revisão independente.
+2. Conferir cada achado no código, corrigir os defeitos confirmados e executar
+   as verificações pertinentes.
+3. Devolver o diff corrigido ao revisor. Repetir enquanto houver achados
+   confirmados no escopo da entrega.
+4. Registrar as validações ainda pendentes e commitar a entrega após uma
+   rodada sem novos achados concretos e com os testes pertinentes aprovados.
+
 ## Aparência
 
 - [x] Compartilhar o catálogo de temas e implementar `/themes` com persistência.
@@ -21,7 +31,11 @@ funcionais e visuais pendentes aparecem separadamente.
 - [x] Habilitar `ask_questions` com perguntas obrigatórias e opcionais,
   escolha única ou múltipla, respostas livres e cancelamento.
 - [x] Executar os testes automatizados do formulário de perguntas.
-- [ ] Validar visualmente o formulário de perguntas.
+- [x] Preservar rascunhos e respostas multilinha e oferecer navegação por teclado.
+- [x] Indicar e revelar perguntas e permissões pendentes em abas e panes.
+- [x] Cobrir no ACP a concorrência de pedidos, a parada, a sessão incorreta e
+  a autenticação nas rotas persistente e por turno.
+- [ ] Validar interativamente foco, IME, overlays e navegação em janelas estreitas.
 - [x] Exibir raciocínio transmitido e restaurado do histórico, com controle
   de expansão e substituição ao reiniciar uma tentativa.
 - [ ] Validar visualmente o raciocínio, inclusive durante streaming e retomada.

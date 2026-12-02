@@ -4861,3 +4861,850 @@ async fn persistent_session_revalidates_picks_against_the_latest_options() {
     handle.shutdown();
     let _ = agent_task.await;
 }
+
+/// Concurrent permission calls in an interactive pane must never be mistaken
+/// for headless mode or replace the request already awaiting the user.
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_interactive_permissions_are_cancelled_in_both_acp_paths() {
+    use agent_client_protocol::schema::v1::{
+        AgentCapabilities, InitializeResponse, NewSessionResponse, PermissionOption,
+        PermissionOptionKind, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+        SessionId, StopReason, ToolCallUpdate, ToolCallUpdateFields,
+    };
+    use agent_client_protocol::{Agent as AgentRole, Channel, Responder};
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    for (persistent, stop_before_answer) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let driver_stop = stop.clone();
+        let (client_side, agent_side) = Channel::duplex();
+        let second_ready = Arc::new(tokio::sync::Notify::new());
+        let fixture_ready = second_ready.clone();
+        let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
+        let fixture = tokio::spawn(async move {
+            let _ = AgentRole
+                .builder()
+                .name("concurrent-permissions")
+                .on_receive_request(
+                    async move |request: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _| {
+                        responder.respond(
+                            InitializeResponse::new(request.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _| {
+                        responder.respond(NewSessionResponse::new(SessionId::new(
+                            "permission-session",
+                        )))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx| {
+                        let connection = cx.clone();
+                        let second_ready = fixture_ready.clone();
+                        let second_tx = second_tx.clone();
+                        cx.spawn(async move {
+                            let ask = |id: &'static str| {
+                                RequestPermissionRequest::new(
+                                    request.session_id.clone(),
+                                    ToolCallUpdate::new(id, ToolCallUpdateFields::default()),
+                                    vec![PermissionOption::new(
+                                        "allow",
+                                        "Allow",
+                                        PermissionOptionKind::AllowAlways,
+                                    )],
+                                )
+                            };
+                            let first = connection.send_request(ask("first")).block_task();
+                            let second = async {
+                                second_ready.notified().await;
+                                let result =
+                                    connection.send_request(ask("second")).block_task().await;
+                                let outcome =
+                                    result.map(|response| format!("{:?}", response.outcome));
+                                let _ = second_tx.send(outcome);
+                            };
+                            let (first, ()) = tokio::join!(first, second);
+                            let first = first.unwrap().outcome;
+                            if stop_before_answer {
+                                assert!(matches!(first, RequestPermissionOutcome::Cancelled));
+                            } else {
+                                assert!(matches!(first, RequestPermissionOutcome::Selected(_)));
+                            }
+                            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                            Ok(())
+                        })?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_side)
+                .await;
+        });
+        let (permission_tx, permission_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let driver = async {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), chunk_rx.recv())
+                    .await
+                    .unwrap()
+                {
+                    Some(SubagentEvent::PermissionRequest { call_id, .. }) => {
+                        assert_eq!(call_id, "first");
+                        break;
+                    }
+                    Some(_) => {}
+                    None => panic!("first permission was not displayed"),
+                }
+            }
+            second_ready.notify_one();
+            let outcome = tokio::time::timeout(Duration::from_secs(10), second_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                outcome, "Cancelled",
+                "concurrent request must not be auto-approved"
+            );
+            while let Ok(event) = chunk_rx.try_recv() {
+                assert!(
+                    !matches!(event, SubagentEvent::PermissionRequest { .. }),
+                    "a cancelled concurrent request must not be displayed"
+                );
+            }
+            if stop_before_answer {
+                driver_stop.store(true, Ordering::Relaxed);
+            }
+            let sent = permission_tx.send(super::events::PanePermissionAnswer::Selected(
+                "allow".into(),
+            ));
+            assert!(stop_before_answer || sent.is_ok());
+        };
+        if persistent {
+            let handle = super::acp::open_session_with_transport(
+                client_side,
+                "gemini",
+                None,
+                std::env::temp_dir(),
+            );
+            let (outcome, ()) = tokio::join!(
+                handle.run_turn("hi".into(), &[], None, Some(permission_rx), stop, chunk_tx),
+                driver
+            );
+            assert!(!outcome.failed, "{outcome:?}");
+            handle.shutdown();
+        } else {
+            let accumulated = Arc::new(Mutex::new(super::closure::TurnClosure::default()));
+            let (outcome, ()) = tokio::join!(
+                run_session(
+                    client_side,
+                    "hi".into(),
+                    None,
+                    std::env::temp_dir(),
+                    &[],
+                    None,
+                    Some(permission_rx),
+                    accumulated,
+                    stop,
+                    chunk_tx
+                ),
+                driver
+            );
+            assert!(outcome.is_ok());
+        }
+        tokio::time::timeout(Duration::from_secs(10), fixture)
+            .await
+            .unwrap()
+            .unwrap();
+        while let Ok(event) = chunk_rx.try_recv() {
+            assert!(
+                !matches!(event, SubagentEvent::PermissionRequest { .. }),
+                "a cancelled concurrent request must not be displayed"
+            );
+        }
+    }
+}
+
+/// Headless auto-approval is allowed only while the originating turn is active.
+#[tokio::test(flavor = "current_thread")]
+async fn headless_permissions_respect_stop_in_both_acp_paths() {
+    use agent_client_protocol::schema::v1::{
+        AgentCapabilities, InitializeResponse, NewSessionResponse, PermissionOption,
+        PermissionOptionKind, PromptResponse, RequestPermissionRequest, SessionId, StopReason,
+        ToolCallUpdate, ToolCallUpdateFields,
+    };
+    use agent_client_protocol::{Agent as AgentRole, Channel, Responder};
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    for (persistent, stopped) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (client_side, agent_side) = Channel::duplex();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fixture_gate = gate.clone();
+        let fixture = tokio::spawn(async move {
+            let _ = AgentRole
+                .builder()
+                .name("headless-permission")
+                .on_receive_request(
+                    async move |request: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _| {
+                        responder.respond(
+                            InitializeResponse::new(request.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _| {
+                        responder
+                            .respond(NewSessionResponse::new(SessionId::new("headless-session")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx| {
+                        let connection = cx.clone();
+                        let gate = fixture_gate.clone();
+                        let started = started_tx.clone();
+                        let result = result_tx.clone();
+                        cx.spawn(async move {
+                            let _ = started.send(());
+                            gate.notified().await;
+                            let response = connection
+                                .send_request(RequestPermissionRequest::new(
+                                    request.session_id,
+                                    ToolCallUpdate::new(
+                                        "headless",
+                                        ToolCallUpdateFields::default(),
+                                    ),
+                                    vec![PermissionOption::new(
+                                        "allow",
+                                        "Allow",
+                                        PermissionOptionKind::AllowAlways,
+                                    )],
+                                ))
+                                .block_task()
+                                .await?;
+                            let _ = result.send(format!("{:?}", response.outcome));
+                            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                            Ok(())
+                        })?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_side)
+                .await;
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let driver_stop = stop.clone();
+        let (chunk_tx, _chunks) = tokio::sync::mpsc::unbounded_channel();
+        let driver = async {
+            tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if stopped {
+                driver_stop.store(true, Ordering::Relaxed);
+            }
+            gate.notify_one();
+            let outcome = tokio::time::timeout(Duration::from_secs(10), result_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if stopped {
+                assert_eq!(outcome, "Cancelled");
+            } else {
+                assert!(outcome.starts_with("Selected"), "{outcome}");
+            }
+        };
+        if persistent {
+            let handle = super::acp::open_session_with_transport(
+                client_side,
+                "gemini",
+                None,
+                std::env::temp_dir(),
+            );
+            let (outcome, ()) = tokio::join!(
+                handle.run_turn("hi".into(), &[], None, None, stop, chunk_tx),
+                driver
+            );
+            assert!(!outcome.failed, "{outcome:?}");
+            handle.shutdown();
+        } else {
+            let accumulated = Arc::new(Mutex::new(super::closure::TurnClosure::default()));
+            let (outcome, ()) = tokio::join!(
+                run_session(
+                    client_side,
+                    "hi".into(),
+                    None,
+                    std::env::temp_dir(),
+                    &[],
+                    None,
+                    None,
+                    accumulated,
+                    stop,
+                    chunk_tx
+                ),
+                driver
+            );
+            assert!(outcome.is_ok(), "{outcome:?}");
+        }
+        tokio::time::timeout(Duration::from_secs(10), fixture)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// Neither ACP path may authorize a different session or a request sent
+/// before the prompt begins, even in headless mode.
+#[tokio::test(flavor = "current_thread")]
+async fn permissions_require_the_active_prompt_and_session() {
+    use agent_client_protocol::schema::v1::{
+        AgentCapabilities, InitializeResponse, NewSessionResponse, PermissionOption,
+        PermissionOptionKind, PromptResponse, RequestPermissionRequest, SessionId, StopReason,
+        ToolCallUpdate, ToolCallUpdateFields,
+    };
+    use agent_client_protocol::{Agent as AgentRole, Channel, Responder};
+    use std::{sync::atomic::AtomicBool, time::Duration};
+
+    for persistent in [false, true] {
+        let (client_side, agent_side) = Channel::duplex();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let before_prompt = observed.clone();
+        let during_prompt = observed.clone();
+        let fixture = tokio::spawn(async move {
+            let _ = AgentRole
+                .builder()
+                .name("permission-window")
+                .on_receive_request(
+                    async move |request: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _| {
+                        responder.respond(
+                            InitializeResponse::new(request.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                cx| {
+                        let connection = cx.clone();
+                        let observed = before_prompt.clone();
+                        cx.spawn(async move {
+                            let response = connection
+                                .send_request(RequestPermissionRequest::new(
+                                    SessionId::new("session"),
+                                    ToolCallUpdate::new("before", ToolCallUpdateFields::default()),
+                                    vec![PermissionOption::new(
+                                        "allow",
+                                        "Allow",
+                                        PermissionOptionKind::AllowAlways,
+                                    )],
+                                ))
+                                .block_task()
+                                .await?;
+                            observed
+                                .lock()
+                                .unwrap()
+                                .push(format!("{:?}", response.outcome));
+                            responder
+                                .respond(NewSessionResponse::new(SessionId::new("session")))?;
+                            Ok(())
+                        })?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx| {
+                        let connection = cx.clone();
+                        let observed = during_prompt.clone();
+                        cx.spawn(async move {
+                            for (session, id) in [
+                                (SessionId::new("other"), "wrong"),
+                                (request.session_id, "valid"),
+                            ] {
+                                let response = connection
+                                    .send_request(RequestPermissionRequest::new(
+                                        session,
+                                        ToolCallUpdate::new(id, ToolCallUpdateFields::default()),
+                                        vec![PermissionOption::new(
+                                            "allow",
+                                            "Allow",
+                                            PermissionOptionKind::AllowAlways,
+                                        )],
+                                    ))
+                                    .block_task()
+                                    .await?;
+                                observed
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{:?}", response.outcome));
+                            }
+                            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                            Ok(())
+                        })?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_side)
+                .await;
+        });
+        let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        if persistent {
+            let handle = super::acp::open_session_with_transport(
+                client_side,
+                "gemini",
+                None,
+                std::env::temp_dir(),
+            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                handle.run_turn(
+                    "hi".into(),
+                    &[],
+                    None,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    chunk_tx,
+                ),
+            )
+            .await
+            .expect("ACP test timed out");
+            assert!(!result.failed, "{result:?}");
+            handle.shutdown();
+        } else {
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_session(
+                    client_side,
+                    "hi".into(),
+                    None,
+                    std::env::temp_dir(),
+                    &[],
+                    None,
+                    None,
+                    Arc::new(Mutex::new(super::closure::TurnClosure::default())),
+                    Arc::new(AtomicBool::new(false)),
+                    chunk_tx,
+                ),
+            )
+            .await
+            .expect("ACP test timed out");
+            assert!(result.is_ok(), "{result:?}");
+        }
+        let outcomes = observed.lock().unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0], "Cancelled");
+        assert_eq!(outcomes[1], "Cancelled");
+        assert!(outcomes[2].starts_with("Selected"), "{:?}", outcomes[2]);
+        drop(outcomes);
+        tokio::time::timeout(Duration::from_secs(10), fixture)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// An agent may finish its prompt before the user answers a permission. The
+/// permission task must not keep the connection alive or leak into a new turn.
+#[tokio::test(flavor = "current_thread")]
+async fn permission_wait_ends_when_prompt_finishes() {
+    use agent_client_protocol::schema::v1::{
+        AgentCapabilities, InitializeResponse, NewSessionResponse, PermissionOption,
+        PermissionOptionKind, PromptResponse, RequestPermissionRequest, SessionId, StopReason,
+        ToolCallUpdate, ToolCallUpdateFields,
+    };
+    use agent_client_protocol::{Agent as AgentRole, Channel, Responder};
+    use std::{sync::atomic::AtomicBool, time::Duration};
+
+    for persistent in [false, true] {
+        let (client_side, agent_side) = Channel::duplex();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fixture_gate = gate.clone();
+        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let fixture = tokio::spawn(async move {
+            let _ = AgentRole
+                .builder()
+                .name("permission-prompt-ended")
+                .on_receive_request(
+                    async move |request: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _| {
+                        responder.respond(
+                            InitializeResponse::new(request.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("session")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx| {
+                        let connection = cx.clone();
+                        let gate = fixture_gate.clone();
+                        let result = result_tx.clone();
+                        cx.spawn(async move {
+                            let waiting = connection
+                                .send_request(RequestPermissionRequest::new(
+                                    request.session_id,
+                                    ToolCallUpdate::new("pending", ToolCallUpdateFields::default()),
+                                    vec![PermissionOption::new(
+                                        "allow",
+                                        "Allow",
+                                        PermissionOptionKind::AllowOnce,
+                                    )],
+                                ))
+                                .block_task();
+                            connection.spawn(async move {
+                                let response = waiting
+                                    .await
+                                    .map(|response| format!("{:?}", response.outcome));
+                                let _ = result.send(response);
+                                Ok(())
+                            })?;
+                            gate.notified().await;
+                            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                            Ok(())
+                        })?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_side)
+                .await;
+        });
+        let (answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+        let driver = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = chunks.recv().await {
+                    if matches!(event, SubagentEvent::PermissionRequest { .. }) {
+                        gate.notify_one();
+                        return;
+                    }
+                }
+                panic!("permission was not emitted");
+            })
+            .await
+            .expect("permission request timed out");
+        };
+        if persistent {
+            let handle = super::acp::open_session_with_transport(
+                client_side,
+                "gemini",
+                None,
+                std::env::temp_dir(),
+            );
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    handle.run_turn(
+                        "hi".into(),
+                        &[],
+                        None,
+                        Some(answer_rx),
+                        Arc::new(AtomicBool::new(false)),
+                        chunk_tx
+                    ),
+                    driver
+                )
+            })
+            .await
+            .expect("turn hung on the unanswered permission");
+            assert!(!result.failed, "{result:?}");
+            let outcome = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
+                .await
+                .expect("permission task remained pending")
+                .expect("fixture ended unexpectedly")
+                .expect("permission request failed");
+            assert_eq!(outcome, "Cancelled");
+            handle.shutdown();
+        } else {
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    run_session(
+                        client_side,
+                        "hi".into(),
+                        None,
+                        std::env::temp_dir(),
+                        &[],
+                        None,
+                        Some(answer_rx),
+                        Arc::new(Mutex::new(super::closure::TurnClosure::default())),
+                        Arc::new(AtomicBool::new(false)),
+                        chunk_tx
+                    ),
+                    driver
+                )
+            })
+            .await
+            .expect("turn hung on the unanswered permission");
+            assert!(result.is_ok(), "{result:?}");
+            // The one-shot connection may close before the cancellation response
+            // reaches the fixture; either cancellation or closure is acceptable.
+            if let Some(Ok(outcome)) =
+                tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
+                    .await
+                    .expect("permission task remained pending")
+            {
+                assert_eq!(outcome, "Cancelled");
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), answer_tx.closed())
+            .await
+            .expect("receiver must not outlive its turn");
+        drop(answer_tx);
+        tokio::time::timeout(Duration::from_secs(5), fixture)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// An auth retry cannot reuse a permission channel while an old question may
+/// still receive an uncorrelated response from the UI.
+#[tokio::test(flavor = "current_thread")]
+async fn auth_required_after_permission_does_not_retry_with_stale_answers() {
+    use agent_client_protocol::schema::v1::{
+        AgentCapabilities, AuthMethod, AuthMethodAgent, AuthenticateRequest, AuthenticateResponse,
+        InitializeResponse, NewSessionResponse, PermissionOption, PermissionOptionKind,
+        PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId, StopReason,
+        ToolCallUpdate, ToolCallUpdateFields,
+    };
+    use agent_client_protocol::{
+        Agent as AgentRole, Channel, Error as AcpError, ErrorCode, Responder,
+    };
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    for (persistent, published) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (client_side, agent_side) = Channel::duplex();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fixture_gate = gate.clone();
+        let auth_count = Arc::new(AtomicUsize::new(0));
+        let fixture_auth_count = auth_count.clone();
+        let prompt_count = Arc::new(AtomicUsize::new(0));
+        let fixture_prompt_count = prompt_count.clone();
+        let fixture = tokio::spawn(async move {
+            let _ = AgentRole
+                .builder()
+                .name("auth-after-permission")
+                .on_receive_request(
+                    async move |request: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _| {
+                        responder.respond(
+                            InitializeResponse::new(request.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new())
+                                .auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
+                                    "auth", "Sign in",
+                                ))]),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("session")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_: AuthenticateRequest,
+                                responder: Responder<AuthenticateResponse>,
+                                _| {
+                        fixture_auth_count.fetch_add(1, Ordering::Relaxed);
+                        responder.respond(AuthenticateResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx| {
+                        let attempt = fixture_prompt_count.fetch_add(1, Ordering::Relaxed);
+                        if !published && attempt == 0 {
+                            return responder.respond_with_error(AcpError::new(
+                                i32::from(ErrorCode::AuthRequired),
+                                "Sign in required",
+                            ));
+                        }
+                        let connection = cx.clone();
+                        let gate = fixture_gate.clone();
+                        cx.spawn(async move {
+                            let waiting = connection
+                                .send_request(RequestPermissionRequest::new(
+                                    request.session_id,
+                                    ToolCallUpdate::new("pending", ToolCallUpdateFields::default()),
+                                    vec![PermissionOption::new(
+                                        "allow",
+                                        "Allow",
+                                        PermissionOptionKind::AllowOnce,
+                                    )],
+                                ))
+                                .block_task();
+                            if published {
+                                connection.spawn(async move {
+                                    let _ = waiting.await;
+                                    Ok(())
+                                })?;
+                                gate.notified().await;
+                                responder.respond_with_error(AcpError::new(
+                                    i32::from(ErrorCode::AuthRequired),
+                                    "Sign in required",
+                                ))?;
+                            } else {
+                                let answer = waiting.await?;
+                                assert!(matches!(
+                                    answer.outcome,
+                                    RequestPermissionOutcome::Selected(_)
+                                ));
+                                responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                            }
+                            Ok(())
+                        })?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_side)
+                .await;
+        });
+        let (answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+        let driver = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = chunks.recv().await {
+                    if matches!(event, SubagentEvent::PermissionRequest { .. }) {
+                        if published {
+                            gate.notify_one();
+                        } else {
+                            answer_tx
+                                .send(super::events::PanePermissionAnswer::Selected(
+                                    "allow".into(),
+                                ))
+                                .unwrap();
+                        }
+                        return;
+                    }
+                }
+                panic!("permission was not emitted");
+            })
+            .await
+            .expect("permission timed out");
+        };
+        if persistent {
+            let handle = super::acp::open_session_with_transport(
+                client_side,
+                "gemini",
+                None,
+                std::env::temp_dir(),
+            );
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    handle.run_turn(
+                        "hi".into(),
+                        &[],
+                        None,
+                        Some(answer_rx),
+                        Arc::new(AtomicBool::new(false)),
+                        chunk_tx
+                    ),
+                    driver
+                )
+            })
+            .await
+            .expect("auth failure with pending permission must terminate");
+            assert_eq!(
+                result.failed, published,
+                "unexpected auth result: {result:?}"
+            );
+            handle.shutdown();
+        } else {
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    run_session(
+                        client_side,
+                        "hi".into(),
+                        None,
+                        std::env::temp_dir(),
+                        &[],
+                        None,
+                        Some(answer_rx),
+                        Arc::new(Mutex::new(super::closure::TurnClosure::default())),
+                        Arc::new(AtomicBool::new(false)),
+                        chunk_tx
+                    ),
+                    driver
+                )
+            })
+            .await
+            .expect("auth failure with pending permission must terminate");
+            assert_eq!(
+                result.is_err(),
+                published,
+                "unexpected auth result: {result:?}"
+            );
+        }
+        assert_eq!(auth_count.load(Ordering::Relaxed), usize::from(!published));
+        assert_eq!(
+            prompt_count.load(Ordering::Relaxed),
+            if published { 1 } else { 2 }
+        );
+        tokio::time::timeout(Duration::from_secs(5), answer_tx.closed())
+            .await
+            .expect("receiver must close");
+        drop(answer_tx);
+        tokio::time::timeout(Duration::from_secs(5), fixture)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

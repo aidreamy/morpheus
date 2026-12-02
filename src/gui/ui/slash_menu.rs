@@ -207,6 +207,7 @@ mod tests {
     #[test]
     fn desktop_menu_offers_terminal_commands_with_desktop_handlers() {
         let menu = Menu::default();
+        assert_eq!(menu.options("/themes"), [Command::Themes]);
         assert_eq!(menu.options("/rename"), [Command::Rename]);
         assert_eq!(menu.options("/toolcall"), [Command::ToolCall]);
         assert_eq!(menu.options("/CALL"), [Command::ToolCall]);

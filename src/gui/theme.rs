@@ -140,3 +140,78 @@ pub(crate) fn morpheus() -> Theme {
 fn gray(level: u8) -> Hsla {
     rgb(u32::from(level) * 0x010101).into()
 }
+
+/// Adapt the shared terminal palette to desktop surfaces and controls.
+pub(crate) fn named(name: &str) -> Option<Theme> {
+    if name == "morpheus" || name.is_empty() {
+        return Some(morpheus());
+    }
+    let registry = morpheus::theme::ThemeRegistry::new();
+    let source = registry.get(name)?;
+    let color = |value: morpheus_tui::core::lib::rgba::RGBA| -> Hsla {
+        let (r, g, b, a) = value.to_ints();
+        rgba((u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | u32::from(a))
+            .into()
+    };
+    let canvas = color(source.background);
+    let surface = color(source.background_element);
+    let menu = color(source.background_menu);
+    let text = color(source.text);
+    let muted = color(source.text_muted);
+    Some(Theme {
+        canvas,
+        panel: color(source.background_panel),
+        surface,
+        menu,
+        border: color(source.border),
+        menu_border: color(source.border),
+        focus: color(source.border_active),
+        hover: color(source.border_subtle),
+        selected: color(source.border_active),
+        selection: color(source.border_active),
+        text,
+        muted,
+        action: color(source.primary),
+        action_hover: color(source.secondary),
+        action_text: color(morpheus::theme::contrast_fg(source.primary)),
+        error: color(source.error),
+        error_surface: color(source.diff_removed_bg),
+        scrim: rgba(0x00000066).into(),
+        prompt: PromptColors {
+            fill: canvas,
+            border: color(source.border),
+            focused_border: color(source.border_active),
+        },
+        markdown: MarkdownColors {
+            heading: color(source.markdown_heading),
+            link: color(source.markdown_link),
+            quote: color(source.markdown_block_quote),
+            rule: color(source.markdown_horizontal_rule),
+            code: color(source.markdown_code),
+            code_block: color(source.markdown_code_block),
+            table_border: color(source.markdown_table_border),
+            table_header: color(source.markdown_table_header),
+        },
+        syntax: SyntaxColors {
+            comment: color(source.syntax_comment),
+            keyword: color(source.syntax_keyword),
+            function: color(source.syntax_function),
+            string: color(source.syntax_string),
+            number: color(source.syntax_number),
+            data_type: color(source.syntax_type),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_shared_theme_has_a_desktop_palette() {
+        for name in morpheus::theme::ThemeRegistry::new().names() {
+            assert!(named(name).is_some(), "missing desktop theme: {name}");
+        }
+        assert!(named("nonexistent").is_none());
+    }
+}

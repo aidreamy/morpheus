@@ -14,6 +14,7 @@ use crate::{
 #[derive(Clone)]
 pub(crate) enum Confirmed {
     Rename(String),
+    Theme(String),
     ToolCall(ToolCallMode),
     Model(ModelEntry, Option<String>),
     DeleteSessions(Vec<String>),
@@ -72,6 +73,22 @@ impl CommandDialog {
         })
         .detach();
         Self::new("Rename session", Body::Rename(field), cx)
+    }
+
+    pub(crate) fn themes(current: &str, cx: &mut Context<Self>) -> Self {
+        let registry = morpheus::theme::ThemeRegistry::new();
+        let mut names = registry.names();
+        names.sort_unstable();
+        let current = names.iter().position(|name| *name == current);
+        let items = names
+            .into_iter()
+            .map(|name| Choice {
+                label: name.into(),
+                detail: None,
+                value: Confirmed::Theme(name.into()),
+            })
+            .collect();
+        Self::choices("Themes", items, current, cx)
     }
 
     pub(crate) fn tool_call(mode: ToolCallMode, cx: &mut Context<Self>) -> Self {

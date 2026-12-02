@@ -18,9 +18,25 @@ impl Prompt {
     ) {
         let key = &event.keystroke;
         let modifiers = key.modifiers;
+        // Leave Tab to the input method while it owns a marked range. In
+        // particular, do not let an ancestor move focus to a pending request.
+        if key.key == "tab"
+            && self.marked.is_some()
+            && (modifiers == Modifiers::none()
+                || modifiers
+                    == (Modifiers {
+                        shift: true,
+                        ..Modifiers::none()
+                    }))
+        {
+            cx.stop_propagation();
+            return;
+        }
         if key.key == "tab"
             && modifiers == Modifiers::none()
             && self.marked.is_none()
+            && self.field.is_none()
+            && !self.busy
             && !self.single_line()
             && (self.agent_modes.is_some() || self.menu.options(&self.text).is_empty())
         {
@@ -52,6 +68,12 @@ impl Prompt {
             return;
         }
         if key.key == "enter" && modifiers == Modifiers::none() && self.marked.is_none() {
+            if self.field.as_ref().is_some_and(|field| field.multiline) {
+                self.replace(self.selection(), "\n");
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if !event.is_held {
                 self.submit(window, cx);
             }

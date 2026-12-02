@@ -1,4 +1,9 @@
-use gpui::{Context, Entity, div, prelude::*, px};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use gpui::{Context, Entity, Window, div, prelude::*, px};
 use morpheus_tools::question::types::{AnswerItem, QuestionItem};
 
 use super::Chat;
@@ -10,6 +15,7 @@ pub(super) struct Form {
     fields: Vec<Entity<Prompt>>,
     selected: Vec<Vec<usize>>,
     feedback: bool,
+    focus_pending: Cell<bool>,
 }
 
 impl Form {
@@ -27,14 +33,31 @@ impl Form {
                     } else {
                         "Your answer"
                     };
-                    let mut field = Prompt::field(placeholder, String::new(), false, cx);
+                    let mut field = Prompt::multiline_field(placeholder, cx);
                     field.set_tab_focus(true);
                     field
                 })
             })
             .collect();
-        for field in &fields {
-            cx.observe(field, |_, _, cx| cx.notify()).detach();
+        for (index, field) in fields.iter().enumerate() {
+            let previous = Rc::new(RefCell::new(String::new()));
+            cx.observe(field, move |chat, field, cx| {
+                let value = field.read(cx).value().to_owned();
+                let mut previous = previous.borrow_mut();
+                if *previous != value {
+                    *previous = value;
+                    if let Some(form) = chat.turn.as_mut().and_then(|turn| turn.question.as_mut())
+                        && form.id == id
+                        && !form.questions[index].multi_select
+                        && let Some(options) = form.questions[index].options.as_ref()
+                        && !options.is_empty()
+                    {
+                        form.selected[index] = vec![options.len()];
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
         }
         let selected = vec![Vec::new(); questions.len()];
         Self {
@@ -43,6 +66,14 @@ impl Form {
             fields,
             selected,
             feedback: false,
+            focus_pending: Cell::new(true),
+        }
+    }
+
+    pub(super) fn focus_first(&self, window: &mut Window, cx: &gpui::App) {
+        self.focus_pending.set(false);
+        if let Some(field) = self.fields.first() {
+            field.read(cx).focus(window);
         }
     }
 
@@ -56,19 +87,16 @@ impl Form {
 }
 
 fn build_answer(q: &QuestionItem, choices: &[usize], custom: &str) -> Option<AnswerItem> {
-    let custom = custom.trim();
     let options = q.options.as_deref().unwrap_or_default();
+    let has_custom = !custom.trim().is_empty();
     let mut selected: Vec<String> = choices
         .iter()
         .filter_map(|&n| options.get(n).map(|option| option.label.clone()))
         .collect();
     let answer = if options.is_empty() {
-        (!custom.is_empty()).then(|| custom.to_owned())
+        has_custom.then(|| custom.to_owned())
     } else {
-        if !custom.is_empty() {
-            if !q.multi_select {
-                selected.clear();
-            }
+        if has_custom && (q.multi_select || choices.contains(&options.len())) {
             selected.push(custom.to_owned());
         }
         None
@@ -110,9 +138,6 @@ impl Chat {
             choices.clear();
             choices.push(option);
         }
-        if !form.questions[question].multi_select {
-            form.fields[question].update(cx, Prompt::clear_field);
-        }
         form.feedback = false;
         cx.notify();
     }
@@ -133,13 +158,26 @@ impl Chat {
             cx.notify();
             return;
         };
+        let answer = turn.answer.clone();
         turn.question = None;
-        let _ = turn.answer.send(result);
+        if cancel {
+            self.stop(cx);
+        }
+        let _ = answer.send(result);
         cx.notify();
     }
 }
 
-pub(super) fn render(theme: &Theme, form: &Form, cx: &mut Context<Chat>) -> impl IntoElement {
+pub(super) fn render(
+    theme: &Theme,
+    form: &mut Form,
+    window: &mut Window,
+    focus_prompt: bool,
+    cx: &mut Context<Chat>,
+) -> gpui::Stateful<gpui::Div> {
+    if form.focus_pending.get() && focus_prompt {
+        form.focus_first(window, cx);
+    }
     let id = form.id;
     div()
         .id("question-form")
@@ -156,9 +194,22 @@ pub(super) fn render(theme: &Theme, form: &Form, cx: &mut Context<Chat>) -> impl
         .flex()
         .flex_col()
         .gap(px(12.))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |chat, _, _, _| {
+                if let Some(form) = chat
+                    .turn
+                    .as_ref()
+                    .and_then(|turn| turn.question.as_ref())
+                    .filter(|form| form.id == id)
+                {
+                    form.focus_pending.set(false);
+                }
+            }),
+        )
+        .on_key_down(|event, window, cx| crate::routes::handle_tab(event, window, cx))
         .children(form.questions.iter().enumerate().map(|(i, question)| {
             let options = question.options.as_deref().unwrap_or_default();
-            let custom = form.fields[i].read(cx).value().trim().is_empty();
             div()
                 .flex()
                 .flex_col()
@@ -181,8 +232,7 @@ pub(super) fn render(theme: &Theme, form: &Form, cx: &mut Context<Chat>) -> impl
                         .map(|purpose| div().text_color(theme.muted).child(purpose.clone())),
                 )
                 .children(options.iter().enumerate().map(|(n, option)| {
-                    let selected =
-                        form.selected[i].contains(&n) && (custom || question.multi_select);
+                    let selected = form.selected[i].contains(&n);
                     button(
                         theme,
                         ("question-choice", i * 1000 + n),
@@ -209,6 +259,27 @@ pub(super) fn render(theme: &Theme, form: &Form, cx: &mut Context<Chat>) -> impl
                             .as_ref()
                             .map(|text| div().text_color(theme.muted).child(text.clone())),
                     )
+                }))
+                .children((!options.is_empty() && !question.multi_select).then(|| {
+                    let custom = form.selected[i].contains(&options.len());
+                    let other = options.len();
+                    button(
+                        theme,
+                        ("question-custom", i),
+                        format!("{} Other", if custom { "●" } else { "○" }),
+                    )
+                    .when(custom, |row| row.bg(theme.selected))
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.choose_question_option(id, i, other, cx);
+                        if let Some(form) = chat
+                            .turn
+                            .as_ref()
+                            .and_then(|turn| turn.question.as_ref())
+                            .filter(|form| form.id == id)
+                        {
+                            form.fields[i].read(cx).focus(window);
+                        }
+                    }))
                 }))
                 .child(form.fields[i].clone())
         }))
@@ -256,11 +327,26 @@ mod tests {
         let single = QuestionItem::single_choice("Choose?", &["A", "B"]);
         assert!(build_answer(&single, &[], "").is_none());
         assert_eq!(
-            build_answer(&single, &[0], "custom")
+            build_answer(&single, &[2], "custom")
                 .unwrap()
                 .selected
                 .unwrap(),
             ["custom"]
+        );
+        assert_eq!(
+            build_answer(&single, &[0], "saved draft")
+                .unwrap()
+                .selected
+                .unwrap(),
+            ["A"]
+        );
+        assert!(build_answer(&single, &[2], "  ").is_none());
+        assert_eq!(
+            build_answer(&single, &[2], " line 1\nline 2 ")
+                .unwrap()
+                .selected
+                .unwrap(),
+            [" line 1\nline 2 "]
         );
         let multi = QuestionItem::multi_choice("Choose?", &["A", "B"]);
         assert_eq!(
@@ -273,7 +359,7 @@ mod tests {
         let text = QuestionItem::text("Why?");
         assert_eq!(
             build_answer(&text, &[], " yes ").unwrap().answer.as_deref(),
-            Some("yes")
+            Some(" yes ")
         );
         let mut optional = text;
         optional.required = false;

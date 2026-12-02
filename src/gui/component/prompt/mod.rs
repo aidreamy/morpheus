@@ -45,6 +45,7 @@ pub(crate) struct Prompt {
 struct Field {
     placeholder: &'static str,
     masked: bool,
+    multiline: bool,
 }
 
 pub(crate) struct Submitted(pub(crate) String);
@@ -84,10 +85,17 @@ impl Prompt {
         input.field = Some(Field {
             placeholder,
             masked,
+            multiline: false,
         });
         input.text = text;
         input.caret = input.text.len();
         input.anchor = input.caret;
+        input
+    }
+
+    pub(crate) fn multiline_field(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::field(placeholder, String::new(), false, cx);
+        input.field.as_mut().unwrap().multiline = true;
         input
     }
 
@@ -114,6 +122,7 @@ impl Prompt {
         prompt.field = Some(Field {
             placeholder: "Message the agent",
             masked: false,
+            multiline: false,
         });
         prompt
     }
@@ -122,6 +131,7 @@ impl Prompt {
         self.field = (!expanded).then_some(Field {
             placeholder: "Message the agent",
             masked: false,
+            multiline: false,
         });
         self.layout = None;
         cx.notify();
@@ -155,7 +165,7 @@ impl Prompt {
     }
 
     fn single_line(&self) -> bool {
-        self.field.is_some() || self.model_draft.is_some()
+        self.field.as_ref().is_some_and(|field| !field.multiline) || self.model_draft.is_some()
     }
 
     pub(crate) fn focus(&self, window: &mut Window) {
@@ -164,6 +174,10 @@ impl Prompt {
 
     pub(crate) fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+
+    pub(crate) fn can_yield_focus(&self, window: &Window) -> bool {
+        self.is_focused(window) && self.marked.is_none()
     }
 
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {

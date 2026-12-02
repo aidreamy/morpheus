@@ -1,14 +1,21 @@
-use gpui::{App, ClickEvent, FontWeight, Window, div, prelude::*, px};
+use gpui::{App, ClickEvent, FocusHandle, FontWeight, Window, div, prelude::*, px};
 use morpheus::harness::PermissionAction;
 
 use super::agent_loop::Approval;
 use crate::theme::Theme;
 
-pub(super) fn render<F>(theme: Theme, approval: &Approval, on_answer: F) -> impl IntoElement
+pub(super) fn render<F>(
+    theme: Theme,
+    approval: &Approval,
+    focus: &FocusHandle,
+    on_answer: F,
+) -> gpui::Stateful<gpui::Div>
 where
     F: Fn(PermissionAction, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
 {
     let mut card = div()
+        .id("permission-request")
+        .on_key_down(|event, window, cx| crate::routes::handle_tab(event, window, cx))
         .flex()
         .flex_col()
         .min_h(px(91.))
@@ -72,6 +79,9 @@ where
                         // focused element into a click, so approval works from
                         // the keyboard too (same request-id check downstream).
                         .focusable()
+                        .when(action == PermissionAction::Deny, |element| {
+                            element.track_focus(focus)
+                        })
                         .tab_stop(true)
                         .hover(move |style| style.bg(theme.hover))
                         .focus(move |style| style.bg(theme.focus))

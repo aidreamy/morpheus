@@ -14,7 +14,10 @@ mod usage;
 use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
-use gpui::{App, Div, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px, relative};
+use gpui::{
+    App, Div, Entity, FocusHandle, ScrollHandle, Subscription, Window, div, prelude::*, px,
+    relative,
+};
 use morpheus::harness::Mode;
 use morpheus::types::{Message, MessageRole, Part, Session, TextPart, now_ms};
 use morpheus::{
@@ -68,6 +71,7 @@ pub(crate) struct Chat {
     turn: Option<Turn>,
     compaction: Option<Compaction>,
     next_approval: u64,
+    permission_focus: FocusHandle,
     notice: Option<String>,
     #[cfg(feature = "speak")]
     speech: speech::Speech,
@@ -119,6 +123,7 @@ impl Chat {
             turn: None,
             compaction: None,
             next_approval: 0,
+            permission_focus: cx.focus_handle().tab_stop(true),
             notice: None,
             #[cfg(feature = "speak")]
             speech: speech::Speech::default(),
@@ -444,6 +449,12 @@ impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
         let compact = self.is_agent_pane && !self.prompt.read(cx).agent_expanded();
+        let focus_prompt = !self.agents.zoomed && self.prompt.read(cx).can_yield_focus(window);
+        let question = self
+            .turn
+            .as_mut()
+            .and_then(|turn| turn.question.as_mut())
+            .map(|form| question::render(&theme, form, window, focus_prompt, cx));
         let approval = self.turn.as_ref().and_then(|turn| turn.approval.as_ref());
         let status = self
             .turn
@@ -490,21 +501,21 @@ impl Render for Chat {
             ))
             .child(composer_frame(compact, |footer| {
                 footer
-                    .children(
-                        self.turn
-                            .as_ref()
-                            .and_then(|turn| turn.question.as_ref())
-                            .map(|form| question::render(&theme, form, cx)),
-                    )
+                    .children(question)
                     .children(approval.map(|approval| {
                         let id = approval.id;
                         let view = cx.entity().downgrade();
-                        permission::render(theme, approval, move |action, _, window, cx| {
-                            let _ = view.update(cx, |chat, cx| {
-                                chat.approve(id, action, cx);
-                                chat.focus_prompt(window, cx);
-                            });
-                        })
+                        permission::render(
+                            theme,
+                            approval,
+                            &self.permission_focus,
+                            move |action, _, window, cx| {
+                                let _ = view.update(cx, |chat, cx| {
+                                    chat.approve(id, action, cx);
+                                    chat.focus_prompt(window, cx);
+                                });
+                            },
+                        )
                     }))
                     .children([status, notice].into_iter().flatten().map(|status| {
                         div()
@@ -549,6 +560,31 @@ impl Render for Chat {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .on_key_down(cx.listener(|chat, event: &gpui::KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key != "tab"
+                    || (modifiers != gpui::Modifiers::none()
+                        && modifiers
+                            != (gpui::Modifiers {
+                                shift: true,
+                                ..gpui::Modifiers::none()
+                            }))
+                    || !chat.prompt.read(cx).is_focused(window)
+                {
+                    return;
+                }
+                let Some(turn) = chat.turn.as_ref() else {
+                    return;
+                };
+                if let Some(form) = &turn.question {
+                    form.focus_first(window, cx);
+                } else if turn.approval.is_some() {
+                    chat.permission_focus.focus(window);
+                } else {
+                    return;
+                }
+                cx.stop_propagation();
+            }))
             .when(!self.is_agent_pane, |chat| {
                 chat.key_context("Session")
                     .on_action(cx.listener(|this, action: &StepPanel, window, cx| {

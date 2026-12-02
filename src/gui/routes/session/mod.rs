@@ -478,7 +478,6 @@ impl Render for Chat {
                 &self.transcript_scroll,
                 #[cfg(feature = "speak")]
                 &self.speech.audio,
-                #[cfg(feature = "speak")]
                 &cx.entity().downgrade(),
             ))
             .child(composer_frame(compact, |footer| {

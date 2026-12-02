@@ -9,7 +9,7 @@ pub(super) fn render(
     messages: &[Message],
     scroll: &ScrollHandle,
     #[cfg(feature = "speak")] audio: &std::collections::HashMap<String, super::speech::Audio>,
-    #[cfg(feature = "speak")] chat: &gpui::WeakEntity<super::Chat>,
+    chat: &gpui::WeakEntity<super::Chat>,
 ) -> Stateful<Div> {
     // Use the previous layout to tell whether the reader is following the end.
     // GPUI then resolves the new bottom after laying out the text and footer.
@@ -21,7 +21,7 @@ pub(super) fn render(
         theme,
         scroll,
         messages.iter().filter_map(|entry| {
-            let body = message(theme, entry)?;
+            let body = message(theme, entry, chat)?;
             #[cfg(feature = "speak")]
             let body = body.children(audio.get(&entry.id).map(|audio| {
                 let chat = chat.clone();
@@ -64,16 +64,63 @@ pub(super) fn frame(
         )
 }
 
-fn message(theme: &Theme, message: &Message) -> Option<Stateful<Div>> {
+fn message(
+    theme: &Theme,
+    message: &Message,
+    chat: &gpui::WeakEntity<super::Chat>,
+) -> Option<Stateful<Div>> {
     let mut blocks = Vec::new();
     let mut text = String::new();
-    for part in &message.parts {
+    for (index, part) in message.parts.iter().enumerate() {
         match part {
             Part::Text(part) if !part.synthetic && !part.text.trim().is_empty() => {
                 if !text.is_empty() {
                     text.push_str("\n\n");
                 }
                 text.push_str(&part.text);
+            }
+            Part::Reasoning(part) if !part.text.trim().is_empty() => {
+                if !text.is_empty() {
+                    blocks.push(text_block(theme, message, std::mem::take(&mut text)));
+                }
+                let chat = chat.clone();
+                let id = message.id.clone();
+                let collapsed = part.collapsed;
+                let thought = div()
+                    .id(("thought", index))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .text_color(theme.muted)
+                    .child(
+                        div()
+                            .id("toggle-thought")
+                            .cursor_pointer()
+                            .focusable()
+                            .tab_stop(true)
+                            .child(if collapsed {
+                                "▸ Thought"
+                            } else {
+                                "▾ Thought"
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = chat.update(cx, |chat, cx| {
+                                    if let Some(Part::Reasoning(part)) = chat
+                                        .session
+                                        .messages
+                                        .iter_mut()
+                                        .find(|message| message.id == id)
+                                        .and_then(|message| message.parts.get_mut(index))
+                                    {
+                                        part.collapsed = !part.collapsed;
+                                        chat.persist(None);
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    )
+                    .children((!collapsed).then(|| markdown::render(theme, &part.text)));
+                blocks.push(thought.into_any_element());
             }
             Part::Tool(part) => {
                 if let Some(tool) = tool_render::render(theme, part) {

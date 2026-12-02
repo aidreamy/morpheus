@@ -20,8 +20,9 @@ compilação. As validações funcionais e visuais pendentes aparecem separadame
   incluindo visualização e edição ou remoção.
 - [ ] Habilitar `ask_questions` e apresentar perguntas obrigatórias e opcionais,
   escolha única ou múltipla, respostas livres e cancelamento.
-- [ ] Exibir raciocínio transmitido e restaurado do histórico, com controle
-  de expansão e comportamento correto em tentativas novamente iniciadas.
+- [x] Exibir raciocínio transmitido e restaurado do histórico, com controle
+  de expansão e substituição ao reiniciar uma tentativa.
+- [ ] Validar visualmente o raciocínio, inclusive durante streaming e retomada.
 - [x] Mostrar ferramentas genéricas, seus argumentos, resultados e erros.
 - [ ] Validar e complementar as caixas de ferramentas com visualizações adequadas
   para leitura, escrita, edição e diffs, busca, rede e demais ferramentas.

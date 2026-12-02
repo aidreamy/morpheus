@@ -90,7 +90,9 @@ impl Chat {
                     cx,
                 )
             } else {
-                Prompt::new(cx)
+                let mut prompt = Prompt::new(cx);
+                prompt.set_initial_mode(config.initial_mode);
+                prompt
             }
         });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {

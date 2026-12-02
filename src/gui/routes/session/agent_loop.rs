@@ -6,8 +6,7 @@ use std::sync::{
 use gpui::{AppContext as _, Context};
 use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
 use morpheus::harness::{
-    ContextManagerState, HarnessEvent, Mode, PermissionAction, context::ContextItem,
-    events::ToastVariant,
+    ContextManagerState, HarnessEvent, PermissionAction, context::ContextItem, events::ToastVariant,
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{Message, MessageRole, Part, ToolStatus};
@@ -124,11 +123,7 @@ impl Chat {
         let session_id = self.session.id.clone();
         let is_agent_pane = self.is_agent_pane;
         let usage_session = session_id.clone();
-        let selected_mode = if is_agent_pane {
-            self.prompt.read(cx).mode()
-        } else {
-            config.initial_mode
-        };
+        let selected_mode = self.prompt.read(cx).mode();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (answer, answer_rx) = mpsc::unbounded_channel();
         let (permission, perm_rx) = mpsc::unbounded_channel();
@@ -148,12 +143,7 @@ impl Chat {
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
 
         let worker = agent_runtime().spawn(async move {
-            let mode = match selected_mode {
-                // Only the terminal exposes controls for these modes.
-                Mode::Command | Mode::Yolo => Mode::Build,
-                mode => mode,
-            };
-            let mut assembly = config.assembly(mode, context, Some(session_id.clone()));
+            let mut assembly = config.assembly(selected_mode, context, Some(session_id.clone()));
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));

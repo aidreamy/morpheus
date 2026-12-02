@@ -91,6 +91,14 @@ impl Prompt {
         input
     }
 
+    pub(crate) fn set_initial_mode(&mut self, mode: Mode) {
+        self.preview_mode = if mode == Mode::Command {
+            Mode::Build
+        } else {
+            mode
+        };
+    }
+
     pub(crate) fn set_tab_focus(&mut self, enabled: bool) {
         self.focus = self.focus.clone().tab_stop(enabled);
     }

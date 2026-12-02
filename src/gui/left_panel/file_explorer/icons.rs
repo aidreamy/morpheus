@@ -1,6 +1,6 @@
 use gpui::{Hsla, PathBuilder, Pixels, Point, Styled, canvas, point, prelude::*, px, rgb};
 
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Glyph {
@@ -66,7 +66,7 @@ impl Glyph {
     }
 
     fn color(self, theme: Theme) -> Hsla {
-        match self {
+        let color = match self {
             Self::Folder => rgb(0xa5a9bc).into(),
             Self::OpenFolder => rgb(0xbbbed1).into(),
             Self::Book | Self::Markdown => rgb(0x91b4d9).into(),
@@ -77,10 +77,12 @@ impl Glyph {
             Self::Code => rgb(0x90bbc0).into(),
             Self::Image => rgb(0xc4a5cf).into(),
             Self::Config | Self::Document | Self::Lock => theme.muted,
-        }
+        };
+        theme::semantic_color(color, &theme)
     }
 
     pub(super) fn render(self, theme: Theme) -> impl IntoElement {
+        let color = self.color(theme);
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
@@ -237,7 +239,7 @@ impl Glyph {
                     }
                 }
                 if let Ok(path) = path.build() {
-                    window.paint_path(path, self.color(theme));
+                    window.paint_path(path, color);
                 }
             },
         )
@@ -279,6 +281,36 @@ fn trace(path: &mut PathBuilder, origin: Point<Pixels>, points: &[(f32, f32)]) {
 #[cfg(test)]
 mod tests {
     use super::Glyph;
+
+    #[test]
+    fn glyph_colors_are_visible_in_every_theme() {
+        for name in morpheus::theme::ThemeRegistry::new().names() {
+            let theme = crate::theme::named(name).unwrap();
+            for glyph in [
+                Glyph::Folder,
+                Glyph::OpenFolder,
+                Glyph::Document,
+                Glyph::Book,
+                Glyph::Checklist,
+                Glyph::Markdown,
+                Glyph::Rust,
+                Glyph::Manifest,
+                Glyph::Lock,
+                Glyph::Git,
+                Glyph::Terminal,
+                Glyph::Config,
+                Glyph::Code,
+                Glyph::Image,
+            ] {
+                for background in [theme.panel, theme.surface, theme.hover, theme.selected] {
+                    assert!(
+                        crate::theme::contrast_hsla(glyph.color(theme), background) >= 4.49,
+                        "{name}: {glyph:?} on {background:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn conventional_names_take_precedence_over_extensions() {

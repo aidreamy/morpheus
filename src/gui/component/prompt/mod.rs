@@ -319,7 +319,7 @@ impl Prompt {
                     .line_height(px(18.))
                     .text_size(px(13.))
                     .font(label_font)
-                    .text_color(theme::mode_label(self.preview_mode))
+                    .text_color(theme::mode_label(self.preview_mode, &theme))
                     .child(mode_preview::label(self.preview_mode)),
             )
             .when(can_send, |footer| {

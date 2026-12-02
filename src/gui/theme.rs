@@ -1,5 +1,6 @@
 use gpui::{App, Global, Hsla, rgb, rgba};
 use morpheus::harness::Mode;
+use morpheus_tui::core::lib::rgba::RGBA;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Theme {
@@ -65,15 +66,21 @@ pub(crate) struct SyntaxColors {
     pub(crate) data_type: Hsla,
 }
 
-pub(crate) fn mode_label(mode: Mode) -> Hsla {
-    rgb(match mode {
+pub(crate) fn mode_label(mode: Mode, theme: &Theme) -> Hsla {
+    let color = match mode {
         Mode::Build => 0x9698ae,
         Mode::Ask => 0x5fd4cb,
         Mode::Yolo => 0xd4a742,
         Mode::Manager => 0x9999b4,
         Mode::Command => 0x5cb87a,
-    })
-    .into()
+    };
+    let preferred = RGBA::from_ints((color >> 16) as u8, (color >> 8) as u8, color as u8, 255);
+    let background = composite(rgba_of(theme.prompt.fill), rgba_of(theme.canvas));
+    hsla_of(readable_accent(
+        preferred,
+        rgba_of(theme.text),
+        &[background],
+    ))
 }
 
 impl Global for Theme {}
@@ -148,34 +155,71 @@ pub(crate) fn named(name: &str) -> Option<Theme> {
     }
     let registry = morpheus::theme::ThemeRegistry::new();
     let source = registry.get(name)?;
-    let color = |value: morpheus_tui::core::lib::rgba::RGBA| -> Hsla {
-        let (r, g, b, a) = value.to_ints();
-        rgba((u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | u32::from(a))
-            .into()
-    };
-    let canvas = color(source.background);
-    let surface = color(source.background_element);
-    let menu = color(source.background_menu);
-    let text = color(source.text);
-    let muted = color(source.text_muted);
+    let color = hsla_of;
+    // Terminal transparency means "use the terminal background". Desktop
+    // windows have no such backdrop, so composite transparent palette layers
+    // over the desktop's black canvas before deriving controls.
+    let canvas_rgba = composite(source.background, RGBA::from_ints(0, 0, 0, 255));
+    let panel_rgba = composite(source.background_panel, canvas_rgba);
+    let surface_rgba = composite(source.background_element, panel_rgba);
+    let menu_rgba = composite(source.background_menu, canvas_rgba);
+    let backgrounds = [canvas_rgba, panel_rgba, surface_rgba, menu_rgba];
+    let text_rgba = readable_ink(source.text, &backgrounds);
+    let selected_rgba = tint_with_contrast(menu_rgba, text_rgba, 0.12);
+    let hover_rgba = tint_with_contrast(surface_rgba, text_rgba, 0.06);
+    let mut muted_backgrounds = backgrounds.to_vec();
+    muted_backgrounds.extend([selected_rgba, hover_rgba]);
+    let muted_rgba = (55..=100)
+        .map(|step| morpheus::theme::blend(menu_rgba, text_rgba, step as f32 / 100.))
+        .find(|color| {
+            muted_backgrounds
+                .iter()
+                .all(|bg| contrast(*color, *bg) >= 4.5)
+        })
+        .unwrap_or(text_rgba);
+    // Syntax and Markdown appear on both the chat canvas and code surfaces.
+    // Keep each palette's hue whenever possible, lifting only low-contrast
+    // colors toward the palette's readable foreground.
+    let content_backgrounds = [canvas_rgba, surface_rgba, hover_rgba];
+    let accent = |value| color(readable_accent(value, text_rgba, &content_backgrounds));
+    let error_surface_rgba = composite(source.diff_removed_bg, canvas_rgba);
+    let error_backgrounds = [
+        canvas_rgba,
+        panel_rgba,
+        surface_rgba,
+        menu_rgba,
+        hover_rgba,
+        selected_rgba,
+        error_surface_rgba,
+    ];
+    let error_rgba = readable_accent(source.error, text_rgba, &error_backgrounds);
+    let action_rgba = composite(source.primary, canvas_rgba);
+    let action_ink = readable_ink(text_rgba, &[action_rgba]);
+    // Move the hover color away from its foreground so the same icon remains legible.
+    let action_hover_rgba = morpheus::theme::blend(action_rgba, opposite_ink(action_ink), 0.12);
+    let canvas = color(canvas_rgba);
+    let surface = color(surface_rgba);
+    let menu = color(menu_rgba);
+    let text = color(text_rgba);
+    let muted = color(muted_rgba);
     Some(Theme {
         canvas,
-        panel: color(source.background_panel),
+        panel: color(panel_rgba),
         surface,
         menu,
         border: color(source.border),
         menu_border: color(source.border),
-        focus: color(source.border_active),
-        hover: color(source.border_subtle),
-        selected: color(source.border_active),
-        selection: color(source.border_active),
+        focus: color(selected_rgba),
+        hover: color(hover_rgba),
+        selected: color(selected_rgba),
+        selection: color(tint_with_contrast(surface_rgba, text_rgba, 0.18)),
         text,
         muted,
-        action: color(source.primary),
-        action_hover: color(source.secondary),
-        action_text: color(morpheus::theme::contrast_fg(source.primary)),
-        error: color(source.error),
-        error_surface: color(source.diff_removed_bg),
+        action: color(action_rgba),
+        action_hover: color(action_hover_rgba),
+        action_text: color(action_ink),
+        error: color(error_rgba),
+        error_surface: color(error_surface_rgba),
         scrim: rgba(0x00000066).into(),
         prompt: PromptColors {
             fill: canvas,
@@ -183,29 +227,276 @@ pub(crate) fn named(name: &str) -> Option<Theme> {
             focused_border: color(source.border_active),
         },
         markdown: MarkdownColors {
-            heading: color(source.markdown_heading),
-            link: color(source.markdown_link),
-            quote: color(source.markdown_block_quote),
+            heading: accent(source.markdown_heading),
+            link: accent(source.markdown_link),
+            quote: accent(source.markdown_block_quote),
             rule: color(source.markdown_horizontal_rule),
-            code: color(source.markdown_code),
-            code_block: color(source.markdown_code_block),
+            code: accent(source.markdown_code),
+            code_block: accent(source.markdown_code_block),
             table_border: color(source.markdown_table_border),
-            table_header: color(source.markdown_table_header),
+            table_header: accent(source.markdown_table_header),
         },
         syntax: SyntaxColors {
-            comment: color(source.syntax_comment),
-            keyword: color(source.syntax_keyword),
-            function: color(source.syntax_function),
-            string: color(source.syntax_string),
-            number: color(source.syntax_number),
-            data_type: color(source.syntax_type),
+            comment: accent(source.syntax_comment),
+            keyword: accent(source.syntax_keyword),
+            function: accent(source.syntax_function),
+            string: accent(source.syntax_string),
+            number: accent(source.syntax_number),
+            data_type: accent(source.syntax_type),
         },
     })
+}
+
+fn hsla_of(value: RGBA) -> Hsla {
+    let (r, g, b, a) = value.to_ints();
+    rgba((u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | u32::from(a)).into()
+}
+
+fn rgba_of(value: Hsla) -> RGBA {
+    let value: gpui::Rgba = value.into();
+    RGBA::from_ints(
+        (value.r * 255.).round() as u8,
+        (value.g * 255.).round() as u8,
+        (value.b * 255.).round() as u8,
+        (value.a * 255.).round() as u8,
+    )
+}
+
+/// Composite a terminal palette layer onto an opaque desktop background.
+fn composite(foreground: RGBA, background: RGBA) -> RGBA {
+    let (r, g, b, a) = foreground.to_ints();
+    let (br, bg, bb, _) = background.to_ints();
+    let mix = |fg: u8, bg: u8| {
+        ((u32::from(fg) * u32::from(a) + u32::from(bg) * (255 - u32::from(a)) + 127) / 255) as u8
+    };
+    RGBA::from_ints(mix(r, br), mix(g, bg), mix(b, bb), 255)
+}
+
+fn contrast(a: RGBA, b: RGBA) -> f64 {
+    fn luminance(color: RGBA) -> f64 {
+        let (r, g, b, _) = color.to_ints();
+        let linear = |c: u8| {
+            let c = f64::from(c) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn readable_ink(preferred: RGBA, backgrounds: &[RGBA]) -> RGBA {
+    if backgrounds.iter().all(|bg| contrast(preferred, *bg) >= 4.5) {
+        return preferred;
+    }
+    let black = RGBA::from_ints(0, 0, 0, 255);
+    let white = RGBA::from_ints(255, 255, 255, 255);
+    let minimum = |ink| {
+        backgrounds
+            .iter()
+            .map(|bg| contrast(ink, *bg))
+            .fold(f64::INFINITY, f64::min)
+    };
+    if minimum(black) > minimum(white) {
+        black
+    } else {
+        white
+    }
+}
+
+/// Preserve the palette color unless it needs a lift to remain legible.
+fn readable_accent(preferred: RGBA, fallback: RGBA, backgrounds: &[RGBA]) -> RGBA {
+    let preferred = composite(preferred, backgrounds[0]);
+    let readable = |candidate| backgrounds.iter().all(|bg| contrast(candidate, *bg) >= 4.5);
+    if readable(preferred) {
+        return preferred;
+    }
+    if !readable(fallback) {
+        return fallback;
+    }
+    // Find the smallest lift toward the foreground without walking every
+    // possible color step for each visible explorer row.
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..10 {
+        let middle = (low + high) / 2.;
+        if readable(morpheus::theme::blend(preferred, fallback, middle)) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let candidate = morpheus::theme::blend(preferred, fallback, high);
+    if readable(candidate) {
+        candidate
+    } else {
+        fallback
+    }
+}
+
+/// Adjust semantic colors for the desktop's normal, hovered and focused surfaces.
+pub(crate) fn semantic_color(preferred: Hsla, theme: &Theme) -> Hsla {
+    let backgrounds = [
+        theme.canvas,
+        theme.panel,
+        theme.surface,
+        theme.menu,
+        theme.hover,
+        theme.selected,
+    ]
+    .map(rgba_of);
+    hsla_of(readable_accent(
+        rgba_of(preferred),
+        rgba_of(theme.text),
+        &backgrounds,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn contrast_hsla(ink: Hsla, background: Hsla) -> f64 {
+    contrast(rgba_of(ink), rgba_of(background))
+}
+
+fn opposite_ink(ink: RGBA) -> RGBA {
+    let black = RGBA::from_ints(0, 0, 0, 255);
+    let white = RGBA::from_ints(255, 255, 255, 255);
+    if contrast(ink, black) > contrast(ink, white) {
+        black
+    } else {
+        white
+    }
+}
+
+fn tint_with_contrast(background: RGBA, text: RGBA, amount: f32) -> RGBA {
+    (0..=100)
+        .rev()
+        .map(|step| morpheus::theme::blend(background, text, amount * step as f32 / 100.))
+        .find(|color| contrast(text, *color) >= 4.5)
+        .unwrap_or(background)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_labels_are_readable_in_each_theme() {
+        for name in morpheus::theme::ThemeRegistry::new().names() {
+            let theme = named(name).unwrap();
+            let background = composite(rgba_of(theme.prompt.fill), rgba_of(theme.canvas));
+            for mode in [
+                Mode::Build,
+                Mode::Ask,
+                Mode::Yolo,
+                Mode::Manager,
+                Mode::Command,
+            ] {
+                assert!(
+                    contrast(rgba_of(mode_label(mode, &theme)), background) >= 4.49,
+                    "{name}: {mode:?} label on {background:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_palettes_keep_text_readable_on_surfaces_and_selection() {
+        for name in morpheus::theme::ThemeRegistry::new().names() {
+            let theme = named(name).unwrap();
+            let text = rgba_of(theme.text);
+            let muted = rgba_of(theme.muted);
+            for bg in [
+                theme.canvas,
+                theme.panel,
+                theme.surface,
+                theme.menu,
+                theme.selected,
+                theme.hover,
+            ] {
+                let bg = rgba_of(bg);
+                assert_eq!(
+                    bg.to_ints().3,
+                    255,
+                    "{name} has a transparent desktop surface"
+                );
+                assert!(contrast(text, bg) >= 4.49, "{name}: text on {bg:?}");
+                assert!(contrast(muted, bg) >= 4.49, "{name}: muted text on {bg:?}");
+            }
+            assert!(
+                contrast(text, rgba_of(theme.selection)) >= 4.49,
+                "{name}: selected text"
+            );
+            for bg in [theme.action, theme.action_hover] {
+                assert!(
+                    contrast(rgba_of(theme.action_text), rgba_of(bg)) >= 4.49,
+                    "{name}: action icon"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_and_syntax_stay_readable_for_every_theme() {
+        for name in morpheus::theme::ThemeRegistry::new().names() {
+            let theme = named(name).unwrap();
+            for ink in [
+                theme.markdown.heading,
+                theme.markdown.link,
+                theme.markdown.quote,
+                theme.markdown.code,
+                theme.markdown.code_block,
+                theme.markdown.table_header,
+                theme.syntax.comment,
+                theme.syntax.keyword,
+                theme.syntax.function,
+                theme.syntax.string,
+                theme.syntax.number,
+                theme.syntax.data_type,
+            ] {
+                for bg in [theme.canvas, theme.surface, theme.hover] {
+                    assert!(
+                        contrast(rgba_of(ink), rgba_of(bg)) >= 4.49,
+                        "{name}: content color {:?} on {:?}",
+                        rgba_of(ink),
+                        rgba_of(bg)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn errors_remain_readable_on_chat_cards_and_controls() {
+        for name in morpheus::theme::ThemeRegistry::new().names() {
+            let theme = named(name).unwrap();
+            for bg in [
+                theme.canvas,
+                theme.panel,
+                theme.surface,
+                theme.menu,
+                theme.hover,
+                theme.selected,
+                theme.error_surface,
+            ] {
+                assert!(
+                    contrast(rgba_of(theme.error), rgba_of(bg)) >= 4.49,
+                    "{name}: error text on {:?}",
+                    rgba_of(bg)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn readable_accents_keep_hues_that_already_have_contrast() {
+        let black = RGBA::from_ints(0, 0, 0, 255);
+        let white = RGBA::from_ints(255, 255, 255, 255);
+        let blue = RGBA::from_ints(100, 190, 255, 255);
+        assert_eq!(readable_accent(blue, white, &[black]), blue);
+    }
 
     #[test]
     fn every_shared_theme_has_a_desktop_palette() {

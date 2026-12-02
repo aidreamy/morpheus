@@ -26,11 +26,9 @@ fn logo_color(theme: &Theme, name: &str) -> Hsla {
         return theme.text;
     };
     let brand = palette.primary;
-    if brand.r.max(brand.g).max(brand.b) < 90 {
-        theme.text
-    } else {
-        rgb(u32::from(brand.r) << 16 | u32::from(brand.g) << 8 | u32::from(brand.b)).into()
-    }
+    let preferred =
+        rgb(u32::from(brand.r) << 16 | u32::from(brand.g) << 8 | u32::from(brand.b)).into();
+    theme::semantic_color(preferred, theme)
 }
 
 pub(super) fn with_tooltip(name: &str, element: Stateful<Div>) -> Stateful<Div> {
@@ -80,5 +78,36 @@ impl Render for AgentTooltip {
             .text_color(theme.text)
             .text_size(px(12.))
             .child(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_logos_are_visible_in_every_theme() {
+        for name in morpheus::theme::ThemeRegistry::new().names() {
+            let theme = theme::named(name).unwrap();
+            for agent in [
+                "gemini", "goose", "opencode", "kilo", "cline", "devin", "claude", "codex",
+                "copilot", "qwen",
+            ] {
+                let color = logo_color(&theme, agent);
+                for bg in [
+                    theme.canvas,
+                    theme.panel,
+                    theme.surface,
+                    theme.menu,
+                    theme.hover,
+                    theme.selected,
+                ] {
+                    assert!(
+                        theme::contrast_hsla(color, bg) >= 4.49,
+                        "{name}: {agent} on {bg:?}"
+                    );
+                }
+            }
+        }
     }
 }

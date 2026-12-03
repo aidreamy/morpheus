@@ -318,6 +318,33 @@ impl AgentProfile {
     }
 }
 
+/// Project the neutral harness view of an instance onto the card profile:
+/// the instance provides every fact the card renders, this module only adds
+/// the user confidence and the grouping key.
+impl From<crate::harness::agent_instance::AgentInstance> for AgentProfile {
+    fn from(instance: crate::harness::agent_instance::AgentInstance) -> Self {
+        Self {
+            id: instance.id,
+            agent: instance.agent,
+            model: instance.model,
+            provider: instance.provider,
+            reasoning: instance.reasoning,
+            mode: instance
+                .mode
+                .map(|mode| format!("{mode:?}"))
+                .unwrap_or_default(),
+            session_mode: instance.session_mode,
+            cwd: instance.cwd,
+            worktree: instance.worktree,
+            busy: instance.busy,
+            bound: instance.bound,
+            commands: instance.commands,
+            observed: instance.tools,
+            ..Default::default()
+        }
+    }
+}
+
 fn qualified_model(provider: Option<&str>, model: Option<&str>) -> Option<String> {
     let model = model?;
     match provider.filter(|provider| !provider.is_empty()) {
@@ -745,6 +772,26 @@ mod tests {
             mode: "Build".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_instance_projects_onto_the_card_profile() {
+        let instance = crate::harness::AgentInstance {
+            id: "morpheus".into(),
+            agent: "morpheus".into(),
+            kind: crate::harness::AgentKind::Manager,
+            model: Some("auto".into()),
+            mode: Some(crate::harness::Mode::Yolo),
+            commands: vec!["review".into()],
+            tools: ["read".into()].into(),
+            ..Default::default()
+        };
+        let profile = AgentProfile::from(instance);
+        assert_eq!(profile.id, "morpheus");
+        assert_eq!(profile.mode, "Yolo");
+        assert_eq!(profile.model.as_deref(), Some("auto"));
+        assert_eq!(profile.commands, ["review"]);
+        assert_eq!(profile.observed, ["read".into()].into());
     }
 
     #[test]

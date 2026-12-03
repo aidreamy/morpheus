@@ -4,6 +4,7 @@
 //! internal harness tools, local morpheus-tools, and external MCP servers.
 
 pub mod agent_coworkers;
+pub mod agent_instance;
 pub mod agent_mode;
 pub mod background;
 pub mod checkup;
@@ -22,6 +23,7 @@ pub mod truncate;
 #[cfg(test)]
 mod test;
 
+pub use agent_instance::{AgentInstance, AgentKind};
 pub use checkup::{Checkup, TerminationDecision, TerminationVerdict};
 pub use context::{ContextDisplayInfo, ContextManager, ContextManagerState};
 pub use core::ManualCompactionOutcome;

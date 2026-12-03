@@ -814,6 +814,41 @@ async fn prompt_mode_indicator_follows_the_focused_pane() {
 /// Manager and Command never reach a pane, so opening `/agents` from one of
 /// them starts every fresh pane in Yolo - never in the workspace mode - and
 /// the card/profile reports that same mode.
+/// The internal morpheus pane is an agent instance like any other: the
+/// manager must see a card for it (mode, model, tools), not just its name in
+/// the availability list.
+#[tokio::test]
+async fn manager_pane_reaches_the_agent_cards() {
+    use morpheus::harness::Mode;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("t".into(), "t".into(), 0);
+    app.state.current_session_id = Some("t".into());
+    app.state.mode = Mode::Manager;
+    app.llm_config.model = Some("auto".into());
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "morpheus".into(),
+        instances: 1,
+    }]);
+
+    let split = app.agents_split.as_ref().unwrap();
+    let profile = app.pane_profile(split, 0).unwrap();
+    assert_eq!(profile.id, "morpheus");
+    assert_eq!(profile.agent, "morpheus");
+    assert_eq!(profile.mode, "Yolo");
+    assert_eq!(
+        profile.model.as_deref(),
+        Some("auto"),
+        "a manager pane's card names the model its turns run on"
+    );
+
+    let cards = morpheus::agent_profiles::render_cards(&[profile]).unwrap();
+    assert!(cards.contains("**morpheus**"), "{cards}");
+    assert!(cards.contains("mode Yolo"), "{cards}");
+}
+
 #[tokio::test]
 async fn panes_created_in_workspace_modes_start_in_yolo() {
     use morpheus::harness::Mode;

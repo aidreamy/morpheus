@@ -22,14 +22,12 @@ impl App {
         index: usize,
     ) -> Option<AgentProfile> {
         let pane = split.panes.get(index)?;
-        if pane.agent == MANAGER_LABEL {
-            return None;
-        }
+        let is_manager = pane.agent == MANAGER_LABEL;
         let info = pane.session_info.as_ref();
         let options = pane.config_options.as_deref().unwrap_or_default();
         let model_option_id = morpheus::coordinator::turn::model_option_id(options);
-        let model_option = model_option_id
-            .and_then(|id| options.iter().find(|option| option.id == id));
+        let model_option =
+            model_option_id.and_then(|id| options.iter().find(|option| option.id == id));
         let reported = info
             .and_then(|info| info.model.as_deref())
             .filter(|model| !model.is_empty());
@@ -43,17 +41,42 @@ impl App {
         // that never picked, so it must not become the confidence identity.
         let picked = model_option_id
             .is_some_and(|id| pane.picked_config_ids.iter().any(|picked| picked == id));
+        // The pane's own `/models` pick (a manager pane) is a confirmation of
+        // its configured serving triple, exactly like a harness report is for
+        // an ACP pane.
+        let selected = pane.model_selection.as_ref();
         let model = reported
             .or(configured)
-            .or_else(|| self.agents_model_picks.get(&pane.agent))
-            .map(str::to_owned);
-        let model_shared = model.is_some() && reported.is_none() && !picked;
-        let mut profile = AgentProfile {
+            .map(str::to_owned)
+            .or_else(|| {
+                selected
+                    .map(|selection| selection.model.clone())
+                    .filter(|model| !model.is_empty())
+            })
+            .or_else(|| self.agents_model_picks.get(&pane.agent).map(str::to_owned))
+            // A manager pane's turns run on the GLOBAL config unless it made
+            // its own pick; that model is the truthful answer for its card.
+            .or_else(|| {
+                is_manager
+                    .then(|| self.llm_config.model.clone())
+                    .flatten()
+                    .filter(|model| !model.is_empty())
+            });
+        let model_shared = model.is_some() && reported.is_none() && !picked && selected.is_none();
+        let profile = AgentProfile::from(morpheus::harness::agent_instance::AgentInstance {
             id: split.pane_registry_id(index)?,
             agent: pane.agent.clone(),
+            kind: if is_manager {
+                morpheus::harness::AgentKind::Manager
+            } else {
+                morpheus::harness::AgentKind::External
+            },
             model,
-            model_shared,
-            provider: info.and_then(|info| info.provider.clone()),
+            provider: info.and_then(|info| info.provider.clone()).or_else(|| {
+                selected
+                    .map(|selection| selection.provider.clone())
+                    .filter(|provider| !provider.is_empty())
+            }),
             reasoning: options
                 .iter()
                 .find(|option| {
@@ -62,8 +85,9 @@ impl App {
                         && !option.current.is_empty()
                 })
                 .map(|option| option.current.clone())
-                .or_else(|| info.and_then(|info| info.reasoning.clone())),
-            mode: format!("{:?}", pane.effective_mode(self.state.mode)),
+                .or_else(|| info.and_then(|info| info.reasoning.clone()))
+                .or_else(|| selected.and_then(|selection| selection.reasoning.clone())),
+            mode: Some(pane.effective_mode(self.state.mode)),
             session_mode: (!pane.mode_current.is_empty()).then(|| pane.mode_current.clone()),
             cwd: pane_effective_cwd(pane, &self.state.working_directory),
             worktree: pane.worktree.as_ref().map(|tree| tree.name.clone()),
@@ -75,9 +99,10 @@ impl App {
                 .flatten()
                 .map(|command| command.name.clone())
                 .collect(),
-            observed: pane.observed_tools.clone(),
-            ..Default::default()
-        };
+            tools: pane.observed_tools.clone(),
+        });
+        let mut profile = profile;
+        profile.model_shared = model_shared;
         profile.confidence = self.setup.agent_confidence.get(&profile);
         Some(profile)
     }

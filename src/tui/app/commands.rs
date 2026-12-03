@@ -310,12 +310,16 @@ impl App {
                         .collect()
                 })
                 .unwrap_or_default();
-        let profiles = panes
+        // Only external panes are probed: a manager pane's card is built
+        // from the harness facts above, and probing "morpheus" would spawn
+        // this very binary as an external agent.
+        let probe: Vec<_> = panes
             .iter()
+            .filter(|pane| !pane.is_manager)
             .filter_map(|pane| pane.profile.clone())
-            .collect::<Vec<_>>();
+            .collect();
         if !cfg!(test) {
-            morpheus::agent_profiles::discover(&profiles, &self.tokio_handle);
+            morpheus::agent_profiles::discover(&probe, &self.tokio_handle);
         }
         morpheus::harness::agent_coworkers::set_coworkers(panes);
         self.wake_main_agent_with_reports(None);

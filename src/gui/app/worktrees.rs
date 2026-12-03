@@ -112,6 +112,9 @@ impl Desktop {
                         let action = match binding {
                             Binding::Created => "Created worktree",
                             Binding::Adopted => "Attached to worktree",
+                            // `create_or_adopt` (the only engine call here)
+                            // never reports the branch-addressed reuse.
+                            Binding::Reused | Binding::Switched => "Opened worktree",
                         };
                         let message =
                             format!("{action} {} · {}", worktree.branch, worktree.path.display());

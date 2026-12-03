@@ -332,9 +332,18 @@ pub(crate) fn close_report_wait(
 /// What an `agents_worktree` ask does to its target coworker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeAction {
-    /// Create a temp worktree from the coworker's current HEAD and pin the
-    /// coworker to it.
+    /// Bind the coworker to the worktree carrying a branch, REUSING whatever
+    /// already exists (its own checkout, an existing one on that branch, or
+    /// its own directory switched to the branch). Creating a checkout is the
+    /// last resort, not the normal path.
     Assign,
+    /// Merge the session repo's CURRENT branch into the coworker's branch
+    /// (fast-forward when possible), keeping the coworker's own commits.
+    Sync,
+    /// Move the coworker's branch onto the session repo's current branch,
+    /// dropping the commits that were only on it. The destructive twin of
+    /// [`Self::Sync`]; always supervised by the user.
+    Reset,
     /// Drop the pin - the coworker returns to the session's cwd. Nothing on
     /// disk is removed (the same semantics as the user's `/worktree exit`).
     Clear,
@@ -367,8 +376,17 @@ impl WorktreeAction {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Assign => "assign",
+            Self::Sync => "sync",
+            Self::Reset => "reset",
             Self::Clear => "clear",
         }
+    }
+
+    /// Whether the ask reads `branch` (only `assign` names a branch; the
+    /// others act on the pane's existing binding).
+    #[must_use]
+    pub const fn takes_branch(self) -> bool {
+        matches!(self, Self::Assign)
     }
 }
 
@@ -388,10 +406,11 @@ pub struct WorktreeOp {
     /// The target's identity, stamped at enqueue (same rule as
     /// [`AgentCoworkerRequest::coworker_id`]).
     pub coworker_id: u64,
-    /// Assign or clear.
+    /// Bind, realign, or clear.
     pub action: WorktreeAction,
-    /// The branch name for `Assign` (its slug names the temp directory).
-    /// `None` on `Clear`.
+    /// The branch `Assign` binds to (its slug names a newly created
+    /// directory). `None` on `sync`/`reset` - they act on the pane's current
+    /// binding - and on `Clear`.
     pub branch: Option<String>,
     /// Which loop parked the op - routes the outcome delivery home. Always
     /// [`MAIN`] in practice: `agents_worktree` is stripped from every coworker
@@ -1443,13 +1462,13 @@ fn claim_redirect(coworker_id: u64, end: AgentCoworkerTurnEnd) -> u32 {
 ///
 /// An unknown coworker id (the model guessed a name that is not bound - the
 /// error names the known ids so the model can correct itself), an `Assign`
-/// without a usable `name`, or a `name` the worktree engine would refuse at
-/// its git argument (leading dash, whitespace, control characters) -
+/// without a usable `branch`, or a `branch` the worktree engine would refuse
+/// at its git argument (leading dash, whitespace, control characters) -
 /// refused HERE so nothing parks.
 pub fn enqueue_worktree_op(
     coworker: &str,
     action: WorktreeAction,
-    name: Option<&str>,
+    branch: Option<&str>,
     requester: &'static str,
 ) -> Result<String, String> {
     let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
@@ -1464,12 +1483,11 @@ pub fn enqueue_worktree_op(
             "no pane '{coworker}' in this session's /agents split; known panes: {known:?}"
         ));
     };
-    let name = name.map(str::trim).filter(|n| !n.is_empty());
-    if action == WorktreeAction::Assign {
-        let Some(name) = name else {
+    let branch = branch.map(str::trim).filter(|n| !n.is_empty());
+    if action.takes_branch() {
+        let Some(branch) = branch else {
             return Err(
-                "`agents_worktree` assign requires `name` - the branch the new worktree checks \
-                 out (its slug also names the worktree directory)."
+                "`agents_worktree` assign requires `branch` - the branch the coworker works on."
                     .to_string(),
             );
         };
@@ -1477,7 +1495,7 @@ pub fn enqueue_worktree_op(
         // set, same sentence, one place to change it. Refused BEFORE
         // parking so the tool result is the immediate refusal and the
         // model corrects itself in place.
-        if let Err(error) = crate::git::worktree::validate_name(name) {
+        if let Err(error) = crate::git::worktree::validate_name(branch) {
             return Err(error.to_string());
         }
     }
@@ -1488,7 +1506,7 @@ pub fn enqueue_worktree_op(
         coworker: coworker.to_string(),
         coworker_id: target_coworker_id,
         action,
-        branch: name.map(str::to_string),
+        branch: branch.filter(|_| action.takes_branch()).map(str::to_string),
         requester,
     };
     state.ops.push_back(op);
@@ -2060,7 +2078,7 @@ pub fn context_block() -> Option<String> {
         "## Agents Panes\n\
          The /agents coworkers currently bound to this session - address each \
          by its coworker id (`agents_call` to message one, `agents_worktree` to \
-         move one into or out of a git worktree):\n",
+         bind one to a worktree, realign it with the current branch, or clear it):\n",
     );
     for coworker in coworkers
         .iter()
@@ -2093,7 +2111,7 @@ pub fn context_block() -> Option<String> {
         .collect();
     if let Some(cards) = crate::agent_profiles::render_cards(&profiles) {
         block.push_str(&cards);
-        block.push_str("Choose a pane whose tools and permissions fit the task. Respect approvals at every confidence level. Prefer low confidence for inspection or reversible work, and high or max for complex work with verification. Use a comparable published benchmark to break ties. Pick one agent for small or sequential work. Delegate only independent work in parallel, in separate worktrees when editing. Keep the fan-out within the time, cost and concurrency budget of the task. If reports disagree, ask for independent verification. Explain the choice briefly to the user.\n");
+        block.push_str("Choose a pane whose tools and permissions fit the task. Respect approvals at every confidence level. Prefer low confidence for inspection or reversible work, and high or max for complex work with verification. Use a comparable published benchmark to break ties. Pick one agent for small or sequential work. Delegate only independent work in parallel, each agent in its own worktree. Keep the fan-out within the time, cost and concurrency budget of the task. If reports disagree, ask for independent verification. Explain the choice briefly to the user.\n");
     }
     // Task board (F1): surface the 5 most relevant tasks to the coordinator.
     let tasks = task_list();
@@ -2321,27 +2339,36 @@ pub fn agents_worktree_tool() -> super::core::HarnessTool {
     super::core::HarnessTool {
         name: "agents_worktree".into(),
         description: format!(
-            "Move one of this session's /agents panes into (or out of) a git worktree, so it \
-             works on its own branch without touching the session's working tree.\n\
-             `coworker` is the addressable coworker id ({pane_list}); `action` is `assign` (isolate the \
-             coworker in a NEW temp worktree under the system temp dir, checking out branch \
-             `name` from the session repo's current HEAD) or `clear` (drop the binding - the \
-             coworker returns to the session's working directory; the worktree and its branch are \
-             KEPT on disk, never removed here).\n\
+            "Put a pane of this session's /agents split in a git worktree, move it, realign it \
+             with the session's branch, or take it out. `pane` is a coworker id ({pane_list}).\n\
+             ## Actions\n\
+             - `assign` (with `branch`): bind the pane to the worktree that has `branch` checked \
+             out, reusing what exists - its own worktree when already on `branch` (nothing \
+             changes), an existing worktree on `branch` (the pane continues in that checkout, \
+             files included), its own checkout switched to `branch`, and only as a last resort a \
+             new checkout under the system temp dir (branched from the repo's current HEAD).\n\
+             - `sync`: merge the session repo's CURRENT branch into the pane's branch (fast-forward \
+             when possible), so the pane picks up a merge that already landed. Its own commits \
+             are kept.\n\
+             - `reset`: move the pane's branch onto the session repo's current branch, DROPPING the \
+             commits that were only on it. Use only when that work already landed elsewhere \
+             (squash/merge) or the user asked; the user always approves it first.\n\
+             - `clear`: drop the binding - the pane returns to the session's working directory. The \
+             worktree and its branch stay on disk.\n\
              ## Rules\n\
-             - `name` (required on `assign`): the branch to check out. Its slug also names the \
-             worktree directory. Collisions auto-suffix (`-2`, `-3`, …).\n\
-             - NO path parameter: the worktree location is morpheus's temp root - the user picks \
-             explicit locations via their own `/worktree` command, never you.\n\
-             - The coworker (and you) learn the new cwd automatically before the coworker's next task: \
-             include this in your delegation message when you assign one.\n\
-             - The coworker's UNCOMMITTED work is not carried along - assign a coworker BEFORE it \
-             starts editing, or after it committed.\n\
-             - Rebinding a coworker the USER assigned to a worktree opens the session permission \
-             box (Allow / Allow Once / Deny) the user must answer - their binding, their call \
-             (even in autonomous runs) - and THIS tool call pauses until they do. The call's \
-             result IS the outcome: success text on Allow, a refusal explanation on Deny. If \
-             the turn is stopped while the box is open, the ask stays parked and its outcome \
+             - One agent, one worktree: `assign` once when you hand the agent its work and keep \
+             that binding for the agent's whole life. Never create a worktree per task.\n\
+             - `assign` to a different branch, `sync` and `reset` refuse a worktree with uncommitted \
+             tracked changes - have the agent commit first.\n\
+             - Uncommitted files do not follow a pane: assign it before it edits, or after it \
+             committed. Its cwd changes, so state the new cwd in your next message to it.\n\
+             - Two panes never share one checkout: assigning a branch another pane already holds is \
+             refused naming that pane. Clear it first if the work moved on.\n\
+             - No path parameter: new worktrees live in morpheus's temp root - the user picks \
+             explicit locations with their own `/worktree` command, never you.\n\
+             - A binding the USER made is theirs: `assign`/`sync`/`clear` on it open the session \
+             permission box (Allow / Allow Once / Deny) and this call pauses for the answer. The \
+             result IS the outcome; a stop while the box is open parks the ask and its outcome \
              arrives later as an [automated notification]."
         ),
         input_schema: serde_json::json!({
@@ -2349,17 +2376,17 @@ pub fn agents_worktree_tool() -> super::core::HarnessTool {
             "properties": {
                 "pane": {
                     "type": "string",
-                    "description": "The pane to (re)bind. Must be one of the ids listed in the description.",
+                    "description": "The pane to act on. Must be one of the ids listed in the description.",
                     "enum": pane_enum,
                 },
                 "action": {
                     "type": "string",
-                    "enum": ["assign", "clear"],
-                    "description": "assign = isolate the pane in a new temp worktree on branch `name`; clear = drop the binding (nothing is deleted on disk).",
+                    "enum": ["assign", "sync", "reset", "clear"],
+                    "description": "assign = bind the pane to `branch`'s worktree, reusing an existing checkout; sync = merge the session's current branch into the pane's branch; reset = move the pane's branch onto the session's current branch, dropping its unmerged commits; clear = drop the binding (nothing is deleted on disk).",
                 },
-                "name": {
+                "branch": {
                     "type": "string",
-                    "description": "Required on `assign`: the branch name the new worktree checks out (also names the worktree directory). Ignored on clear.",
+                    "description": "Required on `assign`: the branch the pane works on. Ignored by sync, reset and clear, which act on the pane's current binding.",
                 },
             },
             "required": ["pane", "action"],

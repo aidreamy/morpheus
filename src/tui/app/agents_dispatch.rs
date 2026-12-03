@@ -339,13 +339,16 @@ fn assign_focused_pane_worktree(app: &mut App, path: Option<&str>, branch: &str)
     let Some(pane_index) = app.agents_split.as_ref().and_then(|split| split.focused) else {
         return;
     };
-    if app
+    // The target pane's IDENTITY, not its index: the duplicate-check has to
+    // read every pane (live AND parked), where an index means nothing.
+    let Some(pane_id) = app
         .agents_split
         .as_ref()
-        .is_none_or(|split| pane_index >= split.panes.len())
-    {
+        .and_then(|split| split.panes.get(pane_index))
+        .map(|pane| pane.id)
+    else {
         return;
-    }
+    };
     match morpheus::git::worktree::create_or_adopt(
         &repo,
         branch,
@@ -358,7 +361,7 @@ fn assign_focused_pane_worktree(app: &mut App, path: Option<&str>, branch: &str)
             // exists to prevent - and this became reachable once adoption
             // replaced the `PathExists` refusal that used to block a second
             // bind at the same path.
-            if let Some(holder) = worktree_holder(app, &worktree.path, Some(pane_index), false) {
+            if let Some(holder) = worktree_holder(app, &worktree.path, Some(pane_id), false) {
                 app.toast_state.show(ToastOptions {
                     title: Some("Worktree".into()),
                     message: format!(
@@ -423,13 +426,19 @@ fn adoption_toast(
             worktree.path.display(),
             worktree.branch
         )),
+        // `/worktree add` is the explicit-path form (and always starts from
+        // the pane's current binding): the reuse ladder's two other outcomes
+        // belong to the branch-addressed agent path.
+        morpheus::git::worktree::Binding::Reused | morpheus::git::worktree::Binding::Switched => {
+            None
+        }
     }
 }
 
 /// Which agent ALREADY works in `path`, if any: the MAIN agent's session
-/// binding, or another pane's. `except_pane` skips the pane being re-bound,
-/// so a second `add` on the SAME pane stays allowed (it is how a pane moves
-/// between checkouts).
+/// binding, or another pane's. `except_pane_id` skips the pane being
+/// re-bound BY IDENTITY (`AgentPane::id`) - an index cannot identify a pane
+/// across the live/parked slots, and a recycled label must never act as one.
 ///
 /// Two loops in one checkout edit each other's files - the exact failure
 /// pane isolation exists to prevent. `PathExists` used to make this
@@ -444,7 +453,7 @@ fn adoption_toast(
 fn worktree_holder(
     app: &App,
     path: &std::path::Path,
-    except_pane: Option<usize>,
+    except_pane_id: Option<u64>,
     except_main: bool,
 ) -> Option<String> {
     use morpheus::git::worktree::same_path;
@@ -459,17 +468,14 @@ fn worktree_holder(
     if main_bound {
         return Some("The main agent".to_string());
     }
-    // LIVE first (its indices are the ones `except_pane` refers to), then the
-    // parked set, which has no focused pane and therefore no exception.
-    for (slot, split) in [app.agents_split.as_ref(), app.parked_agents_split.as_ref()]
-        .into_iter()
-        .enumerate()
-    {
+    // LIVE first, then the parked set: the identity check skips the pane
+    // being re-bound wherever it lives.
+    for split in [app.agents_split.as_ref(), app.parked_agents_split.as_ref()] {
         let Some(split) = split else {
             continue;
         };
         for (index, pane) in split.panes.iter().enumerate() {
-            if slot == 0 && except_pane == Some(index) {
+            if except_pane_id == Some(pane.id) {
                 continue;
             }
             let bound = pane
@@ -639,73 +645,195 @@ fn clear_focused_pane_worktree(app: &mut App) {
 }
 
 impl App {
-    /// The App-side `agents_worktree` assign: create the worktree (temp
-    /// root - the agent NEVER picks a path), stamp the binding
-    /// `AssignedBy::Agent`, flag the handoff (the pane's next turn carries
-    /// the context summary across the cwd move) and re-sync + persist -
-    /// the SAME side effects as the user's `/worktree add`, difference
-    /// being only who is asking. The `Result` IS the op's outcome text for
-    /// the asking loop's delivery.
+    /// The App-side `agents_worktree` assign: bind the pane to `branch`
+    /// through the engine's reuse ladder ([`morpheus::git::worktree::attach`]) -
+    /// its own checkout when it is already there, an existing checkout on that
+    /// branch, its own directory switched to the branch, and only then a new
+    /// managed-root worktree (the agent NEVER picks a path). Stamps the
+    /// binding `AssignedBy::Agent`, flags the handoff ONLY when the cwd
+    /// actually moved, and re-sync + persist. The `Result` IS the op's outcome
+    /// text for the asking loop's delivery.
     fn assign_pane_worktree_for_agent(
         &mut self,
         pane_index: usize,
         branch: &str,
     ) -> Result<String, String> {
         let repo = std::path::PathBuf::from(&self.state.working_directory);
+        let Some((current, agent_label, pane_id)) =
+            either_split(&self.agents_split, &self.parked_agents_split)
+                .and_then(|split| split.panes.get(pane_index))
+                .map(|pane| (pane.worktree.clone(), pane.agent.clone(), pane.id))
+        else {
+            return Err("the target pane is not addressable anymore".to_string());
+        };
+        let (worktree, binding) = match morpheus::git::worktree::attach(
+            &repo,
+            branch,
+            current.as_ref(),
+            morpheus::git::worktree::AssignedBy::Agent,
+        ) {
+            Ok(attached) => attached,
+            Err(error) => {
+                // Only the REFUSAL speaks (same rule as the user's command):
+                // the outcome text itself is the delivery the asking loop
+                // receives.
+                self.toast_state.show(ToastOptions {
+                    title: Some("Worktree".into()),
+                    message: format!("{error}"),
+                    variant: ToastVariant::Error,
+                    duration_ms: 8000,
+                });
+                return Err(format!("{error}"));
+            }
+        };
+        // Two loops in one checkout edit each other's files - the exact
+        // failure pane isolation exists to prevent. Now that `assign` ADOPTS
+        // an existing checkout by branch, a second pane could land in a tree
+        // another agent owns, so the guard is explicit and names the holder.
+        if let Some(holder) = worktree_holder(self, &worktree.path, Some(pane_id), false) {
+            let message = format!(
+                "{holder} already works in {} - two agents in one checkout edit each other's \
+                 files; clear that pane first, or assign another branch",
+                worktree.path.display()
+            );
+            self.toast_state.show(ToastOptions {
+                title: Some("Worktree".into()),
+                message: message.clone(),
+                variant: ToastVariant::Error,
+                duration_ms: 8000,
+            });
+            return Err(message);
+        }
+        let moved = current
+            .as_ref()
+            .is_none_or(|bound| !morpheus::git::worktree::same_path(&bound.path, &worktree.path));
+        let message = match binding {
+            morpheus::git::worktree::Binding::Created => format!(
+                "Pane isolated: {agent_label} now works in {} (branch {}). Keep this worktree for \
+                 the agent's whole life: delegate its next task to the same pane.",
+                worktree.path.display(),
+                worktree.branch
+            ),
+            morpheus::git::worktree::Binding::Adopted => format!(
+                "Pane {agent_label} joined the existing worktree {} (branch {}) - it continues in \
+                 that checkout, files included.",
+                worktree.path.display(),
+                worktree.branch
+            ),
+            morpheus::git::worktree::Binding::Switched => format!(
+                "Pane {agent_label} moved its worktree {} to branch {}; the previous branch and \
+                 its commits are kept.",
+                worktree.path.display(),
+                worktree.branch
+            ),
+            morpheus::git::worktree::Binding::Reused => format!(
+                "Pane {agent_label} already works in {} on branch {} - nothing changed.",
+                worktree.path.display(),
+                worktree.branch
+            ),
+        };
+        // The idempotent case is a REAL no-op: nothing on disk moved, and the
+        // binding is left exactly as it was - re-stamping it would silently
+        // drop a USER's authority over their own pane.
+        if binding == morpheus::git::worktree::Binding::Reused {
+            return Ok(message);
+        }
         let Some((pane_index, split)) = focused_agent_pane_at_mut(self, pane_index) else {
             return Err("the target pane is not addressable anymore".to_string());
         };
-        // The agent NEVER picks a path, so its ask always lands in the
-        // managed temp root and always CREATES: `create_or_adopt` is used
-        // for the one code path, and the `Binding` is asserted here rather
-        // than ignored - an agent ask that silently adopted somebody's
-        // checkout would be a bug, not a feature.
-        let outcome = match morpheus::git::worktree::create_or_adopt(
-            &repo,
-            branch,
-            None,
-            morpheus::git::worktree::AssignedBy::Agent,
-        ) {
-            Ok((worktree, morpheus::git::worktree::Binding::Created)) => {
-                let agent_label = split.panes[pane_index].agent.clone();
-                let message = format!(
-                    "Pane isolated: {agent_label} now works in {} (branch {}).",
-                    worktree.path.display(),
-                    worktree.branch
-                );
-                let pane = &mut split.panes[pane_index];
-                pane.worktree = Some(worktree);
-                pane.observed_tools.clear();
-                pane.worktree_handoff_pending = true;
-                Ok(message)
-            }
-            // Unreachable by construction (the branch above passes no path,
-            // and adoption requires one), but handled EXPLICITLY rather than
-            // with a wildcard so the invariant is stated instead of assumed:
-            // if a future change ever lets an agent ask for a path, this
-            // arm fails loudly rather than quietly reporting an adoption as
-            // a creation.
-            Ok((worktree, morpheus::git::worktree::Binding::Adopted)) => Err(format!(
-                "internal: an agent worktree ask must never adopt (it has no path); got {} ({})",
-                worktree.path.display(),
-                worktree.branch
-            )),
-            Err(error) => Err(format!("{error}")),
+        let pane = &mut split.panes[pane_index];
+        pane.observed_tools.clear();
+        if moved {
+            pane.worktree_handoff_pending = true;
+        }
+        pane.worktree = Some(worktree);
+        self.sync_agents_pane_registry();
+        persist_pane_refs(self);
+        Ok(message)
+    }
+
+    /// The App-side `agents_worktree` sync/reset: align the pane's bound
+    /// worktree with the session repo's current branch. The BINDING is
+    /// untouched (same branch, same authority, same cwd) - only the branch's
+    /// history and the checkout's files move - so there is no handoff to flag
+    /// and nothing about the binding to persist.
+    fn align_pane_worktree_for_agent(
+        &mut self,
+        pane_index: usize,
+        reset: bool,
+    ) -> Result<String, String> {
+        let repo = std::path::PathBuf::from(&self.state.working_directory);
+        let Some((binding, agent_label)) =
+            either_split(&self.agents_split, &self.parked_agents_split)
+                .and_then(|split| split.panes.get(pane_index))
+                .map(|pane| (pane.worktree.clone(), pane.agent.clone()))
+        else {
+            return Err("the target pane is not addressable anymore".to_string());
         };
-        if outcome.is_ok() {
-            self.sync_agents_pane_registry();
-            persist_pane_refs(self);
-        } else if let Err(error) = &outcome {
-            // Only the REFUSAL speaks (same rule as the user's command): the
-            // outcome text itself is the delivery the asking loop receives.
+        let Some(binding) = binding else {
+            return Err("the pane has no worktree - assign one first".to_string());
+        };
+        let path = binding.path.display().to_string();
+        let branch = binding.branch.clone();
+        let outcome = if reset {
+            morpheus::git::worktree::reset(&repo, &binding).map(|outcome| {
+                if outcome.discarded == 0 {
+                    format!(
+                        "{agent_label} worktree {path} now matches {} - nothing was discarded.",
+                        outcome.base
+                    )
+                } else {
+                    format!(
+                        "{agent_label} worktree {path} was reset to {}; {} commit(s) left branch \
+                         {branch} and stay recoverable in its reflog.",
+                        outcome.base, outcome.discarded
+                    )
+                }
+            })
+        } else {
+            morpheus::git::worktree::sync(&repo, &binding).map(|outcome| {
+                if outcome.up_to_date {
+                    format!(
+                        "{agent_label} worktree {path} already contains {} - nothing merged.",
+                        outcome.base
+                    )
+                } else {
+                    format!(
+                        "Merged {} into branch {branch} for {agent_label} ({path}).",
+                        outcome.base
+                    )
+                }
+            })
+        };
+        if let Err(error) = &outcome {
             self.toast_state.show(ToastOptions {
                 title: Some("Worktree".into()),
-                message: error.clone(),
+                message: format!("{error}"),
                 variant: ToastVariant::Error,
                 duration_ms: 8000,
             });
         }
-        outcome
+        outcome.map_err(|error| format!("{error}"))
+    }
+
+    /// Execute a parked `agents_worktree` op against a resolved pane index -
+    /// the ONE place the drain and the permission resolver go through, so an
+    /// approved ask and an unsupervised one behave identically.
+    fn run_pane_worktree_op(
+        &mut self,
+        pane_index: usize,
+        op: &morpheus::harness::agent_coworkers::WorktreeOp,
+    ) -> Result<String, String> {
+        use morpheus::harness::agent_coworkers::WorktreeAction;
+        match op.action {
+            WorktreeAction::Assign => {
+                let branch = op.branch.clone().unwrap_or_default();
+                self.assign_pane_worktree_for_agent(pane_index, &branch)
+            }
+            WorktreeAction::Sync => self.align_pane_worktree_for_agent(pane_index, false),
+            WorktreeAction::Reset => self.align_pane_worktree_for_agent(pane_index, true),
+            WorktreeAction::Clear => self.clear_pane_worktree_for_agent(pane_index),
+        }
     }
 
     /// The App-side `agents_worktree` clear: drop the pane's binding (the
@@ -781,15 +909,7 @@ impl App {
                 if action == PermAction::Allow {
                     self.worktree_agent_grant = true;
                 }
-                match op.action {
-                    morpheus::harness::agent_coworkers::WorktreeAction::Assign => {
-                        let branch = op.branch.clone().unwrap_or_default();
-                        self.assign_pane_worktree_for_agent(pane_index, &branch)
-                    }
-                    morpheus::harness::agent_coworkers::WorktreeAction::Clear => {
-                        self.clear_pane_worktree_for_agent(pane_index)
-                    }
-                }
+                self.run_pane_worktree_op(pane_index, &op)
             }
             (true, None) => Err(format!(
                 "pane '{}' no longer exists - the binding cannot change",
@@ -2405,6 +2525,43 @@ impl App {
         }
     }
 
+    /// Whether `op` would rewrite the checkout a RUNNING turn is using:
+    /// `sync`/`reset` run git inside the pane's bound worktree, and `assign`
+    /// can switch that same worktree to another branch (the reuse ladder's
+    /// third rung). Adopting an existing worktree or creating a fresh one
+    /// never touches the pane's own tree, so those asks run immediately even
+    /// while the pane is busy.
+    ///
+    /// A classification failure (invalid name, git refusal) is not a reason
+    /// to hold the ask: the op runs and the engine reports that same failure
+    /// as its outcome.
+    fn worktree_op_touches_live_checkout(
+        &self,
+        pane_index: usize,
+        op: &morpheus::harness::agent_coworkers::WorktreeOp,
+    ) -> bool {
+        use morpheus::harness::agent_coworkers::WorktreeAction;
+        let Some(pane) = either_split(&self.agents_split, &self.parked_agents_split)
+            .and_then(|split| split.panes.get(pane_index))
+        else {
+            return false;
+        };
+        match op.action {
+            WorktreeAction::Sync | WorktreeAction::Reset => pane.worktree.is_some(),
+            WorktreeAction::Assign => {
+                let repo = std::path::PathBuf::from(&self.state.working_directory);
+                morpheus::git::worktree::would_switch_own_checkout(
+                    &repo,
+                    op.branch.as_deref().unwrap_or_default(),
+                    pane.worktree.as_ref(),
+                )
+                .unwrap_or(false)
+            }
+            // `clear` drops a binding; nothing on disk moves.
+            WorktreeAction::Clear => false,
+        }
+    }
+
     /// The `agents_worktree` op drain - the App-side half of the tool: pops
     /// parked asks from the pane registry, supervises them and executes
     /// them with the SAME engine calls and side effects as the user's own
@@ -2414,7 +2571,10 @@ impl App {
     /// Allow Once / Deny) - the user's supremacy over their own binding
     /// holds even in Yolo mode - and the drain parks until the box resolves
     /// it (`pending_worktree_confirmation`). Any other ask executes
-    /// immediately. The paused tool call consumes the outcome itself
+    /// immediately - unless the pane is mid-turn and the op would run git
+    /// inside the checkout that turn is using, in which case the ask stays
+    /// parked and retries when the pane frees (the compact drain's rule).
+    /// The paused tool call consumes the outcome itself
     /// (`take_ready_worktree_delivery`), so it becomes the tool result; a
     /// Worktree-kind delivery (`complete_worktree_op`) is only the fallback
     /// for an ask interrupted by a stop request.
@@ -2444,20 +2604,31 @@ impl App {
         let resolved =
             either_split(&self.agents_split, &self.parked_agents_split).and_then(|split| {
                 let index = split.pane_index_by_id(op.coworker_id)?;
-                let mut needs_confirmation = split.panes[index]
-                    .worktree
-                    .as_ref()
-                    .is_some_and(|w| w.assigned_by == morpheus::git::worktree::AssignedBy::User);
+                let pane = &split.panes[index];
+                let bound = pane.worktree.as_ref();
+                let mut needs_confirmation = match op.action {
+                    // A reset moves the pane's branch ref and can drop commits:
+                    // the one op that always passes the user's box, whoever
+                    // assigned the binding. A pane with no worktree bound has
+                    // nothing to destroy: it falls through to the plain
+                    // refusal instead of an empty prompt.
+                    morpheus::harness::agent_coworkers::WorktreeAction::Reset => bound.is_some(),
+                    _ => bound.is_some_and(|w| {
+                        w.assigned_by == morpheus::git::worktree::AssignedBy::User
+                    }),
+                };
                 // The user granted session-wide worktree permission
                 // ("Allow" on an earlier ask): the agent may rebind even
                 // User-assigned panes without asking again for the rest
-                // of this app run.
-                if self.worktree_agent_grant {
+                // of this app run. A reset is excluded - see above.
+                if self.worktree_agent_grant
+                    && op.action != morpheus::harness::agent_coworkers::WorktreeAction::Reset
+                {
                     needs_confirmation = false;
                 }
-                Some((index, needs_confirmation))
+                Some((index, pane.running, needs_confirmation))
             });
-        let Some((pane_index, needs_confirmation)) = resolved else {
+        let Some((pane_index, running, needs_confirmation)) = resolved else {
             let op = morpheus::harness::agent_coworkers::pop_worktree_op();
             if let Some(op) = op {
                 morpheus::harness::agent_coworkers::complete_worktree_op(
@@ -2467,6 +2638,16 @@ impl App {
             }
             return;
         };
+        // A live turn OWNS the pane's checkout, and these ops run git inside
+        // it: `require_clean` only proves the tree was clean when it ran, so
+        // it cannot stop the agent from writing files in the middle of a
+        // merge/reset (nor a turn that starts halfway through one). Do NOT
+        // pop - the ask stays parked and this drain retries on a later frame,
+        // running it once the pane frees. The permission box waits too: asking
+        // the user about a pane that cannot run the op yet is noise.
+        if running && self.worktree_op_touches_live_checkout(pane_index, &op) {
+            return;
+        }
         if needs_confirmation {
             // The user's binding, the user's call: open the SESSION
             // permission box (the same inline `PermissionDialog` the main
@@ -2476,19 +2657,30 @@ impl App {
             // worktree change, so the key/mouse resolution routes the
             // answer here instead of into the main loop's `perm_tx`
             // (this ask is resolved App-side, never by the harness).
+            let grant = "Allow for this whole session (the agent may then change any pane's \
+                         worktree binding), only this once, or deny?";
             let description = match op.action {
                 morpheus::harness::agent_coworkers::WorktreeAction::Assign => format!(
-                    "An agent asks to move pane '{}' into a NEW worktree on branch '{}'. \
-                     Allow for this whole session (the agent may then change any pane's \
-                     worktree binding), only this once, or deny?",
+                    "An agent asks to bind pane '{}' to worktree branch '{}' (it reuses the \
+                     existing checkout when there is one). {grant}",
                     op.coworker,
                     op.branch.as_deref().unwrap_or_default()
                 ),
+                morpheus::harness::agent_coworkers::WorktreeAction::Sync => format!(
+                    "An agent asks to merge your current branch into the worktree of pane '{}'. \
+                     {grant}",
+                    op.coworker
+                ),
+                morpheus::harness::agent_coworkers::WorktreeAction::Reset => format!(
+                    "An agent asks to RESET the worktree of pane '{}' onto your current branch, \
+                     dropping its commits that are not there. This cannot be undone from the \
+                     pane (the commits stay in the branch's reflog). Allow, only this once, or \
+                     deny?",
+                    op.coworker
+                ),
                 morpheus::harness::agent_coworkers::WorktreeAction::Clear => format!(
                     "An agent asks to move pane '{}' out of the worktree YOU assigned \
-                     (the binding is dropped; nothing on disk is deleted). Allow for this \
-                     whole session (the agent may then change any pane's worktree binding), \
-                     only this once, or deny?",
+                     (the binding is dropped; nothing on disk is deleted). {grant}",
                     op.coworker
                 ),
             };
@@ -2514,15 +2706,7 @@ impl App {
         let Some(op) = morpheus::harness::agent_coworkers::pop_worktree_op() else {
             return;
         };
-        let outcome = match op.action {
-            morpheus::harness::agent_coworkers::WorktreeAction::Assign => {
-                let branch = op.branch.clone().unwrap_or_default();
-                self.assign_pane_worktree_for_agent(pane_index, &branch)
-            }
-            morpheus::harness::agent_coworkers::WorktreeAction::Clear => {
-                self.clear_pane_worktree_for_agent(pane_index)
-            }
-        };
+        let outcome = self.run_pane_worktree_op(pane_index, &op);
         morpheus::harness::agent_coworkers::complete_worktree_op(&op, outcome);
     }
 

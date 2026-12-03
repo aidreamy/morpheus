@@ -1243,8 +1243,8 @@ impl SessionStore {
     }
 
     /// Every session id a LIVE parent session links into its `/agents` pane
-    /// set (`AgentPaneRef::Bound` inside `agents_panes`), across this CWD's
-    /// histories.
+    /// set (a pane's `session_id` inside `agents_panes`, bound or carrying
+    /// its own mode), across this CWD's histories.
     ///
     /// The link lives ONLY in the parent: a pane session carries no
     /// back-reference, so "is this session depended on?" is answered by
@@ -1272,8 +1272,8 @@ impl SessionStore {
                 .filter(|branch| !branch.deleted)
             {
                 for pane in branch.session.agents_panes.iter().flatten() {
-                    if let crate::types::AgentPaneRef::Bound { session_id, .. } = pane {
-                        linked.insert(session_id.clone());
+                    if let Some(session_id) = pane.session_id() {
+                        linked.insert(session_id.to_string());
                     }
                 }
                 // HIDDEN panes are still linked: hiding (Backspace) never
@@ -1282,8 +1282,8 @@ impl SessionStore {
                 // disk. Deleting the parent is what frees every pane,
                 // hidden ones included.
                 for hidden in &branch.session.agents_hidden {
-                    if let crate::types::AgentPaneRef::Bound { session_id, .. } = &hidden.pane {
-                        linked.insert(session_id.clone());
+                    if let Some(session_id) = hidden.pane.session_id() {
+                        linked.insert(session_id.to_string());
                     }
                 }
             }

@@ -81,8 +81,8 @@ use agent_client_protocol::schema::v1::{
     SetSessionModeRequest, StopReason, TextContent, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::{
-    AcpAgent, Agent as AcpRole, Client, ConnectionTo, Error as AcpError, ErrorCode, LineDirection,
-    on_receive_notification, on_receive_request,
+    AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, ConnectionTo, Error as AcpError, ErrorCode,
+    LineDirection, on_receive_notification, on_receive_request,
 };
 
 use super::events::SubagentEvent;
@@ -410,14 +410,94 @@ pub fn find_agent(agent: &str) -> Option<Agent> {
 ///
 /// On Windows, npm-style launch commands (`.cmd`/`.bat` shims, e.g. `npx`)
 /// are routed through `cmd /d /s /c …` (see [`windows_script_launcher`]).
+/// Build (and keep) a morpheus-owned XDG config home whose `devin/config.json`
+/// carries `permissions.ask` rules, so the Devin ACP process treats edits,
+/// shell commands and fetches as requiring approval. Returns the config home
+/// path (the value for `XDG_CONFIG_HOME`), or `None` when the home directory
+/// cannot be resolved.
+fn devin_acp_config_home() -> Option<String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()?;
+    let xdg_home = std::path::PathBuf::from(&home)
+        .join(".local")
+        .join("share")
+        .join("morpheus")
+        .join("devin-acp-xdg");
+    let config_dir = xdg_home.join("devin");
+    if std::fs::create_dir_all(&config_dir).is_err() {
+        return None;
+    }
+    // Seed from the user's own config so model/theme preferences survive,
+    // then force the ask rules on top.
+    let mut config: serde_json::Value = std::fs::read_to_string(
+        std::path::PathBuf::from(&home).join(".config").join("devin").join("config.json"),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str(&raw).ok())
+    .unwrap_or_else(|| serde_json::json!({ "version": 1 }));
+    if config.get("version").is_none() {
+        config["version"] = serde_json::json!(1);
+    }
+    if config.get("shell").is_none() {
+        config["shell"] = serde_json::json!({ "setup_complete": true });
+    }
+    let permissions = config
+        .get_mut("permissions")
+        .and_then(|p| p.as_object_mut());
+    if let Some(perms) = permissions {
+        perms.insert("ask".to_string(), serde_json::json!(["Write()", "Edit()", "exec", "Fetch()"]));
+    } else {
+        config["permissions"] = serde_json::json!({
+            "allow": [],
+            "deny": [],
+            "ask": ["Write()", "Edit()", "exec", "Fetch()"]
+        });
+    }
+    let config_path = config_dir.join("config.json");
+    let serialized = serde_json::to_string_pretty(&config).ok()?;
+    std::fs::write(&config_path, serialized).ok()?;
+    Some(xdg_home.to_string_lossy().into_owned())
+}
+
 pub(crate) fn agent_launcher(entry: &Agent) -> Result<AcpAgent, String> {
-    let args: Vec<String> = iter::once(entry.command)
+    // Force a permission-asking policy on harnesses whose default would
+    // otherwise auto-approve edits/shell: Build must surface a request
+    // through the pane's permission box, not run silently.
+    let mut envs: Vec<(String, String)> = Vec::new();
+    match entry.name {
+        "opencode" | "kilo" => {
+            envs.push((
+                "OPENCODE_PERMISSION".to_string(),
+                r#"{"edit":"ask","bash":"ask"}"#.to_string(),
+            ));
+        }
+        "devin" => {
+            envs.push(("DEVIN_PERMISSION_MODE".to_string(), "normal".to_string()));
+            // Devin over ACP ships in `accept-edits` (edits auto-approve) and
+            // ignores DEVIN_PERMISSION_MODE for the session, so edits never
+            // surface as request_permission. Force an ask policy through a
+            // morpheus-owned config file (permissions.ask) and point Devin at
+            // it via XDG_CONFIG_HOME.
+            if let Some(xdg_home) = devin_acp_config_home() {
+                envs.push(("XDG_CONFIG_HOME".to_string(), xdg_home));
+            }
+        }
+        _ => {}
+    }
+    let base: Vec<String> = iter::once(entry.command)
         .chain(entry.args.iter().copied())
         .map(String::from)
         .collect();
-    let args = windows_script_launcher(&args).unwrap_or(args);
-    AcpAgent::from_args(args)
-        .map_err(|e| format!("invalid ACP launch command for '{}': {e}", entry.name))
+    let launched = windows_script_launcher(&base).unwrap_or(base);
+    let (command, args) = launched
+        .split_first()
+        .ok_or_else(|| format!("invalid ACP launch command for '{}'", entry.name))?;
+    let mut config = AcpAgentConfig::new(command).args(args.to_vec());
+    for (name, value) in envs {
+        config = config.env(name, value);
+    }
+    Ok(AcpAgent::new(config))
 }
 
 /// Build an ACP JSON-RPC error carrying a human-readable `message`.

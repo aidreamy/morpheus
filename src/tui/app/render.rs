@@ -789,6 +789,9 @@ impl App {
                                 inset_area,
                                 split,
                                 &self.theme,
+                                self.state.mode,
+                                &agent_colors,
+                                &unique_agents,
                                 delta_time,
                             );
                             // Drag auto-scroll advances once per frame, right
@@ -920,6 +923,19 @@ impl App {
                         // Unfocused (`None`) is the main agent: unchanged.
                         let focused_index =
                             self.agents_split.as_ref().and_then(|split| split.focused);
+                        // The prompt's mode indicator follows the FOCUS: with a
+                        // pane focused it names/colors the mode that pane's
+                        // next turn runs under (its own override, else the
+                        // session's); with no pane focused it is the session
+                        // mode the main agent runs. The prompt is the split's
+                        // single mode surface - the panes paint no badge.
+                        let prompt_mode = self
+                            .agents_split
+                            .as_ref()
+                            .and_then(|split| split.focused_pane())
+                            .map_or(self.state.mode, |pane| {
+                                pane.effective_mode(self.state.mode)
+                            });
                         let mut name_styles = Vec::new();
                         // The badge's inputs, resolved BEFORE the prompt's
                         // mutable borrow: the ACP harness's own report, or -
@@ -966,6 +982,7 @@ impl App {
                             buf,
                             prompt_area,
                             &self.state,
+                            prompt_mode,
                             &self.theme,
                             &agent_colors,
                             &unique_agents,
@@ -1004,12 +1021,12 @@ impl App {
                             let eye = self.prompt_eye.frame(
                                 now,
                                 pointer,
-                                self.state.mode == morpheus::harness::Mode::Command,
+                                prompt_mode == morpheus::harness::Mode::Command,
                             );
                             prompt_avatar::render(
                                 buf,
                                 eye_area,
-                                self.state.mode,
+                                prompt_mode,
                                 self.theme.background,
                                 &eye,
                             );

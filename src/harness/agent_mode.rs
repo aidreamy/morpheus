@@ -24,7 +24,12 @@ const MODE_MATCHES: &[ModeMatch] = &[
     // Build: the working mode - write/edit tools at full effect.
     ModeMatch {
         mode: Mode::Build,
-        stems: &["build", "code", "write", "edit", "agent", "work"],
+        // Only the explicit `build` label maps: `code`/`write`/`edit`/
+        // `agent`/`work` collapsed onto auto-approving modes (Devin's
+        // `Code`/`accept-edits`, Codex's `agent`/`workspace-write`), which
+        // made Build behave like Yolo. Build must instead keep the agent's
+        // own policy and surface permission requests through the box.
+        stems: &["build"],
     },
     // Ask: read-and-reason, no modifications - most harnesses call this
     // "plan" (plan mode is read-only analysis before the work).
@@ -78,15 +83,27 @@ mod tests {
 
     #[test]
     fn build_and_ask_map_to_the_closest_advertised_label() {
-        let modes = vec![mode("code", "Code"), mode("plan", "Plan")];
+        let modes = vec![mode("build", "Build"), mode("plan", "Plan")];
         assert_eq!(
             map_mode_to_agent(Mode::Build, &modes).as_deref(),
-            Some("code")
+            Some("build")
         );
         assert_eq!(
             map_mode_to_agent(Mode::Ask, &modes).as_deref(),
             Some("plan")
         );
+    }
+
+    #[test]
+    fn build_does_not_map_to_auto_approving_labels() {
+        for label in ["code", "write", "edit", "agent", "work", "accept-edits"] {
+            let modes = vec![mode(label, label), mode("plan", "Plan")];
+            assert_eq!(
+                map_mode_to_agent(Mode::Build, &modes),
+                None,
+                "Build must not map to auto-approving label '{label}'"
+            );
+        }
     }
 
     #[test]

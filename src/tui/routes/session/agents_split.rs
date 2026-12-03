@@ -1762,6 +1762,9 @@ pub fn render(
     area: Rect,
     state: &mut AgentsSplitState,
     theme: &Theme,
+    session_mode: morpheus::harness::Mode,
+    agent_colors: &crate::agent_colors::AgentColors,
+    unique_agents: &[String],
     delta_time: f64,
 ) {
     let rects = compute_layout_with_maximized(state.pane_count(), area, state.maximized);
@@ -1820,6 +1823,9 @@ pub fn render(
             pane,
             Some(i) == focused,
             theme,
+            session_mode,
+            agent_colors,
+            unique_agents,
             block_cache,
             diff_cells,
             tool_spinners,
@@ -1892,6 +1898,9 @@ fn render_pane(
     pane: &mut AgentPane,
     focused: bool,
     theme: &Theme,
+    session_mode: morpheus::harness::Mode,
+    agent_colors: &crate::agent_colors::AgentColors,
+    unique_agents: &[String],
     block_cache: &mut HashMap<String, SubagentBlockRenderer>,
     diff_cells: &mut HashMap<String, SubagentDiffCells>,
     spinners: &mut HashMap<String, HighlightSpinner>,
@@ -1994,28 +2003,6 @@ fn render_pane(
     }
     let name_w = name_end.saturating_sub(name_x);
     draw_agent_name(buf, &label, name_x, rect.y, name_w, theme, focused);
-    // The pane's OWN harness mode, painted only while it deviates from the
-    // session's: this badge is what tells the user Tab stopped moving the
-    // shared mode and which pane it moved instead. Parentheses keep it
-    // readable as an annotation rather than a second name.
-    if let Some(mode) = pane.harness_mode {
-        let badge = format!("({mode:?})").to_lowercase();
-        let start = name_x
-            .saturating_add(label_w.min(name_w))
-            .saturating_add(1);
-        let style = Style::default().fg(rgba_color(theme.text_muted));
-        for (i, ch) in badge.chars().enumerate() {
-            let Ok(i) = u16::try_from(i) else { break };
-            let Some(x) = start.checked_add(i) else { break };
-            if x >= name_end {
-                break;
-            }
-            if let Some(cell) = buf.cell_mut((x, rect.y)) {
-                cell.set_char(ch);
-                cell.set_style(style);
-            }
-        }
-    }
     if pane.rehydrating {
         // The cold-restore state: the pane's bound history is streaming
         // back from the agent's `session/load` replay. Just the simple
@@ -2078,6 +2065,45 @@ fn render_pane(
                 cell.set_char(ch);
                 cell.set_style(badge_style);
             }
+        }
+    }
+    // ── Mode badge (reserved footer row, right edge) ──
+    // One-cell square: bold single letter on the mode's own color, with
+    // contrast fg chosen for the background's luminance. B=Build, A=Ask,
+    // Y=Yolo. Painted right-aligned so it never collides with the worktree
+    // badge on the left.
+    let pane_mode = pane.effective_mode(session_mode);
+    let letter = match pane_mode {
+        morpheus::harness::Mode::Build => 'B',
+        morpheus::harness::Mode::Ask => 'A',
+        morpheus::harness::Mode::Yolo => 'Y',
+        morpheus::harness::Mode::Command => 'C',
+        morpheus::harness::Mode::Manager => 'M',
+    };
+    let mode_color = crate::component::prompt::agent_mode_color(
+        theme,
+        agent_colors,
+        unique_agents,
+        pane_mode,
+    );
+    // Padded square: one space on each side of the letter, all three cells
+    // painted with the mode color so the glyph reads as a small chip.
+    let badge_y = rect.bottom().saturating_sub(1);
+    let badge_start = rect.right().saturating_sub(4);
+    for (i, ch) in [ ' ', letter, ' ' ].iter().enumerate() {
+        let Ok(i) = u16::try_from(i) else { break };
+        let Some(cx) = badge_start.checked_add(i) else { break };
+        if cx >= rect.right() {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((cx, badge_y)) {
+            cell.set_char(*ch);
+            cell.set_style(
+                Style::default()
+                    .fg(rgba_color(crate::theme::contrast_fg(mode_color)))
+                    .bg(rgba_color(mode_color))
+                    .add_modifier(Modifier::BOLD),
+            );
         }
     }
     // ── Pending queues (the pane's own two queues) ──
@@ -3586,7 +3612,7 @@ mod tests {
         state.echo_turn_input(0, "and this too", false);
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let body_top = area.y + 1;
         // Both rails of the input frame: `│` glyphs on the frame columns
@@ -3638,7 +3664,7 @@ mod tests {
         state.echo_turn_input(0, "breathing", true);
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let rect = state.pane_rects[0];
         // The content rows of the input box (registry: pad-inclusive), so
@@ -3697,7 +3723,7 @@ mod tests {
         state.echo_turn_input(0, &"x".repeat(55), true);
         let area = Rect::new(0, 0, 60, 14);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let rect = state.pane_rects[0];
         let effective_scroll = state.panes[0].effective_scroll;
@@ -3723,7 +3749,7 @@ mod tests {
         let hover_y = (i32::from(rect.y + 1) + hover_row - i32::from(effective_scroll)) as u16;
         assert!(state.update_hover(rect.x + 4, hover_y), "hover registers");
         let mut buf2 = Buffer::empty(area);
-        render(&mut buf2, area, &mut state, &theme, 0.0);
+        render(&mut buf2, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let element = theme.background_element;
         let (er, eg, eb, _) = element.to_ints();
@@ -3760,7 +3786,7 @@ mod tests {
         state.echo_turn_input(0, "hover me", true);
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let rect = state.pane_rects[0];
         let pane = &state.panes[0];
@@ -3783,7 +3809,7 @@ mod tests {
         // Move the cursor onto the box, re-render, check the recolor.
         assert!(state.update_hover(hover_x, hover_y), "hover registers");
         let mut buf2 = Buffer::empty(area);
-        render(&mut buf2, area, &mut state, &theme, 0.0);
+        render(&mut buf2, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         assert_eq!(
             buf2.cell((hover_x, hover_y)).unwrap().bg,
             hover_bg,
@@ -3792,7 +3818,7 @@ mod tests {
         // Off the box clears (the chat's clear_hover contract).
         assert!(state.clear_hover());
         let mut buf3 = Buffer::empty(area);
-        render(&mut buf3, area, &mut state, &theme, 0.0);
+        render(&mut buf3, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         assert_ne!(
             buf3.cell((hover_x, hover_y)).unwrap().bg,
             hover_bg,
@@ -3808,7 +3834,7 @@ mod tests {
         state.echo_turn_input(0, "agent speaks", false);
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let expected_user = rgba_color(brand_rgba("kilo", 0.0, &theme, true));
         let expected_agent = rgba_color(theme.secondary);
@@ -3856,7 +3882,7 @@ mod tests {
         );
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         // Sanity: the rail IS still painted (only the copy changes).
         let body_top = area.y + 1;
@@ -3923,14 +3949,14 @@ mod tests {
         let area = Rect::new(0, 0, 60, 10);
         // Settle layout, then scroll away from the bottom.
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         assert!(state.panes[0].pill.area.is_none());
         state.panes[0].auto_follow = false;
         state.panes[0].scroll_y = 0;
         // Drive frames with a real delta until the pop-in settles.
         for _ in 0..20 {
             buf = Buffer::empty(area);
-            render(&mut buf, area, &mut state, &theme, 1.0 / 60.0);
+            render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 1.0 / 60.0);
         }
         let rect = state.panes[0]
             .pill
@@ -3961,7 +3987,7 @@ mod tests {
         seed_tall_pane(&mut state, 14);
         let area = Rect::new(0, 0, 60, 10);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let mut ys: Vec<i32> = state.pane_regions[0].iter().map(|r| r.y1).collect();
         ys.sort();
         ys.dedup();
@@ -3981,7 +4007,7 @@ mod tests {
         state.selection_focus_content_y = focus;
         state.drag_selection = Some((rect.x + 1, 2, rect.x + 30, 8));
         let mut buf2 = Buffer::empty(area);
-        render(&mut buf2, area, &mut state, &theme, 0.0);
+        render(&mut buf2, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let covered: Vec<i32> = state.pane_regions[0].iter().map(|r| r.y1).collect();
         for row in anchor..=focus {
@@ -4012,13 +4038,13 @@ mod tests {
         seed_tall_pane(&mut state, 14);
         let area = Rect::new(0, 0, 60, 10);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         // Pin the viewport to the top and re-render: the rows below come
         // from scroll 0 (fresh panes sticky-follow to the bottom).
         state.panes[0].auto_follow = false;
         state.panes[0].scroll_y = 0;
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let mut ys: Vec<i32> = state.pane_regions[0].iter().map(|r| r.y1).collect();
         ys.sort();
         ys.dedup();
@@ -4051,11 +4077,11 @@ mod tests {
             state.selection_focus_content_y = focus;
             state.drag_selection = Some((sx, 0, fx, 0));
             let mut sel = Buffer::empty(area);
-            render(&mut sel, area, state, theme, 0.0);
+            render(&mut sel, area, state, theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(theme), &[], 0.0);
             state.selection_pane = None;
             state.drag_selection = None;
             let mut base = Buffer::empty(area);
-            render(&mut base, area, state, theme, 0.0);
+            render(&mut base, area, state, theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(theme), &[], 0.0);
             changed_rows(&sel, &base, area)
         }
 
@@ -4102,7 +4128,7 @@ mod tests {
         };
 
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let all: String = flat_text(&buf);
         // The first frame's glyph sits in pane 0's header row.
         assert!(
@@ -4119,9 +4145,9 @@ mod tests {
         // Two further renders consume the spinner's half-rate tick
         // (`advance` moves the frame every other tick): the glyph changes.
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let all2 = flat_text(&buf);
         assert!(
             !all2.contains(crate::component::spinner::SPINNER_FRAMES[0]),
@@ -4131,7 +4157,7 @@ mod tests {
         // A settled pane paints no spinner at all.
         state.panes[0].rehydrating = false;
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let all3 = flat_text(&buf);
         assert!(
             !all3.contains(crate::component::spinner::SPINNER_FRAMES[0]),
@@ -4145,7 +4171,7 @@ mod tests {
         let mut state = AgentsSplitState::new(vec!["claude".into(), "kilo".into()]);
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         assert_eq!(state.pane_rects.len(), 2, "hit rects recorded for mouse");
 
@@ -4179,7 +4205,7 @@ mod tests {
         let mut state = AgentsSplitState::new(vec!["claude".into(), "kilo".into()]);
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let claude_rect = state.pane_rects[0];
         let header_y = claude_rect.y;
@@ -4207,7 +4233,7 @@ mod tests {
         // formula the painter applies.
         assert_eq!(state.focus_hotkey('2'), Some(1));
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let brand = RGBA::from_ints(0xD9, 0x77, 0x57, 255);
         let bg_lum = {
             let (r, g, b, _) = theme.background_element.to_ints();
@@ -4238,7 +4264,7 @@ mod tests {
         // Focus back to claude: the name takes the brand terracotta.
         state.focus_hotkey('1');
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let cell = buf
             .cell((claude_rect.x + 1, header_y))
             .expect("claude 'c' cell");
@@ -4281,7 +4307,7 @@ mod tests {
         let mut state = AgentsSplitState::new(vec!["kilo".into()]);
         state.panes[0].activity.usage = Some((100_000, 9_612));
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let row = row_text(&buf);
         let cols: Vec<char> = row.chars().collect();
         let block = "9,612 / 100,000 tok  \u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}  9%";
@@ -4329,7 +4355,7 @@ mod tests {
         let mut state = AgentsSplitState::new(vec!["kilo".into()]);
         state.panes[0].activity.usage = Some((100_000, 95_000));
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let row = row_text(&buf);
         assert!(
             row.ends_with("95,000 / 100,000 tok  \u{2593}\u{2593}\u{2593}\u{2593}\u{2593}\u{2593}\u{2593}\u{2593}\u{2593}\u{2591} 95% "),
@@ -4346,7 +4372,7 @@ mod tests {
         // No snapshot: the name keeps the whole row, no budget anywhere.
         let mut state = AgentsSplitState::new(vec!["kilo".into()]);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let row = row_text(&buf);
         let cols: Vec<char> = row.chars().collect();
         assert!(
@@ -4382,7 +4408,7 @@ mod tests {
         let mut state = AgentsSplitState::new(vec!["kilo".into()]);
         state.panes[0].activity.usage = Some((100_000, 9_612));
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let row = row_text(&buf, 30);
         let cols: Vec<char> = row.chars().collect();
         let compact: Vec<char> = "9.6k/100k 9%".chars().collect();
@@ -4421,7 +4447,7 @@ mod tests {
         let mut state = AgentsSplitState::new(vec!["kilo".into()]);
         state.panes[0].activity.usage = Some((100_000, 9_612));
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let row = row_text(&buf, 12);
         assert!(!row.contains('%'), "no budget at all: {row:?}");
         assert_eq!(
@@ -4440,7 +4466,7 @@ mod tests {
         let mut state = AgentsSplitState::new(vec!["kilo".into()]);
         state.panes[0].activity.usage = Some((100_000, 9_612));
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let row: String = (0..40)
             .map(|x| {
                 buf.cell((x, 0))
@@ -4472,7 +4498,7 @@ mod tests {
         assert_eq!(state.focus_hotkey('2'), Some(1));
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let rect = state.pane_rects[1];
         let header_y = rect.y;
@@ -4536,7 +4562,7 @@ mod tests {
         }
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let pane = &state.panes[0];
         // Two messages → two bands of three rows, reserved at the BOTTOM of
@@ -4582,7 +4608,7 @@ mod tests {
         state.panes[0].queued.next_loop.push_back("later".into());
         let area = Rect::new(0, 0, 60, 20);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let rows: String = (0..20)
             .map(|y| format!("{y:02} {}\n", row_string(&buf, y, 60)))
             .collect();
@@ -4608,7 +4634,7 @@ mod tests {
         }
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         // The effective window content rows the render measured.
         let pane = &state.panes[0];
@@ -4694,7 +4720,7 @@ mod tests {
         );
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         let all: String = (0..24)
             .map(|y| {
@@ -4759,7 +4785,7 @@ mod tests {
         );
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
 
         // The spinner entry exists for THIS call and holds the full label.
         assert!(
@@ -4790,7 +4816,7 @@ mod tests {
             },
         );
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         assert!(
             !state.tool_spinners.contains_key("0:c1"),
             "a completed call must not keep its spinner: {:?}",
@@ -4838,7 +4864,7 @@ mod tests {
                     spinner.advance(1.0 / 30.0);
                 }
                 let mut buf = Buffer::empty(area);
-                render(&mut buf, area, &mut state, &theme, 1.0 / 30.0);
+                render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 1.0 / 30.0);
                 for x in 0..40u16 {
                     if let Some(cell) = buf.cell((x, 1))
                         && cell
@@ -4877,7 +4903,7 @@ mod tests {
 
         let area = Rect::new(0, 0, 40, 12);
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let last_row: String = (0..40)
             .map(|x| {
                 buf.cell((x, 11))
@@ -4893,7 +4919,7 @@ mod tests {
         // Unpinned: the reserved row stays blank.
         state.panes[0].worktree = None;
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &mut state, &theme, 0.0);
+        render(&mut buf, area, &mut state, &theme, morpheus::harness::Mode::Build, &crate::agent_colors::AgentColors::from_theme(&theme), &[], 0.0);
         let last_row: String = (0..40)
             .map(|x| {
                 buf.cell((x, 11))
@@ -4901,9 +4927,16 @@ mod tests {
                     .unwrap_or_default()
             })
             .collect();
+        // Without a worktree the reserved row carries only the mode badge
+        // (one cell, right-aligned); the worktree label itself is absent.
         assert!(
-            last_row.trim().is_empty(),
-            "no badge without a worktree: {last_row:?}"
+            !last_row.contains("⎇"),
+            "no worktree badge without a worktree: {last_row:?}"
+        );
+        assert_eq!(
+            last_row.trim(),
+            "B",
+            "only the mode badge remains on the reserved row: {last_row:?}"
         );
     }
 }

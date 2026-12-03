@@ -120,6 +120,31 @@ impl AgentPaneRef {
             Self::WithMode { worktree, .. } => worktree.as_ref(),
         }
     }
+
+    /// This pane REBOUND to the session its first turn created, pinned to
+    /// `worktree` (the live pane's pin wins over the persisted one). A pane
+    /// with a mode of its own stays [`Self::WithMode`]: binding a session
+    /// must never drop the mode the user picked for the pane.
+    #[must_use]
+    pub fn bound_to(
+        &self,
+        session_id: String,
+        worktree: Option<crate::git::worktree::PaneWorktree>,
+    ) -> Self {
+        match self.mode() {
+            Some(mode) => Self::WithMode {
+                agent: self.agent().to_string(),
+                session_id: Some(session_id),
+                worktree,
+                mode,
+            },
+            None => Self::Bound {
+                agent: self.agent().to_string(),
+                session_id,
+                worktree,
+            },
+        }
+    }
 }
 
 /// Ergonomics for the common fresh-pick construction: a bare name becomes

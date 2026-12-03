@@ -747,3 +747,66 @@ async fn finalized_speak_controls_survive_while_the_next_answer_streams() {
     app.stream_msg_id = Some(("other".into(), "msg-1".into()));
     assert_eq!(app.streaming_answer_slot(), None);
 }
+
+/// The prompt is the split's ONE mode surface: its existing indicator names
+/// the FOCUSED pane's own mode (Tab on the pane gives it Ask, the session
+/// mode stays Build) and returns to the session mode once the pane loses
+/// the focus. No pane header paints a mode badge of its own.
+#[tokio::test]
+async fn prompt_mode_indicator_follows_the_focused_pane() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use morpheus::harness::Mode;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("t".into(), "t".into(), 0);
+    app.state.current_session_id = Some("t".into());
+    app.set_test_size(100, 30);
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "claude".into(),
+        instances: 1,
+    }]);
+    assert_eq!(app.state.mode, Mode::Build);
+
+    // Tab on the focused pane gives THAT pane the next mode; the session's
+    // own mode is untouched.
+    app.process_key_event(super::mod_key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.state.mode, Mode::Build);
+    assert_eq!(
+        app.agents_split.as_ref().unwrap().panes[0].harness_mode,
+        Some(Mode::Ask)
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let prompt_text = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+        terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+        let area = app.compute_prompt_area().expect("a session prompt area");
+        let buf = terminal.backend().buffer();
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let focused = prompt_text(&mut app, &mut terminal);
+    assert!(
+        focused.contains("Ask") && !focused.contains("Build"),
+        "the prompt names the focused pane's mode: {focused:?}"
+    );
+
+    // Alt+0 unfocuses every pane: the prompt is the main agent's again.
+    app.process_key_event(super::mod_key(KeyCode::Char('0'), KeyModifiers::ALT))
+        .unwrap();
+    let unfocused = prompt_text(&mut app, &mut terminal);
+    assert!(
+        unfocused.contains("Build") && !unfocused.contains("Ask"),
+        "unfocused, the prompt is back to the session mode: {unfocused:?}"
+    );
+}

@@ -2211,11 +2211,9 @@ impl App {
             if entry.pane.session_id() == Some(session_id.as_str()) {
                 continue;
             }
-            entry.pane = crate::types::AgentPaneRef::Bound {
-                agent: entry.pane.agent().to_string(),
-                session_id,
-                worktree: entry.pane.worktree().cloned(),
-            };
+            entry.pane = entry
+                .pane
+                .bound_to(session_id, entry.pane.worktree().cloned());
             hidden_dirty = true;
         }
         // ONE save for the whole pass (the hidden-stack path has no per-entry

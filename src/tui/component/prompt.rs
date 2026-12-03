@@ -1251,12 +1251,18 @@ impl PromptView {
     }
 
     /// Render the prompt and draw the cursor - blinking when focused, dimmed when blurred.
+    ///
+    /// `mode` is the mode the indicator names and colors: the session mode,
+    /// or the focused `/agents` pane's own mode while one holds the focus -
+    /// the prompt targets that pane, so it must show the mode the pane's
+    /// next turn runs under.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn render(
         &mut self,
         buf: &mut Buffer,
         area: Rect,
         state: &AppState,
+        mode: morpheus::harness::Mode,
         theme: &Theme,
         agent_colors: &AgentColors,
         unique_agents: &[String],
@@ -1333,7 +1339,7 @@ impl PromptView {
         let cap_area = Rect::new(area.x, cap_y, area.width, CAP_H);
         let footer_y = cap_y + CAP_H;
 
-        let agent_name = match state.mode {
+        let agent_name = match mode {
             morpheus::harness::Mode::Build => "build",
             morpheus::harness::Mode::Ask => "ask",
             morpheus::harness::Mode::Yolo => "yolo",
@@ -1341,7 +1347,7 @@ impl PromptView {
             morpheus::harness::Mode::Manager => "manager",
         };
 
-        let agent_color = agent_mode_color(theme, agent_colors, unique_agents, state.mode);
+        let agent_color = agent_mode_color(theme, agent_colors, unique_agents, mode);
 
         wall::render(buf, input_area, agent_color, theme.background_element);
 
@@ -2448,6 +2454,7 @@ mod tests {
             &mut buf,
             area,
             &state,
+            state.mode,
             &theme,
             &AgentColors::from_theme(&theme),
             &[],
@@ -2501,6 +2508,7 @@ mod tests {
             &mut buf,
             area,
             &state,
+            state.mode,
             &theme,
             &AgentColors::from_theme(&theme),
             &[],
@@ -2556,6 +2564,7 @@ mod tests {
             &mut buf,
             area,
             &state,
+            state.mode,
             &theme,
             &AgentColors::from_theme(&theme),
             &[],
@@ -2678,6 +2687,7 @@ mod tests {
             &mut buf,
             area,
             &state,
+            state.mode,
             orng,
             &AgentColors::from_theme(orng),
             &[],
@@ -2705,6 +2715,7 @@ mod tests {
             &mut buf,
             area,
             &state,
+            state.mode,
             morpheus,
             &AgentColors::from_theme(morpheus),
             &[],
@@ -2811,6 +2822,7 @@ mod tests {
             &mut buf,
             area,
             &state,
+            state.mode,
             &theme,
             &AgentColors::from_theme(&theme),
             &[],
@@ -2880,6 +2892,7 @@ mod tests {
             &mut buf,
             area,
             &state,
+            state.mode,
             &theme,
             &AgentColors::from_theme(&theme),
             &[],

@@ -207,6 +207,8 @@ async fn acp_undo_removes_the_dropped_turn_from_the_painted_pane() {
     assert!(app.handle_undo_dialog_key(KeyCode::Enter));
 
     let theme = crate::theme::ThemeRegistry::new().default_theme().clone();
+    let agent_colors = crate::agent_colors::AgentColors::from_theme(&theme);
+    let unique_agents = app.state.unique_agents();
     let area = ratatui::layout::Rect::new(0, 0, 80, 24);
     let mut buf = ratatui::buffer::Buffer::empty(area);
     crate::routes::session::agents_split::render(
@@ -214,6 +216,9 @@ async fn acp_undo_removes_the_dropped_turn_from_the_painted_pane() {
         area,
         app.agents_split.as_mut().unwrap(),
         &theme,
+        morpheus::harness::Mode::Build,
+        &agent_colors,
+        &unique_agents,
         0.0,
     );
     let painted: String = (0..area.height)

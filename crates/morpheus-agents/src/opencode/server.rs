@@ -88,13 +88,24 @@ impl Server {
             .split_first()
             .ok_or_else(|| "openCode serve: empty launch command".to_string())?;
 
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        // Force a permission-asking policy so Build surfaces requests
+        // through the pane's permission box instead of auto-approving.
+        command.env(
+            "OPENCODE_PERMISSION",
+            r#"{"edit":"ask","bash":"ask"}"#,
+        );
+        command.env(
+            "KILO_PERMISSION",
+            r#"{"edit":"ask","bash":"ask"}"#,
+        );
+        let mut child = command.spawn()
             .map_err(|error| {
                 format!(
                     "failed to start `{} serve` in '{}': {error}. \

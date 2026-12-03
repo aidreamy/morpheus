@@ -87,13 +87,9 @@ impl App {
                 let bound = persisted_occurrence
                     .get(&(name.clone(), *k))
                     .and_then(|entry| {
-                        entry
-                            .session_id()
-                            .map(|session_id| crate::types::AgentPaneRef::Bound {
-                                agent: name.clone(),
-                                session_id: session_id.to_string(),
-                                worktree: entry.worktree().cloned(),
-                            })
+                        entry.session_id().map(|session_id| {
+                            entry.bound_to(session_id.to_string(), entry.worktree().cloned())
+                        })
                     });
                 *k += 1;
                 if let Some(bound) = bound {
@@ -815,12 +811,9 @@ impl App {
         // The LIVE pane's worktree wins over the persisted entry's: a pane
         // the user worktree'd BEFORE its first turn promotes from `Name`
         // (which carries no worktree) to `Bound` here - reading the stale
-        // persisted field would silently drop the isolation.
-        *entry = crate::types::AgentPaneRef::Bound {
-            agent: agent_name,
-            session_id,
-            worktree: live_worktree,
-        };
+        // persisted field would silently drop the isolation. The pane's own
+        // mode survives the promotion (`bound_to` keeps `WithMode`).
+        *entry = entry.bound_to(session_id, live_worktree);
         // Write through the cache and sync-save: the OLD dedup here compared
         // against the ALREADY-MUTATED field and silently skipped the save,
         // so bindings never reached disk - `save_agents_metadata` is called

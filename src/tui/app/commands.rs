@@ -514,6 +514,11 @@ impl App {
                 .clone()
                 .map(crate::routes::session::agents_split::AgentsSplitState::new);
         }
+        // New panes inherit the session mode only when an agent turn can run
+        // in it; opening the split from Manager/Command pins them to Yolo.
+        if let Some(split) = self.agents_split.as_mut() {
+            split.pin_default_mode(self.state.mode);
+        }
         let mode_open = self.agents_split.is_some();
         // The harness-side registry follows the pane set on EVERY change
         // (open, replace, close) - the `agents_call` tool's addressable ids

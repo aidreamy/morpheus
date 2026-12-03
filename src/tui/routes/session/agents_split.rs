@@ -424,10 +424,15 @@ impl AgentPane {
     }
 
     /// The mode this pane actually runs in: its own override when set, the
-    /// session's mode otherwise.
+    /// session's mode otherwise. Manager and Command describe the workspace
+    /// (no agent turn runs in them), so a pane never runs under either: an
+    /// inherited one becomes Yolo.
     #[must_use]
     pub fn effective_mode(&self, session_mode: Mode) -> Mode {
-        self.harness_mode.unwrap_or(session_mode)
+        match self.harness_mode.unwrap_or(session_mode) {
+            mode @ (Mode::Build | Mode::Ask | Mode::Yolo) => mode,
+            Mode::Command | Mode::Manager => Mode::Yolo,
+        }
     }
 
     /// Cycle THIS pane's mode over the modes an agent runs in. Manager and
@@ -451,7 +456,12 @@ impl AgentPane {
         let mut pane = Self::new(pane_ref.agent().to_string());
         pane.session_id = pane_ref.session_id().map(str::to_string);
         pane.worktree = pane_ref.worktree().cloned();
-        pane.harness_mode = pane_ref.mode();
+        // A persisted mode that cannot reach an agent turn (a legacy ref)
+        // restores as Yolo, never as a workspace mode.
+        pane.harness_mode =
+            pane_ref
+                .mode()
+                .map(|mode| if mode.is_agent() { mode } else { Mode::Yolo });
         pane
     }
 
@@ -656,6 +666,18 @@ impl AgentsSplitState {
             is_auto_scrolling: false,
             auto_scroll_accumulator: 0.0,
             auto_scroll_speed: 0.0,
+        }
+    }
+
+    /// Pin the panes that still inherit the session mode. Build, Ask and Yolo
+    /// are compatible and stay inherited; Manager and Command are not, so a
+    /// pane created under one starts in Yolo instead. A pane with a mode of
+    /// its own keeps it.
+    pub fn pin_default_mode(&mut self, session_mode: Mode) {
+        if !session_mode.is_agent() {
+            for pane in &mut self.panes {
+                pane.harness_mode.get_or_insert(Mode::Yolo);
+            }
         }
     }
 
@@ -5112,5 +5134,53 @@ mod hide_tests {
         assert_eq!(reference.session_id(), Some("s-1"));
         assert_eq!(reference.mode(), Some(morpheus::harness::Mode::Yolo));
         assert_eq!(AgentPane::from_ref(&reference).harness_mode, reference.mode());
+    }
+
+    /// A pane runs only under Build, Ask or Yolo: a session mode that cannot
+    /// reach an agent turn (Manager/Command) resolves to Yolo, never to
+    /// itself.
+    #[test]
+    fn pane_modes_never_leave_the_agent_modes() {
+        use morpheus::harness::Mode;
+
+        let pane = AgentPane::new("claude".into());
+        assert_eq!(pane.effective_mode(Mode::Build), Mode::Build);
+        assert_eq!(pane.effective_mode(Mode::Ask), Mode::Ask);
+        assert_eq!(pane.effective_mode(Mode::Yolo), Mode::Yolo);
+        assert_eq!(pane.effective_mode(Mode::Manager), Mode::Yolo);
+        assert_eq!(pane.effective_mode(Mode::Command), Mode::Yolo);
+
+        // A persisted workspace mode restores as Yolo too.
+        let reference = AgentPaneRef::WithMode {
+            agent: "claude".into(),
+            session_id: None,
+            worktree: None,
+            mode: Mode::Manager,
+        };
+        assert_eq!(
+            AgentPane::from_ref(&reference).harness_mode,
+            Some(Mode::Yolo)
+        );
+    }
+
+    /// Panes created under an incompatible session mode are pinned to Yolo;
+    /// compatible modes stay inherited and explicit pane modes survive.
+    #[test]
+    fn pin_default_mode_only_rescues_incompatible_inheritance() {
+        use morpheus::harness::Mode;
+
+        let mut split = AgentsSplitState::new(vec!["a".into(), "b".into()]);
+        split.panes[1].harness_mode = Some(Mode::Ask);
+        split.pin_default_mode(Mode::Build);
+        assert_eq!(split.panes[0].harness_mode, None);
+        assert_eq!(split.panes[1].harness_mode, Some(Mode::Ask));
+
+        for session_mode in [Mode::Manager, Mode::Command] {
+            let mut split = AgentsSplitState::new(vec!["a".into(), "b".into()]);
+            split.panes[1].harness_mode = Some(Mode::Ask);
+            split.pin_default_mode(session_mode);
+            assert_eq!(split.panes[0].harness_mode, Some(Mode::Yolo));
+            assert_eq!(split.panes[1].harness_mode, Some(Mode::Ask));
+        }
     }
 }

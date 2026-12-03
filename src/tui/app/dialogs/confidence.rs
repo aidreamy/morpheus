@@ -63,7 +63,7 @@ impl App {
                 })
                 .map(|option| option.current.clone())
                 .or_else(|| info.and_then(|info| info.reasoning.clone())),
-            mode: format!("{:?}", self.state.mode),
+            mode: format!("{:?}", pane.effective_mode(self.state.mode)),
             session_mode: (!pane.mode_current.is_empty()).then(|| pane.mode_current.clone()),
             cwd: pane_effective_cwd(pane, &self.state.working_directory),
             worktree: pane.worktree.as_ref().map(|tree| tree.name.clone()),

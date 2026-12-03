@@ -36,6 +36,16 @@ pub enum Mode {
     Manager,
 }
 
+impl Mode {
+    /// Whether an agent turn can run in this mode. `Command` and `Manager`
+    /// describe the workspace itself and never reach an agent pane; a pane
+    /// inheriting one of them runs in [`Mode::Yolo`] instead.
+    #[must_use]
+    pub const fn is_agent(self) -> bool {
+        matches!(self, Self::Build | Self::Ask | Self::Yolo)
+    }
+}
+
 /// Result of the user-triggered `/compact`
 /// ([`Harness::compact_on_demand`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

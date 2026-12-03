@@ -810,3 +810,33 @@ async fn prompt_mode_indicator_follows_the_focused_pane() {
         "unfocused, the prompt is back to the session mode: {unfocused:?}"
     );
 }
+
+/// Manager and Command never reach a pane, so opening `/agents` from one of
+/// them starts every fresh pane in Yolo - never in the workspace mode - and
+/// the card/profile reports that same mode.
+#[tokio::test]
+async fn panes_created_in_workspace_modes_start_in_yolo() {
+    use morpheus::harness::Mode;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    for session_mode in [Mode::Manager, Mode::Command] {
+        let mut app = App::new("/tmp".to_string());
+        app.state.add_empty_session("t".into(), "t".into(), 0);
+        app.state.current_session_id = Some("t".into());
+        app.state.mode = session_mode;
+        app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+            name: "claude".into(),
+            instances: 1,
+        }]);
+
+        let split = app.agents_split.as_ref().unwrap();
+        assert_eq!(
+            split.panes[0].harness_mode,
+            Some(Mode::Yolo),
+            "a pane created in {session_mode:?} starts in Yolo"
+        );
+        let profile = app.pane_profile(split, 0).unwrap();
+        assert_eq!(profile.mode, "Yolo", "the card reports the pane's mode");
+    }
+}

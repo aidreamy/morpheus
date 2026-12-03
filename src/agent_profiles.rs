@@ -449,8 +449,66 @@ pub fn discover(profiles: &[AgentProfile], runtime: &Handle) {
     }
 }
 
+/// A card line a manager can mistake for a capability. Only these lines take
+/// part in the all-or-nothing check; contextual lines (ACP inputs, resume,
+/// advertised commands, observed requests) stay per card because they do not
+/// compare across transports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Evidence {
+    Tools,
+    Skills,
+    Terminal,
+    Code,
+}
+
+impl Evidence {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tools => "server tools",
+            Self::Skills => "server skills",
+            Self::Terminal => "Terminal benchmark",
+            Self::Code => "Code benchmark",
+        }
+    }
+}
+
+/// The decision evidence this configuration has actually confirmed. An absent
+/// answer means "not discovered yet", never "does not have it".
+fn confirmed_evidence(
+    profile: &AgentProfile,
+    inventory: Option<&AgentInventory>,
+    catalog: Option<&BenchmarkCatalog>,
+) -> BTreeSet<Evidence> {
+    let mut evidence = BTreeSet::new();
+    if let Some(info) = inventory {
+        if info.tools.is_some() {
+            evidence.insert(Evidence::Tools);
+        }
+        if info.skills.is_some() {
+            evidence.insert(Evidence::Skills);
+        }
+    }
+    if let (Some(catalog), Some(model)) = (catalog, profile.model.as_deref()) {
+        let rows = catalog.for_model(profile.provider.as_deref(), model);
+        for (line, benchmark) in [
+            (Evidence::Terminal, Benchmark::TerminalBench),
+            (Evidence::Code, Benchmark::DeepSwe),
+        ] {
+            if rows.iter().any(|row| row.benchmark == benchmark) {
+                evidence.insert(line);
+            }
+        }
+    }
+    evidence
+}
+
 /// A compact, shared card per equivalent configuration. Instance addresses
 /// and availability remain visible so a manager can pick a particular pane.
+///
+/// Evidence is all-or-nothing across cards: a line is rendered only when every
+/// card confirms it, so one agent's silence can never read as a missing
+/// capability. The check runs on every render because both the card set and
+/// the probe results change; it is a cheap intersection of four flags per card.
 pub fn render_cards(profiles: &[AgentProfile]) -> Option<String> {
     if profiles.is_empty() {
         return None;
@@ -469,7 +527,47 @@ pub fn render_cards(profiles: &[AgentProfile]) -> Option<String> {
     let state = discovery()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let catalog = state
+        .benchmarks
+        .as_ref()
+        .map(|(_, catalog)| catalog.as_ref());
+    let evidence: Vec<BTreeSet<Evidence>> = groups
+        .iter()
+        .map(|group| {
+            let profile = group[0];
+            let inventory = match state.inventories.get(&profile.key()) {
+                Some(Probe::Complete(_, Some(info))) => Some(info),
+                _ => None,
+            };
+            confirmed_evidence(profile, inventory, catalog)
+        })
+        .collect();
+    let visible = evidence
+        .iter()
+        .cloned()
+        .reduce(|visible, card| &visible & &card)
+        .unwrap_or_default();
+    let hidden: BTreeSet<Evidence> = evidence
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .difference(&visible)
+        .copied()
+        .collect();
+
     let mut cards = String::from("## Agent cards\n");
+    if !hidden.is_empty() {
+        let labels = hidden
+            .iter()
+            .map(|line| line.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            cards,
+            "Omitted for every agent (not confirmed by all): {labels}."
+        );
+    }
     for group in groups {
         let profile = group[0];
         let instances = group
@@ -516,25 +614,25 @@ pub fn render_cards(profiles: &[AgentProfile]) -> Option<String> {
             let _ = writeln!(cards, "  - agent mode {mode}");
         }
         if let Some(Probe::Complete(_, Some(info))) = state.inventories.get(&profile.key()) {
-            write_names(
-                &mut cards,
-                "server tools (permissions apply)",
-                info.tools.iter().flatten().map(String::as_str),
-            );
-            write_names(
-                &mut cards,
-                "server skills",
-                info.skills.iter().flatten().map(String::as_str),
-            );
+            if visible.contains(&Evidence::Tools) {
+                write_names(
+                    &mut cards,
+                    "server tools (permissions apply)",
+                    info.tools.iter().flatten().map(String::as_str),
+                );
+            }
+            if visible.contains(&Evidence::Skills) {
+                write_names(
+                    &mut cards,
+                    "server skills",
+                    info.skills.iter().flatten().map(String::as_str),
+                );
+            }
+            // Transport facts, not comparable capabilities: kept per card.
             write_names(&mut cards, "ACP inputs", info.inputs.iter().copied());
             if info.resume == Some(true) {
                 cards.push_str("  - session resume supported\n");
             }
-            if info.tools.is_none() || info.skills.is_none() {
-                cards.push_str("  - tool or skill inventory unconfirmed\n");
-            }
-        } else {
-            cards.push_str("  - tool and skill inventory unconfirmed\n");
         }
         write_names(
             &mut cards,
@@ -550,8 +648,8 @@ pub fn render_cards(profiles: &[AgentProfile]) -> Option<String> {
                 .iter()
                 .flat_map(|instance| instance.observed.iter().map(String::as_str)),
         );
-        if let Some((_, catalog)) = &state.benchmarks {
-            write_benchmarks(&mut cards, profile, catalog);
+        if let Some(catalog) = catalog {
+            write_benchmarks(&mut cards, profile, catalog, &visible);
         }
     }
     Some(cards)
@@ -569,15 +667,23 @@ fn write_names<'a>(cards: &mut String, label: &str, names: impl Iterator<Item = 
     }
 }
 
-fn write_benchmarks(cards: &mut String, profile: &AgentProfile, catalog: &BenchmarkCatalog) {
+fn write_benchmarks(
+    cards: &mut String,
+    profile: &AgentProfile,
+    catalog: &BenchmarkCatalog,
+    visible: &BTreeSet<Evidence>,
+) {
     let Some(model) = profile.model.as_deref() else {
         return;
     };
     let rows = catalog.for_model(profile.provider.as_deref(), model);
-    for (benchmark, label) in [
-        (Benchmark::TerminalBench, "Terminal"),
-        (Benchmark::DeepSwe, "Code"),
+    for (benchmark, label, line) in [
+        (Benchmark::TerminalBench, "Terminal", Evidence::Terminal),
+        (Benchmark::DeepSwe, "Code", Evidence::Code),
     ] {
+        if !visible.contains(&line) {
+            continue;
+        }
         let Some(row) = rows
             .iter()
             .filter(|row| row.benchmark == benchmark)
@@ -812,10 +918,124 @@ mod tests {
             ..Default::default()
         };
         let mut text = String::new();
-        write_benchmarks(&mut text, &profile, &catalog);
+        write_benchmarks(
+            &mut text,
+            &profile,
+            &catalog,
+            &[Evidence::Terminal, Evidence::Code].into(),
+        );
         assert!(
             text.contains("Code 55.0% (1.1 · mini-swe-agent/medium, reference configuration)"),
             "{text}"
+        );
+    }
+
+    fn insert_inventory(profile: &AgentProfile, inventory: AgentInventory) {
+        discovery()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .inventories
+            .insert(
+                profile.key(),
+                Probe::Complete(Instant::now(), Some(inventory)),
+            );
+    }
+
+    fn clear_inventory(profiles: [&AgentProfile; 2]) {
+        let mut state = discovery()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for profile in profiles {
+            state.inventories.remove(&profile.key());
+        }
+    }
+
+    #[test]
+    fn cards_hide_evidence_unless_every_agent_confirms_it() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let mut first = profile("alpha#1", "unused");
+        first.agent = "test-alpha".into();
+        first.model = None;
+        first.provider = None;
+        first.cwd = first_dir.path().to_path_buf();
+        let mut second = profile("beta#1", "unused");
+        second.agent = "test-beta".into();
+        second.model = None;
+        second.provider = None;
+        second.cwd = second_dir.path().to_path_buf();
+        insert_inventory(
+            &first,
+            AgentInventory {
+                tools: Some(vec!["read".into()]),
+                skills: Some(vec!["review".into()]),
+                ..Default::default()
+            },
+        );
+        insert_inventory(&second, AgentInventory::default());
+
+        // One agent answers, the other does not: neither card may show the
+        // field, and the reason is stated once for all cards.
+        let cards = render_cards(&[first.clone(), second.clone()]).unwrap();
+        assert!(
+            !cards.contains("server tools (permissions apply)"),
+            "{cards}"
+        );
+        assert!(!cards.contains("server skills:"), "{cards}");
+        assert!(
+            cards.contains(
+                "Omitted for every agent (not confirmed by all): server tools, server skills."
+            ),
+            "{cards}"
+        );
+
+        // A later probe completes: the field is comparable again and returns
+        // for every card on the next render.
+        insert_inventory(
+            &second,
+            AgentInventory {
+                tools: Some(vec!["edit".into()]),
+                skills: Some(vec!["test".into()]),
+                ..Default::default()
+            },
+        );
+        let cards = render_cards(&[first.clone(), second.clone()]).unwrap();
+        assert_eq!(
+            cards.matches("server tools (permissions apply)").count(),
+            2,
+            "{cards}"
+        );
+        assert_eq!(cards.matches("server skills:").count(), 2, "{cards}");
+        assert!(!cards.contains("Omitted for every agent"), "{cards}");
+        clear_inventory([&first, &second]);
+    }
+
+    #[tokio::test]
+    async fn benchmark_evidence_needs_a_published_row_for_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("deep-swe-1.1.json"), r#"{
+            "generated_at":"2026-09-22",
+            "rows":[
+                {"model":"gpt-6-astra","provider":"openai","harness":"codex","reasoning_effort":"medium","pass_at_1":0.55}
+            ]
+        }"#).unwrap();
+        let catalog = BenchmarkCatalog::load_cached(dir.path().to_str().unwrap()).await;
+        let mut listed = profile("codex#1", "gpt-6-astra");
+        listed.agent = "codex".into();
+        listed.provider = Some("openai".into());
+        let unlisted = profile("codex#2", "gpt-6-astra");
+
+        assert!(
+            confirmed_evidence(&listed, None, Some(&catalog)).contains(&Evidence::Code),
+            "a published row is confirmed"
+        );
+        assert!(
+            !confirmed_evidence(&listed, None, Some(&catalog)).contains(&Evidence::Terminal),
+            "a benchmark with no row stays unconfirmed"
+        );
+        assert!(
+            confirmed_evidence(&unlisted, None, Some(&catalog)).is_empty(),
+            "a model with no rows confirms nothing"
         );
     }
 }

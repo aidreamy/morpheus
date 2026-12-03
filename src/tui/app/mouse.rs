@@ -85,6 +85,46 @@ impl App {
             || self.queue_choice_dialog.visible
             || self.free_gateway_dialog.visible;
 
+        // Right-panel resize: grabbing the panel's left edge (a 3-cell grab
+        // zone) starts a drag that rewrites the panel width live; the value
+        // is persisted on release. Handled before everything else so the
+        // drag never starts a text selection or steals a pane click.
+        if matches!(self.mode(), AppMode::Session) && !dialog_box_open {
+            let terminal_width = self.terminal_size().width;
+            if self.right_panel_visible(terminal_width) {
+                let panel_x = terminal_width.saturating_sub(
+                    self.right_panel_width()
+                        .min(terminal_width.saturating_sub(40))
+                        .max(20),
+                );
+                let on_edge = x >= panel_x.saturating_sub(1) && x <= panel_x.saturating_add(1);
+                match evt.kind {
+                    MouseEventKind::Down(CrosstermMouseButton::Left) if on_edge => {
+                        self.right_panel_resizing = true;
+                        self.mouse_down_pos = Some((x, y));
+                        return Ok(true);
+                    }
+                    MouseEventKind::Drag(CrosstermMouseButton::Left)
+                        if self.right_panel_resizing =>
+                    {
+                        let new_w = terminal_width
+                            .saturating_sub(x)
+                            .clamp(20, terminal_width.saturating_sub(40).max(20));
+                        self.right_panel_width = new_w;
+                        return Ok(true);
+                    }
+                    MouseEventKind::Up(CrosstermMouseButton::Left) if self.right_panel_resizing => {
+                        self.right_panel_resizing = false;
+                        self.setup.appearance.right_panel_width = self.right_panel_width;
+                        self.setup.save();
+                        self.mouse_down_pos = None;
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let eye_under_mouse = !dialog_box_open
             && !self.agents_picker.visible
             && !self.slash_menu.visible

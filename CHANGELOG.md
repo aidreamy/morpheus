@@ -40,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the Integrations switches in Settings; an environment variable always
   takes precedence. Changes take effect on the next launch.
 
+- `/agents` panes now show a per-pane mode badge in the footer (B=Build,
+  A=Ask, Y=Yolo) painted with the mode color, and the prompt reflects the
+  focused pane's mode.
+
+- The right panel can be resized by dragging its left edge; the chosen width
+  is persisted in `setup.json` (`appearance.right_panel_width`).
 - `morpheus workflow` runs local task plans with dependencies and saves
   attempts and reports to disk. After a restart, `morpheus workflow recover`
   makes interrupted tasks available again and preserves completed results.
@@ -68,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `morpheus-agents` crate, which now owns the ACP client harnesses, the ACP
   session state, the typed event stream and the persisted per-agent model
   picks. Paths change from `morpheus_tools::subagent` to `morpheus_agents`.
+
+### Fixed
+
+- Build mode in `/agents` panes now raises an explicit permission request
+  through the permission component instead of behaving like Yolo. Ask refuses
+  and Yolo auto-approves. Devin (ACP) is forced to ask via a morpheus-owned
+  config; OpenCode (native) maps Build to `build` with `edit`/`bash` set to
+  ask. Mode labels that auto-approve are no longer matched by Build.
 
 ## [1.0.3] - 2026-11-25
 

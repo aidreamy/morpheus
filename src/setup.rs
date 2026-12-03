@@ -328,6 +328,10 @@ pub struct Appearance {
     /// value is a path to an image file.
     #[serde(default)]
     pub wallpaper: String,
+    /// Width (in columns) of the right panel, when the user has dragged its
+    /// left edge. `0` (the default) keeps the built-in width.
+    #[serde(default)]
+    pub right_panel_width: u16,
 }
 
 impl Default for Appearance {
@@ -338,6 +342,7 @@ impl Default for Appearance {
             transparent_background: false,
             spinner: SpinnerStyle::default(),
             wallpaper: String::new(),
+            right_panel_width: 0,
         }
     }
 }

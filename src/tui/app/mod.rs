@@ -33,7 +33,7 @@ use crate::routes::session::permission::PermissionDialog;
 use crate::routes::session::question::QuestionDialog;
 use crate::routes::session::queue_choice::QueueChoiceDialog;
 use crate::routes::session::queue_choice::QueueTarget;
-use crate::routes::session::right_panel::{RIGHT_PANEL_WIDTH, should_show_right_panel};
+use crate::routes::session::right_panel::should_show_right_panel;
 use crate::routes::settings::SettingsView;
 use crate::routes::tools::InternalToolsView;
 use crate::session::store::SessionStore;
@@ -603,6 +603,10 @@ pub struct App {
     release_was_drag: bool,
     /// Whether a drag-selection is in progress.
     mouse_drag_active: bool,
+    /// User-dragged width of the right panel (0 = use the built-in default).
+    right_panel_width: u16,
+    /// Whether a drag on the right panel's left edge is in progress.
+    right_panel_resizing: bool,
     /// Set when a mouse Up was a drag (even if it selected nothing), so the
     /// session click dispatch skips opening Message Actions.
     mouse_up_was_drag: bool,
@@ -773,6 +777,7 @@ impl App {
         };
 
         let saved_bell = setup.appearance.bell_enabled;
+        let saved_right_panel_width = setup.appearance.right_panel_width;
 
         // Restore the globally persisted agent mode (the last one the user
         // cycled to) so new sessions start in the mode they most likely
@@ -1009,6 +1014,8 @@ impl App {
             press_started_in_sidebar: false,
             release_was_drag: false,
             mouse_drag_active: false,
+            right_panel_width: saved_right_panel_width,
+            right_panel_resizing: false,
             mouse_up_was_drag: false,
             #[cfg(test)]
             last_prompt_copy: None,
@@ -1315,7 +1322,9 @@ impl App {
         };
         let right_panel_w =
             if matches!(self.mode(), AppMode::Session) && self.right_panel_visible(area.width) {
-                RIGHT_PANEL_WIDTH
+                self.right_panel_width()
+                    .min(area.width.saturating_sub(40))
+                    .max(20)
             } else {
                 0
             };
@@ -1922,6 +1931,18 @@ impl App {
     /// Render (via `session_main_area`) and every mouse hit-test route
     /// through THIS predicate, so the drawn layout and the hit geometry
     /// can never disagree about the panel's presence.
+    /// Effective right-panel width: the user-dragged value when set, else the
+    /// built-in default. Clamped to a sane minimum so a drag can never
+    /// collapse the panel into nothing.
+    pub(crate) fn right_panel_width(&self) -> u16 {
+        let w = if self.right_panel_width > 0 {
+            self.right_panel_width
+        } else {
+            crate::routes::session::right_panel::RIGHT_PANEL_WIDTH
+        };
+        w.max(20)
+    }
+
     pub(crate) fn right_panel_visible(&self, terminal_width: u16) -> bool {
         if self.agents_split.is_some() {
             // Agent mode: explicit open only, and the mirror must exist -
@@ -1945,7 +1966,11 @@ impl App {
         }
         let right_panel_x = terminal_size
             .width
-            .saturating_sub(crate::routes::session::right_panel::RIGHT_PANEL_WIDTH);
+            .saturating_sub(
+                self.right_panel_width()
+                    .min(terminal_size.width.saturating_sub(40))
+                    .max(20),
+            );
         x >= right_panel_x
     }
 
@@ -2023,7 +2048,9 @@ impl App {
 
         let right_panel_w =
             if matches!(self.mode(), AppMode::Session) && self.right_panel_visible(area.width) {
-                RIGHT_PANEL_WIDTH
+                self.right_panel_width()
+                    .min(area.width.saturating_sub(40))
+                    .max(20)
             } else {
                 0
             };

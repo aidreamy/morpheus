@@ -22,6 +22,7 @@ pub mod setup;
 #[cfg(feature = "speak")]
 pub mod speak;
 pub mod telemetry;
+pub mod theme;
 pub mod tools_config;
 pub mod types;
 pub mod uninstall;

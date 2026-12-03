@@ -6,22 +6,24 @@ use std::sync::{
 use gpui::{AppContext as _, Context};
 use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
 use morpheus::harness::{
-    ContextManagerState, HarnessEvent, Mode, PermissionAction, context::ContextItem,
-    events::ToastVariant,
+    ContextManagerState, HarnessEvent, PermissionAction, context::ContextItem, events::ToastVariant,
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{Message, MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc};
 
-use super::{Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_render, usage};
+use super::{
+    AttentionChanged, Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_render, usage,
+};
 
 pub(super) struct Turn {
     stop: Arc<AtomicBool>,
     cancel_assembly: Arc<Notify>,
-    answer: mpsc::UnboundedSender<Result<Vec<AnswerItem>, String>>,
+    pub(super) answer: mpsc::UnboundedSender<Result<Vec<AnswerItem>, String>>,
     permission: mpsc::UnboundedSender<PermissionAction>,
     pub(super) approval: Option<Approval>,
+    pub(super) question: Option<super::question::Form>,
     pub(super) tool: Option<String>,
     pub(super) stopping: bool,
     reply: ReplyStream,
@@ -38,6 +40,7 @@ pub(super) struct Approval {
 struct ReplyStream {
     slot: Option<ReplySlot>,
     leading_text: String,
+    leading_reasoning: String,
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +55,7 @@ impl ReplyStream {
             self.slot = None;
         }
         self.leading_text.clear();
+        self.leading_reasoning.clear();
     }
 
     fn retry(&mut self) {
@@ -60,39 +64,81 @@ impl ReplyStream {
             self.slot = Some(ReplySlot::Retrying(index));
         }
         self.leading_text.clear();
+        self.leading_reasoning.clear();
+    }
+
+    fn target(&mut self, messages: &mut Vec<Message>) -> usize {
+        let index = match self.slot {
+            Some(ReplySlot::Streaming(index)) => return index,
+            Some(ReplySlot::Retrying(index)) => {
+                messages[index].parts.clear();
+                index
+            }
+            None => {
+                let index = messages.len();
+                let mut message = text_message(
+                    format!("msg-gui-{index}"),
+                    MessageRole::Assistant,
+                    String::new(),
+                );
+                message.parts.clear();
+                messages.push(message);
+                index
+            }
+        };
+        self.slot = Some(ReplySlot::Streaming(index));
+        index
     }
 
     fn append(&mut self, text: &str, messages: &mut Vec<Message>) -> bool {
         if text.is_empty() {
             return false;
         }
-        if let Some(ReplySlot::Streaming(index)) = self.slot {
-            if let Part::Text(part) = &mut messages[index].parts[0] {
-                part.text.push_str(text);
+        let streaming = matches!(self.slot, Some(ReplySlot::Streaming(_)));
+        if !streaming {
+            self.leading_text.push_str(text);
+            if text.trim().is_empty() {
+                return false;
             }
-            return true;
+        } else if !self.leading_text.is_empty() {
+            self.leading_text.push_str(text);
         }
+        let text = if self.leading_text.is_empty() {
+            text.to_owned()
+        } else {
+            std::mem::take(&mut self.leading_text)
+        };
+        let index = self.target(messages);
+        let parts = &mut messages[index].parts;
+        if let Some(Part::Text(part)) = parts.last_mut() {
+            part.text.push_str(&text);
+        } else {
+            parts.push(Part::Text(morpheus::types::TextPart {
+                text,
+                synthetic: false,
+            }));
+        }
+        true
+    }
 
-        self.leading_text.push_str(text);
-        if text.trim().is_empty() {
+    fn reasoning(&mut self, text: &str, messages: &mut Vec<Message>) -> bool {
+        if text.is_empty() {
             return false;
         }
-        let text = std::mem::take(&mut self.leading_text);
-        let index = if let Some(ReplySlot::Retrying(index)) = self.slot {
-            if let Part::Text(part) = &mut messages[index].parts[0] {
-                part.text = text;
+        let has_reasoning = matches!(self.slot, Some(ReplySlot::Streaming(index)) if messages[index].parts.iter().any(|part| matches!(part, Part::Reasoning(_))));
+        if !has_reasoning {
+            self.leading_reasoning.push_str(text);
+            if text.trim().is_empty() {
+                return false;
             }
-            index
+        }
+        let text = if self.leading_reasoning.is_empty() {
+            text.to_owned()
         } else {
-            let index = messages.len();
-            messages.push(text_message(
-                format!("msg-gui-{index}"),
-                MessageRole::Assistant,
-                text,
-            ));
-            index
+            std::mem::take(&mut self.leading_reasoning)
         };
-        self.slot = Some(ReplySlot::Streaming(index));
+        let index = self.target(messages);
+        messages[index].push_reasoning(&text);
         true
     }
 
@@ -124,11 +170,7 @@ impl Chat {
         let session_id = self.session.id.clone();
         let is_agent_pane = self.is_agent_pane;
         let usage_session = session_id.clone();
-        let selected_mode = if is_agent_pane {
-            self.prompt.read(cx).mode()
-        } else {
-            config.initial_mode
-        };
+        let selected_mode = self.prompt.read(cx).mode();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (answer, answer_rx) = mpsc::unbounded_channel();
         let (permission, perm_rx) = mpsc::unbounded_channel();
@@ -140,6 +182,7 @@ impl Chat {
             answer,
             permission,
             approval: None,
+            question: None,
             tool: None,
             stopping: false,
             reply: ReplyStream::default(),
@@ -148,12 +191,7 @@ impl Chat {
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
 
         let worker = agent_runtime().spawn(async move {
-            let mode = match selected_mode {
-                // Only the terminal exposes controls for these modes.
-                Mode::Command | Mode::Yolo => Mode::Build,
-                mode => mode,
-            };
-            let mut assembly = config.assembly(mode, context, Some(session_id.clone()));
+            let mut assembly = config.assembly(selected_mode, context, Some(session_id.clone()));
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));
@@ -241,10 +279,15 @@ impl Chat {
         if let Some(compaction) = &self.compaction {
             compaction.cancel.notify_one();
         }
+        let had_attention = self.attention().is_some();
         if let Some(turn) = &mut self.turn {
             turn.stopping = true;
             turn.approval = None;
+            turn.question = None;
             turn.request_stop();
+            if had_attention {
+                cx.emit(AttentionChanged);
+            }
             cx.notify();
         }
     }
@@ -258,6 +301,7 @@ impl Chat {
         {
             turn.approval = None;
             let _ = turn.permission.send(action);
+            cx.emit(AttentionChanged);
             cx.notify();
         }
     }
@@ -280,6 +324,11 @@ impl Chat {
                 turn.reply.retry();
                 return false;
             }
+            HarnessEvent::Reasoning { text } => {
+                if !turn.reply.reasoning(&text, &mut self.session.messages) {
+                    return false;
+                }
+            }
             HarnessEvent::PermissionRequest {
                 tool,
                 description,
@@ -293,6 +342,7 @@ impl Chat {
                         description,
                         args,
                     });
+                    cx.emit(AttentionChanged);
                 }
             }
             HarnessEvent::Toast { message, variant } => {
@@ -304,11 +354,16 @@ impl Chat {
                 }
                 return false;
             }
-            HarnessEvent::QuestionRequest { .. } => {
-                let _ = turn
-                    .answer
-                    .send(Err("The desktop interface has no question form.".into()));
-                return false;
+            HarnessEvent::QuestionRequest { questions } => {
+                if !turn.stopping {
+                    self.next_approval += 1;
+                    turn.question = Some(super::question::Form::new(
+                        self.next_approval,
+                        questions,
+                        cx,
+                    ));
+                    cx.emit(AttentionChanged);
+                }
             }
             HarnessEvent::ToolCall {
                 tool,
@@ -339,7 +394,7 @@ impl Chat {
             }
             HarnessEvent::Done { context, .. } => {
                 turn.reply.discard_retry(&mut self.session.messages);
-                if turn.reply.slot.is_none()
+                if !matches!(turn.reply.slot, Some(ReplySlot::Streaming(index)) if self.session.messages[index].parts.iter().any(|part| matches!(part, Part::Text(_))))
                     && let Some(ContextItem::Closure { content, .. }) = context.items.back()
                     && !content.trim().is_empty()
                     && !self.session.messages.last().is_some_and(|message| message.role == MessageRole::Assistant
@@ -396,7 +451,8 @@ impl Chat {
                         part.output = Some(output);
                     }
                     tool_render::TODO => part.output = Some(output),
-                    _ => {}
+                    tool_render::SUBAGENT => {}
+                    _ => part.output = Some(output),
                 }
             }
             Err(error) => part.status = ToolStatus::Failed(error),
@@ -475,10 +531,14 @@ impl Chat {
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let had_attention = self.attention().is_some();
         let stopping = self.turn.take().is_some_and(|mut turn| {
             turn.reply.discard_retry(&mut self.session.messages);
             turn.stopping
         });
+        if had_attention {
+            cx.emit(AttentionChanged);
+        }
         let interrupted = error.as_deref().unwrap_or("Interrupted");
         self.subagents.interrupt(interrupted);
         for part in self
@@ -537,6 +597,45 @@ mod tests {
         assert_eq!(text(&messages[0]), "Previous iteration");
         assert_eq!(messages[1].id, id);
         assert_eq!(text(&messages[1]), "    code\nnext line");
+    }
+
+    #[test]
+    fn reasoning_precedes_answer_and_retry_replaces_the_entire_attempt() {
+        let mut reply = ReplyStream::default();
+        let mut messages = Vec::new();
+        reply.reasoning("first", &mut messages);
+        reply.append("answer", &mut messages);
+        reply.reasoning(" later", &mut messages);
+        assert!(
+            matches!(&messages[0].parts[0], Part::Reasoning(part) if part.text == "first later")
+        );
+        assert!(matches!(&messages[0].parts[1], Part::Text(part) if part.text == "answer"));
+
+        reply.retry();
+        reply.begin();
+        reply.reasoning("replacement", &mut messages);
+        reply.append("new answer", &mut messages);
+        assert_eq!(messages.len(), 1);
+        assert!(
+            matches!(&messages[0].parts[0], Part::Reasoning(part) if part.text == "replacement")
+        );
+        assert!(matches!(&messages[0].parts[1], Part::Text(part) if part.text == "new answer"));
+    }
+
+    #[test]
+    fn preserves_whitespace_and_text_across_reasoning_deltas() {
+        let mut reply = ReplyStream::default();
+        let mut messages = Vec::new();
+        assert!(!reply.append(" ", &mut messages));
+        assert!(!reply.reasoning("\n", &mut messages));
+        reply.reasoning("hello", &mut messages);
+        reply.reasoning(" ", &mut messages);
+        reply.reasoning("world", &mut messages);
+        reply.append("answer", &mut messages);
+        assert!(
+            matches!(&messages[0].parts[0], Part::Reasoning(part) if part.text == "\nhello world")
+        );
+        assert!(matches!(&messages[0].parts[1], Part::Text(part) if part.text == " answer"));
     }
 
     #[test]

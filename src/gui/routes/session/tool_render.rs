@@ -2,6 +2,10 @@ use gpui::{AnyElement, Div, IntoElement, Pixels, div, prelude::*, px};
 use morpheus::types::{Message, MessageRole, Part, ToolPart, ToolStatus, now_ms};
 use serde_json::Value;
 
+#[path = "generic_cache.rs"]
+mod generic_cache;
+pub(super) use generic_cache::Cache;
+
 use super::right_panel::todo;
 use crate::theme::Theme;
 
@@ -66,12 +70,49 @@ pub(super) fn trim_output(output: &mut String) {
     }
 }
 
-pub(super) fn render(theme: &Theme, part: &ToolPart) -> Option<AnyElement> {
+pub(super) fn render(
+    theme: &Theme,
+    part: &ToolPart,
+    message_id: &str,
+    index: usize,
+    cache: &mut Cache,
+) -> Option<AnyElement> {
     match part.tool.as_str() {
         BASH => Some(bash(theme, part).into_any_element()),
         TODO => Some(todo::render_call(theme, part).into_any_element()),
-        _ => None,
+        SUBAGENT => None,
+        _ => Some(generic(theme, part, message_id, index, cache).into_any_element()),
     }
+}
+
+fn generic(
+    theme: &Theme,
+    part: &ToolPart,
+    message_id: &str,
+    index: usize,
+    cache: &mut Cache,
+) -> Div {
+    let (input, output) = cache.text(message_id, index, part);
+    card(theme, part.tool.clone(), status_text(&part.status))
+        .when(part.input != Value::Null, |card| {
+            card.child(
+                div()
+                    .id("tool-input")
+                    .max_h(px(178.))
+                    .overflow_y_scroll()
+                    .text_color(theme.muted)
+                    .child(input),
+            )
+        })
+        .children(output.filter(|output| !output.is_empty()).map(|output| {
+            div()
+                .id("tool-output")
+                .max_h(px(178.))
+                .overflow_y_scroll()
+                .text_color(theme.text)
+                .child(output)
+        }))
+        .children(failure(theme, &part.status))
 }
 
 pub(super) fn bash(theme: &Theme, part: &ToolPart) -> Div {

@@ -32,12 +32,11 @@ fn unavailable(command: Command) -> Option<&'static str> {
         Command::Undo => Some("Session revert points are available in the terminal."),
         Command::Download => Some("The local model installer is available in the terminal."),
         Command::Voice => Some("Automatic speech is available in voice-enabled terminal builds."),
+        Command::Background | Command::Wallpaper | Command::Bell | Command::Spinner => {
+            Some("This command controls the terminal interface.")
+        }
         Command::Themes
-        | Command::Background
-        | Command::Wallpaper
-        | Command::Bell
-        | Command::Spinner => Some("This command controls the terminal interface."),
-        Command::New
+        | Command::New
         | Command::Agents
         | Command::Models
         | Command::Compact
@@ -82,6 +81,15 @@ impl Desktop {
                 chat.update(cx, |chat, cx| {
                     chat.notice(format!("Use /{name} on its own."), cx)
                 });
+            }
+            (Command::Themes, _) => {
+                let current = Setup::load().appearance.theme;
+                let current = if current.is_empty() {
+                    "morpheus"
+                } else {
+                    &current
+                };
+                self.show_dialog(window, cx, |cx| CommandDialog::themes(current, cx));
             }
             (Command::New, _) => self.open_chat(window, cx),
             (Command::Compact, _) => chat.update(cx, |chat, cx| chat.compact(cx)),
@@ -265,6 +273,21 @@ impl Desktop {
     ) {
         let chat = &self.chats[self.active];
         match event {
+            Confirmed::Theme(name) => {
+                let Some(theme) = crate::theme::named(name) else {
+                    return;
+                };
+                let mut setup = Setup::load();
+                setup.appearance.theme = name.clone();
+                if !setup.save() {
+                    view.update(cx, |view, cx| {
+                        view.feedback("Could not save the theme.", cx)
+                    });
+                    return;
+                }
+                cx.set_global(theme);
+                cx.refresh_windows();
+            }
             Confirmed::Rename(title) => chat.update(cx, |chat, cx| chat.rename(title.clone(), cx)),
             Confirmed::Model(model, effort) => {
                 chat.update(cx, |chat, cx| chat.apply_model(model, effort.clone(), cx));

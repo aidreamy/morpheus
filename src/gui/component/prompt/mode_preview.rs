@@ -75,7 +75,7 @@ pub(super) fn next(mode: Mode) -> Mode {
         Mode::Build => Mode::Ask,
         Mode::Ask => Mode::Yolo,
         Mode::Yolo => Mode::Manager,
-        Mode::Manager => Mode::Command,
+        Mode::Manager => Mode::Build,
         Mode::Command => Mode::Build,
     }
 }
@@ -166,4 +166,17 @@ fn texture(eye: &Eye, pupil: u32) -> Arc<RenderImage> {
         Rgba([b, g, r, (paint.opacity * 255.).round() as u8])
     });
     Arc::new(RenderImage::new(vec![Frame::new(image)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle_only_visits_supported_modes() {
+        assert_eq!(next(Mode::Build), Mode::Ask);
+        assert_eq!(next(Mode::Ask), Mode::Yolo);
+        assert_eq!(next(Mode::Yolo), Mode::Manager);
+        assert_eq!(next(Mode::Manager), Mode::Build);
+    }
 }

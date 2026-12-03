@@ -1427,9 +1427,56 @@ struct TurnSink {
 }
 
 struct PermissionSlot {
+    identity: Arc<()>,
+    session_id: SessionId,
+    published: bool,
     rx: Option<tokio::sync::mpsc::UnboundedReceiver<super::events::PanePermissionAnswer>>,
     stop_signal: Arc<AtomicBool>,
     chunk_tx: tokio::sync::mpsc::UnboundedSender<SubagentEvent>,
+}
+
+fn restore_permission_receiver(
+    slot: Option<&mut PermissionSlot>,
+    identity: &Arc<()>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<super::events::PanePermissionAnswer>,
+) {
+    if let Some(slot) = slot
+        && Arc::ptr_eq(&slot.identity, identity)
+    {
+        slot.rx = Some(receiver);
+    }
+}
+
+struct PromptPermissionWindow {
+    session_id: SessionId,
+    identity: Arc<()>,
+    published: bool,
+}
+
+fn prompt_window_matches(
+    window: Option<&PromptPermissionWindow>,
+    session: &SessionId,
+    identity: &Arc<()>,
+) -> bool {
+    window.is_some_and(|window| {
+        window.session_id == *session && Arc::ptr_eq(&window.identity, identity)
+    })
+}
+
+fn permission_stopped(stop: &AtomicBool, shutdown: Option<&AtomicBool>) -> bool {
+    stop.load(Ordering::Relaxed) || shutdown.is_some_and(|signal| signal.load(Ordering::Relaxed))
+}
+
+fn permission_after_stop(
+    picked: Option<super::events::PanePermissionAnswer>,
+    stop: &AtomicBool,
+    shutdown: Option<&AtomicBool>,
+) -> Option<super::events::PanePermissionAnswer> {
+    if permission_stopped(stop, shutdown) {
+        None
+    } else {
+        picked
+    }
 }
 
 /// The pane's handle to its live ACP session.
@@ -1850,11 +1897,20 @@ async fn run_host_session<T>(
             on_receive_notification!(),
         )
         .on_receive_request(
-            async move |request: RequestPermissionRequest, responder, _connection| {
+            async move |request: RequestPermissionRequest, responder, connection| {
                 // Auto-approve when the pane has no interactive channel (Yolo,
                 // manager) - the same preference order as the per-turn path.
                 let interactive = permission_shared.interactive.load(Ordering::Relaxed);
                 if !interactive {
+                    let active = permission_shared.permission.lock().unwrap_or_else(|e| e.into_inner())
+                        .as_ref().filter(|slot| slot.session_id == request.session_id)
+                        .map(|slot| (slot.identity.clone(), slot.stop_signal.clone()));
+                    let Some((identity, stop)) = active else {
+                        return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                    };
+                    if permission_stopped(&stop, Some(&permission_shared.shutdown)) {
+                        return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                    }
                     let selected = request
                         .options
                         .iter()
@@ -1868,6 +1924,11 @@ async fn run_host_session<T>(
                         .or_else(|| request.options.first());
                     return match selected {
                         Some(option) => {
+                            let still_current = permission_shared.permission.lock().unwrap_or_else(|e| e.into_inner())
+                                .as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.identity, &identity));
+                            if !still_current || permission_stopped(&stop, Some(&permission_shared.shutdown)) {
+                                return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                            }
                             log::debug!(
                                 "sub-agent permission auto-approved: option '{}' (kind {:?}) for tool call {}",
                                 option.option_id.0,
@@ -1916,80 +1977,84 @@ async fn run_host_session<T>(
 
                 // Take this turn's channel out for ONE answer and put it back
                 // afterwards; a later request of the same turn reuses it.
-                let (mut rx, stop_signal, chunk_tx) = {
-                    let mut slot = permission_shared
-                        .permission
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    match slot.as_mut() {
-                        Some(state) => (
-                            state.rx.take(),
-                            state.stop_signal.clone(),
-                            state.chunk_tx.clone(),
-                        ),
-                        None => (None, Arc::new(AtomicBool::new(true)), permission_shared
-                            .sink
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .map(|sink| sink.chunk_tx.clone())
-                            .unwrap_or_else(|| {
-                                tokio::sync::mpsc::unbounded_channel().0
-                            })),
-                    }
-                };
-                let _ = chunk_tx.send(permission_event);
-
-                let answer = async {
-                    match rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => None,
-                    }
-                };
-                let host_shutdown = permission_shared.shutdown.clone();
-                let stop_wait = async move {
-                    while !stop_signal.load(Ordering::Relaxed)
-                        && !host_shutdown.load(Ordering::Relaxed)
-                    {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                };
-                let picked = tokio::select! {
-                    answer = answer => answer,
-                    () = stop_wait => None,
-                };
-                if let Some(slot) = permission_shared
-                    .permission
-                    .lock()
+                let request_channel = permission_shared.permission.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_mut()
-                {
-                    slot.rx = rx;
-                }
-                match picked {
-                    Some(super::events::PanePermissionAnswer::Selected(option_id)) => {
-                        log::debug!(
-                            "sub-agent permission granted by user: option '{option_id}' for tool call {}",
-                            request.tool_call.tool_call_id.0
-                        );
-                        responder.respond(RequestPermissionResponse::new(
-                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                                agent_client_protocol::schema::v1::PermissionOptionId::new(
-                                    option_id,
-                                ),
-                            )),
-                        ))
+                    .and_then(|slot| {
+                        if slot.session_id != request.session_id || permission_stopped(&slot.stop_signal, Some(&permission_shared.shutdown)) {
+                            return None;
+                        }
+                        let receiver = slot.rx.take()?;
+                        // A late answer cannot be correlated across an auth retry.
+                        slot.published = true;
+                        Some((receiver, slot.stop_signal.clone(), slot.chunk_tx.clone(), slot.identity.clone()))
+                    });
+                // Only the request that owns the receiver may be displayed.
+                // Concurrent or late requests must never replace its prompt.
+                let Some((mut receiver, stop_signal, chunk_tx, identity)) = request_channel else {
+                    return responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Cancelled,
+                    ));
+                };
+                // Publish the owned request under the dispatch ordering
+                // barrier before another request can try to take its receiver.
+                let _ = chunk_tx.send(permission_event);
+                let permission_shared = permission_shared.clone();
+                connection.spawn(async move {
+                    let answer = receiver.recv();
+                    let cancellation_shared = permission_shared.clone();
+                    let cancel_stop = stop_signal.clone();
+                    let cancel_identity = identity.clone();
+                    let stop_wait = async move {
+                        loop {
+                            let current = cancellation_shared.permission.lock().unwrap_or_else(|e| e.into_inner())
+                                .as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.identity, &cancel_identity));
+                            if !current || permission_stopped(&cancel_stop, Some(&cancellation_shared.shutdown)) { break; }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    };
+                    let picked = tokio::select! {
+                        biased;
+                        () = stop_wait => None,
+                        answer = answer => answer,
+                    };
+                    let picked = {
+                        let mut slot = permission_shared.permission.lock().unwrap_or_else(|e| e.into_inner());
+                        let still_current = slot.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.identity, &identity));
+                        restore_permission_receiver(slot.as_mut(), &identity, receiver);
+                        if still_current {
+                            permission_after_stop(picked, &stop_signal, Some(&permission_shared.shutdown))
+                        } else {
+                            None
+                        }
+                    };
+                    match picked {
+                        Some(super::events::PanePermissionAnswer::Selected(option_id)) => {
+                            log::debug!(
+                                "sub-agent permission granted by user: option '{option_id}' for tool call {}",
+                                request.tool_call.tool_call_id.0
+                            );
+                            responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                    agent_client_protocol::schema::v1::PermissionOptionId::new(
+                                        option_id,
+                                    ),
+                                )),
+                            ))
+                        }
+                        answer => {
+                            log::debug!(
+                                "sub-agent permission cancelled ({answer:?}): tool call {}",
+                                request.tool_call.tool_call_id.0
+                            );
+                            responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Cancelled,
+                            ))
+                        }
                     }
-                    answer => {
-                        log::debug!(
-                            "sub-agent permission cancelled ({answer:?}): tool call {}",
-                            request.tool_call.tool_call_id.0
-                        );
-                        responder.respond(RequestPermissionResponse::new(
-                            RequestPermissionOutcome::Cancelled,
-                        ))
-                    }
-                }
+
+                })?;
+                Ok(())
             },
             on_receive_request!(),
         )
@@ -2249,6 +2314,9 @@ async fn run_host_session<T>(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     *slot = Some(PermissionSlot {
+                        identity: Arc::new(()),
+                        session_id: session_id.clone(),
+                        published: false,
                         rx: permission_rx,
                         stop_signal: stop_signal.clone(),
                         chunk_tx: chunk_tx.clone(),
@@ -2298,6 +2366,10 @@ async fn run_host_session<T>(
                         }
                     }
                 };
+                // Close the permission window as soon as this prompt ends,
+                // including while lazy authentication is in progress.
+                let permission_slot = shared.permission.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let permission_published = permission_slot.as_ref().is_some_and(|slot| slot.published);
                 let prompt = prompt
                     .map_err(|e| wrap_acp_failure("ACP session/prompt failed", e));
                 // The lazy-auth retry for the PROMPT is not raced against the
@@ -2305,13 +2377,21 @@ async fn run_host_session<T>(
                 // rejection precedes any model work.
                 let prompt = match prompt {
                     Ok(prompt) => Ok(prompt),
-                    Err(auth_error) if auth_error.code == ErrorCode::AuthRequired => {
+                    // A published permission may still get a late answer;
+                    // the pane channel has no request ID to bind it to a retry.
+                    Err(auth_error) if auth_error.code == ErrorCode::AuthRequired && !permission_published => {
                         authenticate_on_auth_required(
                             &connection,
                             &init.auth_methods,
                             &auth_error,
                         )
                         .await?;
+                        if let Some(mut slot) = permission_slot {
+                            // The retry is a new permission window even though
+                            // ACP keeps the same session ID.
+                            slot.identity = Arc::new(());
+                            *shared.permission.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+                        }
                         connection
                             .send_request(PromptRequest::new(
                                 session_id.clone(),
@@ -3386,11 +3466,17 @@ where
     // The receiver rides an `Arc<Mutex<Option<_>>>` because the SDK invokes
     // the permission handler per request over the same captured state: each
     // request takes the channel out, awaits one answer, and puts it back.
+    let interactive_permissions = permission_rx.is_some();
     let permission_rx = std::sync::Arc::new(std::sync::Mutex::new(permission_rx));
     // The permission handler's own captures (each closure below moves its
     // clones - the originals stay for the prompt race further down).
     let permission_tx = chunk_tx.clone();
     let permission_stop = stop_signal.clone();
+    // No permission request belongs to a turn until its prompt starts. Keep
+    // the session identity as well as the window so another session cannot
+    // borrow this turn's permission policy.
+    let permission_window = Arc::new(Mutex::new(None::<PromptPermissionWindow>));
+    let permission_handler_window = permission_window.clone();
 
     // The session/LOAD replay window. The v1 ACP contract makes a
     // `load`-resume stream the ENTIRE retained conversation as ordinary
@@ -3470,12 +3556,17 @@ where
         // handler per request over the same captured state: each request
         // takes the channel out, awaits one answer, and puts it back.
             .on_receive_request(
-            async move |request: RequestPermissionRequest, responder, _connection| {
-                let interactive = permission_rx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some();
-                if !interactive {
+            async move |request: RequestPermissionRequest, responder, connection| {
+                let identity = permission_handler_window.lock().unwrap_or_else(|e| e.into_inner())
+                    .as_ref().filter(|window| window.session_id == request.session_id)
+                    .map(|window| window.identity.clone());
+                let Some(identity) = identity else {
+                    return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                };
+                if !interactive_permissions {
+                    if permission_stopped(&permission_stop, None) {
+                        return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                    }
                     let selected = request
                         .options
                         .iter()
@@ -3489,6 +3580,14 @@ where
                         .or_else(|| request.options.first());
                     return match selected {
                         Some(option) => {
+                            // Keep the window locked until the synchronous response is
+                            // sent, so the prompt cannot finish between validation and
+                            // approval on a multi-threaded runtime.
+                            let window = permission_handler_window.lock().unwrap_or_else(|e| e.into_inner());
+                            if !prompt_window_matches(window.as_ref(), &request.session_id, &identity)
+                                || permission_stopped(&permission_stop, None) {
+                                return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                            }
                             log::debug!(
                                 "sub-agent permission auto-approved: option '{}' (kind {:?}) for tool call {}",
                                 option.option_id.0,
@@ -3506,6 +3605,13 @@ where
                         )),
                     };
                 }
+                // A second concurrent request has no receiver available. Cancel
+                // it without showing a dead prompt or auto-approving it.
+                let Some(mut rx) = permission_rx.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                    return responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Cancelled,
+                    ));
+                };
                 // INTERACTIVE: mirror the request into a typed event (the TUI
                 // opens its permission box for this pane) and await the
                 // user's option pick. The await is raced against the shared
@@ -3541,62 +3647,86 @@ where
                         })
                         .collect(),
                 };
-                let _ = permission_tx.send(permission_event);
-
-                // Take the channel out for THIS request (one answer), put it
-                // back afterwards so later requests of the same turn reuse it.
-                let mut rx = permission_rx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                let answer = async {
-                    match rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => None,
+                // Publish only while this prompt is still active. The lock
+                // makes closing the window and displaying the request ordered
+                // even when the transport uses multiple runtime workers.
+                {
+                    let mut window = permission_handler_window.lock().unwrap_or_else(|e| e.into_inner());
+                    if !prompt_window_matches(window.as_ref(), &request.session_id, &identity)
+                        || permission_stopped(&permission_stop, None) {
+                        *permission_rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                        return responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
                     }
-                };
-                let stop_wait = async {
-                    while !permission_stop.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                };
-                let picked = tokio::select! {
-                    answer = answer => answer,
-                    () = stop_wait => None,
-                };
-                // The channel returns to the handler state regardless of the
-                // answer's shape: a later request of the same turn needs it.
-                *permission_rx.lock().unwrap_or_else(|e| e.into_inner()) = rx;
-                match picked {
-                    // The user picked one of the agent's own options; the id
-                    // goes back verbatim.
-                    Some(super::events::PanePermissionAnswer::Selected(option_id)) => {
-                        log::debug!(
-                            "sub-agent permission granted by user: option '{option_id}' for tool call {}",
-                            request.tool_call.tool_call_id.0
-                        );
-                        responder.respond(RequestPermissionResponse::new(
-                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                                agent_client_protocol::schema::v1::PermissionOptionId::new(
-                                    option_id,
-                                ),
-                            )),
-                        ))
-                    }
-                    // The user dismissed the box, the channel closed (the
-                    // pane's turn was force-closed), or the stop signal fired:
-                    // the spec REQUIRES `Cancelled` for a pending permission on
-                    // a cancelled turn.
-                    answer => {
-                        log::debug!(
-                            "sub-agent permission cancelled ({answer:?}): tool call {}",
-                            request.tool_call.tool_call_id.0
-                        );
-                        responder.respond(RequestPermissionResponse::new(
-                            RequestPermissionOutcome::Cancelled,
-                        ))
-                    }
+                    // A later authentication retry cannot safely reuse this
+                    // channel: pane answers do not carry the request identity.
+                    window.as_mut().unwrap().published = true;
+                    let _ = permission_tx.send(permission_event);
                 }
+                // The receiver is claimed and its question is visible before
+                // the dispatch loop accepts another permission request.
+                let permission_rx = permission_rx.clone();
+                let permission_stop = permission_stop.clone();
+                let permission_handler_window = permission_handler_window.clone();
+                connection.spawn(async move {
+                    let answer = rx.recv();
+                    let stop_wait = async {
+                        loop {
+                            let current = {
+                                let window = permission_handler_window.lock().unwrap_or_else(|e| e.into_inner());
+                                prompt_window_matches(window.as_ref(), &request.session_id, &identity)
+                            };
+                            if !current || permission_stopped(&permission_stop, None) { break; }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    };
+                    let picked = tokio::select! {
+                        biased;
+                        () = stop_wait => None,
+                        answer = answer => answer,
+                    };
+                    // Keep the window locked until the response is sent; a prompt
+                    // ending on another worker must not race a stale selection.
+                    let window = permission_handler_window.lock().unwrap_or_else(|e| e.into_inner());
+                    let in_turn = prompt_window_matches(window.as_ref(), &request.session_id, &identity);
+                    let picked = if in_turn { permission_after_stop(picked, &permission_stop, None) } else { None };
+                    // The channel returns to the handler state regardless of the
+                    // answer's shape: a later request of the same turn needs it.
+                    if in_turn {
+                        *permission_rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                    }
+                    match picked {
+                        // The user picked one of the agent's own options; the id
+                        // goes back verbatim.
+                        Some(super::events::PanePermissionAnswer::Selected(option_id)) => {
+                            log::debug!(
+                                "sub-agent permission granted by user: option '{option_id}' for tool call {}",
+                                request.tool_call.tool_call_id.0
+                            );
+                            responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                    agent_client_protocol::schema::v1::PermissionOptionId::new(
+                                        option_id,
+                                    ),
+                                )),
+                            ))
+                        }
+                        // The user dismissed the box, the channel closed (the
+                        // pane's turn was force-closed), or the stop signal fired:
+                        // the spec REQUIRES `Cancelled` for a pending permission on
+                        // a cancelled turn.
+                        answer => {
+                            log::debug!(
+                                "sub-agent permission cancelled ({answer:?}): tool call {}",
+                                request.tool_call.tool_call_id.0
+                            );
+                            responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Cancelled,
+                            ))
+                        }
+                    }
+
+                })?;
+                Ok(())
             },
             on_receive_request!(),
         )
@@ -3809,6 +3939,7 @@ where
                     .unwrap_or_default(),
             });
 
+            *permission_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(PromptPermissionWindow { session_id: session_id.clone(), identity: Arc::new(()), published: false });
             let prompt_request = connection
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -3840,6 +3971,8 @@ where
                     (&mut prompt_request).await
                 }
             };
+            let permission_published = permission_window.lock().unwrap_or_else(|e| e.into_inner())
+                .take().is_some_and(|window| window.published);
             let prompt = prompt
                 .map_err(|e| wrap_acp_failure("ACP session/prompt failed", e));
             // The lazy-auth retry for the PROMPT is not raced against the
@@ -3848,7 +3981,10 @@ where
             // what a user-triggered login would have done before the turn.
             let prompt = match prompt {
                 Ok(prompt) => Ok(prompt),
-                Err(auth_error) if auth_error.code == ErrorCode::AuthRequired => {
+                // A displayed permission may still receive a late answer.
+                // Its channel has no request ID, so retrying could apply that
+                // answer to a different request. Return the original error.
+                Err(auth_error) if auth_error.code == ErrorCode::AuthRequired && !permission_published => {
                     authenticate_on_auth_required(
                         &connection,
                         &init.auth_methods,
@@ -3858,14 +3994,17 @@ where
                     // Same session: the rejection happened after the
                     // session existed, so retrying on a NEW session would
                     // strand this turn's history in a fresh one.
-                    connection
+                    *permission_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(PromptPermissionWindow { session_id: session_id.clone(), identity: Arc::new(()), published: false });
+                    let retry = connection
                         .send_request(PromptRequest::new(
                             session_id.clone(),
                             vec![ContentBlock::Text(TextContent::new(input))],
                         ))
                         .block_task()
                         .await
-                        .map_err(|e| wrap_acp_failure("ACP session/prompt failed", e))
+                        .map_err(|e| wrap_acp_failure("ACP session/prompt failed", e));
+                    *permission_window.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    retry
                 }
                 Err(auth_error) => Err(auth_error),
             }?;
@@ -3879,4 +4018,96 @@ where
         })
         .await
         .map_err(|e| format!("ACP connection failed: {e}"))
+}
+
+#[cfg(test)]
+mod permission_slot_tests {
+    use super::*;
+    use crate::events::PanePermissionAnswer;
+
+    #[test]
+    fn stopped_or_shutdown_turn_never_uses_a_selected_permission() {
+        let stop = AtomicBool::new(false);
+        let shutdown = AtomicBool::new(false);
+        let selected = || Some(PanePermissionAnswer::Selected("allow".into()));
+        assert!(!permission_stopped(&stop, None));
+        assert_eq!(permission_after_stop(selected(), &stop, None), selected());
+        assert_eq!(
+            permission_after_stop(selected(), &stop, Some(&shutdown)),
+            selected()
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert!(permission_stopped(&stop, None));
+        assert_eq!(permission_after_stop(selected(), &stop, None), None);
+        assert_eq!(
+            permission_after_stop(selected(), &stop, Some(&shutdown)),
+            None
+        );
+        stop.store(false, Ordering::Relaxed);
+        shutdown.store(true, Ordering::Relaxed);
+        assert_eq!(
+            permission_after_stop(selected(), &stop, Some(&shutdown)),
+            None
+        );
+    }
+
+    #[test]
+    fn prompt_retry_does_not_accept_a_prior_attempts_permission() {
+        let session = SessionId::new("session");
+        let original = Arc::new(());
+        let retry = PromptPermissionWindow {
+            session_id: session.clone(),
+            identity: Arc::new(()),
+            published: false,
+        };
+        assert!(!prompt_window_matches(Some(&retry), &session, &original));
+        assert!(prompt_window_matches(
+            Some(&retry),
+            &session,
+            &retry.identity
+        ));
+        assert!(!prompt_window_matches(
+            Some(&retry),
+            &SessionId::new("other"),
+            &retry.identity
+        ));
+        assert!(!prompt_window_matches(None, &session, &retry.identity));
+    }
+
+    #[test]
+    fn old_receiver_cannot_replace_new_turn_even_with_reused_stop_signal() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (new_tx, new_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut old_slot = PermissionSlot {
+            identity: Arc::new(()),
+            session_id: SessionId::new("test-session"),
+            published: false,
+            rx: Some(old_rx),
+            stop_signal: stop.clone(),
+            chunk_tx: events.clone(),
+        };
+        let mut new_slot = PermissionSlot {
+            identity: Arc::new(()),
+            session_id: SessionId::new("test-session"),
+            published: false,
+            rx: Some(new_rx),
+            stop_signal: stop.clone(),
+            chunk_tx: events,
+        };
+        assert!(Arc::ptr_eq(&old_slot.stop_signal, &new_slot.stop_signal));
+        let old_rx = old_slot.rx.take().unwrap();
+        restore_permission_receiver(Some(&mut new_slot), &old_slot.identity, old_rx);
+        assert!(old_tx.send(PanePermissionAnswer::Cancel).is_err());
+        new_tx.send(PanePermissionAnswer::Cancel).unwrap();
+        assert!(matches!(
+            new_slot.rx.as_mut().unwrap().try_recv(),
+            Ok(PanePermissionAnswer::Cancel)
+        ));
+        let receiver = new_slot.rx.take().unwrap();
+        let identity = new_slot.identity.clone();
+        restore_permission_receiver(Some(&mut new_slot), &identity, receiver);
+        assert!(new_slot.rx.is_some());
+    }
 }

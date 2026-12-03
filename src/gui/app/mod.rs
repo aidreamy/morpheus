@@ -6,19 +6,25 @@ mod worktrees;
 
 use std::{sync::Arc, time::Duration};
 
-use gpui::{App, AppContext as _, Context, Entity, EntityId, ScrollHandle, Task, Window};
+use gpui::{
+    App, AppContext as _, Context, Entity, EntityId, ScrollHandle, Subscription, Task, Window,
+};
 use morpheus::{
     assembly::config::AgentConfig, git::branch::BranchTracker, session::store::SessionStore,
     setup::Setup,
 };
 
-use crate::{left_panel::LeftPanel, routes::session::Chat};
+use crate::{
+    left_panel::LeftPanel,
+    routes::session::{AttentionChanged, Chat},
+};
 
 pub(crate) use commands::offers_command;
 
 pub(crate) struct Desktop {
     config: Arc<AgentConfig>,
     chats: Vec<Entity<Chat>>,
+    attention_subscriptions: Vec<Subscription>,
     active: usize,
     tab_scroll: ScrollHandle,
     menu: menu::ApplicationMenu,
@@ -39,6 +45,7 @@ impl Desktop {
         let config = Arc::new(AgentConfig::initialize(&setup, &cwd.to_string_lossy()));
         let chat = cx.new(|cx| Chat::new(config.clone(), cx));
         chat.read(cx).focus_prompt(window, cx);
+        let attention = Self::watch_attention(&chat, cx);
         let branch_refresh = cx.spawn(async |desktop, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -58,6 +65,7 @@ impl Desktop {
         Self {
             config,
             chats: vec![chat],
+            attention_subscriptions: vec![attention],
             active: 0,
             tab_scroll: ScrollHandle::new(),
             menu: menu::ApplicationMenu::new(cx),
@@ -81,9 +89,23 @@ impl Desktop {
         true
     }
 
+    fn watch_attention(chat: &Entity<Chat>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(chat, |desktop, chat, _: &AttentionChanged, cx| {
+            if desktop.chat_index(chat.entity_id()).is_some() {
+                cx.notify();
+            }
+        })
+    }
+
+    fn add_chat(&mut self, chat: Entity<Chat>, cx: &mut Context<Self>) {
+        self.attention_subscriptions
+            .push(Self::watch_attention(&chat, cx));
+        self.chats.push(chat);
+    }
+
     fn open_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chats
-            .push(cx.new(|cx| Chat::new(self.config.clone(), cx)));
+        let chat = cx.new(|cx| Chat::new(self.config.clone(), cx));
+        self.add_chat(chat, cx);
         self.activate(self.chats.len() - 1, window, cx);
     }
 
@@ -103,6 +125,7 @@ impl Desktop {
 
     fn close_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chats.remove(index);
+        drop(self.attention_subscriptions.remove(index));
         if self.chats.is_empty() {
             self.open_chat(window, cx);
         } else if index == self.active {

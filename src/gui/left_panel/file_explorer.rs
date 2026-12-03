@@ -17,7 +17,10 @@ use morpheus::project::{
 
 use self::icons::{Glyph, disclosure};
 use super::{empty, tooltip};
-use crate::{app::Desktop, theme::Theme};
+use crate::{
+    app::Desktop,
+    theme::{self, Theme},
+};
 
 const INDENT_STEP: f32 = 14.;
 const ROW_PADDING: f32 = 5.;
@@ -129,7 +132,7 @@ fn render_entry(
         (true, false) => Glyph::Folder,
         _ => Glyph::file(&name),
     };
-    let git = status.git.map(git_marker);
+    let git = status.git.map(|status| git_marker(status, &theme));
     let name_color = if is_dir {
         theme.text
     } else {
@@ -184,8 +187,12 @@ fn render_entry(
                 )
                 .children(git.map(|(label, color)| status_marker(label, color)))
                 .children(status.lsp.map(|lsp| match lsp {
-                    LspFileStatus::Error => status_marker("×", rgb(0xe89191).into()),
-                    LspFileStatus::Warning => status_marker("!", rgb(0xddbd7c).into()),
+                    LspFileStatus::Error => {
+                        status_marker("×", theme::semantic_color(rgb(0xe89191).into(), &theme))
+                    }
+                    LspFileStatus::Warning => {
+                        status_marker("!", theme::semantic_color(rgb(0xddbd7c).into(), &theme))
+                    }
                 }))
                 .on_click(move |_, _, cx| {
                     let _ = desktop.update(cx, |desktop, cx| {
@@ -205,10 +212,38 @@ fn status_marker(label: &'static str, color: Hsla) -> Div {
         .child(label)
 }
 
-fn git_marker(status: GitFileStatus) -> (&'static str, Hsla) {
-    match status {
+fn git_marker(status: GitFileStatus, theme: &Theme) -> (&'static str, Hsla) {
+    let (label, color) = match status {
         GitFileStatus::Added => ("+", rgb(0x8dca9c).into()),
         GitFileStatus::Modified => ("M", rgb(0xddbd7c).into()),
         GitFileStatus::Deleted => ("−", rgb(0xe89191).into()),
+    };
+    (label, theme::semantic_color(color, theme))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_and_lsp_colors_are_visible_in_every_theme() {
+        for name in morpheus::theme::ThemeRegistry::new().names() {
+            let theme = theme::named(name).unwrap();
+            let colors = [
+                git_marker(GitFileStatus::Added, &theme).1,
+                git_marker(GitFileStatus::Modified, &theme).1,
+                git_marker(GitFileStatus::Deleted, &theme).1,
+                theme::semantic_color(rgb(0xe89191).into(), &theme),
+                theme::semantic_color(rgb(0xddbd7c).into(), &theme),
+            ];
+            for color in colors {
+                for bg in [theme.panel, theme.surface, theme.hover, theme.selected] {
+                    assert!(
+                        theme::contrast_hsla(color, bg) >= 4.49,
+                        "{name}: {color:?} on {bg:?}"
+                    );
+                }
+            }
+        }
     }
 }

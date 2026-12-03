@@ -1,6 +1,7 @@
 //! Agent panes owned by one desktop chat. External panes retain a live transport.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -9,8 +10,8 @@ use std::{
 };
 
 use gpui::{
-    AnyView, App, AppContext as _, Context, Entity, EntityId, Render, ScrollHandle, Subscription,
-    Window, div, prelude::*, px,
+    AnyView, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Render,
+    ScrollHandle, Subscription, Window, div, prelude::*, px,
 };
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
@@ -24,7 +25,7 @@ use morpheus_agents::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Chat, composer_frame, right_panel::Activity, transcript};
+use super::{Attention, AttentionChanged, Chat, composer_frame, right_panel::Activity, transcript};
 use crate::{
     component::prompt::{Prompt, Submitted},
     theme,
@@ -37,6 +38,7 @@ pub(super) const MAX_PANES: usize = 9;
 #[derive(Default)]
 pub(super) struct AgentsSplit {
     pub(super) panes: Vec<AgentPane>,
+    attention_subscriptions: HashMap<EntityId, Subscription>,
     pub(super) selected: Option<EntityId>,
     pub(super) zoomed: bool,
     pub(super) picking: bool,
@@ -106,6 +108,7 @@ impl AgentPane {
         match self {
             Self::Morpheus(chat) => match chat.read(cx).turn.as_ref() {
                 Some(turn) if turn.stopping => "Stopping…",
+                Some(turn) if turn.question.is_some() => "Needs answer",
                 Some(turn) if turn.approval.is_some() => "Needs approval",
                 Some(_) => "Running",
                 None => "Ready",
@@ -125,6 +128,13 @@ impl AgentPane {
         match self {
             Self::Morpheus(chat) => chat.read(cx).focus_prompt(window, cx),
             Self::External(pane) => pane.read(cx).prompt.read(cx).focus(window),
+        }
+    }
+
+    pub(super) fn focus_attention(&self, window: &mut Window, cx: &App) {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).focus_attention(window, cx),
+            Self::External(pane) => pane.read(cx).permission_focus.focus(window),
         }
     }
 
@@ -157,6 +167,7 @@ impl AgentPane {
                     return false;
                 }
                 let _ = turn.answer.send(PanePermissionAnswer::Cancel);
+                cx.emit(AttentionChanged);
                 cx.notify();
                 true
             }),
@@ -221,11 +232,20 @@ pub(super) struct ExternalPane {
     scroll: ScrollHandle,
     turn: Option<ExternalTurn>,
     generation: usize,
+    permission_focus: FocusHandle,
     result: Option<String>,
     modes: Option<Vec<AgentSessionMode>>,
 }
 
+impl EventEmitter<AttentionChanged> for ExternalPane {}
+
 impl ExternalPane {
+    fn needs_permission(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.permission.is_some())
+    }
+
     pub(super) fn new(agent: String, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| Prompt::agent(&[Mode::Build, Mode::Ask], Mode::Build, cx));
         let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text), cx| {
@@ -242,6 +262,7 @@ impl ExternalPane {
             scroll: ScrollHandle::new(),
             turn: None,
             generation: 0,
+            permission_focus: cx.focus_handle().tab_stop(true),
             result: None,
             modes: None,
         }
@@ -411,7 +432,7 @@ impl ExternalPane {
                 options,
                 ..
             } => {
-                if turn.stop.load(Ordering::Relaxed) {
+                if turn.stop.load(Ordering::Relaxed) || turn.permission.is_some() {
                     return;
                 }
                 turn.permission = Some(Permission {
@@ -420,6 +441,7 @@ impl ExternalPane {
                     arguments: raw_input,
                     options,
                 });
+                cx.emit(AttentionChanged);
             }
             event => {
                 if !self.activity.apply(event) {
@@ -442,10 +464,14 @@ impl ExternalPane {
         if !self.is_current(generation) {
             return;
         }
+        let had_permission = self.needs_permission();
         let stopping = self
             .turn
             .take()
             .is_some_and(|turn| turn.stop.load(Ordering::Relaxed));
+        if had_permission {
+            cx.emit(AttentionChanged);
+        }
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(false, cx));
         match outcome {
@@ -489,14 +515,19 @@ impl ExternalPane {
             .as_mut()
             .is_some_and(|turn| turn.respond(generation, id, decision));
         if answered {
+            cx.emit(AttentionChanged);
             cx.notify();
         }
         answered
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        let had_permission = self.needs_permission();
         if let Some(turn) = &mut self.turn {
             turn.request_stop();
+            if had_permission {
+                cx.emit(AttentionChanged);
+            }
             cx.notify();
         }
     }
@@ -518,6 +549,22 @@ impl Render for ExternalPane {
         let theme = theme::current(cx);
         let expanded = self.prompt.read(cx).agent_expanded();
         let body = div()
+            .on_key_down(cx.listener(|pane, event: &gpui::KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key == "tab"
+                    && (modifiers == gpui::Modifiers::none()
+                        || modifiers
+                            == (gpui::Modifiers {
+                                shift: true,
+                                ..gpui::Modifiers::none()
+                            }))
+                    && pane.prompt.read(cx).is_focused(window)
+                    && pane.needs_permission()
+                {
+                    pane.permission_focus.focus(window);
+                    cx.stop_propagation();
+                }
+            }))
             .flex()
             .flex_col()
             .flex_1()
@@ -534,6 +581,8 @@ impl Render for ExternalPane {
             })
             .map(|(generation, permission)| {
                 div()
+                    .id("external-permission-request")
+                    .on_key_down(|event, window, cx| crate::routes::handle_tab(event, window, cx))
                     .flex()
                     .flex_col()
                     .gap(px(5.))
@@ -567,13 +616,15 @@ impl Render for ExternalPane {
                                 .enumerate()
                                 .map(|(index, (label, decision))| {
                                     let id = permission.id.clone();
-                                    button(theme, ("external-permission", index), label).on_click(
-                                        cx.listener(move |pane, _, window, cx| {
+                                    button(theme, ("external-permission", index), label)
+                                        .when(index == 0, |button| {
+                                            button.track_focus(&self.permission_focus)
+                                        })
+                                        .on_click(cx.listener(move |pane, _, window, cx| {
                                             if pane.answer(generation, &id, decision.clone(), cx) {
                                                 pane.prompt.read(cx).focus(window);
                                             }
-                                        }),
-                                    )
+                                        }))
                                 }),
                         ),
                     )
@@ -689,6 +740,24 @@ impl Chat {
             AgentPane::External(cx.new(|cx| ExternalPane::new(agent.to_owned(), cwd, cx)))
         };
         let id = pane.id();
+        let subscription = match &pane {
+            AgentPane::Morpheus(chat) => {
+                cx.subscribe(chat, move |owner, chat, _: &AttentionChanged, cx| {
+                    let pending = chat.read(cx).attention();
+                    owner.update_pane_attention(id, pending, cx);
+                })
+            }
+            AgentPane::External(pane) => {
+                cx.subscribe(pane, move |owner, pane, _: &AttentionChanged, cx| {
+                    let pending = pane
+                        .read(cx)
+                        .needs_permission()
+                        .then_some(Attention::Permission);
+                    owner.update_pane_attention(id, pending, cx);
+                })
+            }
+        };
+        self.agents.attention_subscriptions.insert(id, subscription);
         self.agents.panes.push(pane);
         self.agents.picking = false;
         self.select_agent(id, window, cx);
@@ -725,6 +794,8 @@ impl Chat {
         let Some(index) = self.agents.panes.iter().position(|pane| pane.id() == id) else {
             return;
         };
+        self.agents.attention_subscriptions.remove(&id);
+        self.update_pane_attention(id, None, cx);
         self.agents.panes.remove(index).stop(cx);
         if self.agents.selected == Some(id) {
             self.agents.selected = None;

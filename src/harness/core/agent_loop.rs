@@ -1180,109 +1180,78 @@ impl Harness {
                 if info.as_ref().is_some_and(|(_, n, _)| n == "ask_questions") {
                     // log::debug!("run_agent_loop ASK_QUESTIONS intercepted");
 
-                    // Clone info before consuming in .map() below
-                    let info_clone = info.clone();
-                    let input: Result<QuestionInput, String> = info_clone
-                        .map(|(_, _, args)| args)
-                        .ok_or_else(|| "missing tool arguments".to_string())
-                        .and_then(|args| serde_json::from_value(args).map_err(|e| e.to_string()));
+                    let input: Result<Vec<morpheus_tools::question::types::QuestionItem>, String> =
+                        info.as_ref()
+                            .map(|(_, _, args)| args.clone())
+                            .ok_or_else(|| "missing tool arguments".to_string())
+                            .and_then(|args| {
+                                serde_json::from_value::<QuestionInput>(args)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .and_then(|input| {
+                                morpheus_tools::question::Question::validate_and_normalize(&input)
+                            });
 
                     self.tool_issuer.pop_front();
-
-                    match input {
-                        Ok(q_input) => {
-                            // Shared validation + normalization with the direct
-                            // tool path (`Question::ask`): SingleChoice requires
-                            // `recommended` and is auto-sorted to the top so the
-                            // TUI can badge it. On error the model gets a
-                            // ToolError and can fix + retry (no dialog shown).
-                            let normalized =
-                                morpheus_tools::question::Question::validate_and_normalize(
-                                    &q_input,
-                                );
-                            let questions = match normalized {
-                                Ok(qs) => qs,
-                                Err(e) => {
-                                    let _ = tx.send(HarnessEvent::ToolError {
-                                        error: e,
-                                        call_ref: dispatch_call_ref.clone(),
-                                    });
-                                    continue;
-                                }
-                            };
+                    let outcome = match input {
+                        Err(error) => Err(error),
+                        Ok(questions) => {
                             let _ = tx.send(HarnessEvent::QuestionRequest {
                                 questions: questions.clone(),
                             });
-
-                            log::debug!("run_agent_loop WAITING for answer_rx");
-                            // Wait for the TUI to send back answers, but stay
-                            // interruptible by the user's stop signal.
+                            // A question can be cancelled or the loop can be stopped
+                            // while the interface is waiting for the user.
                             let answer = tokio::select! {
                                 a = answer_rx.recv() => a,
                                 _ = async {
                                     loop {
-                                        if stop_signal.load(Ordering::Relaxed) {
-                                            break;
-                                        }
+                                        if stop_signal.load(Ordering::Relaxed) { break; }
                                         tokio::time::sleep(Duration::from_millis(50)).await;
                                     }
                                 } => None,
                             };
-                            // log::debug!("run_agent_loop GOT answer={:?}", answer.is_some());
                             match answer {
                                 Some(Ok(answers)) => {
-                                    let output = QuestionOutput { questions, answers };
-                                    let json = serde_json::to_string(&output)
-                                        .unwrap_or_else(|_| "{}".to_string());
-                                    // Save to structured history (native tool format)
-                                    if let Some((_, ref name, ref args)) = info {
-                                        let tool_id = dispatch_call_ref.clone().unwrap_or_default();
-                                        self.push_tool_history(
-                                            &tool_id,
-                                            name,
-                                            args,
-                                            info_sig.as_deref().unwrap_or_default(),
-                                            &json,
-                                        );
-                                        // Loop-detection signature part.
-                                        tool_interactions
-                                            .push(format!("{name}\u{0}{args}\u{0}{json}"));
-                                    }
-                                    let _ = tx.send(HarnessEvent::ToolResult {
-                                        output: json,
-                                        call_ref: dispatch_call_ref.clone(),
-                                    });
+                                    serde_json::to_string(&QuestionOutput { questions, answers })
+                                        .map_err(|error| error.to_string())
                                 }
-                                Some(Err(e)) => {
-                                    let _ = tx.send(HarnessEvent::ToolError {
-                                        error: e,
-                                        call_ref: dispatch_call_ref.clone(),
-                                    });
-                                }
-                                None => {
-                                    // `None` here means either the channel was
-                                    // dropped or the stop signal fired. When the
-                                    // user stopped, break out quietly - the outer
-                                    // `check_stop!()` sends the Stopped event.
-                                    if stop_signal.load(Ordering::Relaxed) {
-                                        log::debug!("run_agent_loop answer_rx interrupted by stop");
-                                        break;
-                                    }
-                                    log::debug!("run_agent_loop answer_rx CLOSED");
-                                    let _ = tx.send(HarnessEvent::ToolError {
-                                        error: "Internal error: question channel closed"
-                                            .to_string(),
-                                        call_ref: dispatch_call_ref.clone(),
-                                    });
-                                }
+                                Some(Err(error)) => Err(error),
+                                None if stop_signal.load(Ordering::Relaxed) => Err(
+                                    "The question was interrupted by the user before it was answered.".to_string(),
+                                ),
+                                None => Err("Internal error: question channel closed".to_string()),
                             }
                         }
-                        Err(e) => {
-                            let _ = tx.send(HarnessEvent::ToolError {
-                                error: e,
-                                call_ref: dispatch_call_ref.clone(),
-                            });
-                        }
+                    };
+                    // A rejected or cancelled question still needs a paired tool
+                    // result so the next model request sees the outcome and its
+                    // native tool-call history remains structurally valid.
+                    if let Some((_, ref name, ref args)) = info {
+                        let result = match &outcome {
+                            Ok(output) | Err(output) => output,
+                        };
+                        self.push_tool_history(
+                            dispatch_call_ref.as_deref().unwrap_or(""),
+                            name,
+                            args,
+                            info_sig.as_deref().unwrap_or_default(),
+                            result,
+                        );
+                        tool_interactions.push(format!("{name}\u{0}{args}\u{0}{result}"));
+                    }
+                    let event = match outcome {
+                        Ok(output) => HarnessEvent::ToolResult {
+                            output,
+                            call_ref: dispatch_call_ref.clone(),
+                        },
+                        Err(error) => HarnessEvent::ToolError {
+                            error,
+                            call_ref: dispatch_call_ref.clone(),
+                        },
+                    };
+                    let _ = tx.send(event);
+                    if stop_signal.load(Ordering::Relaxed) {
+                        break;
                     }
                 } else {
                     // Normal dispatch for all other tools

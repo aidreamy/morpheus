@@ -247,7 +247,7 @@ impl Desktop {
                             let config = desktop.config.clone();
                             let chat =
                                 cx.new(|cx| Chat::resume(config, store, session, context, cx));
-                            desktop.chats.push(chat);
+                            desktop.add_chat(chat, cx);
                             desktop.activate(desktop.chats.len() - 1, window, cx);
                         }
                         Err(error) => desktop.sidebar.history.notice = Some(error.into()),

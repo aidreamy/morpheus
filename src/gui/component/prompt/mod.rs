@@ -4,11 +4,16 @@ mod mode_preview;
 mod models;
 mod send_button;
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    CursorStyle, Div, EntityId, EventEmitter, FocusHandle, MouseButton, Stateful, Window, div,
-    prelude::*, px,
+    App, CursorStyle, Div, EntityId, EventEmitter, FocusHandle, MouseButton, Pixels, Stateful,
+    Window, div, ease_in_out, prelude::*, px,
 };
 
 use morpheus::harness::Mode;
@@ -25,6 +30,31 @@ use crate::{
         slash_menu::{Command, Menu},
     },
 };
+
+const TAB_HEIGHT: Pixels = px(28.);
+const TAB_LIFT: Pixels = px(4.);
+const TAB_TRANSITION: Duration = Duration::from_millis(120);
+
+type ModelLabel = dyn Fn(Option<EntityId>, &App) -> String;
+
+#[derive(Default)]
+struct TabLift {
+    hovered: bool,
+    transition: Option<(Instant, Pixels)>,
+}
+
+impl TabLift {
+    fn offset(&self, now: Instant) -> (Pixels, bool) {
+        let target = if self.hovered { TAB_LIFT } else { px(0.) };
+        if let Some((start, from)) = self.transition {
+            let progress = now.duration_since(start).as_secs_f32() / TAB_TRANSITION.as_secs_f32();
+            if progress < 1. {
+                return (from + (target - from) * ease_in_out(progress), true);
+            }
+        }
+        (target, false)
+    }
+}
 
 pub(crate) struct Prompt {
     focus: FocusHandle,
@@ -43,6 +73,8 @@ pub(crate) struct Prompt {
     field: Option<Field>,
     agent_modes: Option<&'static [Mode]>,
     target: Option<AgentTarget>,
+    model_label: Option<Box<ModelLabel>>,
+    tab_lift: TabLift,
 }
 
 pub(crate) struct AgentTarget {
@@ -84,7 +116,17 @@ impl Prompt {
             field: None,
             agent_modes: None,
             target: None,
+            model_label: None,
+            tab_lift: TabLift::default(),
         }
+    }
+
+    pub(crate) fn with_model_label(
+        mut self,
+        label: impl Fn(Option<EntityId>, &App) -> String + 'static,
+    ) -> Self {
+        self.model_label = Some(Box::new(label));
+        self
     }
 
     pub(crate) fn field(
@@ -356,7 +398,6 @@ impl Prompt {
             && (!self.busy()
                 || (self.agent_modes.is_none() && self.menu.submit(&self.text).is_some()))
             && !self.text.trim().is_empty();
-        let frame_top = px(28.);
         // Apply italics to the resolved family so the system font fallback retains the style.
         let font = window.text_style().font();
         let text_system = cx.text_system();
@@ -426,23 +467,72 @@ impl Prompt {
             .flex()
             .flex_col()
             .w_full()
-            .pt(frame_top)
+            .pt(TAB_HEIGHT)
+            .child(self.render_tab(&theme, window, cx))
+            .child(input)
+    }
+
+    fn render_tab(
+        &self,
+        theme: &theme::Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (offset, animating) = self.tab_lift.offset(Instant::now());
+        if animating {
+            window.request_animation_frame();
+        }
+        let label = self
+            .model_label
+            .as_ref()
+            .map(|label| label(self.target(), cx));
+        // Keep the hover region fixed and the tab flush with the editor as it lifts.
+        div()
+            .id("composer-tab")
+            .absolute()
+            .top(-TAB_LIFT)
+            .left(px(16.))
+            .right(px(16.))
+            .h(TAB_HEIGHT + TAB_LIFT)
+            .when(self.model_label.is_some(), |tab| {
+                tab.on_hover(cx.listener(|prompt, hovered: &bool, _, cx| {
+                    if prompt.tab_lift.hovered != *hovered {
+                        let now = Instant::now();
+                        let (from, _) = prompt.tab_lift.offset(now);
+                        prompt.tab_lift.hovered = *hovered;
+                        prompt.tab_lift.transition = Some((now, from));
+                        cx.notify();
+                    }
+                }))
+            })
             .child(
                 div()
                     .absolute()
-                    .top_0()
-                    .left(px(16.))
-                    .right(px(16.))
-                    // Stop where the editor starts so the translucent fills meet once.
-                    .h(frame_top)
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(TAB_HEIGHT + offset)
                     .rounded_t(px(16.))
                     .border_t_1()
                     .border_l_1()
                     .border_r_1()
                     .border_color(theme.prompt.border(false))
-                    .bg(theme.prompt.fill),
+                    .bg(theme.prompt.fill)
+                    .px(px(14.))
+                    .pt(px(5.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(theme.muted)
+                    .text_align(gpui::TextAlign::Right)
+                    .children(label.map(|label| {
+                        // Clip at the final width instead of truncating during text measurement.
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(label)
+                    })),
             )
-            .child(input)
     }
 }
 

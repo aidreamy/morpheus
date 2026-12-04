@@ -114,6 +114,7 @@ impl Chat {
     }
 
     fn with_prompt(config: Arc<AgentConfig>, is_agent_pane: bool, cx: &mut Context<Self>) -> Self {
+        let chat = cx.weak_entity();
         let prompt = cx.new(|cx| {
             if is_agent_pane {
                 Prompt::agent(
@@ -127,7 +128,10 @@ impl Chat {
                     .persisted_mode()
                     .unwrap_or(config.initial_mode);
                 prompt.set_initial_mode(mode);
-                prompt
+                prompt.with_model_label(move |agent, cx| {
+                    chat.read_with(cx, |chat, cx| chat.prompt_model_label(agent, cx))
+                        .unwrap_or_default()
+                })
             }
         });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {
@@ -681,7 +685,7 @@ impl Render for Chat {
                 .relative()
                 .child(self.prompt.clone())
                 .when(!self.is_agent_pane, |editor| {
-                    editor.child(self.render_serving_details(&theme, cx))
+                    editor.child(self.render_reasoning(&theme, cx))
                 })
         };
         let column = div().flex().flex_col().flex_1().min_w_0().min_h_0();

@@ -532,47 +532,44 @@ impl Chat {
             .child(body)
     }
 
-    pub(super) fn render_serving_details(&self, theme: &Theme, cx: &App) -> Div {
-        let (provider, model, reasoning) = match self.focused_chat_agent(cx) {
-            Some(pane) => {
-                let (model, reasoning) = pane.model_details(cx);
-                (None, model, reasoning)
-            }
+    pub(super) fn prompt_model_label(&self, agent: Option<EntityId>, cx: &App) -> String {
+        let (provider, model) = match agent {
+            Some(id) => (
+                None,
+                self.agents
+                    .panes
+                    .iter()
+                    .find(|pane| pane.id() == id)
+                    .and_then(|pane| pane.model_details(cx).0),
+            ),
             None => (
                 Some(self.config.provider.as_str()),
                 self.config.model.as_deref(),
-                self.config.reasoning.as_deref(),
             ),
         };
-        let details = [(provider, false), (model, false), (reasoning, true)]
+        [provider, model]
             .into_iter()
-            .filter_map(|(value, is_reasoning)| {
-                let value = value.filter(|value| !value.trim().is_empty())?;
-                Some((is_reasoning, value.to_owned()))
-            })
-            .enumerate()
-            .map(|(index, (is_reasoning, value))| {
-                div()
-                    .flex()
-                    .min_w_0()
-                    .gap(px(5.))
-                    .when(is_reasoning, |level| level.flex_shrink_0())
-                    .children((index != 0).then(|| div().flex_shrink_0().child("·")))
-                    .child(div().min_w_0().truncate().child(value))
-            });
-        // Reserve no layout space. The labels fit inside the composer's bottom padding.
+            .flatten()
+            .filter(|value| !value.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    pub(super) fn render_reasoning(&self, theme: &Theme, cx: &App) -> Div {
+        let reasoning = match self.focused_chat_agent(cx) {
+            Some(pane) => pane.model_details(cx).1,
+            None => self.config.reasoning.as_deref(),
+        };
         div()
             .absolute()
             .left(px(16.))
             .right(px(16.))
             .bottom(px(-20.))
             .h(px(16.))
-            .flex()
-            .justify_end()
-            .gap(px(5.))
             .line_height(px(16.))
             .text_size(px(11.))
             .text_color(theme.muted)
-            .children(details)
+            .text_align(gpui::TextAlign::Right)
+            .children(reasoning.map(str::to_owned))
     }
 }

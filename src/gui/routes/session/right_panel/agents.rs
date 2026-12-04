@@ -120,7 +120,7 @@ fn row(
             .child(agent_logo::display(theme, &name, px(18.))),
     )
     .when(selected, |button| button.bg(theme.selected));
-    let select = draggable(select, DragSource::Pane(id), &name, cx);
+    let select = draggable(select, DragSource::SidebarPane(id), &name, cx);
     div()
         .flex()
         .items_center()
@@ -186,7 +186,7 @@ pub(in crate::routes::session) fn details(
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(agent_logo::display(theme, &label, px(18.)))
                         .when(!zoomed, |logo| {
-                            draggable(logo, DragSource::Pane(pane.id()), &label, cx)
+                            draggable(logo, DragSource::SidebarPane(pane.id()), &label, cx)
                         }),
                 )
                 .child(

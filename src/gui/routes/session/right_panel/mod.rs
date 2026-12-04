@@ -69,12 +69,14 @@ pub(super) fn render(
     theme: &Theme,
     chat: &Chat,
     window: &Window,
+    temporary: bool,
     cx: &mut Context<Chat>,
 ) -> Stateful<Div> {
     let state = &chat.right_panel;
     let view = state.view;
     let narrow = !fits(window);
-    let expose_chat = narrow && chat.agents.chat.is_dragging(cx);
+    let expose_chat = narrow && chat.agents.chat.drag_source(cx).is_some();
+    let width = Side::Right.clamp_width(state.width, window);
     let overview = view == View::Overview;
     let latest = latest_todo(&chat.session.messages);
     let show_bash = view == View::Bash
@@ -122,7 +124,7 @@ pub(super) fn render(
         body = body.child(todo);
     }
 
-    div()
+    let panel = div()
         .id("right-panel")
         .track_focus(&state.focus)
         .relative()
@@ -148,8 +150,9 @@ pub(super) fn render(
                     gpui::relative(1.)
                 })
         })
-        .when(!narrow, |panel| {
-            panel.w(Side::Right.clamp_width(state.width, window))
+        .when(!narrow, |panel| panel.w(width))
+        .when(temporary && !narrow, |panel| {
+            panel.absolute().top_0().bottom_0().right_0().occlude()
         })
         .on_key_down(crate::routes::handle_tab)
         .child(
@@ -204,7 +207,7 @@ pub(super) fn render(
                 .track_scroll(&state.scroll[view as usize])
                 .child(body),
         )
-        .when(!narrow, |dock| {
+        .when(!narrow && !temporary, |dock| {
             dock.child(panel::divider(
                 theme,
                 Side::Right,
@@ -213,7 +216,8 @@ pub(super) fn render(
                     cx.notify();
                 }),
             ))
-        })
+        });
+    chat.sidebar_drop_target(panel, theme, cx)
 }
 
 #[cfg(test)]

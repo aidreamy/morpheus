@@ -707,6 +707,11 @@ impl Render for Chat {
             self.chat_drop_target(column, &theme, cx).into_any_element()
         };
 
+        let sidebar_open = self.right_panel_open(window);
+        let show_sidebar_during_drag = matches!(
+            self.agents.chat.drag_source(cx),
+            Some(split_chat::DragSource::ChatPane(_))
+        );
         let zoomed = self
             .agents
             .zoomed
@@ -807,8 +812,8 @@ impl Render for Chat {
             .children(zoomed.map(|view| {
                 self.chat_drop_target(div().flex_1().min_w_0().flex().child(view), &theme, cx)
             }))
-            .when(self.right_panel_open(window), |chat| {
-                chat.child(right_panel::render(&theme, self, window, cx))
+            .when(sidebar_open || show_sidebar_during_drag, |chat| {
+                chat.child(right_panel::render(&theme, self, window, !sidebar_open, cx))
             })
     }
 }

@@ -2242,7 +2242,12 @@ pub fn take_preamble(coworker_id: u64) -> Option<String> {
                     .as_deref()
                     .map(|name| format!(", worktree {name}"))
                     .unwrap_or_default();
-                format!("- {} - {}{}", p.agent, p.id, worktree)
+                let model = p
+                    .model
+                    .as_deref()
+                    .map(|name| format!(", model {name}"))
+                    .unwrap_or_default();
+                format!("- {} - {}{}{}", p.agent, p.id, worktree, model)
             })
             .collect();
         if siblings.is_empty() {
@@ -3615,6 +3620,32 @@ mod tests {
         assert!(
             take_preamble(label_identity("claude")).is_none(),
             "no siblings → no preamble text"
+        );
+    }
+
+    /// Regression: `take_preamble` announces the same peer view `peer_block`
+    /// exposes, including each sibling's `model` (the preamble previously
+    /// omitted it). A sibling without a model renders nothing for it.
+    #[test]
+    fn take_preamble_announces_sibling_model() {
+        let _g = lock();
+        let mut with_model = coworker("goose", "goose", false);
+        with_model.model = Some("goose-3-pro".to_string());
+        let no_model = coworker("kilo", "kilo", false);
+        set_coworkers(vec![with_model, no_model]);
+        let preamble = take_preamble(label_identity("goose")).expect("announces siblings");
+        assert!(
+            preamble.contains("- kilo - kilo"),
+            "no-model sibling still listed: {preamble}"
+        );
+        assert!(
+            !preamble.contains("model"),
+            "no-model sibling renders nothing: {preamble}"
+        );
+        let preamble = take_preamble(label_identity("kilo")).expect("announces siblings");
+        assert!(
+            preamble.contains("- goose - goose, model goose-3-pro"),
+            "model-bearing sibling announced: {preamble}"
         );
     }
 

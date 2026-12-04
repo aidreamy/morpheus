@@ -1465,6 +1465,25 @@ impl App {
         busy.then_some((pane.id, pane.running))
     }
 
+    /// True when the MAIN loop is parked on `/agents` pane reports: either in
+    /// its pre-Done wait (the `AwaitingCoworkerReports` event's flag) or inside
+    /// an `agents_call`/worktree/compaction ask whose tool call pauses until
+    /// the App resolves it. Both waits mean the same thing for a submitted
+    /// message - the loop is not producing its own work, and it consumes the
+    /// message at its next boundary - so both skip the queue-choice dialog.
+    ///
+    /// The event flag is delivered asynchronously: an Enter processed before
+    /// it is polled would still see `awaiting_pane_reports == false` and
+    /// briefly open that dialog for an agent that is already idle from the
+    /// user's point of view. Consulting the registry's LIVE predicate (the
+    /// exact one the harness waits on) closes that window.
+    pub(super) fn main_awaiting_pane_reports(&self) -> bool {
+        self.awaiting_pane_reports
+            || morpheus::harness::agent_coworkers::has_outstanding_requests(
+                morpheus::harness::agent_coworkers::MAIN,
+            )
+    }
+
     /// Dispatch ONE message to pane `pane` as its next turn - the shared
     /// entry point for BOTH senders: the user's submit (the focused pane,
     /// `from_agent = false`) and the `agents_call` queue service (an agent's

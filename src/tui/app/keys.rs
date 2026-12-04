@@ -1653,11 +1653,12 @@ impl App {
                         self.dispatch_to_agents_split(msg);
                         return Ok(false);
                     }
-                    // The loop is still `Working`, but only because it is
-                    // parked in its pre-Done wait for `/agents` pane reports:
-                    // it finished its own work and is idle as far as the
-                    // user is concerned. A message sent now is meant for the
-                    // agent, so it skips the queue dialog.
+                    // The loop is still `Working`, but it is parked on
+                    // `/agents` pane reports - its pre-Done wait, or an
+                    // `agents_call` tool call that paused for the answer - so
+                    // it is idle as far as the user is concerned. A message
+                    // sent now is meant for the agent, so it skips the queue
+                    // dialog.
                     //
                     // It enters the "next request" queue rather than starting
                     // a loop: a loop IS running, and `start_agent_loop` would
@@ -1666,8 +1667,13 @@ impl App {
                     // wakes on it instead of sleeping out the reports - the
                     // message reaches the agent within one poll, which is
                     // what "the agent is idle, send it now" has to mean.
+                    //
+                    // The async `awaiting_pane_reports` event can lag the
+                    // harness by an event-loop iteration; the live registry
+                    // predicate closes that window (see
+                    // `main_awaiting_pane_reports`).
                     if self.state.status == crate::types::SessionStatus::Working
-                        && self.awaiting_pane_reports
+                        && self.main_awaiting_pane_reports()
                     {
                         let msg = self.prompt_view.send_message();
                         if msg.trim().is_empty() {

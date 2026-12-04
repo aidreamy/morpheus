@@ -1304,6 +1304,79 @@ async fn enter_while_only_awaiting_pane_reports_sends_instead_of_queuing() {
     );
 }
 
+/// Same as the awaiting-flag case, but the async `AwaitingCoworkerReports`
+/// event has not been polled yet: the live registry already shows the
+/// outstanding pane report the loop is waiting on, so Enter must still send
+/// straight through rather than briefly flashing the queue-choice dialog.
+#[tokio::test]
+async fn enter_while_pane_report_is_outstanding_before_awaiting_event_sends() {
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    // Keep the global coworker registry clean regardless of earlier tests.
+    morpheus::harness::agent_coworkers::set_coworkers(vec![]);
+
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("t".into(), "t".into(), 0);
+    app.state.current_session_id = Some("t".into());
+    app.agents_split = Some(crate::routes::session::agents_split::AgentsSplitState::new(
+        vec!["claude".into()],
+    ));
+    app.sync_agents_pane_registry();
+    // Target the MAIN agent (Alt+0 / unfocused): the manager is the
+    // conversation the user is sending to.
+    app.process_key_event(mod_key(KeyCode::Char('0'), KeyModifiers::ALT))
+        .unwrap();
+    assert_eq!(app.agents_split.as_ref().map(|s| s.focused), Some(None));
+
+    // The loop is alive, but the TUI has not processed the Awaiting event yet.
+    app.state.status = crate::types::SessionStatus::Working;
+    app.awaiting_pane_reports = false;
+    let handle = morpheus::harness::agent_coworkers::enqueue(
+        "claude",
+        "work",
+        morpheus::harness::agent_coworkers::MAIN,
+        morpheus::harness::agent_coworkers::ReplyMode::Background,
+    )
+    .expect("claude is registered");
+    assert!(
+        morpheus::harness::agent_coworkers::has_outstanding_requests(
+            morpheus::harness::agent_coworkers::MAIN
+        ),
+        "the registry already reflects the wait"
+    );
+    app.prompt_view.input = "are you there?".into();
+
+    app.process_key_event(mod_key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+
+    assert!(
+        !app.queue_choice_dialog.visible,
+        "the idle-awaiting manager must not flash the queue dialog in the event lag"
+    );
+    assert!(
+        app.prompt_view.input.is_empty(),
+        "the message was sent, not parked for a choice"
+    );
+    let queued = app
+        .state
+        .current_session_id
+        .as_ref()
+        .and_then(|id| app.state.pending_queues.get(id))
+        .map(|q| q.next_request.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        queued.iter().cloned().collect::<Vec<_>>(),
+        vec!["are you there?".to_string()],
+        "the message enters the live loop's next-request queue"
+    );
+
+    // Clean the global registry so other tests start from a neutral state.
+    drop(handle);
+    morpheus::harness::agent_coworkers::cancel_requester(morpheus::harness::agent_coworkers::MAIN);
+    app.agents_split = None;
+    app.sync_agents_pane_registry();
+}
+
 /// The flag must not outlive the condition it describes: once the reports
 /// land the loop is a normally-working loop again, and Enter opens the
 /// dialog as before.

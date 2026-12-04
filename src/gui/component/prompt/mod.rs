@@ -4,10 +4,16 @@ mod mode_preview;
 mod models;
 mod send_button;
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    CursorStyle, Div, EventEmitter, FocusHandle, MouseButton, Stateful, Window, div, prelude::*, px,
+    App, CursorStyle, Div, EntityId, EventEmitter, FocusHandle, MouseButton, Pixels, Stateful,
+    Window, div, ease_in_out, prelude::*, px,
 };
 
 use morpheus::harness::Mode;
@@ -16,6 +22,7 @@ use layout::{Editor, LINE_HEIGHT, Layout};
 use models::Draft;
 
 use crate::{
+    component::agent_logo,
     keymap::RunCommand,
     theme,
     ui::{
@@ -23,6 +30,31 @@ use crate::{
         slash_menu::{Command, Menu},
     },
 };
+
+const TAB_HEIGHT: Pixels = px(28.);
+const TAB_LIFT: Pixels = px(4.);
+const TAB_TRANSITION: Duration = Duration::from_millis(120);
+
+type ModelLabel = dyn Fn(Option<EntityId>, &App) -> String;
+
+#[derive(Default)]
+struct TabLift {
+    hovered: bool,
+    transition: Option<(Instant, Pixels)>,
+}
+
+impl TabLift {
+    fn offset(&self, now: Instant) -> (Pixels, bool) {
+        let target = if self.hovered { TAB_LIFT } else { px(0.) };
+        if let Some((start, from)) = self.transition {
+            let progress = now.duration_since(start).as_secs_f32() / TAB_TRANSITION.as_secs_f32();
+            if progress < 1. {
+                return (from + (target - from) * ease_in_out(progress), true);
+            }
+        }
+        (target, false)
+    }
+}
 
 pub(crate) struct Prompt {
     focus: FocusHandle,
@@ -40,6 +72,17 @@ pub(crate) struct Prompt {
     eye_preview: Rc<RefCell<mode_preview::PreviewState>>,
     field: Option<Field>,
     agent_modes: Option<&'static [Mode]>,
+    target: Option<AgentTarget>,
+    model_label: Option<Box<ModelLabel>>,
+    tab_lift: TabLift,
+}
+
+pub(crate) struct AgentTarget {
+    pub(crate) id: EntityId,
+    pub(crate) name: String,
+    pub(crate) modes: &'static [Mode],
+    pub(crate) mode: Mode,
+    pub(crate) busy: bool,
 }
 
 struct Field {
@@ -72,7 +115,18 @@ impl Prompt {
             eye_preview: Rc::default(),
             field: None,
             agent_modes: None,
+            target: None,
+            model_label: None,
+            tab_lift: TabLift::default(),
         }
+    }
+
+    pub(crate) fn with_model_label(
+        mut self,
+        label: impl Fn(Option<EntityId>, &App) -> String + 'static,
+    ) -> Self {
+        self.model_label = Some(Box::new(label));
+        self
     }
 
     pub(crate) fn field(
@@ -138,7 +192,36 @@ impl Prompt {
     }
 
     pub(crate) fn mode(&self) -> Mode {
-        self.preview_mode
+        self.target
+            .as_ref()
+            .map_or(self.preview_mode, |agent| agent.mode)
+    }
+
+    fn busy(&self) -> bool {
+        self.target.as_ref().map_or(self.busy, |agent| agent.busy)
+    }
+
+    pub(crate) fn target(&self) -> Option<EntityId> {
+        self.target.as_ref().map(|agent| agent.id)
+    }
+
+    pub(crate) fn agent_modes(&self) -> &'static [Mode] {
+        self.agent_modes.unwrap_or_default()
+    }
+
+    pub(crate) fn set_target(&mut self, target: Option<AgentTarget>, cx: &mut Context<Self>) {
+        self.close_models();
+        self.target = target;
+        cx.notify();
+    }
+
+    pub(crate) fn set_target_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if let Some(agent) = &mut self.target
+            && agent.busy != busy
+        {
+            agent.busy = busy;
+            cx.notify();
+        }
     }
 
     pub(crate) fn agent_expanded(&self) -> bool {
@@ -186,20 +269,17 @@ impl Prompt {
     }
 
     fn cycle_mode_preview(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy() {
             return;
         }
-        self.preview_mode = if let Some(modes) = self.agent_modes {
-            let index = modes
-                .iter()
-                .position(|mode| *mode == self.preview_mode)
-                .unwrap_or(0);
-            modes[(index + 1) % modes.len()]
+        if let Some(agent) = &mut self.target {
+            agent.mode = next_agent_mode(agent.modes, agent.mode);
+        } else if let Some(modes) = self.agent_modes {
+            self.preview_mode = next_agent_mode(modes, self.preview_mode);
         } else {
-            let next = mode_preview::next(self.preview_mode);
-            morpheus::setup::Setup::load().set_mode_selection(next);
-            next
-        };
+            self.preview_mode = mode_preview::next(self.preview_mode);
+            morpheus::setup::Setup::load().set_mode_selection(self.preview_mode);
+        }
         cx.notify();
     }
 
@@ -242,7 +322,7 @@ impl Prompt {
             self.pick(command, args.to_owned(), window, cx);
             return;
         }
-        if self.busy || self.text.trim().is_empty() {
+        if self.busy() || self.text.trim().is_empty() {
             return;
         }
 
@@ -315,10 +395,9 @@ impl Prompt {
         let searching = self.model_draft.is_some();
         let focused = !searching && self.focus.is_focused(window);
         let can_send = !searching
-            && (!self.busy
+            && (!self.busy()
                 || (self.agent_modes.is_none() && self.menu.submit(&self.text).is_some()))
             && !self.text.trim().is_empty();
-        let frame_top = px(28.);
         // Apply italics to the resolved family so the system font fallback retains the style.
         let font = window.text_style().font();
         let text_system = cx.text_system();
@@ -338,15 +417,32 @@ impl Prompt {
                     .line_height(px(18.))
                     .text_size(px(13.))
                     .font(label_font)
-                    .text_color(theme::mode_label(self.preview_mode, &theme))
-                    .child(mode_preview::label(self.preview_mode)),
+                    .text_color(theme::mode_label(self.mode(), &theme))
+                    .child(mode_preview::label(self.mode())),
             )
-            .when(can_send, |footer| {
-                footer.child(send_button::render(
-                    &theme,
-                    cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
-                ))
-            });
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .children(self.target.as_ref().map(|agent| {
+                        agent_logo::with_tooltip(
+                            &agent.name,
+                            agent_logo::display(&theme, &agent.name, px(18.))
+                                .id("prompt-agent")
+                                .min_w_0()
+                                .truncate(),
+                        )
+                    }))
+                    .when(can_send, |actions| {
+                        actions.child(send_button::render(
+                            &theme,
+                            cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
+                        ))
+                    }),
+            );
 
         let input = if let Some(draft) = &self.model_draft {
             self.render_draft(draft, cx)
@@ -371,24 +467,78 @@ impl Prompt {
             .flex()
             .flex_col()
             .w_full()
-            .pt(frame_top)
+            .pt(TAB_HEIGHT)
+            .child(self.render_tab(&theme, window, cx))
+            .child(input)
+    }
+
+    fn render_tab(
+        &self,
+        theme: &theme::Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (offset, animating) = self.tab_lift.offset(Instant::now());
+        if animating {
+            window.request_animation_frame();
+        }
+        let label = self
+            .model_label
+            .as_ref()
+            .map(|label| label(self.target(), cx));
+        // Keep the hover region fixed and the tab flush with the editor as it lifts.
+        div()
+            .id("composer-tab")
+            .absolute()
+            .top(-TAB_LIFT)
+            .left(px(16.))
+            .right(px(16.))
+            .h(TAB_HEIGHT + TAB_LIFT)
+            .when(self.model_label.is_some(), |tab| {
+                tab.on_hover(cx.listener(|prompt, hovered: &bool, _, cx| {
+                    if prompt.tab_lift.hovered != *hovered {
+                        let now = Instant::now();
+                        let (from, _) = prompt.tab_lift.offset(now);
+                        prompt.tab_lift.hovered = *hovered;
+                        prompt.tab_lift.transition = Some((now, from));
+                        cx.notify();
+                    }
+                }))
+            })
             .child(
                 div()
                     .absolute()
-                    .top_0()
-                    .left(px(16.))
-                    .right(px(16.))
-                    // Stop where the editor starts so the translucent fills meet once.
-                    .h(frame_top)
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(TAB_HEIGHT + offset)
                     .rounded_t(px(16.))
                     .border_t_1()
                     .border_l_1()
                     .border_r_1()
                     .border_color(theme.prompt.border(false))
-                    .bg(theme.prompt.fill),
+                    .bg(theme.prompt.fill)
+                    .px(px(14.))
+                    .pt(px(5.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(theme.muted)
+                    .text_align(gpui::TextAlign::Right)
+                    .children(label.map(|label| {
+                        // Clip at the final width instead of truncating during text measurement.
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(label)
+                    })),
             )
-            .child(input)
     }
+}
+
+fn next_agent_mode(modes: &[Mode], current: Mode) -> Mode {
+    let index = modes.iter().position(|mode| *mode == current).unwrap_or(0);
+    modes[(index + 1) % modes.len()]
 }
 
 impl Render for Prompt {
@@ -463,7 +613,7 @@ impl Render for Prompt {
             .min_w_0()
             .child(mode_preview::render(
                 self.eye_preview.clone(),
-                self.preview_mode,
+                self.mode(),
                 window.viewport_size().width < px(640.),
                 cx.listener(|prompt, _, window, cx| {
                     prompt.cycle_mode_preview(cx);

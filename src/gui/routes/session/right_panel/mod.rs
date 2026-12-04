@@ -1,6 +1,5 @@
 //! Dock for the active session's tasks, commands and agent activity.
 
-mod agent_logo;
 mod agents;
 mod bash;
 mod subagent;
@@ -75,6 +74,8 @@ pub(super) fn render(
     let state = &chat.right_panel;
     let view = state.view;
     let narrow = !fits(window);
+    let expose_chat = narrow && chat.agents.chat.drag_source(cx).is_some();
+    let width = Side::Right.clamp_width(state.width, window);
     let overview = view == View::Overview;
     let latest = latest_todo(&chat.session.messages);
     let show_bash = view == View::Bash
@@ -122,7 +123,7 @@ pub(super) fn render(
         body = body.child(todo);
     }
 
-    div()
+    let panel = div()
         .id("right-panel")
         .track_focus(&state.focus)
         .relative()
@@ -136,11 +137,19 @@ pub(super) fn render(
         .text_size(px(13.))
         .line_height(px(18.))
         .when(narrow, |panel| {
-            panel.absolute().inset_0().size_full().occlude()
+            panel
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .occlude()
+                .w(if expose_chat {
+                    gpui::relative(0.5)
+                } else {
+                    gpui::relative(1.)
+                })
         })
-        .when(!narrow, |panel| {
-            panel.w(Side::Right.clamp_width(state.width, window))
-        })
+        .when(!narrow, |panel| panel.w(width))
         .on_key_down(crate::routes::handle_tab)
         .child(
             div()
@@ -203,7 +212,8 @@ pub(super) fn render(
                     cx.notify();
                 }),
             ))
-        })
+        });
+    chat.sidebar_drop_target(panel, theme, cx)
 }
 
 #[cfg(test)]

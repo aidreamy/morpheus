@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
-use gpui::{AnyView, Context, Entity, EventEmitter, Subscription, Window, prelude::*};
+use gpui::{AnyView, Context, Entity, EventEmitter, FocusHandle, Subscription, Window, prelude::*};
 use morpheus::{
     ModelEntry, assembly::config::AgentConfig, commands::Command, config, setup::Setup,
     tools_config::save_tool_call_mode,
@@ -24,6 +24,7 @@ pub(super) struct Route {
 pub(super) struct ActiveDialog {
     pub(super) view: Entity<CommandDialog>,
     _confirmed: Subscription,
+    return_focus: Option<FocusHandle>,
 }
 
 fn unavailable(command: Command) -> Option<&'static str> {
@@ -239,6 +240,18 @@ impl Desktop {
         true
     }
 
+    pub(super) fn toggle_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.view.read(cx).is_shortcuts())
+        {
+            self.close_dialog(window, cx);
+        } else if self.dialog.is_none() {
+            self.show_dialog(window, cx, CommandDialog::shortcuts);
+        }
+    }
+
     pub(super) fn show_dialog(
         &mut self,
         window: &mut Window,
@@ -255,10 +268,16 @@ impl Desktop {
                 desktop.confirm_dialog(view, event, window, cx);
             }
         });
+        let return_focus = view
+            .read(cx)
+            .is_shortcuts()
+            .then(|| window.focused(cx))
+            .flatten();
         view.read(cx).focus(window, cx);
         self.dialog = Some(ActiveDialog {
             view: view.clone(),
             _confirmed: confirmed,
+            return_focus,
         });
         cx.notify();
         view
@@ -314,10 +333,14 @@ impl Desktop {
     }
 
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.dialog.take().is_none() {
+        let Some(dialog) = self.dialog.take() else {
             return false;
+        };
+        if let Some(focus) = dialog.return_focus {
+            focus.focus(window);
+        } else {
+            self.chats[self.active].read(cx).focus_prompt(window, cx);
         }
-        self.chats[self.active].read(cx).focus_prompt(window, cx);
         cx.notify();
         true
     }

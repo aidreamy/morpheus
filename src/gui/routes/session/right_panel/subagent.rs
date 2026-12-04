@@ -6,9 +6,9 @@ use morpheus_agents::{
 };
 use serde_json::Value;
 
-use crate::{theme::Theme, ui::button};
+use crate::{component::agent_logo, theme::Theme, ui::button};
 
-use super::{super::Chat, super::tool_render, agent_logo};
+use super::{super::Chat, super::tool_render};
 
 #[derive(Default)]
 pub(in crate::routes::session) struct Subagents {

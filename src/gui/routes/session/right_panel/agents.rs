@@ -1,13 +1,12 @@
-use gpui::{Context, Div, EntityId, Pixels, SharedString, Stateful, Window, div, prelude::*, px};
+use gpui::{Context, Div, Pixels, SharedString, Stateful, Window, div, prelude::*, px};
 
-use super::{
-    super::{
-        Chat,
-        agents_split::{AgentPane, MAX_PANES, MORPHEUS},
-    },
-    agent_logo,
+use super::super::{
+    Chat,
+    agents_split::{AgentPane, MAX_PANES, MORPHEUS},
+    split_chat::{DragSource, draggable},
 };
 use crate::{
+    component::agent_logo,
     theme::Theme,
     ui::{button, button_with_content},
 };
@@ -50,13 +49,18 @@ pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Conte
                         std::iter::once(MORPHEUS)
                             .chain(chat.agents.picker_agents.iter().copied())
                             .map(|agent| {
-                                agent_logo::with_tooltip(
-                                    agent,
-                                    button_with_content(
-                                        theme,
-                                        SharedString::from(format!("agent-choice-{agent}")),
-                                        agent_logo::display(theme, agent, px(18.)),
+                                draggable(
+                                    agent_logo::with_tooltip(
+                                        agent,
+                                        button_with_content(
+                                            theme,
+                                            SharedString::from(format!("agent-choice-{agent}")),
+                                            agent_logo::display(theme, agent, px(18.)),
+                                        ),
                                     ),
+                                    DragSource::Picker(agent),
+                                    agent,
+                                    cx,
                                 )
                                 .on_click(cx.listener(
                                     move |chat, _, window, cx| chat.add_agent(agent, window, cx),
@@ -75,7 +79,14 @@ pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Conte
                     .flex_col()
                     .gap(px(4.))
                     .children(chat.agents.panes.iter().enumerate().map(|(index, pane)| {
-                        row(theme, pane, index + 1, chat.agents.selected, cx)
+                        row(
+                            theme,
+                            pane,
+                            index + 1,
+                            chat.agents.selected == Some(pane.id())
+                                || chat.prompt.read(cx).target() == Some(pane.id()),
+                            cx,
+                        )
                     })),
             )
         })
@@ -92,7 +103,7 @@ fn row(
     theme: &Theme,
     pane: &AgentPane,
     position: usize,
-    selected: Option<EntityId>,
+    selected: bool,
     cx: &mut Context<Chat>,
 ) -> Div {
     let id = pane.id();
@@ -108,7 +119,8 @@ fn row(
             .child(format!("{position} ·"))
             .child(agent_logo::display(theme, &name, px(18.))),
     )
-    .when(selected == Some(id), |button| button.bg(theme.selected));
+    .when(selected, |button| button.bg(theme.selected));
+    let select = draggable(select, DragSource::SidebarPane(id), &name, cx);
     div()
         .flex()
         .items_center()
@@ -168,10 +180,14 @@ pub(in crate::routes::session) fn details(
                 .when(zoomed, |header| header.px(px(24.)).pt(px(8.)))
                 .child(
                     div()
+                        .id("detail-agent-logo")
                         .min_w_0()
                         .truncate()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(agent_logo::display(theme, &label, px(18.))),
+                        .child(agent_logo::display(theme, &label, px(18.)))
+                        .when(!zoomed, |logo| {
+                            draggable(logo, DragSource::SidebarPane(pane.id()), &label, cx)
+                        }),
                 )
                 .child(
                     button(

@@ -16,7 +16,7 @@ use gpui::{
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
     coordinator::turn::turn_picks,
-    harness::{Mode, PermissionAction, agent_mode::map_mode_to_agent},
+    harness::{Mode, agent_mode::map_mode_to_agent},
 };
 use morpheus_agents::{
     acp::{self, SessionHandle, TurnOutcome},
@@ -25,7 +25,10 @@ use morpheus_agents::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Attention, AttentionChanged, Chat, composer_frame, right_panel::Activity, transcript};
+use super::{
+    Attention, AttentionChanged, Chat, composer_frame, right_panel::Activity,
+    split_chat::SplitChat, transcript,
+};
 use crate::{
     component::prompt::{Prompt, Submitted},
     theme,
@@ -38,7 +41,8 @@ pub(super) const MAX_PANES: usize = 9;
 #[derive(Default)]
 pub(super) struct AgentsSplit {
     pub(super) panes: Vec<AgentPane>,
-    attention_subscriptions: HashMap<EntityId, Subscription>,
+    pane_subscriptions: HashMap<EntityId, (Subscription, Subscription)>,
+    pub(super) chat: SplitChat,
     pub(super) selected: Option<EntityId>,
     pub(super) zoomed: bool,
     pub(super) picking: bool,
@@ -79,14 +83,61 @@ pub(super) enum AgentPane {
 
 impl AgentPane {
     fn set_expanded(&self, expanded: bool, cx: &mut App) {
-        let prompt = match self {
-            Self::Morpheus(chat) => chat.read(cx).prompt.clone(),
-            Self::External(pane) => pane.read(cx).prompt.clone(),
-        };
+        let prompt = self.prompt(cx).clone();
         prompt.update(cx, |prompt, cx| prompt.set_agent_expanded(expanded, cx));
         match self {
             Self::Morpheus(chat) => chat.update(cx, |_, cx| cx.notify()),
             Self::External(pane) => pane.update(cx, |_, cx| cx.notify()),
+        }
+    }
+
+    pub(super) fn prompt<'a>(&self, cx: &'a App) -> &'a Entity<Prompt> {
+        match self {
+            Self::Morpheus(chat) => &chat.read(cx).prompt,
+            Self::External(pane) => &pane.read(cx).prompt,
+        }
+    }
+
+    pub(super) fn is_busy(&self, cx: &App) -> bool {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).is_busy(),
+            Self::External(pane) => pane.read(cx).turn.is_some(),
+        }
+    }
+
+    pub(super) fn model_details<'a>(&self, cx: &'a App) -> (Option<&'a str>, Option<&'a str>) {
+        match self {
+            Self::Morpheus(chat) => {
+                let config = &chat.read(cx).config;
+                (config.model.as_deref(), config.reasoning.as_deref())
+            }
+            Self::External(pane) => {
+                let pane = pane.read(cx);
+                (pane.model.as_deref(), pane.reasoning.as_deref())
+            }
+        }
+    }
+
+    pub(super) fn set_shared_prompt(&self, prompt: Option<Entity<Prompt>>, cx: &mut App) {
+        match self {
+            Self::Morpheus(chat) => chat.update(cx, |chat, cx| {
+                chat.shared_prompt = prompt;
+                cx.notify();
+            }),
+            Self::External(pane) => pane.update(cx, |pane, cx| {
+                pane.shared_prompt = prompt;
+                cx.notify();
+            }),
+        }
+    }
+
+    pub(super) fn submit(&self, text: &str, mode: Mode, cx: &mut App) {
+        self.prompt(cx).clone().update(cx, |prompt, _| {
+            prompt.set_initial_mode(mode);
+        });
+        match self {
+            Self::Morpheus(chat) => chat.update(cx, |chat, cx| chat.submit(text.to_owned(), cx)),
+            Self::External(pane) => pane.update(cx, |pane, cx| pane.submit(text, cx)),
         }
     }
 
@@ -111,6 +162,7 @@ impl AgentPane {
                 Some(turn) if turn.question.is_some() => "Needs answer",
                 Some(turn) if turn.approval.is_some() => "Needs approval",
                 Some(_) => "Running",
+                None if chat.read(cx).is_busy() => "Working…",
                 None => "Ready",
             },
             Self::External(pane) => pane.read(cx).status(),
@@ -142,35 +194,6 @@ impl AgentPane {
         match self {
             Self::Morpheus(chat) => chat.update(cx, Chat::stop),
             Self::External(pane) => pane.update(cx, ExternalPane::stop),
-        }
-    }
-
-    pub(super) fn cancel_permission(&self, cx: &mut App) -> bool {
-        match self {
-            Self::Morpheus(pane) => pane.update(cx, |pane, cx| {
-                let Some(id) = pane
-                    .turn
-                    .as_ref()
-                    .and_then(|turn| turn.approval.as_ref())
-                    .map(|approval| approval.id)
-                else {
-                    return false;
-                };
-                pane.approve(id, PermissionAction::Deny, cx);
-                true
-            }),
-            Self::External(pane) => pane.update(cx, |pane, cx| {
-                let Some(turn) = &mut pane.turn else {
-                    return false;
-                };
-                if turn.permission.take().is_none() {
-                    return false;
-                }
-                let _ = turn.answer.send(PanePermissionAnswer::Cancel);
-                cx.emit(AttentionChanged);
-                cx.notify();
-                true
-            }),
         }
     }
 }
@@ -226,6 +249,7 @@ pub(super) struct ExternalPane {
     cwd: PathBuf,
     prompt: Entity<Prompt>,
     _submitted: Subscription,
+    shared_prompt: Option<Entity<Prompt>>,
     session: Option<Arc<LiveSession>>,
     session_id: Option<String>,
     activity: Activity,
@@ -235,6 +259,8 @@ pub(super) struct ExternalPane {
     permission_focus: FocusHandle,
     result: Option<String>,
     modes: Option<Vec<AgentSessionMode>>,
+    model: Option<String>,
+    reasoning: Option<String>,
 }
 
 impl EventEmitter<AttentionChanged> for ExternalPane {}
@@ -256,6 +282,7 @@ impl ExternalPane {
             cwd,
             prompt,
             _submitted: submitted,
+            shared_prompt: None,
             session: None,
             session_id: None,
             activity: Activity::default(),
@@ -265,6 +292,8 @@ impl ExternalPane {
             permission_focus: cx.focus_handle().tab_stop(true),
             result: None,
             modes: None,
+            model: None,
+            reasoning: None,
         }
     }
 
@@ -288,7 +317,9 @@ impl ExternalPane {
         let existing = self.session.clone();
         let mode = self.prompt.read(cx).mode();
         let modes = self.modes.clone();
-        self.prompt.update(cx, Prompt::clear_field);
+        if self.shared_prompt.is_none() {
+            self.prompt.update(cx, Prompt::clear_field);
+        }
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
         self.activity.apply(SubagentEvent::UserMessage {
@@ -425,6 +456,15 @@ impl ExternalPane {
         };
         match event {
             SubagentEvent::Modes { modes, .. } => self.modes = Some(modes),
+            SubagentEvent::SessionModel {
+                model,
+                model_label,
+                reasoning,
+                ..
+            } => {
+                self.model = model_label.or(model);
+                self.reasoning = reasoning;
+            }
             SubagentEvent::PermissionRequest {
                 call_id,
                 title,
@@ -547,7 +587,8 @@ impl Drop for ExternalPane {
 impl Render for ExternalPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
-        let expanded = self.prompt.read(cx).agent_expanded();
+        let split = self.shared_prompt.is_some();
+        let expanded = split || self.prompt.read(cx).agent_expanded();
         let body = div()
             .on_key_down(cx.listener(|pane, event: &gpui::KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
@@ -622,7 +663,11 @@ impl Render for ExternalPane {
                                         })
                                         .on_click(cx.listener(move |pane, _, window, cx| {
                                             if pane.answer(generation, &id, decision.clone(), cx) {
-                                                pane.prompt.read(cx).focus(window);
+                                                pane.shared_prompt
+                                                    .as_ref()
+                                                    .unwrap_or(&pane.prompt)
+                                                    .read(cx)
+                                                    .focus(window);
                                             }
                                         }))
                                 }),
@@ -652,14 +697,14 @@ impl Render for ExternalPane {
                                 .text_size(px(12.))
                                 .text_color(theme.muted)
                                 .child(status.to_owned())
-                                .when(self.turn.is_some(), |line| {
+                                .when(!split && self.turn.is_some(), |line| {
                                     line.child(
                                         button(theme, "stop-external-agent", "Stop")
                                             .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
                                     )
                                 })
                         }))
-                        .child(self.prompt.clone())
+                        .children((!split).then(|| self.prompt.clone()))
                 }));
         }
         body.children(permission)
@@ -719,9 +764,15 @@ impl Chat {
     }
 
     pub(super) fn add_agent(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.create_agent(agent, cx) {
+            self.select_agent(id, window, cx);
+        }
+    }
+
+    pub(super) fn create_agent(&mut self, agent: &str, cx: &mut Context<Self>) -> Option<EntityId> {
         if self.agents.panes.len() >= MAX_PANES {
             self.notice("The session already has nine agent panes.", cx);
-            return;
+            return None;
         }
         let pane = if agent.eq_ignore_ascii_case(MORPHEUS) {
             AgentPane::Morpheus(cx.new(|cx| Chat::new_agent_pane(self.config.clone(), cx)))
@@ -734,7 +785,7 @@ impl Chat {
                     format!("Unknown agent {agent}. Use /agents to open the picker."),
                     cx,
                 );
-                return;
+                return None;
             };
             let cwd = PathBuf::from(self.cwd());
             AgentPane::External(cx.new(|cx| ExternalPane::new(agent.to_owned(), cwd, cx)))
@@ -757,10 +808,36 @@ impl Chat {
                 })
             }
         };
-        self.agents.attention_subscriptions.insert(id, subscription);
+        let mut status = pane.status(cx);
+        let mut model = None::<String>;
+        let mut reasoning = None::<String>;
+        let mut refresh = move |owner: &mut Chat, cx: &mut Context<Chat>| {
+            let Some(pane) = owner.agents.panes.iter().find(|pane| pane.id() == id) else {
+                return;
+            };
+            let next_status = pane.status(cx);
+            let (next_model, next_reasoning) = pane.model_details(cx);
+            // Streaming transcript updates only need to redraw their own pane.
+            if status != next_status
+                || model.as_deref() != next_model
+                || reasoning.as_deref() != next_reasoning
+            {
+                status = next_status;
+                model = next_model.map(str::to_owned);
+                reasoning = next_reasoning.map(str::to_owned);
+                owner.agent_pane_changed(id, cx);
+            }
+        };
+        let changes = match &pane {
+            AgentPane::Morpheus(chat) => cx.observe(chat, move |owner, _, cx| refresh(owner, cx)),
+            AgentPane::External(pane) => cx.observe(pane, move |owner, _, cx| refresh(owner, cx)),
+        };
+        self.agents
+            .pane_subscriptions
+            .insert(id, (subscription, changes));
         self.agents.panes.push(pane);
         self.agents.picking = false;
-        self.select_agent(id, window, cx);
+        Some(id)
     }
 
     pub(super) fn select_agent(
@@ -769,6 +846,14 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.agents.chat.contains(id) {
+            self.agents.set_zoomed(false, cx);
+            if !super::right_panel::fits(window) {
+                self.right_panel.visibility = Some(false);
+            }
+            self.focus_chat_pane(Some(id), window, cx);
+            return;
+        }
         let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) else {
             return;
         };
@@ -794,7 +879,11 @@ impl Chat {
         let Some(index) = self.agents.panes.iter().position(|pane| pane.id() == id) else {
             return;
         };
-        self.agents.attention_subscriptions.remove(&id);
+        self.agents.chat.remove(id);
+        if self.prompt.read(cx).target() == Some(id) {
+            self.focus_chat_pane(None, window, cx);
+        }
+        self.agents.pane_subscriptions.remove(&id);
         self.update_pane_attention(id, None, cx);
         self.agents.panes.remove(index).stop(cx);
         if self.agents.selected == Some(id) {
@@ -824,8 +913,7 @@ impl Chat {
             if !super::right_panel::fits(window) {
                 self.right_panel.visibility = Some(false);
             }
-            self.focus_prompt(window, cx);
-            cx.notify();
+            self.focus_chat_pane(None, window, cx);
         }
     }
 

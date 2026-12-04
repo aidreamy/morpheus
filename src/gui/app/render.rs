@@ -171,6 +171,9 @@ impl Render for Desktop {
                         .update(cx, |chat, cx| chat.reveal_attention(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleShortcuts, window, cx| {
+                this.toggle_shortcuts(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleCommands, window, cx| {
                 this.close_route(window, cx);
                 this.chats[this.active].update(cx, |chat, cx| chat.toggle_commands(window, cx));

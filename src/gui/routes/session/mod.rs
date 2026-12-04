@@ -7,6 +7,7 @@ mod question;
 mod right_panel;
 #[cfg(feature = "speak")]
 mod speech;
+mod split_chat;
 mod tool_render;
 mod transcript;
 mod usage;
@@ -81,6 +82,7 @@ pub(super) const UNAVAILABLE_TOOLS: &[&str] = &[
 pub(crate) struct Chat {
     prompt: Entity<Prompt>,
     _prompt_submission: Subscription,
+    shared_prompt: Option<Entity<Prompt>>,
     config: Arc<AgentConfig>,
     changing_worktree: bool,
     session: Session,
@@ -112,6 +114,7 @@ impl Chat {
     }
 
     fn with_prompt(config: Arc<AgentConfig>, is_agent_pane: bool, cx: &mut Context<Self>) -> Self {
+        let chat = cx.weak_entity();
         let prompt = cx.new(|cx| {
             if is_agent_pane {
                 Prompt::agent(
@@ -125,15 +128,24 @@ impl Chat {
                     .persisted_mode()
                     .unwrap_or(config.initial_mode);
                 prompt.set_initial_mode(mode);
-                prompt
+                prompt.with_model_label(move |agent, cx| {
+                    chat.read_with(cx, |chat, cx| chat.prompt_model_label(agent, cx))
+                        .unwrap_or_default()
+                })
             }
         });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {
-            chat.submit(text.clone(), cx);
+            if let Some(pane) = chat.focused_chat_agent(cx) {
+                let mode = chat.prompt.read(cx).mode();
+                pane.submit(text, mode, cx);
+            } else {
+                chat.submit(text.clone(), cx);
+            }
         });
         Self {
             prompt,
             _prompt_submission: prompt_submission,
+            shared_prompt: None,
             config,
             changing_worktree: false,
             session: history::empty_session(cx.entity_id()),
@@ -162,7 +174,11 @@ impl Chat {
         {
             pane.focus(window, cx);
         } else {
-            self.prompt.read(cx).focus(window);
+            self.shared_prompt
+                .as_ref()
+                .unwrap_or(&self.prompt)
+                .read(cx)
+                .focus(window);
         }
     }
 
@@ -209,14 +225,38 @@ impl Chat {
         cx.notify();
     }
 
+    fn interrupt_focused_agent(
+        &mut self,
+        dismiss_commands: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.right_panel.agent_focus.contains_focused(window, cx) {
+            let Some(pane) = self.agents.selected().filter(|pane| pane.is_busy(cx)) else {
+                return false;
+            };
+            pane.stop(cx);
+            pane.focus(window, cx);
+            return true;
+        }
+        if let Some(agent) = self.agents.chat.focused_agent(window, cx) {
+            self.set_prompt_owner(agent, cx);
+        } else if self.agents.zoomed || !self.prompt.read(cx).is_focused(window) {
+            return false;
+        }
+
+        if dismiss_commands && self.dismiss_commands(cx) {
+            return true;
+        }
+        if self.stop_prompt_owner(cx) || dismiss_commands {
+            self.focus_prompt(window, cx);
+            return true;
+        }
+        false
+    }
+
     fn panel_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let pane_focused = self.right_panel.agent_focus.contains_focused(window, cx);
-        if pane_focused
-            && self
-                .agents
-                .selected()
-                .is_some_and(|pane| pane.cancel_permission(cx))
-        {
+        if self.interrupt_focused_agent(true, window, cx) {
             return true;
         }
         if self.agents.zoomed {
@@ -256,12 +296,28 @@ impl Chat {
         });
     }
 
-    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self
-            .prompt
+    fn dismiss_commands(&self, cx: &mut Context<Self>) -> bool {
+        self.prompt
             .update(cx, |prompt, cx| prompt.dismiss_commands(cx))
-        {
+    }
+
+    fn stop_prompt_owner(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(pane) = self.focused_chat_agent(cx) {
+            if !pane.is_busy(cx) {
+                return false;
+            }
+            pane.stop(cx);
+        } else if self.is_busy() {
             self.stop(cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
+        if !self.dismiss_commands(cx) {
+            self.stop_prompt_owner(cx);
         }
     }
 
@@ -269,7 +325,7 @@ impl Chat {
         if self.is_busy() || text.trim().is_empty() {
             return;
         }
-        if self.is_agent_pane {
+        if self.is_agent_pane && self.shared_prompt.is_none() {
             self.prompt.update(cx, Prompt::clear_field);
         }
 
@@ -557,8 +613,13 @@ fn composer_frame(compact: bool, content: impl FnOnce(Div) -> Div) -> Div {
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
-        let compact = self.is_agent_pane && !self.prompt.read(cx).agent_expanded();
-        let focus_prompt = !self.agents.zoomed && self.prompt.read(cx).can_yield_focus(window);
+        let attached = self.shared_prompt.is_some();
+        let compact = self.is_agent_pane && !attached && !self.prompt.read(cx).agent_expanded();
+        let active_prompt = self.shared_prompt.as_ref().unwrap_or(&self.prompt).read(cx);
+        let owner = attached.then(|| cx.entity_id());
+        let focus_prompt = !self.agents.zoomed
+            && active_prompt.target() == owner
+            && active_prompt.can_yield_focus(window);
         let question = self
             .turn
             .as_mut()
@@ -593,70 +654,96 @@ impl Render for Chat {
                 .as_ref()
                 .map(|worktree| format!("Worktree · {}", worktree.branch))
         });
-        let column = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .child(transcript::render(
-                &theme,
-                &self.session.messages,
-                &self.transcript_scroll,
-                &mut self.tool_cache,
-                #[cfg(feature = "speak")]
-                &self.speech.audio,
-                &cx.entity().downgrade(),
-            ))
-            .child(composer_frame(compact, |footer| {
-                footer
-                    .children(question)
-                    .children(approval.map(|approval| {
-                        let id = approval.id;
-                        let view = cx.entity().downgrade();
-                        permission::render(
-                            theme,
-                            approval,
-                            &self.permission_focus,
-                            move |action, _, window, cx| {
-                                let _ = view.update(cx, |chat, cx| {
-                                    chat.approve(id, action, cx);
-                                    chat.focus_prompt(window, cx);
-                                });
-                            },
-                        )
-                    }))
-                    .children([status, notice].into_iter().flatten().map(|status| {
-                        div()
-                            .flex_shrink_0()
-                            .mb(px(8.))
-                            .line_height(px(16.))
-                            .text_size(px(12.))
-                            .text_color(theme.muted)
-                            .child(status)
-                    }))
-                    .child(if compact {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().min_w_0().flex_1().child(self.prompt.clone()))
-                            .child(if self.turn.is_some() {
-                                button(&theme, "stop-morpheus-pane", "Stop")
-                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                            } else {
-                                button(&theme, "send-morpheus-pane", "Send").on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.prompt
-                                            .update(cx, |prompt, cx| prompt.submit(window, cx));
-                                    },
-                                ))
-                            })
-                    } else {
-                        div().child(self.prompt.clone())
-                    })
-            }));
+        let transcript = transcript::render(
+            &theme,
+            &self.session.messages,
+            &self.transcript_scroll,
+            &mut self.tool_cache,
+            #[cfg(feature = "speak")]
+            &self.speech.audio,
+            &cx.entity().downgrade(),
+        );
+        let feedback = |footer: Div| {
+            footer
+                .children(question)
+                .children(approval.map(|approval| {
+                    let id = approval.id;
+                    let view = cx.entity().downgrade();
+                    permission::render(
+                        theme,
+                        approval,
+                        &self.permission_focus,
+                        move |action, _, window, cx| {
+                            let _ = view.update(cx, |chat, cx| {
+                                chat.approve(id, action, cx);
+                                chat.focus_prompt(window, cx);
+                            });
+                        },
+                    )
+                }))
+                .children([status, notice].into_iter().flatten().map(|status| {
+                    div()
+                        .flex_shrink_0()
+                        .mb(px(8.))
+                        .line_height(px(16.))
+                        .text_size(px(12.))
+                        .text_color(theme.muted)
+                        .child(status)
+                }))
+        };
+        let prompt = if compact {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().min_w_0().flex_1().child(self.prompt.clone()))
+                .child(if self.turn.is_some() {
+                    button(&theme, "stop-morpheus-pane", "Stop")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                } else {
+                    button(&theme, "send-morpheus-pane", "Send").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.prompt
+                                .update(cx, |prompt, cx| prompt.submit(window, cx));
+                        },
+                    ))
+                })
+        } else {
+            div()
+                .relative()
+                .child(self.prompt.clone())
+                .when(!self.is_agent_pane, |editor| {
+                    editor.child(self.render_reasoning(&theme, cx))
+                })
+        };
+        let column = div().flex().flex_col().flex_1().min_w_0().min_h_0();
+        let column = if self.agents.chat.is_empty() {
+            column
+                .child(transcript)
+                .child(composer_frame(compact, |footer| {
+                    feedback(footer).children((!attached).then_some(prompt))
+                }))
+        } else {
+            column
+                .child(self.render_chat_split(
+                    &theme,
+                    transcript.into_any_element(),
+                    composer_frame(false, feedback),
+                    cx,
+                ))
+                .child(composer_frame(false, |footer| footer.child(prompt)))
+        };
+        let column = if self.is_agent_pane {
+            column.into_any_element()
+        } else {
+            self.chat_drop_target(column, &theme, cx).into_any_element()
+        };
 
+        let sidebar_open = self.right_panel_open(window);
+        let show_sidebar_during_drag = matches!(
+            self.agents.chat.drag_source(cx),
+            Some(split_chat::DragSource::ChatPane(Some(_)))
+        );
         let zoomed = self
             .agents
             .zoomed
@@ -680,6 +767,13 @@ impl Render for Chat {
                             }))
                     || !chat.prompt.read(cx).is_focused(window)
                 {
+                    return;
+                }
+                if let Some(pane) = chat.focused_chat_agent(cx) {
+                    if chat.pane_attention.contains_key(&pane.id()) {
+                        pane.focus_attention(window, cx);
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 let Some(turn) = chat.turn.as_ref() else {
@@ -735,9 +829,9 @@ impl Render for Chat {
                     .on_action(cx.listener(|this, _: &TogglePaneZoom, window, cx| {
                         this.toggle_agent_zoom(window, cx)
                     }))
-                    .on_action(cx.listener(|this, _: &StopAgentPane, _, cx| {
-                        if let Some(pane) = this.agents.selected() {
-                            pane.stop(cx);
+                    .on_action(cx.listener(|this, _: &StopAgentPane, window, cx| {
+                        if !this.interrupt_focused_agent(false, window, cx) {
+                            cx.propagate();
                         }
                     }))
                     .on_action(cx.listener(|this, _: &Cancel, window, cx| {
@@ -747,9 +841,14 @@ impl Render for Chat {
                     }))
             })
             .when(zoomed.is_none(), |chat| chat.child(column))
-            .children(zoomed)
-            .when(self.right_panel_open(window), |chat| {
+            .children(zoomed.map(|view| {
+                self.chat_drop_target(div().flex_1().min_w_0().flex().child(view), &theme, cx)
+            }))
+            .when(sidebar_open, |chat| {
                 chat.child(right_panel::render(&theme, self, window, cx))
+            })
+            .when(!sidebar_open && show_sidebar_during_drag, |chat| {
+                chat.child(self.render_sidebar_drop_preview(&theme, cx))
             })
     }
 }

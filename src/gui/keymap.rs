@@ -13,6 +13,7 @@ actions!(
         ToggleSidebar,
         ToggleRightPanel,
         ToggleCommands,
+        ToggleShortcuts,
         ToggleApplicationMenu,
         ShowSubagentList,
         TogglePaneZoom,
@@ -56,6 +57,72 @@ impl PartialEq for ChooseModel {
     }
 }
 
+pub(crate) struct ShortcutGroup {
+    pub(crate) title: &'static str,
+    pub(crate) entries: &'static [(&'static str, &'static str)],
+}
+
+const NEW_TAB: &str = if cfg!(target_os = "macos") {
+    "⌘T"
+} else {
+    "Ctrl+T"
+};
+const CLOSE_TAB: &str = if cfg!(target_os = "macos") {
+    "⌘W"
+} else {
+    "Ctrl+W"
+};
+
+pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
+    ShortcutGroup {
+        title: "General",
+        entries: &[
+            ("Ctrl+K", "Toggle keyboard shortcuts"),
+            ("Ctrl+Shift+P", "Toggle slash commands"),
+            ("F10", "Toggle the application menu"),
+            (NEW_TAB, "Open a new chat tab"),
+            (CLOSE_TAB, "Close the current tab"),
+            ("Ctrl+Tab", "Go to the next tab"),
+            ("Ctrl+Shift+Tab", "Go to the previous tab"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Chat and agents",
+        entries: &[
+            ("Esc / Ctrl+X", "Interrupt the focused agent"),
+            ("Alt+0", "Focus the main agent"),
+            ("Alt+1–9", "Focus an agent by its roster number"),
+            ("Ctrl+O", "Expand or restore the agent in the sidebar"),
+            ("Ctrl+Shift+A", "Jump to a pending question or approval"),
+            ("Tab", "Cycle the composer mode"),
+            ("Enter", "Send the prompt"),
+            ("Shift+Enter", "Insert a new line"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Left panel",
+        entries: &[
+            ("Ctrl+B", "Toggle the left panel"),
+            ("Ctrl+U", "Open the usage dashboard"),
+            ("Ctrl+S", "Open session history"),
+            ("Ctrl+F", "Open the file explorer"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Right panel",
+        entries: &[
+            ("Ctrl+P", "Toggle the right panel"),
+            ("F1", "Show subagents"),
+            ("F2", "Show Bash"),
+            ("F3", "Show TODOs"),
+            ("F4", "Return to the overview"),
+            ("← / →", "Step history in the focused section"),
+            ("Shift+B / Shift+N", "Cycle the subagent queue"),
+            ("Ctrl+Alt+L", "Return to the focused subagent list"),
+        ],
+    },
+];
+
 pub(crate) fn bind(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("secondary-t", NewTab, Some("Desktop")),
@@ -90,8 +157,10 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("shift-n", CycleSubagentQueue(true), Some("PanelHistory")),
         KeyBinding::new("ctrl-alt-l", ShowSubagentList, Some("Session")),
         KeyBinding::new("ctrl-o", TogglePaneZoom, Some("AgentPane")),
-        KeyBinding::new("ctrl-x", StopAgentPane, Some("AgentPane")),
-        KeyBinding::new("ctrl-k", ToggleCommands, Some("Desktop")),
+        KeyBinding::new("ctrl-x", StopAgentPane, Some("Session")),
+        KeyBinding::new("ctrl-k", ToggleShortcuts, Some("Desktop")),
+        KeyBinding::new("ctrl-k", ToggleShortcuts, Some("ShortcutsDialog")),
+        KeyBinding::new("ctrl-shift-p", ToggleCommands, Some("Desktop")),
         KeyBinding::new("f10", ToggleApplicationMenu, Some("Desktop")),
         KeyBinding::new("f10", ToggleApplicationMenu, Some("ApplicationMenu")),
         KeyBinding::new("escape", Cancel, Some("Desktop")),

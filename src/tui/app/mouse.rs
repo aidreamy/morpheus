@@ -85,6 +85,19 @@ impl App {
             || self.queue_choice_dialog.visible
             || self.free_gateway_dialog.visible;
 
+        // The explorer's context menu floats above the panel and the chat:
+        // while it is open it owns the pointer, and any modal box above it
+        // simply closes it. A right press outside is deliberately NOT
+        // consumed, so the explorer reopens the menu on the row under the
+        // new pointer position in the same event.
+        if self.explorer_menu.is_some() {
+            if dialog_box_open {
+                self.explorer_menu = None;
+            } else if self.handle_explorer_menu_mouse(&mouse) {
+                return Ok(true);
+            }
+        }
+
         // Right-panel resize: grabbing the panel's left edge (a 3-cell grab
         // zone) starts a drag that rewrites the panel width live; the value
         // is persisted on release. Handled before everything else so the
@@ -1338,6 +1351,22 @@ impl App {
             return Ok(true);
         }
 
+        // Right-button presses on the open left panel belong to it too:
+        // the explorer opens its context menu on the row under the pointer.
+        // The block below returns early for every non-left-Up event, so
+        // without this route a right click could never reach its row.
+        if event_type == MouseEventType::Down
+            && button == MouseButton::Right
+            && !dialog_box_open
+            && matches!(self.left_panel, Mode::Explorer)
+            && self.is_over_open_sidebar(x)
+        {
+            self.sidebar_focused = true;
+            if self.dispatch_sidebar_up(button, x, y, modifiers) {
+                return Ok(true);
+            }
+        }
+
         // Only handle left-click UP events (standard "click" action)
         // Exception: mouse wheel scroll events should be handled for dialogs
         if event_type != MouseEventType::Up || button != MouseButton::Left {
@@ -1375,21 +1404,12 @@ impl App {
                         self.session_view.clear_hover();
                         self.hovered_queue_row = None;
                         self.state.right_panel.clear_hint_hover();
-                        // Sessions LIST: cursor movement follows the selection
-                        // (the same hover-follow contract as the subagent
-                        // list, the model picker and the internal-tools
-                        // list). A miss keeps the current selection; hover
-                        // never switches, deletes, or opens anything.
-                        if matches!(self.left_panel, Mode::History) {
-                            let sidebar_area =
-                                Rect::new(0, 0, LEFT_PANEL_WIDTH, self.terminal_height());
-                            let _ = self.sidebar.follow_hover(
-                                &mouse,
-                                sidebar_area,
-                                &self.state.session_summaries,
-                                &self.state.status,
-                            );
-                        }
+                        // LIST: cursor movement follows the selection (the
+                        // same hover-follow contract as the subagent list,
+                        // the model picker and the internal-tools list). A
+                        // miss keeps the current selection; hover never
+                        // switches, deletes, expands, or opens anything.
+                        self.follow_left_panel_hover(&mouse);
                     } else if matches!(self.mode(), AppMode::Session) && self.is_in_right_panel(x) {
                         // The cursor is over the right panel, not chat content:
                         // clear any leftover chat highlight.
@@ -1451,26 +1471,20 @@ impl App {
                     }
                 }
             }
-            // Sessions-list follow for routes WITHOUT a session surface
+            // Left-panel follow for routes WITHOUT a session surface
             // (home): the left panel overlays every route, but the
             // Session-gated hover block above never fires there - without
-            // this the same list follows the cursor in session and ignores
+            // this the same lists follow the cursor in session and ignore
             // it on home. Same contract: a miss keeps the current
-            // selection, hover never switches, deletes, or opens anything.
+            // selection, hover never switches, deletes, expands, or opens
+            // anything.
             if matches!(event_type, MouseEventType::Move)
                 && !matches!(self.mode(), AppMode::Session)
                 && self.is_over_open_sidebar(x)
-                && matches!(self.left_panel, Mode::History)
                 && !self.dialog.visible()
                 && !self.question_dialog.visible
             {
-                let sidebar_area = Rect::new(0, 0, LEFT_PANEL_WIDTH, self.terminal_height());
-                let _ = self.sidebar.follow_hover(
-                    &mouse,
-                    sidebar_area,
-                    &self.state.session_summaries,
-                    &self.state.status,
-                );
+                self.follow_left_panel_hover(&mouse);
             }
             return Ok(true);
         }
@@ -1557,6 +1571,9 @@ impl App {
                                 }
                                 Some(PendingSessionDelete::AllOfCwd) => {
                                     self.delete_all_sessions();
+                                }
+                                Some(PendingSessionDelete::File(path)) => {
+                                    self.delete_explorer_path(&path);
                                 }
                                 None if self.handle_rag_confirm_delete() => {}
                                 None => {
@@ -2335,6 +2352,30 @@ impl App {
         )
     }
 
+    /// Cursor-follow for whichever list is active in the open left panel:
+    /// the session list moves its selection onto the row under the pointer
+    /// (only while idle), the explorer always does (it is pure UI). A miss
+    /// keeps the current selection.
+    fn follow_left_panel_hover(&mut self, mouse: &MouseEvent) {
+        let sidebar_area = Rect::new(0, 0, LEFT_PANEL_WIDTH, self.terminal_height());
+        match self.left_panel {
+            Mode::History => {
+                let _ = self.sidebar.follow_hover(
+                    mouse,
+                    sidebar_area,
+                    &self.state.session_summaries,
+                    &self.state.status,
+                );
+            }
+            Mode::Explorer => {
+                if let Some(explorer) = &mut self.file_explorer {
+                    let _ = explorer.follow_hover(mouse, sidebar_area);
+                }
+            }
+            Mode::Dashboard => {}
+        }
+    }
+
     /// Whether the given column lies over the open session-list left panel.
     fn is_over_open_sidebar(&self, x: u16) -> bool {
         self.sidebar.open
@@ -2369,6 +2410,31 @@ impl App {
         let mouse = MouseEvent::new(MouseEventType::Up, button, x, y, modifiers);
         let sidebar_area = Rect::new(0, 0, LEFT_PANEL_WIDTH, self.terminal_height());
         if matches!(self.left_panel, Mode::Explorer) {
+            // Right-click on a row opens the context menu at the pointer
+            // (and selects the row, like VS Code): a right-click never
+            // expands a directory or opens a file. Clicking empty panel
+            // space closes any open menu instead.
+            if button == MouseButton::Right {
+                let hit = self.file_explorer.as_mut().and_then(|explorer| {
+                    let hit = explorer.entry_at_mouse(&mouse, sidebar_area);
+                    if let Some((index, _)) = &hit {
+                        explorer.select_index(*index);
+                    }
+                    hit
+                });
+                match hit {
+                    Some((_, entry)) => {
+                        let root = self
+                            .file_explorer
+                            .as_ref()
+                            .map(|explorer| explorer.root.clone())
+                            .unwrap_or_default();
+                        self.open_explorer_menu(root, entry.path, entry.is_dir, (x, y));
+                    }
+                    None => self.explorer_menu = None,
+                }
+                return true;
+            }
             // Explorer click: expand/collapse a directory or open a file
             // in the editor. Clicks never steal focus semantics from the
             // session list - the explorer owns the panel while active.

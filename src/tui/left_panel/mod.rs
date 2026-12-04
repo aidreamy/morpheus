@@ -7,6 +7,7 @@
 
 pub mod dashboard;
 pub use morpheus::project::explorer_status;
+pub mod explorer_menu;
 pub mod file_explorer;
 pub mod layout;
 pub mod sessions;

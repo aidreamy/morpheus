@@ -48,6 +48,7 @@ mod commands;
 mod compaction;
 mod dialogs;
 mod download;
+mod explorer_menu;
 pub(crate) mod events;
 mod gateway_recommendation;
 mod keys;
@@ -203,6 +204,8 @@ pub enum PendingSessionDelete {
     One(String),
     /// Every session of the current working directory.
     AllOfCwd,
+    /// One file or directory tree from the explorer's context menu.
+    File(std::path::PathBuf),
 }
 
 pub struct App {
@@ -223,6 +226,9 @@ pub struct App {
     /// [`Mode::Explorer`]. Built lazily on first open so a user who
     /// never touches Ctrl+F pays no directory-read cost.
     pub file_explorer: Option<FileExplorerView>,
+    /// Right-click menu over an explorer row. `None` when closed; it floats
+    /// above the panel, below the modal dialog stack.
+    pub explorer_menu: Option<crate::left_panel::explorer_menu::ExplorerMenu>,
     /// Git + LSP status index feeding the explorer's row colors. Refreshed
     /// from render only while the explorer is visible, and only when one of
     /// its sources (LSP diagnostics version, git snapshot revision) moved.
@@ -914,6 +920,7 @@ impl App {
             prompt_view: PromptView::new(),
             sidebar: SessionsView::new(),
             file_explorer: None,
+            explorer_menu: None,
             explorer_statuses: StatusIndex::default(),
             explorer_git_watcher: None,
             dialog: DialogState::new(),
@@ -1654,6 +1661,7 @@ impl App {
     fn show_dashboard(&mut self) {
         self.left_panel = Mode::Dashboard;
         self.sidebar.open = true;
+        self.explorer_menu = None;
     }
 
     /// Ctrl+S: always open the left panel showing the session history. Also
@@ -1661,6 +1669,7 @@ impl App {
     fn show_session_history(&mut self) {
         self.left_panel = Mode::History;
         self.sidebar.open = true;
+        self.explorer_menu = None;
     }
 
     /// Ctrl+F: always open the left panel showing the file explorer rooted
@@ -1670,6 +1679,7 @@ impl App {
     fn show_file_explorer(&mut self) {
         self.left_panel = Mode::Explorer;
         self.sidebar.open = true;
+        self.explorer_menu = None;
         if self.file_explorer.is_none() {
             // The explorer must browse the tree the agent edits: while
             // `/worktree` is pinned, rooting it at the startup cwd would show

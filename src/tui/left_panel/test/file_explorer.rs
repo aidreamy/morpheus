@@ -382,3 +382,63 @@ fn scroll_clamps_to_widest_visible_row_and_releases_on_collapse() {
     assert_eq!(view.h_scroll, 0, "view snaps back when overflow disappears");
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn mouse_hit_test_resolves_the_row_under_the_pointer() {
+    use morpheus_tui::core::types::{MouseButton, MouseEvent, MouseEventType, MouseModifiers};
+
+    let root = temp_root("mouse-hit");
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("file.txt"), "").unwrap();
+
+    let mut view = FileExplorerView::new(root.clone());
+    let area = Rect::new(0, 0, 22, 20);
+    // Rows start below the header + separator (area.y + 2); `dir` sorts
+    // first, so the file is the second row.
+    let mouse = MouseEvent::new(
+        MouseEventType::Up,
+        MouseButton::Right,
+        3,
+        area.y + 3,
+        MouseModifiers::none(),
+    );
+    let (index, entry) = view.entry_at_mouse(&mouse, area).unwrap();
+    assert_eq!(index, 1);
+    assert!(!entry.is_dir);
+    assert_eq!(entry.path, root.join("file.txt"));
+
+    view.select_index(index);
+    assert_eq!(view.selected_entry().map(|e| &e.path), Some(&entry.path));
+
+    // Hover-follow moves the selection without expanding or opening.
+    let hover = MouseEvent::new(
+        MouseEventType::Move,
+        MouseButton::Left,
+        3,
+        area.y + 2,
+        MouseModifiers::none(),
+    );
+    assert!(view.follow_hover(&hover, area));
+    assert_eq!(view.selected_entry().map(|e| &e.path), Some(&root.join("dir")));
+    // A miss keeps the current row.
+    let outside = MouseEvent::new(
+        MouseEventType::Move,
+        MouseButton::Left,
+        3,
+        area.bottom(),
+        MouseModifiers::none(),
+    );
+    assert!(!view.follow_hover(&outside, area));
+    assert_eq!(view.selected_entry().map(|e| &e.path), Some(&root.join("dir")));
+
+    // Below the last row (or outside the panel) resolves to nothing.
+    let empty = MouseEvent::new(
+        MouseEventType::Up,
+        MouseButton::Right,
+        3,
+        area.bottom(),
+        MouseModifiers::none(),
+    );
+    assert!(view.entry_at_mouse(&empty, area).is_none());
+    fs::remove_dir_all(&root).unwrap();
+}

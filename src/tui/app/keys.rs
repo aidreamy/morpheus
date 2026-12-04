@@ -113,6 +113,21 @@ impl App {
                 return Ok(false);
             }
 
+            // Explorer right-click menu: a light popup, so modal boxes (and
+            // the question/permission requests, which are not part of
+            // `modal_box_open`) outrank it. Arrow keys move, Enter picks,
+            // Esc closes; any other key closes the menu and continues.
+            if self.explorer_menu.is_some() {
+                if self.modal_box_open()
+                    || self.question_dialog.visible
+                    || self.permission_dialog.visible
+                {
+                    self.explorer_menu = None;
+                } else if self.handle_explorer_menu_key(key.code) {
+                    return Ok(false);
+                }
+            }
+
             // /agents split: pane hotkeys are SOVEREIGN. `Alt+0` unfocuses
             // every pane (the shared prompt then targets the MAIN agent)
             // and `Alt+1..Alt+9` move prompt focus to the numbered pane
@@ -1574,6 +1589,10 @@ impl App {
                                 }
                                 Some(PendingSessionDelete::AllOfCwd) => {
                                     self.delete_all_sessions();
+                                    self.dialog.pop();
+                                }
+                                Some(PendingSessionDelete::File(path)) => {
+                                    self.delete_explorer_path(&path);
                                     self.dialog.pop();
                                 }
                                 None if self.handle_rag_confirm_delete() => {

@@ -1139,6 +1139,13 @@ impl App {
                 self.download_view
                     .render_picker(buf, area, &self.theme, now);
             }
+            // Explorer right-click menu: a floating box over the clicked
+            // tree row, painted above every panel and the chat but below
+            // the modal dialog stack (a confirm opened from the menu must
+            // cover it).
+            if let Some(menu) = &self.explorer_menu {
+                menu.menu.render(buf, area, &self.theme);
+            }
             self.dialog.render(buf, area, &self.theme, now);
             // The /agents picker renders above every modal panel (a
             // centered box like the registration forms) but below the

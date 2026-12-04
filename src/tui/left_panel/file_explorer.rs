@@ -75,6 +75,36 @@ impl FileExplorerView {
         self.entries.get(self.selection.selected_index)
     }
 
+    /// The visible row under `mouse`, if the pointer is over the list.
+    /// Read-only so the right-click menu can resolve its target BEFORE the
+    /// view is mutated (row index, then the entry itself).
+    pub fn entry_at_mouse(&self, mouse: &MouseEvent, area: Rect) -> Option<(usize, ExplorerEntry)> {
+        let idx = self.index_at_mouse(mouse, area)?;
+        self.entries.get(idx).cloned().map(|entry| (idx, entry))
+    }
+
+    /// Move the selection to the row under the pointer WITHOUT expanding or
+    /// opening anything - the same hover-follow contract as the session
+    /// list, the model picker and the internal-tools list. A miss keeps the
+    /// current selection. Returns whether the pointer hit a row.
+    pub fn follow_hover(&mut self, mouse: &MouseEvent, area: Rect) -> bool {
+        match self.index_at_mouse(mouse, area) {
+            Some(idx) => {
+                self.selection.selected_index = idx;
+                self.selection.clamp(self.entries.len());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Move the selection to a visible row (right-click targets it, like
+    /// VS Code selects the row under the context menu).
+    pub fn select_index(&mut self, index: usize) {
+        self.selection.selected_index = index;
+        self.selection.clamp(self.entries.len());
+    }
+
     /// Rebuild the flattened row list from the expansion state. Cheap for
     /// lazily expanded trees (only expanded directories are read).
     pub fn refresh(&mut self) {
@@ -175,6 +205,17 @@ impl FileExplorerView {
         } else {
             ExplorerAction::OpenFile(entry.path)
         }
+    }
+
+    /// Index of the visible row under the pointer, resolved through the
+    /// same scroll offset the renderer uses - hover, click and the
+    /// right-click menu can never disagree about which row is which.
+    fn index_at_mouse(&self, mouse: &MouseEvent, area: Rect) -> Option<usize> {
+        if !Self::in_list_area(mouse, area) {
+            return None;
+        }
+        let idx = self.selection.scroll_offset + (mouse.y - area.y - 2) as usize;
+        (idx < self.entries.len()).then_some(idx)
     }
 
     /// The list starts below header + separator, like the sessions list.

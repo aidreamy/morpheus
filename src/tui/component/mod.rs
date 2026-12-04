@@ -5,6 +5,7 @@ pub mod agent_spinner_crush;
 pub mod agent_spinner_opencode;
 pub mod any_spinner;
 pub mod budget;
+pub mod context_menu;
 pub mod cursor;
 pub mod list_dialog;
 pub mod prompt;

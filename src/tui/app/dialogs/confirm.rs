@@ -138,6 +138,10 @@ impl App {
                         self.delete_all_sessions();
                         self.dialog.pop();
                     }
+                    PendingSessionDelete::File(path) => {
+                        self.delete_explorer_path(&path);
+                        self.dialog.pop();
+                    }
                 }
             } else if self.handle_rag_confirm_delete() {
                 // handled (pops the dialog itself)

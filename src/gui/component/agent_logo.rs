@@ -3,7 +3,7 @@ use morpheus_agents::palette::palette_for;
 
 use crate::theme::{self, Theme};
 
-pub(super) fn display(theme: &Theme, name: &str, size: gpui::Pixels) -> Div {
+pub(crate) fn display(theme: &Theme, name: &str, size: gpui::Pixels) -> Div {
     let Some(path) = logo_path(name) else {
         return div().child(name.to_owned());
     };
@@ -31,7 +31,7 @@ fn logo_color(theme: &Theme, name: &str) -> Hsla {
     theme::semantic_color(preferred, theme)
 }
 
-pub(super) fn with_tooltip(name: &str, element: Stateful<Div>) -> Stateful<Div> {
+pub(crate) fn with_tooltip(name: &str, element: Stateful<Div>) -> Stateful<Div> {
     if logo_path(name).is_some() {
         let label = name.to_owned();
         element.tooltip(move |_, cx| cx.new(|_| AgentTooltip(label.clone())).into())

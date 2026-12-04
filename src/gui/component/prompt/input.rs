@@ -36,7 +36,7 @@ impl Prompt {
             && modifiers == Modifiers::none()
             && self.marked.is_none()
             && self.field.is_none()
-            && !self.busy
+            && !self.busy()
             && !self.single_line()
             && (self.agent_modes.is_some() || self.menu.options(&self.text).is_empty())
         {

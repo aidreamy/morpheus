@@ -1,6 +1,5 @@
 //! Dock for the active session's tasks, commands and agent activity.
 
-mod agent_logo;
 mod agents;
 mod bash;
 mod subagent;
@@ -75,6 +74,7 @@ pub(super) fn render(
     let state = &chat.right_panel;
     let view = state.view;
     let narrow = !fits(window);
+    let expose_chat = narrow && chat.agents.chat.is_dragging(cx);
     let overview = view == View::Overview;
     let latest = latest_todo(&chat.session.messages);
     let show_bash = view == View::Bash
@@ -136,7 +136,17 @@ pub(super) fn render(
         .text_size(px(13.))
         .line_height(px(18.))
         .when(narrow, |panel| {
-            panel.absolute().inset_0().size_full().occlude()
+            panel
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .occlude()
+                .w(if expose_chat {
+                    gpui::relative(0.5)
+                } else {
+                    gpui::relative(1.)
+                })
         })
         .when(!narrow, |panel| {
             panel.w(Side::Right.clamp_width(state.width, window))

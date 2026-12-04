@@ -1,4 +1,5 @@
 pub(crate) mod dashboard;
+pub(crate) mod explorer_menu;
 pub(crate) mod file_explorer;
 pub(crate) mod sessions;
 

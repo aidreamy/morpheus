@@ -1,4 +1,5 @@
 mod commands;
+mod explorer_menu;
 mod menu;
 mod render;
 mod sidebar;
@@ -7,7 +8,8 @@ mod worktrees;
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, ScrollHandle, Subscription, Task, Window,
+    App, AppContext as _, Context, Entity, EntityId, FocusHandle, ScrollHandle, Subscription, Task,
+    Window,
 };
 use morpheus::{
     assembly::config::AgentConfig, git::branch::BranchTracker, session::store::SessionStore,
@@ -35,6 +37,8 @@ pub(crate) struct Desktop {
     session_store: SessionStore,
     route: Option<commands::Route>,
     dialog: Option<commands::ActiveDialog>,
+    explorer_menu: Option<crate::left_panel::explorer_menu::ExplorerMenu>,
+    explorer_menu_focus: FocusHandle,
 }
 
 impl Desktop {
@@ -76,6 +80,8 @@ impl Desktop {
             session_store: SessionStore::new(),
             route: None,
             dialog: None,
+            explorer_menu: None,
+            explorer_menu_focus: cx.focus_handle(),
         }
     }
 
@@ -113,6 +119,7 @@ impl Desktop {
         self.active = index;
         self.route = None;
         self.dialog = None;
+        self.explorer_menu = None;
         self.tab_scroll.scroll_to_item(index);
         self.chats[index].read(cx).focus_prompt(window, cx);
         self.refresh_sidebar(true, cx);

@@ -39,6 +39,7 @@ impl ApplicationMenu {
 
 impl Desktop {
     pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_menu = None;
         if self.close_menu(window, cx) {
             return;
         }

@@ -210,6 +210,7 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.explorer_menu = None;
         let saved = cx.subscribe_in(&view, window, |desktop, _, saved, _, cx| {
             desktop.reload_configuration(&Setup::load(), cx);
             if let Some(change) = &saved.provider_change {
@@ -258,6 +259,7 @@ impl Desktop {
         cx: &mut Context<Self>,
         create: impl FnOnce(&mut Context<CommandDialog>) -> CommandDialog,
     ) -> Entity<CommandDialog> {
+        self.explorer_menu = None;
         let view = cx.new(create);
         let confirmed = cx.subscribe_in(&view, window, |desktop, view, event, window, cx| {
             if desktop
@@ -327,6 +329,7 @@ impl Desktop {
                 self.chats[self.active].update(cx, |chat, cx| chat.notice(message, cx));
             }
             Confirmed::DeleteSessions(ids) => self.delete_history_sessions(ids.clone(), cx),
+            Confirmed::DeleteFile(path) => self.delete_explorer_path(path.clone(), cx),
             Confirmed::Close => {}
         }
         self.close_dialog(window, cx);

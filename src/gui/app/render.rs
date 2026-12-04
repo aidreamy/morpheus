@@ -188,7 +188,8 @@ impl Render for Desktop {
                 this.choose_model(model.0.clone(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
-                if !this.close_menu(window, cx)
+                if !this.close_explorer_menu(window, cx)
+                    && !this.close_menu(window, cx)
                     && !this.close_dialog(window, cx)
                     && !this.close_route(window, cx)
                 {
@@ -214,6 +215,8 @@ impl Render for Desktop {
                     ),
             )
             .child(body)
+            .children(self.explorer_menu_dismiss_layer(cx))
+            .children(self.explorer_menu_layer(theme, window, cx))
             .children(self.menu_dismiss_layer(cx))
             .children(self.dialog.as_ref().map(|dialog| {
                 deferred(

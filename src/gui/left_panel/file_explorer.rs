@@ -7,8 +7,8 @@ use std::{
 };
 
 use gpui::{
-    Div, FontWeight, Hsla, Pixels, SharedString, Stateful, UniformListScrollHandle, WeakEntity,
-    div, prelude::*, px, rgb, uniform_list,
+    Div, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels, SharedString, Stateful,
+    UniformListScrollHandle, WeakEntity, div, prelude::*, px, rgb, uniform_list,
 };
 use morpheus::project::{
     explorer_status::{EntryStatus, GitFileStatus, GitWatcher, LspFileStatus, StatusIndex},
@@ -194,6 +194,23 @@ fn render_entry(
                         status_marker("!", theme::semantic_color(rgb(0xddbd7c).into(), &theme))
                     }
                 }))
+                .on_mouse_down(MouseButton::Right, {
+                    let path = path.clone();
+                    let desktop = desktop.clone();
+                    move |event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let position = event.position;
+                        let _ = desktop.update(cx, |desktop, cx| {
+                            desktop.open_explorer_menu(
+                                path.clone(),
+                                is_dir,
+                                position,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                })
                 .on_click(move |_, _, cx| {
                     let _ = desktop.update(cx, |desktop, cx| {
                         desktop.activate_tree_entry(path.clone(), is_dir, cx);

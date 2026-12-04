@@ -25,6 +25,7 @@ impl Desktop {
             self.sidebar.visible = false;
             self.sidebar.refresh = None;
             self.sidebar.explorer.watcher = None;
+            self.explorer_menu = None;
             self.focus_chat(window, cx);
             cx.notify();
         } else {
@@ -37,6 +38,7 @@ impl Desktop {
     }
 
     pub(crate) fn show_sidebar(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_menu = None;
         let closed_route = self.close_route(window, cx);
         let changed = !self.sidebar.visible || self.sidebar.mode != mode || closed_route;
         self.sidebar.mode = mode;

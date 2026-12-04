@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use aiface::connector::ToolCallMode;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, FontWeight, Modifiers, ScrollHandle, Window,
@@ -19,6 +21,7 @@ pub(crate) enum Confirmed {
     ToolCall(ToolCallMode),
     Model(ModelEntry, Option<String>),
     DeleteSessions(Vec<String>),
+    DeleteFile(PathBuf),
     Close,
 }
 
@@ -39,6 +42,10 @@ enum Body {
     Worktrees(Vec<String>),
     DeleteSessions {
         ids: Vec<String>,
+        detail: String,
+    },
+    DeleteFile {
+        path: PathBuf,
         detail: String,
     },
 }
@@ -188,6 +195,21 @@ impl CommandDialog {
         Self::new(title, Body::DeleteSessions { ids, detail }, cx)
     }
 
+    pub(crate) fn delete_file(path: PathBuf, is_dir: bool, cx: &mut Context<Self>) -> Self {
+        let (title, kind) = if is_dir {
+            ("Delete folder?", "folder")
+        } else {
+            ("Delete file?", "file")
+        };
+        let name = path
+            .file_name()
+            .map_or_else(|| path.to_string_lossy().into_owned(), |name| {
+                name.to_string_lossy().into_owned()
+            });
+        let detail = format!("Permanently delete the {kind} “{name}”. This cannot be undone.");
+        Self::new(title, Body::DeleteFile { path, detail }, cx)
+    }
+
     pub(crate) fn worktrees(cx: &mut Context<Self>) -> Self {
         Self::new(
             "Git worktrees",
@@ -290,7 +312,9 @@ impl Render for CommandDialog {
                 }))
                 .into_any_element(),
             Body::Rename(field) => field.clone().into_any_element(),
-            Body::DeleteSessions { detail, .. } => hint(&theme, detail.clone()).into_any_element(),
+            Body::DeleteSessions { detail, .. } | Body::DeleteFile { detail, .. } => {
+                hint(&theme, detail.clone()).into_any_element()
+            }
             Body::Choices {
                 items,
                 current,
@@ -412,6 +436,16 @@ impl Render for CommandDialog {
                             })),
                     )
                 }
+                Body::DeleteFile { path, .. } => {
+                    let path = path.clone();
+                    Some(
+                        button(&theme, "confirm-delete-file", "Delete")
+                            .bg(theme.selected)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(Confirmed::DeleteFile(path.clone()));
+                            })),
+                    )
+                }
                 _ => None,
             });
 
@@ -465,7 +499,10 @@ impl Render for CommandDialog {
                         }
                         return;
                     }
-                    if matches!(dialog.body, Body::DeleteSessions { .. }) {
+                    if matches!(
+                        dialog.body,
+                        Body::DeleteSessions { .. } | Body::DeleteFile { .. }
+                    ) {
                         crate::routes::handle_tab(event, window, cx);
                         return;
                     }

@@ -158,6 +158,13 @@ impl SplitChat {
         true
     }
 
+    pub(super) fn focused_agent(&self, window: &Window, cx: &App) -> Option<Option<EntityId>> {
+        self.panes
+            .iter()
+            .find(|pane| pane.focus.contains_focused(window, cx))
+            .map(|pane| pane.agent)
+    }
+
     fn resize(&mut self, divider: PaneDivider, delta: Pixels) -> bool {
         let Some(index) = self
             .index(divider.right)
@@ -212,7 +219,7 @@ impl Chat {
         cx.notify();
     }
 
-    fn set_prompt_owner(&mut self, agent: Option<EntityId>, cx: &mut Context<Self>) {
+    pub(super) fn set_prompt_owner(&mut self, agent: Option<EntityId>, cx: &mut Context<Self>) {
         if self.prompt.read(cx).target() == agent {
             return;
         }

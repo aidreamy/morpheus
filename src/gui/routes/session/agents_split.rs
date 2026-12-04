@@ -16,7 +16,7 @@ use gpui::{
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
     coordinator::turn::turn_picks,
-    harness::{Mode, PermissionAction, agent_mode::map_mode_to_agent},
+    harness::{Mode, agent_mode::map_mode_to_agent},
 };
 use morpheus_agents::{
     acp::{self, SessionHandle, TurnOutcome},
@@ -194,35 +194,6 @@ impl AgentPane {
         match self {
             Self::Morpheus(chat) => chat.update(cx, Chat::stop),
             Self::External(pane) => pane.update(cx, ExternalPane::stop),
-        }
-    }
-
-    pub(super) fn cancel_permission(&self, cx: &mut App) -> bool {
-        match self {
-            Self::Morpheus(pane) => pane.update(cx, |pane, cx| {
-                let Some(id) = pane
-                    .turn
-                    .as_ref()
-                    .and_then(|turn| turn.approval.as_ref())
-                    .map(|approval| approval.id)
-                else {
-                    return false;
-                };
-                pane.approve(id, PermissionAction::Deny, cx);
-                true
-            }),
-            Self::External(pane) => pane.update(cx, |pane, cx| {
-                let Some(turn) = &mut pane.turn else {
-                    return false;
-                };
-                if turn.permission.take().is_none() {
-                    return false;
-                }
-                let _ = turn.answer.send(PanePermissionAnswer::Cancel);
-                cx.emit(AttentionChanged);
-                cx.notify();
-                true
-            }),
         }
     }
 }

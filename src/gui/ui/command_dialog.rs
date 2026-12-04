@@ -8,6 +8,7 @@ use morpheus::ModelEntry;
 use super::button;
 use crate::{
     component::prompt::{Prompt, Submitted},
+    keymap::SHORTCUTS,
     theme::{self, Theme},
 };
 
@@ -28,6 +29,7 @@ struct Choice {
 }
 
 enum Body {
+    Shortcuts,
     Rename(Entity<Prompt>),
     Choices {
         items: Vec<Choice>,
@@ -60,6 +62,14 @@ impl CommandDialog {
             body,
             feedback: None,
         }
+    }
+
+    pub(crate) fn shortcuts(cx: &mut Context<Self>) -> Self {
+        Self::new("Keyboard shortcuts", Body::Shortcuts, cx)
+    }
+
+    pub(crate) fn is_shortcuts(&self) -> bool {
+        matches!(self.body, Body::Shortcuts)
     }
 
     pub(crate) fn rename(title: String, cx: &mut Context<Self>) -> Self {
@@ -227,13 +237,58 @@ impl Render for CommandDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
         let is_picker = matches!(self.body, Body::Choices { .. });
+        let is_shortcuts = self.is_shortcuts();
+        let scroll_height = if is_shortcuts {
+            (window.viewport_size().height * 0.58).min(px(440.))
+        } else {
+            (window.viewport_size().height * 0.45).min(px(280.))
+        };
         let scrollable = div()
             .id("command-dialog-options")
             .min_h_0()
-            .max_h((window.viewport_size().height * 0.45).min(px(280.)))
+            .max_h(scroll_height)
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
         let body = match &self.body {
+            Body::Shortcuts => scrollable
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .pr(px(8.))
+                .children(SHORTCUTS.iter().map(|group| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted)
+                                .child(group.title),
+                        )
+                        .children(group.entries.iter().map(|&(key, description)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .py(px(2.))
+                                .child(
+                                    div().w(px(130.)).flex().flex_shrink_0().child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(theme.surface)
+                                            .text_size(px(12.))
+                                            .child(key),
+                                    ),
+                                )
+                                .child(div().min_w_0().text_size(px(13.)).child(description))
+                        }))
+                }))
+                .into_any_element(),
             Body::Rename(field) => field.clone().into_any_element(),
             Body::DeleteSessions { detail, .. } => hint(&theme, detail.clone()).into_any_element(),
             Body::Choices {
@@ -320,7 +375,7 @@ impl Render for CommandDialog {
                 button(
                     &theme,
                     "dismiss-dialog",
-                    if matches!(self.body, Body::Worktrees(_)) {
+                    if matches!(self.body, Body::Worktrees(_) | Body::Shortcuts) {
                         "Close"
                     } else {
                         "Cancel"
@@ -376,6 +431,7 @@ impl Render for CommandDialog {
             .border_color(theme.menu_border)
             .bg(theme.menu)
             .shadow_md()
+            .when(is_shortcuts, |panel| panel.key_context("ShortcutsDialog"))
             .when(is_picker, |panel| {
                 panel
                     .max_w(px(432.))
@@ -386,6 +442,29 @@ impl Render for CommandDialog {
             })
             .on_key_down(
                 cx.listener(|dialog, event: &gpui::KeyDownEvent, window, cx| {
+                    if dialog.is_shortcuts() {
+                        let page = dialog.scroll.bounds().size.height;
+                        let step = match event.keystroke.key.as_str() {
+                            "up" | "k" => Some(px(24.)),
+                            "down" | "j" => Some(px(-24.)),
+                            "pageup" => Some(page),
+                            "pagedown" => Some(-page),
+                            _ => None,
+                        };
+                        if event.keystroke.modifiers == Modifiers::none()
+                            && let Some(step) = step
+                        {
+                            let mut offset = dialog.scroll.offset();
+                            offset.y =
+                                (offset.y + step).clamp(-dialog.scroll.max_offset().height, px(0.));
+                            dialog.scroll.set_offset(offset);
+                            cx.stop_propagation();
+                            cx.notify();
+                        } else {
+                            crate::routes::handle_tab(event, window, cx);
+                        }
+                        return;
+                    }
                     if matches!(dialog.body, Body::DeleteSessions { .. }) {
                         crate::routes::handle_tab(event, window, cx);
                         return;

@@ -225,22 +225,38 @@ impl Chat {
         cx.notify();
     }
 
-    fn panel_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let pane_focused = self.right_panel.agent_focus.contains_focused(window, cx);
-        if pane_focused
-            && self
-                .agents
-                .selected()
-                .is_some_and(|pane| pane.cancel_permission(cx))
-        {
+    fn interrupt_focused_agent(
+        &mut self,
+        dismiss_commands: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.right_panel.agent_focus.contains_focused(window, cx) {
+            let Some(pane) = self.agents.selected().filter(|pane| pane.is_busy(cx)) else {
+                return false;
+            };
+            pane.stop(cx);
+            pane.focus(window, cx);
             return true;
         }
-        if !self.agents.zoomed
-            && !self.right_panel.focus.contains_focused(window, cx)
-            && self
-                .focused_chat_agent(cx)
-                .is_some_and(|pane| pane.cancel_permission(cx))
-        {
+        if let Some(agent) = self.agents.chat.focused_agent(window, cx) {
+            self.set_prompt_owner(agent, cx);
+        } else if self.agents.zoomed || !self.prompt.read(cx).is_focused(window) {
+            return false;
+        }
+
+        if dismiss_commands && self.dismiss_commands(cx) {
+            return true;
+        }
+        if self.stop_prompt_owner(cx) || dismiss_commands {
+            self.focus_prompt(window, cx);
+            return true;
+        }
+        false
+    }
+
+    fn panel_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.interrupt_focused_agent(true, window, cx) {
             return true;
         }
         if self.agents.zoomed {
@@ -280,16 +296,28 @@ impl Chat {
         });
     }
 
-    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self
-            .prompt
+    fn dismiss_commands(&self, cx: &mut Context<Self>) -> bool {
+        self.prompt
             .update(cx, |prompt, cx| prompt.dismiss_commands(cx))
-        {
-            if let Some(pane) = self.focused_chat_agent(cx) {
-                pane.stop(cx);
-            } else {
-                self.stop(cx);
+    }
+
+    fn stop_prompt_owner(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(pane) = self.focused_chat_agent(cx) {
+            if !pane.is_busy(cx) {
+                return false;
             }
+            pane.stop(cx);
+        } else if self.is_busy() {
+            self.stop(cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
+        if !self.dismiss_commands(cx) {
+            self.stop_prompt_owner(cx);
         }
     }
 
@@ -801,9 +829,9 @@ impl Render for Chat {
                     .on_action(cx.listener(|this, _: &TogglePaneZoom, window, cx| {
                         this.toggle_agent_zoom(window, cx)
                     }))
-                    .on_action(cx.listener(|this, _: &StopAgentPane, _, cx| {
-                        if let Some(pane) = this.agents.selected() {
-                            pane.stop(cx);
+                    .on_action(cx.listener(|this, _: &StopAgentPane, window, cx| {
+                        if !this.interrupt_focused_agent(false, window, cx) {
+                            cx.propagate();
                         }
                     }))
                     .on_action(cx.listener(|this, _: &Cancel, window, cx| {

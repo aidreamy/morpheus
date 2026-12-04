@@ -69,7 +69,6 @@ pub(super) fn render(
     theme: &Theme,
     chat: &Chat,
     window: &Window,
-    temporary: bool,
     cx: &mut Context<Chat>,
 ) -> Stateful<Div> {
     let state = &chat.right_panel;
@@ -151,9 +150,6 @@ pub(super) fn render(
                 })
         })
         .when(!narrow, |panel| panel.w(width))
-        .when(temporary && !narrow, |panel| {
-            panel.absolute().top_0().bottom_0().right_0().occlude()
-        })
         .on_key_down(crate::routes::handle_tab)
         .child(
             div()
@@ -207,7 +203,7 @@ pub(super) fn render(
                 .track_scroll(&state.scroll[view as usize])
                 .child(body),
         )
-        .when(!narrow && !temporary, |dock| {
+        .when(!narrow, |dock| {
             dock.child(panel::divider(
                 theme,
                 Side::Right,

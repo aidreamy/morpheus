@@ -9,7 +9,6 @@ use super::{Chat, agents_split::AgentPane};
 use crate::{
     component::{agent_logo, prompt::AgentTarget},
     theme::{self, Theme},
-    ui::button,
 };
 
 const MIN_PANE_WIDTH: Pixels = px(180.);
@@ -19,14 +18,14 @@ const DIVIDER_WIDTH: Pixels = px(8.);
 pub(super) enum DragSource {
     Picker(&'static str),
     SidebarPane(EntityId),
-    ChatPane(EntityId),
+    ChatPane(Option<EntityId>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaneDivider {
     chat: EntityId,
     left: Option<EntityId>,
-    right: EntityId,
+    right: Option<EntityId>,
 }
 
 #[derive(Clone)]
@@ -82,7 +81,6 @@ impl gpui::Render for AgentDragPreview {
 #[derive(Default)]
 pub(super) struct SplitChat {
     panes: Vec<ChatPane>,
-    main: Option<ChatPane>,
     scroll: ScrollHandle,
     drag: Weak<DragSource>,
 }
@@ -129,18 +127,13 @@ impl SplitChat {
 
     pub(super) fn remove(&mut self, id: EntityId) {
         self.panes.retain(|pane| pane.agent != Some(id));
-        if self.panes.is_empty() {
-            self.main = None;
+        if self.panes.len() == 1 {
+            self.panes.clear();
             return;
         }
-        let total: f32 = self
-            .main
-            .iter()
-            .chain(&self.panes)
-            .map(|pane| pane.weight)
-            .sum();
-        let count = self.panes.len() + 1;
-        for pane in self.main.iter_mut().chain(&mut self.panes) {
+        let total: f32 = self.panes.iter().map(|pane| pane.weight).sum();
+        let count = self.panes.len();
+        for pane in &mut self.panes {
             pane.weight = if total > 0. {
                 pane.weight * count as f32 / total
             } else {
@@ -149,11 +142,26 @@ impl SplitChat {
         }
     }
 
+    fn index(&self, agent: Option<EntityId>) -> Option<usize> {
+        self.panes.iter().position(|pane| pane.agent == agent)
+    }
+
+    fn swap(&mut self, from: Option<EntityId>, to: Option<EntityId>) -> bool {
+        let (Some(from), Some(to)) = (self.index(from), self.index(to)) else {
+            return false;
+        };
+        let from_weight = self.panes[from].weight;
+        let to_weight = self.panes[to].weight;
+        self.panes.swap(from, to);
+        self.panes[from].weight = from_weight;
+        self.panes[to].weight = to_weight;
+        true
+    }
+
     fn resize(&mut self, divider: PaneDivider, delta: Pixels) -> bool {
         let Some(index) = self
-            .panes
-            .iter()
-            .position(|pane| pane.agent == Some(divider.right))
+            .index(divider.right)
+            .and_then(|index| index.checked_sub(1))
         else {
             return false;
         };
@@ -163,10 +171,8 @@ impl SplitChat {
         ) else {
             return false;
         };
-        let (prior, right) = self.panes.split_at_mut(index);
-        let Some(left) = prior.last_mut().or(self.main.as_mut()) else {
-            return false;
-        };
+        let (prior, right) = self.panes.split_at_mut(index + 1);
+        let left = &mut prior[index];
         if left.agent != divider.left {
             return false;
         }
@@ -185,12 +191,7 @@ impl SplitChat {
     }
 
     fn reveal(&self, agent: Option<EntityId>) {
-        if let Some(index) = self
-            .main
-            .iter()
-            .chain(&self.panes)
-            .position(|pane| pane.agent == agent)
-        {
+        if let Some(index) = self.index(agent) {
             self.scroll.scroll_to_item(index);
         }
     }
@@ -262,7 +263,13 @@ impl Chat {
         }
         let id = match drag.source {
             DragSource::Picker(agent) => self.create_agent(agent, cx),
-            DragSource::SidebarPane(id) | DragSource::ChatPane(id) => Some(id),
+            DragSource::SidebarPane(id) => Some(id),
+            DragSource::ChatPane(agent) => {
+                if self.agents.chat.index(agent).is_some() {
+                    self.focus_chat_pane(agent, window, cx);
+                }
+                return;
+            }
         };
         let Some(id) = id else { return };
         if !self.agents.chat.contains(id) {
@@ -274,10 +281,9 @@ impl Chat {
             if self.agents.selected == Some(id) {
                 self.agents.selected = None;
             }
-            self.agents
-                .chat
-                .main
-                .get_or_insert_with(|| ChatPane::new(None, window, cx));
+            if self.agents.chat.is_empty() {
+                self.agents.chat.panes.push(ChatPane::new(None, window, cx));
+            }
             self.agents
                 .chat
                 .panes
@@ -287,7 +293,7 @@ impl Chat {
     }
 
     fn return_to_sidebar(&mut self, drag: &AgentDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let DragSource::ChatPane(id) = drag.source else {
+        let DragSource::ChatPane(Some(id)) = drag.source else {
             return;
         };
         if drag.chat != cx.entity_id() || !self.agents.chat.contains(id) {
@@ -325,13 +331,57 @@ impl Chat {
         let hover = theme.selected;
         panel
             .drag_over::<AgentDrag>(move |style, drag, _, _| {
-                if matches!(drag.source, DragSource::ChatPane(_)) {
+                if matches!(drag.source, DragSource::ChatPane(Some(_))) {
                     style.bg(hover)
                 } else {
                     style
                 }
             })
             .on_drop(cx.listener(Self::return_to_sidebar))
+    }
+
+    pub(super) fn render_sidebar_drop_preview(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let panel = div()
+            .id("sidebar-drop-preview")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(72.))
+            .occlude()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(theme.panel)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .text_color(theme.text)
+            .child("Sidebar");
+        self.sidebar_drop_target(panel, theme, cx)
+    }
+
+    fn drop_on_pane(
+        &mut self,
+        target: Option<EntityId>,
+        drag: &AgentDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.chat != cx.entity_id() {
+            return;
+        }
+        if let DragSource::ChatPane(source) = drag.source {
+            if self.agents.chat.swap(source, target) {
+                self.focus_chat_pane(source, window, cx);
+            }
+        } else {
+            self.receive_agent_drop(drag, window, cx);
+        }
     }
 
     pub(super) fn render_chat_split(
@@ -342,28 +392,17 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let owner = self.prompt.read(cx).target();
-        let main = self
-            .agents
-            .chat
-            .main
-            .as_ref()
-            .expect("split with a main pane");
-        let main_body = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(transcript)
-            .child(feedback)
-            .into_any_element();
-        let agents = self.agents.chat.panes.iter().filter_map(|slot| {
-            let pane = self
-                .agents
-                .panes
-                .iter()
-                .find(|pane| Some(pane.id()) == slot.agent)?;
-            Some((slot, pane.view().into_any_element()))
-        });
+        let mut main = Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(transcript)
+                .child(feedback)
+                .into_any_element(),
+        );
+        let panes = &self.agents.chat.panes;
         div()
             .id("chat-split")
             .flex()
@@ -372,36 +411,39 @@ impl Chat {
             .min_w_0()
             .overflow_x_scroll()
             .track_scroll(&self.agents.chat.scroll)
-            .children(
-                std::iter::once((main, main_body))
-                    .chain(agents)
-                    .enumerate()
-                    .map(|(index, (slot, body))| {
-                        let mut pane = div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .flex_basis(MIN_PANE_WIDTH)
-                            .flex_shrink_0()
-                            .min_w(MIN_PANE_WIDTH)
-                            .min_h_0()
-                            .child(self.render_chat_pane(theme, slot, owner, body, cx));
-                        pane.style().flex_grow = Some(slot.weight);
-                        pane.children(self.agents.chat.panes.get(index).and_then(|right| {
-                            right.agent.map(|right| {
-                                self.pane_divider(
-                                    theme,
-                                    PaneDivider {
-                                        chat: cx.entity_id(),
-                                        left: slot.agent,
-                                        right,
-                                    },
-                                    cx,
-                                )
-                            })
-                        }))
-                    }),
-            )
+            .children(panes.iter().enumerate().filter_map(|(index, slot)| {
+                let body = match slot.agent {
+                    None => main.take()?,
+                    Some(id) => self
+                        .agents
+                        .panes
+                        .iter()
+                        .find(|pane| pane.id() == id)?
+                        .view()
+                        .into_any_element(),
+                };
+                let mut pane = div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_basis(MIN_PANE_WIDTH)
+                    .flex_shrink_0()
+                    .min_w(MIN_PANE_WIDTH)
+                    .min_h_0()
+                    .child(self.render_chat_pane(theme, slot, owner, body, cx));
+                pane.style().flex_grow = Some(slot.weight);
+                Some(pane.children(panes.get(index + 1).map(|right| {
+                    self.pane_divider(
+                        theme,
+                        PaneDivider {
+                            chat: cx.entity_id(),
+                            left: slot.agent,
+                            right: right.agent,
+                        },
+                        cx,
+                    )
+                })))
+            }))
     }
 
     fn pane_divider(
@@ -412,7 +454,7 @@ impl Chat {
     ) -> Stateful<Div> {
         let hover = theme.focus.opacity(0.25);
         div()
-            .id(("chat-pane-divider", divider.right))
+            .id(("chat-pane-divider", divider.right.unwrap_or(divider.chat)))
             .absolute()
             .top_0()
             .bottom_0()
@@ -456,10 +498,29 @@ impl Chat {
         let agent = slot.agent;
         let focused = owner == agent;
         let pane = agent.and_then(|id| self.agents.panes.iter().find(|pane| pane.id() == id));
+        let name = pane.map_or("Morpheus", |pane| pane.name(cx));
+        let logo = pane.map_or_else(
+            || div().child(name.to_owned()),
+            |_| agent_logo::display(theme, name, px(16.)),
+        );
+        let tab = cx.entity_id();
+        let drop_hover = theme.focus.opacity(0.12);
         let focus = slot.focus.clone();
         div()
             .id(("chat-pane", agent.unwrap_or_else(|| cx.entity_id())))
             .track_focus(&slot.focus)
+            .drag_over::<AgentDrag>(move |style, drag, _, _| {
+                if drag.chat == tab
+                    && matches!(drag.source, DragSource::ChatPane(source) if source != agent)
+                {
+                    style.bg(drop_hover)
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |chat, drag: &AgentDrag, window, cx| {
+                chat.drop_on_pane(agent, drag, window, cx);
+            }))
             .on_key_down(crate::routes::handle_tab)
             .capture_any_mouse_down(cx.listener(
                 move |chat, event: &gpui::MouseDownEvent, _, cx| {
@@ -492,42 +553,15 @@ impl Chat {
                     .border_color(if focused { theme.focus } else { theme.border })
                     .bg(if focused { theme.selected } else { theme.panel })
                     .text_size(px(13.))
-                    .child(pane.map_or_else(
-                        || div().child("Morpheus"),
-                        |pane| {
-                            let name = pane.name(cx);
-                            div().min_w_0().child(draggable(
-                                agent_logo::with_tooltip(
-                                    name,
-                                    agent_logo::display(theme, name, px(16.))
-                                        .id("chat-agent-logo")
-                                        .min_w_0()
-                                        .truncate(),
-                                ),
-                                DragSource::ChatPane(pane.id()),
-                                name,
-                                cx,
-                            ))
-                        },
-                    ))
-                    .children(pane.map(|pane| {
-                        let id = pane.id();
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .when(pane.is_busy(cx), |controls| {
-                                controls.child(button(theme, "stop-chat-agent", "Stop").on_click(
-                                    cx.listener(move |chat, _, _, cx| {
-                                        if let Some(pane) =
-                                            chat.agents.panes.iter().find(|pane| pane.id() == id)
-                                        {
-                                            pane.stop(cx);
-                                        }
-                                    }),
-                                ))
-                            })
-                    })),
+                    .child(draggable(
+                        agent_logo::with_tooltip(
+                            name,
+                            logo.id("chat-agent-logo").min_w_0().truncate(),
+                        ),
+                        DragSource::ChatPane(agent),
+                        name,
+                        cx,
+                    )),
             )
             .child(body)
     }

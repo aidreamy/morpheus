@@ -111,6 +111,13 @@ impl Render for Desktop {
                 .child(self.chats[self.active].clone())
         };
 
+        let toast_overlay = {
+            let desktop = cx.entity().downgrade();
+            crate::component::toast::render(&theme, &self.toasts, move |id, _, _, cx| {
+                let _ = desktop.update(cx, |desktop, cx| desktop.dismiss_toast(id, cx));
+            })
+        };
+
         div()
             .size_full()
             .relative()
@@ -233,5 +240,6 @@ impl Render for Desktop {
                         .child(dialog.view.clone()),
                 )
             }))
+            .children(toast_overlay)
     }
 }

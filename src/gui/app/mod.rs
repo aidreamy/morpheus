@@ -17,8 +17,9 @@ use morpheus::{
 };
 
 use crate::{
+    component::toast::{self, Toast, ToastId},
     left_panel::LeftPanel,
-    routes::session::{AttentionChanged, Chat},
+    routes::session::{AttentionChanged, Chat, ToastRequested},
 };
 
 pub(crate) use commands::offers_command;
@@ -27,6 +28,7 @@ pub(crate) struct Desktop {
     config: Arc<AgentConfig>,
     chats: Vec<Entity<Chat>>,
     attention_subscriptions: Vec<Subscription>,
+    toast_subscriptions: Vec<Subscription>,
     active: usize,
     tab_scroll: ScrollHandle,
     menu: menu::ApplicationMenu,
@@ -39,6 +41,7 @@ pub(crate) struct Desktop {
     dialog: Option<commands::ActiveDialog>,
     explorer_menu: Option<crate::left_panel::explorer_menu::ExplorerMenu>,
     explorer_menu_focus: FocusHandle,
+    toasts: toast::State,
 }
 
 impl Desktop {
@@ -50,6 +53,7 @@ impl Desktop {
         let chat = cx.new(|cx| Chat::new(config.clone(), cx));
         chat.read(cx).focus_prompt(window, cx);
         let attention = Self::watch_attention(&chat, cx);
+        let toasts = Self::watch_toasts(&chat, cx);
         let branch_refresh = cx.spawn(async |desktop, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -70,6 +74,7 @@ impl Desktop {
             config,
             chats: vec![chat],
             attention_subscriptions: vec![attention],
+            toast_subscriptions: vec![toasts],
             active: 0,
             tab_scroll: ScrollHandle::new(),
             menu: menu::ApplicationMenu::new(cx),
@@ -82,6 +87,7 @@ impl Desktop {
             dialog: None,
             explorer_menu: None,
             explorer_menu_focus: cx.focus_handle(),
+            toasts: toast::State::default(),
         }
     }
 
@@ -103,9 +109,45 @@ impl Desktop {
         })
     }
 
+    fn watch_toasts(chat: &Entity<Chat>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(chat, |desktop, _chat, request: &ToastRequested, cx| {
+            desktop.show_toast(request.0.clone(), cx);
+        })
+    }
+
+    /// Show a toast in the bottom-right corner and remove it after its own
+    /// duration. A new toast never extends an older one's lifetime.
+    pub(crate) fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
+        let duration = toast.duration;
+        let id = self.toasts.push(toast);
+        cx.notify();
+        cx.spawn(async move |desktop, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = desktop.update(cx, |desktop, cx| {
+                if desktop.toasts.remove(id) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn dismiss_toast(&mut self, id: ToastId, cx: &mut Context<Self>) {
+        if self.toasts.remove(id) {
+            cx.notify();
+        }
+    }
+
+    /// Send a toast to the active chat's desktop overlay. Used by app-level
+    /// actions (explorer, sessions, worktrees) that have no chat of their own.
+    pub(crate) fn toast_active(&self, toast: Toast, cx: &mut Context<Self>) {
+        self.chats[self.active].update(cx, |chat, cx| chat.toast(toast, cx));
+    }
+
     fn add_chat(&mut self, chat: Entity<Chat>, cx: &mut Context<Self>) {
         self.attention_subscriptions
             .push(Self::watch_attention(&chat, cx));
+        self.toast_subscriptions.push(Self::watch_toasts(&chat, cx));
         self.chats.push(chat);
     }
 
@@ -133,6 +175,7 @@ impl Desktop {
     fn close_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chats.remove(index);
         drop(self.attention_subscriptions.remove(index));
+        drop(self.toast_subscriptions.remove(index));
         if self.chats.is_empty() {
             self.open_chat(window, cx);
         } else if index == self.active {

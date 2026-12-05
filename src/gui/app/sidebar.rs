@@ -9,6 +9,7 @@ use morpheus::{
 
 use super::Desktop;
 use crate::{
+    component::toast::{Toast, ToastVariant},
     left_panel::{Mode, dashboard, file_explorer, sessions},
     routes::session::Chat,
     ui::command_dialog::CommandDialog,
@@ -196,9 +197,13 @@ impl Desktop {
         cx.spawn(async move |desktop, cx| {
             if let Err(error) = worker.await {
                 let _ = desktop.update(cx, |desktop, cx| {
-                    let explorer = &mut desktop.sidebar.explorer;
-                    if explorer.root == root {
-                        explorer.notice = Some(error);
+                    if desktop.sidebar.explorer.root == root {
+                        desktop.toast_active(
+                            Toast::new(error, ToastVariant::Error)
+                                .title("Open file")
+                                .duration(std::time::Duration::from_secs(6)),
+                            cx,
+                        );
                         cx.notify();
                     }
                 });
@@ -252,7 +257,12 @@ impl Desktop {
                             desktop.add_chat(chat, cx);
                             desktop.activate(desktop.chats.len() - 1, window, cx);
                         }
-                        Err(error) => desktop.sidebar.history.notice = Some(error.into()),
+                        Err(error) => desktop.toast_active(
+                            Toast::new(error, ToastVariant::Warning)
+                                .title("Switch session")
+                                .duration(std::time::Duration::from_secs(4)),
+                            cx,
+                        ),
                     }
                     cx.notify();
                 });
@@ -286,9 +296,15 @@ impl Desktop {
             .map(|row| row.session_id.clone())
             .collect();
         if ids.is_empty() {
-            self.sidebar.history.notice =
-                Some("Close the session tabs before deleting them.".into());
-            cx.notify();
+            self.toast_active(
+                Toast::new(
+                    "Close the session tabs before deleting them.",
+                    ToastVariant::Warning,
+                )
+                .title("Delete")
+                .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
             return;
         }
 
@@ -302,16 +318,28 @@ impl Desktop {
         let worker = cx.background_spawn(async move { delete_sessions(ids) });
         cx.spawn(async move |desktop, cx| {
             let skipped = worker.await;
-            let notice = (skipped > 0).then(|| format!(
-                "Kept {skipped} sessions that are in use, linked to an agent pane, or could not be deleted."
-            ));
             let _ = desktop.update(cx, |desktop, cx| {
                 desktop.sidebar.history.pending = false;
-                desktop.sidebar.history.notice = notice;
+                desktop.sidebar.history.notice = None;
+                if skipped > 0 {
+                    desktop.toast_active(
+                        Toast::new(
+                            format!(
+                                "Kept {skipped} sessions that are in use, linked to an agent \
+                                 pane, or could not be deleted."
+                            ),
+                            ToastVariant::Warning,
+                        )
+                        .title("Delete")
+                        .duration(std::time::Duration::from_secs(8)),
+                        cx,
+                    );
+                }
                 desktop.refresh_sidebar(true, cx);
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 }
 

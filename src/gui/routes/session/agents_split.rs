@@ -31,6 +31,7 @@ use super::{
 };
 use crate::{
     component::prompt::{Prompt, Submitted},
+    component::toast::{Toast, ToastVariant},
     theme,
     ui::button,
 };
@@ -771,7 +772,13 @@ impl Chat {
 
     pub(super) fn create_agent(&mut self, agent: &str, cx: &mut Context<Self>) -> Option<EntityId> {
         if self.agents.panes.len() >= MAX_PANES {
-            self.notice("The session already has nine agent panes.", cx);
+            self.toast(
+                Toast::new(
+                    "The session already has nine agent panes.",
+                    ToastVariant::Warning,
+                ),
+                cx,
+            );
             return None;
         }
         let pane = if agent.eq_ignore_ascii_case(MORPHEUS) {
@@ -781,8 +788,11 @@ impl Chat {
                 .into_iter()
                 .find(|known| known.eq_ignore_ascii_case(agent))
             else {
-                self.notice(
-                    format!("Unknown agent {agent}. Use /agents to open the picker."),
+                self.toast(
+                    Toast::new(
+                        format!("Unknown agent {agent}. Use /agents to open the picker."),
+                        ToastVariant::Warning,
+                    ),
                     cx,
                 );
                 return None;

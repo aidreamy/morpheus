@@ -6,7 +6,8 @@ use std::sync::{
 use gpui::{AppContext as _, Context};
 use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
 use morpheus::harness::{
-    ContextManagerState, HarnessEvent, PermissionAction, context::ContextItem, events::ToastVariant,
+    ContextManagerState, HarnessEvent, PermissionAction, context::ContextItem,
+    events::ToastVariant as HarnessToastVariant,
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{Message, MessageRole, Part, ToolStatus};
@@ -14,8 +15,10 @@ use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc};
 
 use super::{
-    AttentionChanged, Chat, UNAVAILABLE_TOOLS, right_panel::todo, text_message, tool_render, usage,
+    AttentionChanged, Chat, ToastRequested, UNAVAILABLE_TOOLS, right_panel::todo, text_message,
+    tool_render, usage,
 };
+use crate::component::toast::{self, Toast};
 
 pub(super) struct Turn {
     stop: Arc<AtomicBool>,
@@ -346,12 +349,15 @@ impl Chat {
                 }
             }
             HarnessEvent::Toast { message, variant } => {
-                // The desktop has no toast overlay: actionable warnings are
-                // surfaced in the chat's notice row, and stay there until the
-                // next prompt replaces them.
-                if matches!(variant, ToastVariant::Warning | ToastVariant::Error) {
-                    self.notice = Some(message);
-                }
+                let variant = match variant {
+                    HarnessToastVariant::Info => toast::ToastVariant::Info,
+                    HarnessToastVariant::Success => toast::ToastVariant::Success,
+                    HarnessToastVariant::Warning => toast::ToastVariant::Warning,
+                    HarnessToastVariant::Error => toast::ToastVariant::Error,
+                };
+                cx.emit(ToastRequested(
+                    Toast::new(message, variant).duration(std::time::Duration::from_secs(8)),
+                ));
                 return false;
             }
             HarnessEvent::QuestionRequest { questions } => {
@@ -392,7 +398,15 @@ impl Chat {
                 self.persist(Some(context));
                 return false;
             }
-            HarnessEvent::Done { context, .. } => {
+            HarnessEvent::Done {
+                context,
+                checkup_verdict,
+            } => {
+                if let Some(verdict) = checkup_verdict.filter(|v| v.contains("not-terminated")) {
+                    cx.emit(ToastRequested(
+                        Toast::new(verdict, toast::ToastVariant::Info).title("Termination checkup"),
+                    ));
+                }
                 turn.reply.discard_retry(&mut self.session.messages);
                 if !matches!(turn.reply.slot, Some(ReplySlot::Streaming(index)) if self.session.messages[index].parts.iter().any(|part| matches!(part, Part::Text(_))))
                     && let Some(ContextItem::Closure { content, .. }) = context.items.back()
@@ -412,12 +426,26 @@ impl Chat {
                 return true;
             }
             HarnessEvent::Stopped { context } => {
+                if !self.is_agent_pane {
+                    cx.emit(ToastRequested(
+                        Toast::new("Agent loop was stopped.", toast::ToastVariant::Warning)
+                            .title("Interrupted")
+                            .duration(std::time::Duration::from_secs(3)),
+                    ));
+                }
                 self.finish_turn(Some(context), None, cx);
                 return true;
             }
             HarnessEvent::Error {
-                message, context, ..
+                message,
+                context,
+                checkup_verdict,
             } => {
+                if let Some(verdict) = checkup_verdict.filter(|v| v.contains("not-terminated")) {
+                    cx.emit(ToastRequested(
+                        Toast::new(verdict, toast::ToastVariant::Info).title("Termination checkup"),
+                    ));
+                }
                 self.finish_turn(context, Some(message), cx);
                 return true;
             }

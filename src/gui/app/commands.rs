@@ -9,6 +9,7 @@ use morpheus::{
 
 use super::Desktop;
 use crate::{
+    component::toast::{Toast, ToastVariant},
     routes::{
         Saved, preferences::Preferences, providers::Providers, router::Router, settings::Settings,
     },
@@ -66,7 +67,14 @@ impl Desktop {
     ) {
         let chat = self.chats[self.active].clone();
         if let Some(message) = unavailable(command) {
-            chat.update(cx, |chat, cx| chat.notice(message, cx));
+            chat.update(cx, |chat, cx| {
+                chat.toast(
+                    Toast::new(message, ToastVariant::Warning)
+                        .title("Unavailable")
+                        .duration(std::time::Duration::from_secs(4)),
+                    cx,
+                )
+            });
             return;
         }
 
@@ -80,7 +88,12 @@ impl Desktop {
             (_, args) if !args.is_empty() => {
                 let name = command.metadata().0;
                 chat.update(cx, |chat, cx| {
-                    chat.notice(format!("Use /{name} on its own."), cx)
+                    chat.toast(
+                        Toast::new(format!("Use /{name} on its own."), ToastVariant::Warning)
+                            .title("Command")
+                            .duration(std::time::Duration::from_secs(4)),
+                        cx,
+                    )
                 });
             }
             (Command::Themes, _) => {
@@ -140,7 +153,15 @@ impl Desktop {
                 let provider = provider.to_ascii_lowercase();
                 if !aiface::connector::known_providers().any(|name| name == provider) {
                     chat.update(cx, |chat, cx| {
-                        chat.notice(format!("Unknown provider {provider}."), cx)
+                        chat.toast(
+                            Toast::new(
+                                format!("Unknown provider {provider}."),
+                                ToastVariant::Warning,
+                            )
+                            .title("Models")
+                            .duration(std::time::Duration::from_secs(4)),
+                            cx,
+                        )
                     });
                     return;
                 }
@@ -151,7 +172,15 @@ impl Desktop {
             }
             _ => {
                 chat.update(cx, |chat, cx| {
-                    chat.notice("Use /models <provider> <model> or /models auto.", cx);
+                    chat.toast(
+                        Toast::new(
+                            "Use /models <provider> <model> or /models auto.",
+                            ToastVariant::Warning,
+                        )
+                        .title("Models")
+                        .duration(std::time::Duration::from_secs(4)),
+                        cx,
+                    )
                 });
                 return;
             }
@@ -326,7 +355,14 @@ impl Desktop {
                     ToolCallMode::Native => "Native tool calls selected.",
                     ToolCallMode::Inline => "Inline tool calls selected.",
                 };
-                self.chats[self.active].update(cx, |chat, cx| chat.notice(message, cx));
+                self.chats[self.active].update(cx, |chat, cx| {
+                    chat.toast(
+                        Toast::new(message, ToastVariant::Info)
+                            .title("Tool calls")
+                            .duration(std::time::Duration::from_secs(3)),
+                        cx,
+                    )
+                });
             }
             Confirmed::DeleteSessions(ids) => self.delete_history_sessions(ids.clone(), cx),
             Confirmed::DeleteFile(path) => self.delete_explorer_path(path.clone(), cx),

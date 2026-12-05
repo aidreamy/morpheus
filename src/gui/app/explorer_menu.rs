@@ -18,6 +18,7 @@ use gpui::{
 use morpheus::project::file_actions::{self, GitignoreOutcome};
 
 use super::Desktop;
+use crate::component::toast::{Toast, ToastVariant};
 use crate::{
     component::context_menu::{ContextMenuOutcome, ITEM_HEIGHT, PADDING, WIDTH},
     left_panel::explorer_menu::{ExplorerMenu, FileMenuAction},
@@ -189,7 +190,7 @@ impl Desktop {
         )
     }
 
-    /// Run one menu action. Clipboard, notices and the confirm dialog are App
+    /// Run one menu action. Clipboard, toasts and the confirm dialog are App
     /// concerns; the filesystem work is delegated to the core module.
     fn apply_file_menu_action(
         &mut self,
@@ -206,12 +207,20 @@ impl Desktop {
                 let path = file_actions::relative_path(&menu.root, &menu.path);
                 let text = file_actions::path_text(&path);
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.notice_active("Copied relative path", cx);
+                self.toast_active(
+                    Toast::new("Copied relative path", ToastVariant::Info)
+                        .duration(std::time::Duration::from_millis(2500)),
+                    cx,
+                );
             }
             FileMenuAction::CopyAbsolutePath => {
                 let text = file_actions::path_text(&menu.path);
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.notice_active("Copied absolute path", cx);
+                self.toast_active(
+                    Toast::new("Copied absolute path", ToastVariant::Info)
+                        .duration(std::time::Duration::from_millis(2500)),
+                    cx,
+                );
             }
             FileMenuAction::AddToGitignore => {
                 let root = menu.root.clone();
@@ -221,15 +230,25 @@ impl Desktop {
                 cx.spawn(async move |desktop, cx| {
                     let result = worker.await;
                     let _ = desktop.update(cx, |desktop, cx| {
-                        let message = match &result {
-                            Ok(GitignoreOutcome::Added) => "Added to .gitignore".to_owned(),
-                            Ok(GitignoreOutcome::AlreadyPresent) => {
-                                "Already in .gitignore".to_owned()
-                            }
-                            Err(error) => format!("Could not update .gitignore: {error}"),
-                        };
                         desktop.refresh_sidebar(true, cx);
-                        desktop.notice_active(message, cx);
+                        match &result {
+                            Ok(GitignoreOutcome::Added) => desktop.toast_active(
+                                Toast::new("Added to .gitignore", ToastVariant::Info)
+                                    .duration(std::time::Duration::from_millis(2500)),
+                                cx,
+                            ),
+                            Ok(GitignoreOutcome::AlreadyPresent) => desktop.toast_active(
+                                Toast::new("Already in .gitignore", ToastVariant::Info)
+                                    .duration(std::time::Duration::from_millis(2500)),
+                                cx,
+                            ),
+                            Err(error) => desktop.toast_active(
+                                Toast::new(format!("Failed: {error}"), ToastVariant::Error)
+                                    .title("Add to .gitignore")
+                                    .duration(std::time::Duration::from_secs(4)),
+                                cx,
+                            ),
+                        }
                         cx.notify();
                     });
                 })
@@ -245,10 +264,6 @@ impl Desktop {
         }
     }
 
-    fn notice_active(&self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.chats[self.active].update(cx, |chat, cx| chat.notice(message, cx));
-    }
-
     /// Delete a tree entry after the user confirmed it.
     pub(super) fn delete_explorer_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let worker = cx.background_spawn(async move { file_actions::delete_path(&path) });
@@ -258,10 +273,19 @@ impl Desktop {
                 match result {
                     Ok(()) => {
                         desktop.refresh_sidebar(true, cx);
-                        desktop.notice_active("Deleted", cx);
+                        desktop.toast_active(
+                            Toast::new("Deleted", ToastVariant::Info)
+                                .duration(std::time::Duration::from_millis(2500)),
+                            cx,
+                        );
                     }
                     Err(error) => {
-                        desktop.notice_active(format!("Could not delete: {error}"), cx);
+                        desktop.toast_active(
+                            Toast::new(format!("Failed: {error}"), ToastVariant::Error)
+                                .title("Delete")
+                                .duration(std::time::Duration::from_secs(4)),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();

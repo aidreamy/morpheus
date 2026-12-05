@@ -8,7 +8,11 @@ use morpheus::{
 };
 
 use super::Chat;
-use crate::{theme::Theme, ui::button};
+use crate::{
+    component::toast::{Toast, ToastVariant},
+    theme::Theme,
+    ui::button,
+};
 
 #[derive(Default)]
 pub(super) struct Speech {
@@ -99,7 +103,13 @@ impl Chat {
             }
             Some(Audio::Ready(wav)) => {
                 if let Err(error) = open::that_detached(wav) {
-                    self.notice(format!("Could not open the audio file ({error})."), cx);
+                    self.toast(
+                        Toast::new(
+                            format!("Could not open the audio file ({error})."),
+                            ToastVariant::Error,
+                        ),
+                        cx,
+                    );
                 }
             }
             _ => {}

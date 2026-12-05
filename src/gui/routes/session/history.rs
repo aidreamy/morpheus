@@ -10,6 +10,7 @@ use morpheus::{
 };
 
 use super::Chat;
+use crate::component::toast::{Toast, ToastVariant};
 
 pub(super) fn empty_session(entity_id: EntityId) -> Session {
     let created_at = now_ms();
@@ -86,8 +87,11 @@ impl Chat {
         // clone the store, so closing a tab keeps its lock until they land.
         let store = SessionStore::new();
         let Some((id, created_at)) = store.claim_fresh_session_id() else {
-            self.notice(
-                "Could not create the session. Try sending the message again.",
+            self.toast(
+                Toast::new(
+                    "Could not create the session. Try sending the message again.",
+                    ToastVariant::Error,
+                ),
                 cx,
             );
             return false;

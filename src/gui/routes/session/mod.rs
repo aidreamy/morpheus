@@ -28,6 +28,7 @@ use morpheus::{
 
 use crate::{
     component::prompt::{Prompt, Submitted},
+    component::toast::Toast,
     keymap::{
         Cancel, CycleSubagentQueue, ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom,
     },
@@ -62,6 +63,11 @@ fn resolve_attention(
 
 pub(crate) struct AttentionChanged;
 impl EventEmitter<AttentionChanged> for Chat {}
+
+/// A transient notification the active chat wants the desktop to show.
+#[derive(Clone, Debug)]
+pub(crate) struct ToastRequested(pub Toast);
+impl EventEmitter<ToastRequested> for Chat {}
 
 const CONTENT_WIDTH: f32 = 760.;
 const CONTENT_PADDING: f32 = 24.;
@@ -448,9 +454,11 @@ impl Chat {
         self.config.tool_call_mode
     }
 
-    pub(crate) fn notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.notice = Some(message.into());
-        cx.notify();
+    /// Hand a transient notification to the desktop overlay. Errors from a
+    /// turn stay in the transcript; this is for action feedback that does not
+    /// belong in the conversation.
+    pub(crate) fn toast(&self, toast: Toast, cx: &mut Context<Self>) {
+        cx.emit(ToastRequested(toast));
     }
 
     pub(crate) fn refresh_config(

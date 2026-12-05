@@ -12,6 +12,7 @@ use morpheus::{
 use tokio::sync::{Notify, mpsc};
 
 use super::{Chat, usage};
+use crate::component::toast::{Toast, ToastVariant};
 
 pub(super) struct Compaction {
     pub(super) cancel: Arc<Notify>,
@@ -26,13 +27,24 @@ impl Drop for Compaction {
 impl Chat {
     pub(crate) fn compact(&mut self, cx: &mut Context<Self>) {
         if self.is_busy() {
-            self.notice = Some("Context compaction runs between turns.".into());
-            cx.notify();
+            self.toast(
+                Toast::new(
+                    "The agent is working - /compact runs between messages.",
+                    ToastVariant::Warning,
+                )
+                .title("Compact")
+                .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
             return;
         }
         let Some(context) = self.context.clone() else {
-            self.notice = Some("Nothing to compact yet.".into());
-            cx.notify();
+            self.toast(
+                Toast::new("Nothing to compact yet.", ToastVariant::Warning)
+                    .title("Compact")
+                    .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
             return;
         };
         let config = self.config.clone();
@@ -77,19 +89,36 @@ impl Chat {
                 chat.compaction = None;
                 chat.prompt
                     .update(cx, |prompt, cx| prompt.set_busy(false, cx));
-                chat.notice = Some(match result {
+                let toast = match result {
                     Ok(Ok(Some((ManualCompactionOutcome::Compacted, state)))) => {
                         chat.context = Some(state.clone());
                         chat.persist(Some(state));
-                        "Context compacted.".into()
+                        Toast::new("Session context summarized.", ToastVariant::Success)
+                            .title("Compacted")
+                            .duration(std::time::Duration::from_secs(4))
                     }
                     Ok(Ok(Some((ManualCompactionOutcome::NothingToCompact, _)))) => {
-                        "Nothing to compact yet.".into()
+                        Toast::new("Nothing to compact yet.", ToastVariant::Info)
+                            .title("Compact")
+                            .duration(std::time::Duration::from_secs(4))
                     }
-                    Ok(Ok(None)) => "Compaction stopped.".into(),
-                    Ok(Err(error)) => format!("Could not compact context: {error}"),
-                    _ => "Could not compact context.".into(),
-                });
+                    Ok(Ok(None)) => Toast::new("Compaction stopped.", ToastVariant::Info)
+                        .title("Compact")
+                        .duration(std::time::Duration::from_secs(4)),
+                    Ok(Err(error)) => Toast::new(
+                        format!("Could not compact context: {error}"),
+                        ToastVariant::Error,
+                    )
+                    .title("Compact failed")
+                    .duration(std::time::Duration::from_secs(8)),
+                    _ => Toast::new(
+                        "The summarization call did not complete.",
+                        ToastVariant::Error,
+                    )
+                    .title("Compact failed")
+                    .duration(std::time::Duration::from_secs(8)),
+                };
+                chat.toast(toast, cx);
                 cx.notify();
             });
         })
@@ -98,8 +127,12 @@ impl Chat {
 
     pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
         let Some(context) = self.context.clone() else {
-            self.notice = Some("Nothing to export yet.".into());
-            cx.notify();
+            self.toast(
+                Toast::new("No active session.", ToastVariant::Warning)
+                    .title("Export")
+                    .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
             return;
         };
         let cwd = PathBuf::from(&self.config.cwd);
@@ -110,14 +143,37 @@ impl Chat {
         cx.spawn(async move |chat, cx| {
             let result = worker.await;
             let _ = chat.update(cx, |chat, cx| {
-                chat.notice = Some(match result {
-                    Ok(Ok(path)) if in_progress => {
-                        format!("Exported the last completed context to {}.", path.display())
-                    }
-                    Ok(Ok(path)) => format!("Exported transcript to {}.", path.display()),
-                    Ok(Err(error)) => format!("Could not export transcript: {error}"),
-                    Err(_) => "The transcript export failed.".into(),
-                });
+                let toast = match result {
+                    Ok(Ok(path)) if in_progress => Toast::new(
+                        format!(
+                            "Export: transcript written to {}. (snapshot as of the last \
+                             persisted turn; the agent is still working)",
+                            path.display()
+                        ),
+                        ToastVariant::Info,
+                    )
+                    .title("Export")
+                    .duration(std::time::Duration::from_secs(8)),
+                    Ok(Ok(path)) => Toast::new(
+                        format!("Export: transcript written to {}.", path.display()),
+                        ToastVariant::Info,
+                    )
+                    .title("Export")
+                    .duration(std::time::Duration::from_secs(8)),
+                    Ok(Err(error)) => Toast::new(
+                        format!("Export: could not write the transcript: {error}"),
+                        ToastVariant::Warning,
+                    )
+                    .title("Export")
+                    .duration(std::time::Duration::from_secs(8)),
+                    Err(_) => Toast::new(
+                        "Export: could not write the transcript.",
+                        ToastVariant::Warning,
+                    )
+                    .title("Export")
+                    .duration(std::time::Duration::from_secs(8)),
+                };
+                chat.toast(toast, cx);
                 cx.notify();
             });
         })

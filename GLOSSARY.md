@@ -32,3 +32,14 @@ modules after these terms; add a term here before naming a module after it.
 - **Reply effect** (`ReplyEffect`) — what one reply reduction did:
   `Unchanged` (nothing visible moved), `Changed` (repaint), or `Opened` (a new
   assistant message opened, so the surface records telemetry).
+
+- **Sub-agent activity** (`SubagentActivity`) — the display-only reducer of
+  one sub-agent session's typed event stream (`SubagentEvent`): the
+  chronological mini-chat transcript it grows live and the transcript it
+  seals at turn end. Lives in `morpheus-agents` (`activity`); surfaces
+  render it but never re-derive its semantics.
+
+- **Turn end** (`AgentCoworkerTurnEnd`) — how one sub-agent turn ended
+  (`end_turn`, `partial`, `incomplete`, `error`, `cancelled`). Owned by
+  `morpheus-agents` (`turn_end`) because the activity reducer's
+  `close_turn` consumes it; the harness re-exports it.

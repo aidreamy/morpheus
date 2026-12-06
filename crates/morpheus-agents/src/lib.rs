@@ -3,7 +3,8 @@
 //! This crate owns everything the Morpheus agent panel needs to drive
 //! sub-agents: the `subagent_call` tool schema ([`SubAgent`]), the ACP client
 //! that runs an external harness turn ([`acp`]), the typed event stream both
-//! sub-agent flavors emit ([`events`], [`internal`]), the review severity DSL
+//! sub-agent flavors emit ([`events`], [`internal`]) and the display-only
+//! reducer over it ([`activity`], [`turn_end`]), the review severity DSL
 //! ([`severity`]) and the persisted per-agent model picks ([`model_picks`]).
 //!
 //! The model sees a single `subagent_call` tool, but the harness dispatches
@@ -56,6 +57,11 @@
 //! | `qwen` | `qwen --acp` |
 
 pub mod acp;
+/// The sub-agent activity reducer: display state over the typed event
+/// stream (the chronological mini-chat transcript one sub-agent session
+/// shows while its turn runs, and the transcript its turn seals). Every
+/// surface that shows an agent conversation shares this one reducer.
+pub mod activity;
 /// The turn's final-message accumulator: which streamed text is the report
 /// the caller receives (the ACP analogue of the internal harness's
 /// `ContextItem::Closure`). Market-standard contract: only the LAST message
@@ -90,6 +96,10 @@ pub mod sandbox;
 /// the sub-agent box green/orange/red (the wire's middle value stays named
 /// `yellow`; only the rendered color is orange) and is never rendered.
 pub mod severity;
+/// How one sub-agent turn ended: the vocabulary the event stream's readers
+/// share - the report block, the coworker registry and the activity
+/// reducer's turn-closing interface ([`activity::SubagentActivity`]).
+pub mod turn_end;
 pub mod types;
 
 use std::collections::{HashMap, HashSet};

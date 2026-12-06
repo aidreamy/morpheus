@@ -126,8 +126,7 @@ impl App {
             // Snapshot/clear the in-flight stream marker (TUI-G): late
             // `Streaming`/`Question` events keyed by the old id must not
             // append to whatever session is viewed next.
-            self.stream_msg_id = None;
-            self.cleared_stream_msg = None;
+            self.replies.remove(session_id);
             self.agent_spinner = None;
             if self
                 .edit_requeue_hint
@@ -328,16 +327,19 @@ mod tests {
         );
     }
 
-    /// TUI-G: stopping a loop must snapshot/clear `stream_msg_id` so late
+    /// TUI-G: stopping a loop must clear the session's reply attempt so late
     /// `Streaming` events cannot append to the wrong session.
     #[tokio::test]
     async fn repro_g_stream_msg_cleared_when_loop_stopped_by_delete() {
         let mut app = app_with_running_loop_on("loop-owner");
-        app.stream_msg_id = Some(("loop-owner".to_string(), "msg-1".to_string()));
+        app.replies.insert(
+            "loop-owner".to_string(),
+            morpheus::session::reply::ReplyAttempt::for_message("msg-1"),
+        );
         app.delete_session("loop-owner");
         assert!(
-            app.stream_msg_id.is_none(),
-            "BUG TUI-G: stream_msg_id survives delete; late events can hit wrong session"
+            !app.replies.contains_key("loop-owner"),
+            "BUG TUI-G: the reply attempt survives delete; late events can hit wrong session"
         );
     }
 

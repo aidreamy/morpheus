@@ -7,5 +7,6 @@
 
 pub mod export;
 pub mod history;
+pub mod reply;
 pub mod snapshots;
 pub mod store;

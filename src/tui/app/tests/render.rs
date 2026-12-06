@@ -740,11 +740,18 @@ async fn finalized_speak_controls_survive_while_the_next_answer_streams() {
     );
 
     // Only the streaming message is withheld; the finished one still shows.
-    app.stream_msg_id = Some(("s1".into(), "msg-1".into()));
+    app.replies.insert(
+        "s1".into(),
+        morpheus::session::reply::ReplyAttempt::for_message("msg-1"),
+    );
     assert_eq!(app.streaming_answer_slot(), Some(1));
 
     // A stream owned by another session suppresses nothing in this one.
-    app.stream_msg_id = Some(("other".into(), "msg-1".into()));
+    app.replies.clear();
+    app.replies.insert(
+        "other".into(),
+        morpheus::session::reply::ReplyAttempt::for_message("msg-1"),
+    );
     assert_eq!(app.streaming_answer_slot(), None);
 }
 

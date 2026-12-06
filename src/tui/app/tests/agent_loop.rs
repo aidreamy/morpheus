@@ -287,14 +287,14 @@ fn assistant_texts(app: &App) -> Vec<String> {
         .collect()
 }
 
-/// Providers that emit whitespace-only stream deltas carrying a newline
-/// (Gemini's `streamGenerateContent` and several OpenAI-compatible
-/// tokenizers) used to lose their paragraph breaks: the token intake
-/// dropped EVERY whitespace-only token, so `["Hello", "\n\n", "world"]`
-/// glued into "Helloworld" - the "missing line break" that only some
-/// providers show. Newline-bearing deltas must survive (the markdown
-/// renderer turns `\n\n` into a paragraph break); pure whitespace WITHOUT a
-/// newline stays dropped (the old guard's noise filter).
+/// Every non-empty stream delta is preserved: Gemini's
+/// `streamGenerateContent` and several OpenAI-compatible tokenizers emit
+/// breaks as standalone chunks, so `["Hello", "\n\n", "world"]` must not
+/// glue into "Helloworld" - the "missing line break" that only some
+/// providers show, and an inter-word space delta (`"world"`, `" "`,
+/// `"!"`) must not collapse into "world!". The attempt machine stages a
+/// whitespace run and flushes it with the next real delta, so only an empty
+/// delta is dropped.
 #[tokio::test]
 async fn newline_only_stream_deltas_keep_their_line_break() {
     use morpheus::harness::HarnessEvent;
@@ -308,12 +308,13 @@ async fn newline_only_stream_deltas_keep_their_line_break() {
     }
     app.poll_events();
 
-    // ONE message - the break deltas append, they never split the stream -
-    // with every newline intact and the bare-space/tab deltas gone.
+    // ONE message - the deltas append, they never split the stream - with
+    // every newline, space and tab intact: the transcript mirrors the
+    // stream.
     assert_eq!(
         assistant_texts(&app),
-        vec!["Hello\n\nworld!\n\nBye"],
-        "newline-bearing whitespace deltas are breaks, not noise"
+        vec!["Hello\n\nworld  !\t\n\nBye"],
+        "every non-empty delta is preserved, not filtered"
     );
 }
 
@@ -356,11 +357,10 @@ async fn standalone_break_chunk_matches_bundled_newline_output() {
 }
 
 /// A newline-only delta arriving BEFORE any text (stream not open yet)
-/// neither opens an assistant bubble nor breaks the next token's intake:
-/// the bubble still starts at the first real word, without a leading blank
-/// line.
+/// never opens an empty assistant bubble: it is staged and kept with the
+/// first real word, so the bubble starts only at real content.
 #[tokio::test]
-async fn leading_newline_delta_neither_opens_a_bubble_nor_breaks_the_stream() {
+async fn leading_break_opens_no_empty_bubble_and_is_kept_with_the_first_word() {
     use morpheus::harness::HarnessEvent;
     let mut app = app_with_fresh_session("leading break");
     app.event_tx
@@ -382,8 +382,74 @@ async fn leading_newline_delta_neither_opens_a_bubble_nor_breaks_the_stream() {
     app.poll_events();
     assert_eq!(
         assistant_texts(&app),
+        vec!["\n\nHello"],
+        "the staged leading break is kept with the first word, no empty bubble"
+    );
+}
+
+/// A break staged by an attempt that failed is dropped with that attempt:
+/// the retried stream starts clean, so its replacement text carries exactly
+/// the break it streamed itself - never a leftover one glued in front
+/// ("\n\nworld" from a failed attempt plus the retry's own break would
+/// double the spacing), and never a lost one (the retried break must be
+/// kept with its first word).
+#[tokio::test]
+async fn a_retried_stream_never_inherits_the_failed_attempts_leading_break() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    use morpheus::harness::HarnessEvent;
+    let mut app = app_with_fresh_session("retried break");
+
+    // Attempt 1 streams a visible word, then stages a break the attempt
+    // never renders: the SDK retries mid-stream before it arrives.
+    app.event_tx
+        .send(HarnessEvent::BeginAssistant)
+        .ok();
+    app.event_tx
+        .send(HarnessEvent::Token {
+            text: "Hello".into(),
+        })
+        .ok();
+    app.event_tx
+        .send(HarnessEvent::Token {
+            text: "\n\n".into(),
+        })
+        .ok();
+    app.poll_events();
+    assert_eq!(
+        assistant_texts(&app),
         vec!["Hello"],
-        "the stream continues normally after a dropped leading break"
+        "the staged break is not rendered on its own"
+    );
+
+    // The mid-stream retry discards the failed attempt's staged break with
+    // the attempt.
+    app.event_tx.send(HarnessEvent::ClearAssistant).ok();
+    app.poll_events();
+
+    // The retried stream opens with a break of its own, then its first
+    // word: the break is kept with the word, and it is the ONLY one.
+    app.event_tx
+        .send(HarnessEvent::Token {
+            text: "\n\n".into(),
+        })
+        .ok();
+    app.poll_events();
+    assert_eq!(
+        assistant_texts(&app),
+        vec!["Hello"],
+        "the retried break is staged, not rendered before its word"
+    );
+    app.event_tx
+        .send(HarnessEvent::Token {
+            text: "world".into(),
+        })
+        .ok();
+    app.poll_events();
+    assert_eq!(
+        assistant_texts(&app),
+        vec!["\n\nworld"],
+        "the failed attempt's break dies with it; the retried one is kept once"
     );
 }
 

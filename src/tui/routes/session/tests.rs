@@ -8074,7 +8074,7 @@ fn probe_queue_after_block_layout_divergence() {
             .push(user_msg("msg-2", "queued follow-up question"));
     }
     // The harness keeps streaming deltas into the no-longer-last message
-    // (`Token` targets `stream_msg_id`, not "the last message").
+    // (`Token` targets the attempt's message, not "the last message").
     {
         let session = state.current_session_mut().unwrap();
         let msg = session

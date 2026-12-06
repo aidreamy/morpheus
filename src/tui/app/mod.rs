@@ -449,22 +449,13 @@ pub struct App {
     /// middle of a console-paste burst is classified as a paste artifact
     /// (newline) instead of a user submit.
     paste_burst: paste_burst::PasteBurstState,
-    /// The (session id, message id) opened by the CURRENT streaming attempt
-    /// (the `BeginAssistant` → `ClearAssistant` window). A mid-stream reset
-    /// may discard ONLY this message, and ONLY while its session is still on
-    /// screen: the previous iteration's transcript (with its tool parts) must
-    /// survive a provider retry, and a session switch must never make a
-    /// late reset reach another session's messages. `pub(crate)`: cleared
-    /// by `routes::session::delete` when it stops a deleted session's loop.
-    pub(crate) stream_msg_id: Option<(String, String)>,
-    /// Message KEPT alive after a mid-stream reset (`ClearAssistant`): the
-    /// retried attempt re-streams from zero and its first delta REPLACES the
-    /// staged content in place, so the bubble never vanishes between the two
-    /// streams (removing the message made the chat text blink: the block
-    /// disappeared and reappeared on every retry). If no delta ever arrives,
-    /// the terminal handlers (`Done`/`Stopped`/`Error`) prune the stale
-    /// partial, restoring the old discard semantics at turn end.
-    pub(crate) cleared_stream_msg: Option<(String, String)>,
+    /// The streaming attempt of every session, keyed by session id: which
+    /// transcript message the session's current attempt owns and the text/
+    /// reasoning staged before the first visible delta. Kept next to the
+    /// session so a session switch naturally yields the right attempt - no
+    /// session-id guard and no cross-session bleed. Removed by
+    /// `routes::session::delete` when it stops a deleted session's loop.
+    pub(crate) replies: std::collections::HashMap<String, morpheus::session::reply::ReplyAttempt>,
     terminal_focused: bool,
     pub(crate) agent_spinner: Option<AgentSpinner>,
     /// Voice controls at the end of the chat: generation state, the player
@@ -977,8 +968,7 @@ impl App {
             command_mode_turn: false,
             manual_compaction_active: false,
             paste_burst: paste_burst::PasteBurstState::default(),
-            stream_msg_id: None,
-            cleared_stream_msg: None,
+            replies: std::collections::HashMap::new(),
             #[cfg(feature = "embed")]
             pending_delete_db_name: None,
             #[cfg(feature = "embed")]
@@ -1788,10 +1778,8 @@ impl App {
     /// half-written answer would synthesize the partial text. A stream that
     /// belongs to another session (a background loop) suppresses nothing here.
     pub(crate) fn streaming_answer_slot(&self) -> Option<usize> {
-        let (session_id, message_id) = self.stream_msg_id.as_ref()?;
-        if self.state.current_session_id.as_deref() != Some(session_id.as_str()) {
-            return None;
-        }
+        let session_id = self.state.current_session_id.as_deref()?;
+        let message_id = self.replies.get(session_id)?.streaming_message_id()?;
         self.state
             .current_session()?
             .messages

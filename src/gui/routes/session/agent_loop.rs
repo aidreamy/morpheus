@@ -10,13 +10,14 @@ use morpheus::harness::{
     events::ToastVariant as HarnessToastVariant,
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
-use morpheus::types::{Message, MessageRole, Part, ToolStatus};
+use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
+use morpheus::types::{MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc};
 
 use super::{
-    AttentionChanged, Chat, ToastRequested, UNAVAILABLE_TOOLS, right_panel::todo, text_message,
-    tool_render, usage,
+    AttentionChanged, Chat, ToastRequested, UNAVAILABLE_TOOLS, right_panel::todo, tool_render,
+    usage,
 };
 use crate::component::toast::{self, Toast};
 
@@ -29,7 +30,7 @@ pub(super) struct Turn {
     pub(super) question: Option<super::question::Form>,
     pub(super) tool: Option<String>,
     pub(super) stopping: bool,
-    reply: ReplyStream,
+    reply: ReplyAttempt,
 }
 
 pub(super) struct Approval {
@@ -37,120 +38,6 @@ pub(super) struct Approval {
     pub(super) tool: String,
     pub(super) description: String,
     pub(super) args: String,
-}
-
-#[derive(Default)]
-struct ReplyStream {
-    slot: Option<ReplySlot>,
-    leading_text: String,
-    leading_reasoning: String,
-}
-
-#[derive(Clone, Copy)]
-enum ReplySlot {
-    Streaming(usize),
-    Retrying(usize),
-}
-
-impl ReplyStream {
-    fn begin(&mut self) {
-        if matches!(self.slot, Some(ReplySlot::Streaming(_))) {
-            self.slot = None;
-        }
-        self.leading_text.clear();
-        self.leading_reasoning.clear();
-    }
-
-    fn retry(&mut self) {
-        // Keep the old layout until the retry sends replacement text.
-        if let Some(ReplySlot::Streaming(index)) = self.slot {
-            self.slot = Some(ReplySlot::Retrying(index));
-        }
-        self.leading_text.clear();
-        self.leading_reasoning.clear();
-    }
-
-    fn target(&mut self, messages: &mut Vec<Message>) -> usize {
-        let index = match self.slot {
-            Some(ReplySlot::Streaming(index)) => return index,
-            Some(ReplySlot::Retrying(index)) => {
-                messages[index].parts.clear();
-                index
-            }
-            None => {
-                let index = messages.len();
-                let mut message = text_message(
-                    format!("msg-gui-{index}"),
-                    MessageRole::Assistant,
-                    String::new(),
-                );
-                message.parts.clear();
-                messages.push(message);
-                index
-            }
-        };
-        self.slot = Some(ReplySlot::Streaming(index));
-        index
-    }
-
-    fn append(&mut self, text: &str, messages: &mut Vec<Message>) -> bool {
-        if text.is_empty() {
-            return false;
-        }
-        let streaming = matches!(self.slot, Some(ReplySlot::Streaming(_)));
-        if !streaming {
-            self.leading_text.push_str(text);
-            if text.trim().is_empty() {
-                return false;
-            }
-        } else if !self.leading_text.is_empty() {
-            self.leading_text.push_str(text);
-        }
-        let text = if self.leading_text.is_empty() {
-            text.to_owned()
-        } else {
-            std::mem::take(&mut self.leading_text)
-        };
-        let index = self.target(messages);
-        let parts = &mut messages[index].parts;
-        if let Some(Part::Text(part)) = parts.last_mut() {
-            part.text.push_str(&text);
-        } else {
-            parts.push(Part::Text(morpheus::types::TextPart {
-                text,
-                synthetic: false,
-            }));
-        }
-        true
-    }
-
-    fn reasoning(&mut self, text: &str, messages: &mut Vec<Message>) -> bool {
-        if text.is_empty() {
-            return false;
-        }
-        let has_reasoning = matches!(self.slot, Some(ReplySlot::Streaming(index)) if messages[index].parts.iter().any(|part| matches!(part, Part::Reasoning(_))));
-        if !has_reasoning {
-            self.leading_reasoning.push_str(text);
-            if text.trim().is_empty() {
-                return false;
-            }
-        }
-        let text = if self.leading_reasoning.is_empty() {
-            text.to_owned()
-        } else {
-            std::mem::take(&mut self.leading_reasoning)
-        };
-        let index = self.target(messages);
-        messages[index].push_reasoning(&text);
-        true
-    }
-
-    fn discard_retry(&mut self, messages: &mut Vec<Message>) {
-        if let Some(ReplySlot::Retrying(index)) = self.slot {
-            messages.remove(index);
-            self.slot = None;
-        }
-    }
 }
 
 impl Drop for Turn {
@@ -188,7 +75,7 @@ impl Chat {
             question: None,
             tool: None,
             stopping: false,
-            reply: ReplyStream::default(),
+            reply: ReplyAttempt::new(),
         });
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
@@ -315,7 +202,7 @@ impl Chat {
         };
         match event {
             HarnessEvent::Token { text } => {
-                if !turn.reply.append(&text, &mut self.session.messages) {
+                if turn.reply.append(&text, &mut self.session) == ReplyEffect::Unchanged {
                     return false;
                 }
             }
@@ -328,7 +215,7 @@ impl Chat {
                 return false;
             }
             HarnessEvent::Reasoning { text } => {
-                if !turn.reply.reasoning(&text, &mut self.session.messages) {
+                if turn.reply.reasoning(&text, &mut self.session) == ReplyEffect::Unchanged {
                     return false;
                 }
             }
@@ -376,8 +263,9 @@ impl Chat {
                 input,
                 call_ref,
             } => {
-                turn.reply.discard_retry(&mut self.session.messages);
-                turn.reply.begin();
+                // A tool call ends the attempt: a retried partial whose
+                // replacement arrived as this call is discarded now.
+                turn.reply.tool_call(&mut self.session);
                 if tool == tool_render::SUBAGENT {
                     self.subagents.start(&input, call_ref.clone());
                 }
@@ -407,8 +295,17 @@ impl Chat {
                         Toast::new(verdict, toast::ToastVariant::Info).title("Termination checkup"),
                     ));
                 }
-                turn.reply.discard_retry(&mut self.session.messages);
-                if !matches!(turn.reply.slot, Some(ReplySlot::Streaming(index)) if self.session.messages[index].parts.iter().any(|part| matches!(part, Part::Text(_))))
+                turn.reply.discard_retry(&mut self.session);
+                let streamed_text = turn
+                    .reply
+                    .message_id()
+                    .and_then(|id| self.session.messages.iter().find(|m| m.id == id))
+                    .is_some_and(|m| {
+                        m.parts
+                            .iter()
+                            .any(|part| matches!(part, Part::Text(_)))
+                    });
+                if !streamed_text
                     && let Some(ContextItem::Closure { content, .. }) = context.items.back()
                     && !content.trim().is_empty()
                     && !self.session.messages.last().is_some_and(|message| message.role == MessageRole::Assistant
@@ -561,7 +458,7 @@ impl Chat {
     ) {
         let had_attention = self.attention().is_some();
         let stopping = self.turn.take().is_some_and(|mut turn| {
-            turn.reply.discard_retry(&mut self.session.messages);
+            turn.reply.discard_retry(&mut self.session);
             turn.stopping
         });
         if had_attention {
@@ -594,90 +491,3 @@ impl Chat {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn text(message: &Message) -> &str {
-        let Part::Text(part) = &message.parts[0] else {
-            panic!("expected an assistant text part");
-        };
-        &part.text
-    }
-
-    #[test]
-    fn retry_replaces_its_partial_message_after_the_first_visible_delta() {
-        let mut reply = ReplyStream::default();
-        let mut messages = Vec::new();
-        reply.append("Previous iteration", &mut messages);
-        reply.begin();
-        reply.append("Interrupted response", &mut messages);
-        let id = messages[1].id.clone();
-
-        reply.retry();
-        reply.begin();
-        assert!(!reply.append("    ", &mut messages));
-        assert_eq!(text(&messages[1]), "Interrupted response");
-        assert!(reply.append("code", &mut messages));
-        reply.append("\nnext line", &mut messages);
-
-        assert_eq!(messages.len(), 2);
-        assert_eq!(text(&messages[0]), "Previous iteration");
-        assert_eq!(messages[1].id, id);
-        assert_eq!(text(&messages[1]), "    code\nnext line");
-    }
-
-    #[test]
-    fn reasoning_precedes_answer_and_retry_replaces_the_entire_attempt() {
-        let mut reply = ReplyStream::default();
-        let mut messages = Vec::new();
-        reply.reasoning("first", &mut messages);
-        reply.append("answer", &mut messages);
-        reply.reasoning(" later", &mut messages);
-        assert!(
-            matches!(&messages[0].parts[0], Part::Reasoning(part) if part.text == "first later")
-        );
-        assert!(matches!(&messages[0].parts[1], Part::Text(part) if part.text == "answer"));
-
-        reply.retry();
-        reply.begin();
-        reply.reasoning("replacement", &mut messages);
-        reply.append("new answer", &mut messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].parts[0], Part::Reasoning(part) if part.text == "replacement")
-        );
-        assert!(matches!(&messages[0].parts[1], Part::Text(part) if part.text == "new answer"));
-    }
-
-    #[test]
-    fn preserves_whitespace_and_text_across_reasoning_deltas() {
-        let mut reply = ReplyStream::default();
-        let mut messages = Vec::new();
-        assert!(!reply.append(" ", &mut messages));
-        assert!(!reply.reasoning("\n", &mut messages));
-        reply.reasoning("hello", &mut messages);
-        reply.reasoning(" ", &mut messages);
-        reply.reasoning("world", &mut messages);
-        reply.append("answer", &mut messages);
-        assert!(
-            matches!(&messages[0].parts[0], Part::Reasoning(part) if part.text == "\nhello world")
-        );
-        assert!(matches!(&messages[0].parts[1], Part::Text(part) if part.text == " answer"));
-    }
-
-    #[test]
-    fn terminal_cleanup_discards_only_an_unreplaced_attempt() {
-        let mut reply = ReplyStream::default();
-        let mut messages = Vec::new();
-        reply.append("Previous iteration", &mut messages);
-        reply.begin();
-        reply.append("Interrupted response", &mut messages);
-        reply.retry();
-        reply.discard_retry(&mut messages);
-
-        assert!(reply.slot.is_none());
-        assert_eq!(messages.len(), 1);
-        assert_eq!(text(&messages[0]), "Previous iteration");
-    }
-}

@@ -15,6 +15,7 @@ use crate::session::store::is_valid_session;
 use crate::types::{Part, Session, SessionStatus};
 use crate::ui::dialogs::DialogType;
 use morpheus::harness::HarnessEvent;
+use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
 use morpheus::harness::context::ContextManagerState;
 use morpheus_agents::events::SubagentEvent;
 
@@ -277,32 +278,32 @@ impl App {
     /// re-stream target (see `ClearAssistant`). Returns the message id only
     /// when the staged entry belongs to the given session; anything staged
     /// for another session stays staged (its own turn may still resume).
-    fn take_cleared_stream_target(&mut self, sid: Option<&str>) -> Option<String> {
-        let (staged_sid, mid) = self.cleared_stream_msg.take()?;
-        if sid != Some(staged_sid.as_str()) {
-            self.cleared_stream_msg = Some((staged_sid, mid));
-            return None;
+    /// The turn is over (`Done`/`Stopped`/`Error`): drop the attempt of the
+    /// sessions it could belong to and discard a retried partial that never
+    /// re-streamed. A background loop's owner is sealed alongside the viewed
+    /// session so a late terminal event cannot leave a staged partial behind.
+    fn seal_stream_attempt(&mut self) {
+        let mut owners: Vec<String> = Vec::new();
+        if let Some(sid) = self.state.current_session_id.clone() {
+            owners.push(sid);
         }
-        Some(mid)
-    }
-
-    /// Prune a staged mid-stream-reset message that was never re-streamed:
-    /// the turn ended (Done/Stopped/Error) without the retry delivering a
-    /// delta, so the failed attempt's partial content is removed - the same
-    /// discard semantics the old remove-on-reset behavior applied, just
-    /// deferred to the turn's end.
-    fn prune_unreused_cleared_stream(&mut self) {
-        let Some((sid, mid)) = self.cleared_stream_msg.take() else {
-            return;
-        };
-        if let Some(session) = self.state.session_cache.get_mut(&sid) {
-            session.messages.retain(|m| m.id != mid);
+        if let Some(sid) = self.active_loop_session_id.clone()
+            && !owners.contains(&sid)
+        {
+            owners.push(sid);
+        }
+        for sid in owners {
+            if let Some(mut attempt) = self.replies.remove(&sid) {
+                if let Some(session) = self.state.session_cache.get_mut(&sid) {
+                    attempt.discard_retry(session);
+                }
+            }
         }
     }
 
     pub(super) fn poll_events(&mut self) {
         use crate::types::{
-            Message, MessageRole, Part, ReasoningPart, SessionStatus, TextPart, ToolPart,
+            Message, MessageRole, Part, SessionStatus, TextPart, ToolPart,
             ToolStatus,
         };
         use crate::ui::toast::{ToastOptions, ToastVariant};
@@ -803,11 +804,11 @@ impl App {
                         .as_ref()
                         .or(self.state.current_session_id.as_ref())
                         .cloned();
-                    let stream_message = self
-                        .stream_msg_id
+                    let stream_message = owner
                         .as_ref()
-                        .filter(|(sid, _)| Some(sid) == owner.as_ref())
-                        .map(|(_, mid)| mid.clone());
+                        .and_then(|owner| self.replies.get(owner))
+                        .and_then(ReplyAttempt::streaming_message_id)
+                        .cloned();
                     if let Some(owner) = owner
                         && let Some(session) = self.state.session_cache.get_mut(&owner)
                     {
@@ -863,7 +864,9 @@ impl App {
                     // A new streaming attempt starts: what follows belongs to
                     // THIS attempt. ClearAssistant may later discard only the
                     // message opened here - never older transcript content.
-                    self.stream_msg_id = None;
+                    if let Some(sid) = self.state.current_session_id.clone() {
+                        self.replies.entry(sid).or_default().begin();
+                    }
                 }
                 HarnessEvent::ClearAssistant => {
                     // The SDK retried a mid-stream failure: the retried
@@ -881,132 +884,32 @@ impl App {
                     // must never let a late reset reach another session's
                     // transcript. If no delta ever arrives, the terminal
                     // handlers prune the stale partial.
-                    let cur_session = self.state.current_session_id.clone();
-                    if let Some((sid, mid)) = self.stream_msg_id.take()
-                        && cur_session.as_deref() == Some(sid.as_str())
-                        && let Some(session) = self.state.current_session_mut()
-                        && session.messages.iter().any(|m| m.id == mid)
-                    {
-                        self.cleared_stream_msg = Some((sid, mid));
+                    if let Some(sid) = self.state.current_session_id.clone() {
+                        self.replies.entry(sid).or_default().retry();
                     }
                 }
                 HarnessEvent::Token { text } => {
-                    // Whitespace-only deltas are significant MID-STREAM when
-                    // they carry a newline (paragraph/line breaks): Gemini's
-                    // streamGenerateContent and several OpenAI-compatible
-                    // tokenizers emit standalone `"\n\n"` chunks, and
-                    // dropping them glues together text that should start
-                    // on a new line (the "missing line break" that only
-                    // some providers show). Whitespace WITHOUT a newline
-                    // stays noise (it renders identically bundled with the
-                    // words around it), and a whitespace-only delta never
-                    // OPENS a bubble either - so it must not churn the
-                    // spinner either: flipping Working→Pondering→Working on
-                    // noise deltas restarts the status glyph at frame 0 and
-                    // the pondering animation looks frozen mid-stream.
-                    let whitespace_only = text.trim().is_empty();
-                    if whitespace_only && !text.contains('\n') {
+                    // The attempt machine decides whether this delta is noise
+                    // (staged whitespace) or visible; the surface only reacts
+                    // to a visible change.
+                    let Some(sid) = self.state.current_session_id.clone() else {
                         continue;
-                    }
-                    let cur_session = self.state.current_session_id.clone();
-                    // A mid-stream reset staged this attempt's message for
-                    // reuse (see `ClearAssistant`). Read-only decision here:
-                    // the actual take/clear happens on the FIRST REAL delta
-                    // below - a leading noise chunk must neither open a
-                    // bubble nor wipe the staged partial.
-                    let staged_mid = if self.stream_msg_id.is_none() {
-                        self.cleared_stream_msg
-                            .as_ref()
-                            .filter(|(sid, _)| cur_session.as_deref() == Some(sid.as_str()))
-                            .map(|(_, mid)| mid.clone())
-                    } else {
-                        None
                     };
                     let Some(session) = self.state.current_session_mut() else {
                         continue;
                     };
-                    // Append to the CURRENT attempt's message only - a fresh
-                    // attempt never bleeds into the previous iteration's
-                    // message (its tool parts would be at risk on a reset).
-                    let taken_id = self.stream_msg_id.take();
-                    let mut target_id = taken_id
-                        .as_ref()
-                        .filter(|(sid, _)| cur_session.as_deref() == Some(sid.as_str()))
-                        .map(|(_, mid)| mid.clone());
-                    if whitespace_only && target_id.is_none() {
-                        // Leading whitespace before any text must never open
-                        // a blank bubble - and the stream id goes back
-                        // untouched: a break chunk must not disturb the
-                        // attempt's bookkeeping (nor the spinner: same
-                        // no-churn rule as the noise guard above).
-                        self.stream_msg_id = taken_id;
+                    let effect = self.replies.entry(sid).or_default().append(&text, session);
+                    if effect == ReplyEffect::Unchanged {
                         continue;
                     }
-                    if target_id.is_none()
-                        && let Some(mid) = staged_mid
-                    {
-                        match session.messages.iter_mut().find(|m| m.id == mid) {
-                            Some(msg) => {
-                                // The retried stream's first real delta
-                                // replaces the failed partial in place: the
-                                // bubble never vanishes, it re-streams.
-                                msg.parts.clear();
-                                self.stream_msg_id =
-                                    cur_session.clone().map(|sid| (sid, mid.clone()));
-                                self.cleared_stream_msg = None;
-                                target_id = Some(mid);
-                            }
-                            None => {
-                                // The staged message is gone (deleted /
-                                // replaced): the stale flag must not linger.
-                                self.cleared_stream_msg = None;
-                            }
-                        }
-                    }
-                    let target = target_id
-                        .as_ref()
-                        .and_then(|mid| session.messages.iter_mut().find(|m| m.id == *mid));
-                    match target {
-                        Some(msg) => {
-                            self.stream_msg_id = cur_session.map(|sid| (sid, msg.id.clone()));
-                            match msg.parts.last_mut() {
-                                Some(Part::Text(tp)) => tp.text.push_str(&text),
-                                _ => msg.parts.push(Part::Text(TextPart {
-                                    text: text.clone(),
-                                    synthetic: false,
-                                })),
-                            }
-                        }
-                        None => {
-                            let id = format!("msg-{}", session.messages.len());
-                            self.stream_msg_id = cur_session.map(|sid| (sid, id.clone()));
-                            if self.telemetry.enabled() {
-                                self.session_telemetry.record_message();
-                            }
-                            session.messages.push(Message {
-                                id,
-                                role: MessageRole::Assistant,
-                                parts: vec![Part::Text(TextPart {
-                                    text: text.clone(),
-                                    synthetic: false,
-                                })],
-                                created_at: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis() as u64,
-                                agent: None,
-                                model: None,
-                            });
-                        }
+                    if effect == ReplyEffect::Opened && self.telemetry.enabled() {
+                        self.session_telemetry.record_message();
                     }
                     // Streaming text means the model is generating a response:
                     // the default spinner state (also restores it after a
-                    // reasoning segment). Set only after the delta actually
-                    // rendered - the noise guards above `continue` first, so
-                    // whitespace-only deltas never restart the status glyph
-                    // at frame 0 (which froze the pondering animation
-                    // mid-stream on providers that interleave noise tokens).
-                    // Placed after the session borrow ends (borrow checker).
+                    // reasoning segment). Skipped for noise deltas, so
+                    // whitespace never restarts the status glyph at frame 0
+                    // (which froze the pondering animation mid-stream).
                     self.set_agent_activity(crate::types::AgentActivity::Working);
                 }
 
@@ -1022,8 +925,14 @@ impl App {
                     self.set_agent_activity(crate::types::AgentActivity::for_tool(&tool));
                     // The attempt ended - its message is now transcript
                     // history (tool parts attach below); a future reset must
-                    // never reach it.
-                    self.stream_msg_id = None;
+                    // never reach it. A retried partial whose replacement
+                    // arrived as this tool call is discarded now, not left on
+                    // screen until the turn ends.
+                    if let Some(sid) = self.state.current_session_id.clone()
+                        && let Some(session) = self.state.current_session_mut()
+                    {
+                        self.replies.entry(sid).or_default().tool_call(session);
+                    }
                     // Start PTY tracking for bash calls
                     if tool == "bash_run" {
                         let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -1538,67 +1447,21 @@ impl App {
                 }
 
                 HarnessEvent::Reasoning { text } => {
-                    // Empty reasoning deltas carry no visible thinking yet -
-                    // flipping on them would churn the status glyph back to
-                    // frame 0 (same no-churn rule as the Token noise guard).
-                    if text.trim().is_empty() {
+                    let Some(sid) = self.state.current_session_id.clone() else {
                         continue;
-                    }
-                    // A reasoning block is streaming: the model is thinking.
-                    self.set_agent_activity(crate::types::AgentActivity::Pondering);
-                    let cur_session = self.state.current_session_id.clone();
-                    // Same attempt-scoping as the Token handler: reasoning
-                    // belongs to the CURRENT attempt's message.
-                    // A mid-stream reset staged this attempt's message for
-                    // reuse: the retried stream's FIRST delta clears the
-                    // failed partial in place and re-streams into the same
-                    // bubble (see `ClearAssistant`).
-                    let staged_reuse = if self.stream_msg_id.is_none() {
-                        self.take_cleared_stream_target(cur_session.as_deref())
-                    } else {
-                        None
                     };
                     let Some(session) = self.state.current_session_mut() else {
                         continue;
                     };
-                    if let Some(mid) = staged_reuse
-                        && let Some(msg) = session.messages.iter_mut().find(|m| m.id == mid)
-                    {
-                        msg.parts.clear();
-                        self.stream_msg_id = cur_session.clone().map(|sid| (sid, mid));
+                    let effect = self.replies.entry(sid).or_default().reasoning(&text, session);
+                    if effect == ReplyEffect::Unchanged {
+                        continue;
                     }
-                    let target = self
-                        .stream_msg_id
-                        .take()
-                        .filter(|(sid, _)| cur_session.as_deref() == Some(sid.as_str()))
-                        .and_then(|(_, mid)| session.messages.iter_mut().find(|m| m.id == mid));
-                    match target {
-                        Some(msg) => {
-                            self.stream_msg_id = cur_session.map(|sid| (sid, msg.id.clone()));
-                            msg.push_reasoning(&text);
-                        }
-                        None => {
-                            let id = format!("msg-{}", session.messages.len());
-                            self.stream_msg_id = cur_session.map(|sid| (sid, id.clone()));
-                            if self.telemetry.enabled() {
-                                self.session_telemetry.record_message();
-                            }
-                            session.messages.push(Message {
-                                id,
-                                role: MessageRole::Assistant,
-                                parts: vec![Part::Reasoning(ReasoningPart {
-                                    text: text.clone(),
-                                    collapsed: true,
-                                })],
-                                created_at: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis() as u64,
-                                agent: None,
-                                model: None,
-                            });
-                        }
+                    if effect == ReplyEffect::Opened && self.telemetry.enabled() {
+                        self.session_telemetry.record_message();
                     }
+                    // A reasoning block is streaming: the model is thinking.
+                    self.set_agent_activity(crate::types::AgentActivity::Pondering);
                 }
 
                 HarnessEvent::Done {
@@ -1636,8 +1499,7 @@ impl App {
                     // a genuinely idle agent as still awaiting reports.
                     self.awaiting_pane_reports = false;
                     self.set_agent_activity(crate::types::AgentActivity::Working);
-                    self.stream_msg_id = None;
-                    self.prune_unreused_cleared_stream();
+                    self.seal_stream_attempt();
                     // opencode model: the LSP engine is session-scoped (the
                     // process-wide singleton keeps servers alive between
                     // turns), so the footer keeps showing the last snapshot.
@@ -1868,8 +1730,7 @@ impl App {
                     // an error - never gets to.)
                     self.awaiting_pane_reports = false;
                     self.set_agent_activity(crate::types::AgentActivity::Working);
-                    self.stream_msg_id = None;
-                    self.prune_unreused_cleared_stream();
+                    self.seal_stream_attempt();
                     // Session-scoped servers (see the Done handler): keep the
                     // last LSP snapshot; the next turn refreshes it.
                     self.finalize_stale_compaction_lines();
@@ -2094,8 +1955,7 @@ impl App {
                         action: None,
                     };
                     self.set_agent_activity(crate::types::AgentActivity::Working);
-                    self.stream_msg_id = None;
-                    self.prune_unreused_cleared_stream();
+                    self.seal_stream_attempt();
                     // The loop died mid-flight, so any pending "only waiting
                     // for reports" state is gone with it. (Status becomes
                     // `Retry`, not `Idle`, so the submit gate could not fire

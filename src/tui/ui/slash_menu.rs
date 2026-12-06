@@ -148,11 +148,14 @@ impl SlashMenu {
         }
     }
 
-    /// The morpheus harness's own command set (the default source).
+    /// The main agent's own command set (the default source). A pane's menu is
+    /// built on it too and appends [`confidence_command_entry`]; `/confidence`
+    /// rates a pane's agent, so only the main agent's list omits it.
     pub fn morpheus_commands() -> Vec<SlashCommand> {
         Command::ALL
             .iter()
             .copied()
+            .filter(|command| *command != Command::Confidence)
             .map(SlashCommand::from)
             .collect()
     }
@@ -545,13 +548,23 @@ mod tests {
             .iter()
             .map(|command| command.metadata().0)
             .collect();
+        // `/confidence` belongs to the panes' menus, not the main agent's.
+        assert!(
+            !menu_names.iter().any(|name| name == "confidence"),
+            "`/confidence` must not be served by the main agent's menu"
+        );
+        let expected: Vec<&str> = inventory_names
+            .iter()
+            .copied()
+            .filter(|name| *name != "confidence")
+            .collect();
         for name in &menu_names {
             assert!(
-                inventory_names.contains(&name.as_str()),
+                expected.contains(&name.as_str()),
                 "`/{name}` is in the morpheus menu but declares no scope in the shared inventory"
             );
         }
-        for name in &inventory_names {
+        for name in &expected {
             assert!(
                 menu_names.iter().any(|menu| menu == name),
                 "the shared inventory declares `/{name}` which the morpheus menu does not offer"
@@ -559,7 +572,7 @@ mod tests {
         }
         assert_eq!(
             menu_names.len(),
-            inventory_names.len(),
+            expected.len(),
             "no duplicate scope rows: {inventory_names:?}"
         );
         // The length comparison above cannot fail on a duplicate inside

@@ -1362,12 +1362,12 @@ impl AgentsSplitState {
     }
 
     /// The focused pane's slash-menu source: `None` when NO pane is
-    /// focused. The MANAGER pane (morpheus itself: an ACP probe would be
-    /// meaningless) serves the TUI's OWN command set plus the synthesized
-    /// morpheus-side `/worktree` entry every other pane kind carries - the
-    /// command must be DISCOVERABLE everywhere, and applying it on the
-    /// manager pane is honored like on any other (`apply_worktree_command`):
-    /// a bound morpheus pane runs its turns in the worktree cwd.
+    /// focused. A MANAGER pane (morpheus itself: an ACP probe would be
+    /// meaningless) serves the TUI's OWN command set - which already carries
+    /// `/worktree` - plus `/confidence`, since it is still a pane. Applying
+    /// `/worktree` on the manager pane is honored like on any other
+    /// (`apply_worktree_command`): a bound morpheus pane runs its turns in
+    /// the worktree cwd.
     /// Otherwise the focused pane's
     /// entries: the group commands SYNTHESIZED from the pane's own ACP
     /// config options first (model / provider / mode - the controls
@@ -1384,11 +1384,11 @@ impl AgentsSplitState {
     pub fn slash_source(&self) -> Option<(Vec<crate::ui::slash_menu::SlashCommand>, bool)> {
         let pane = self.focused_pane()?;
         if pane.agent == MANAGER_LABEL {
-            // The manager's own set - which already ends with the morpheus-side
-            // `/worktree` row, because that row is part of the base list
-            // (the MAIN agent gets it too). Appending it here again would
-            // list the command twice.
-            let entries = crate::ui::slash_menu::SlashMenu::morpheus_commands();
+            // A morpheus pane's commands ARE the base list, which already ends
+            // with `/worktree`; only `/confidence` is appended, since the base
+            // list is the main agent's and deliberately omits it.
+            let mut entries = crate::ui::slash_menu::SlashMenu::morpheus_commands();
+            entries.push(crate::ui::slash_menu::confidence_command_entry());
             return Some((entries, false));
         }
         let agent = pane.agent.as_str();

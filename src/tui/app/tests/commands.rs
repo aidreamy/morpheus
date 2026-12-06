@@ -4685,9 +4685,9 @@ fn manager_worktree_split_app(repo: &std::path::Path) -> App {
     app
 }
 
-/// (a) The focused manager pane's slash SOURCE carries exactly ONE
-/// `worktree` entry - one row, not a duplicate (the morpheus set never had it,
-/// and it is prepended exactly once for the manager branch).
+/// (a) A focused `morpheus` pane's slash SOURCE carries exactly ONE
+/// `worktree` entry (it comes from the base list, duplicated nowhere) and the
+/// `/confidence` entry the base list omits.
 #[tokio::test]
 async fn manager_pane_slash_source_lists_worktree_exactly_once() {
     let _guard = HOME_LOCK.lock();
@@ -4709,6 +4709,15 @@ async fn manager_pane_slash_source_lists_worktree_exactly_once() {
         "the manager pane lists /worktree exactly once: {:?}",
         entries.iter().map(|e| &e.name).collect::<Vec<_>>()
     );
+    // A morpheus pane is a pane, not the main agent: it serves
+    // `/confidence` exactly once (the base list omits it).
+    let confidence_count = entries.iter().filter(|e| e.name == "confidence").count();
+    assert_eq!(
+        confidence_count,
+        1,
+        "the pane lists /confidence exactly once: {:?}",
+        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+    );
 
     // The menu the user actually sees (post-sync) agrees.
     let menu_count = app
@@ -4718,16 +4727,10 @@ async fn manager_pane_slash_source_lists_worktree_exactly_once() {
         .filter(|e| e.name == "worktree")
         .count();
     assert_eq!(menu_count, 1, "the synced menu carries one /worktree row");
-    // `/worktree` is part of the BASE list (the main agent gets it too), so
-    // the manager's list is now byte-identical to the morpheus set. The sync is
-    // therefore a no-op and the source stays `Morpheus` - that is the intended
-    // idempotence (`slash_lists_equal` must not churn selection), not a
-    // routing change: the router keys on the command's SCOPE, never on this
-    // cosmetic label.
     assert_eq!(
         app.slash_menu.commands.len(),
-        crate::ui::slash_menu::SlashMenu::morpheus_commands().len(),
-        "the manager's list IS the base morpheus list"
+        crate::ui::slash_menu::SlashMenu::morpheus_commands().len() + 1,
+        "the pane's list is the base morpheus list plus /confidence"
     );
 }
 

@@ -41,14 +41,20 @@ use crossterm::event::KeyCode;
 /// source keeps the menu's selection, so this is safe to call on every
 /// focus change and probe arrival.
 pub(super) fn sync_slash_source(app: &mut App) {
-    // Confidence is managed by Morpheus and remains available while the
-    // focused transport is still discovering its own command list.
-    if app
-        .prompt_view
-        .input
-        .split_whitespace()
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("/confidence"))
+    // While a focused pane is still discovering its command list there is
+    // nothing to filter, so `/confidence` is served from the pane itself; the
+    // main agent (no focus) never serves it.
+    let pane_focused = app
+        .agents_split
+        .as_ref()
+        .is_some_and(|split| split.focused.is_some());
+    if pane_focused
+        && app
+            .prompt_view
+            .input
+            .split_whitespace()
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("/confidence"))
     {
         let commands = [crate::ui::slash_menu::confidence_command_entry()];
         if !slash_lists_equal(&commands, &app.slash_menu.commands) {

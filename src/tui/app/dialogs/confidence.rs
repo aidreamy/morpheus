@@ -126,7 +126,6 @@ impl App {
     pub(in crate::app) fn run_confidence_command(&mut self, args: &str) {
         let targets = self.confidence_targets();
         if targets.is_empty() {
-            self.toast_error("Select at least one external agent in /agents.");
             return;
         }
         let command = match ConfidenceCommand::parse(args) {

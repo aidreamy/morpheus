@@ -453,6 +453,148 @@ async fn a_retried_stream_never_inherits_the_failed_attempts_leading_break() {
     );
 }
 
+/// The main loop's events carry no session id, so they resolve through the
+/// loop's recorded owner - never the viewed session. A user who switches chats
+/// mid-turn must see the running turn land in ITS transcript (deltas, reasoning
+/// and tool cards alike), and the chat they switched to stay untouched.
+#[tokio::test]
+async fn a_background_turn_writes_to_its_owner_not_the_viewed_session() {
+    use morpheus::harness::HarnessEvent;
+
+    let mut app = app_with_fresh_session("loop owner");
+    let owner = app.state.current_session_id.clone().unwrap();
+    // The user switched to an idle session while the turn kept running.
+    // (`generate_session_id` is a millisecond timestamp - a fixed id here can
+    // never collide with the owner created one line above.)
+    let viewed = "viewed-idle".to_string();
+    app.state.add_empty_session(viewed.clone(), "viewed".into(), 0);
+    app.state.current_session_id = Some(viewed.clone());
+    app.active_loop_session_id = Some(owner.clone());
+
+    app.event_tx.send(HarnessEvent::BeginAssistant).ok();
+    app.event_tx
+        .send(HarnessEvent::Reasoning {
+            text: "thinking".into(),
+        })
+        .ok();
+    app.event_tx
+        .send(HarnessEvent::Token {
+            text: "answer".into(),
+        })
+        .ok();
+    app.poll_events();
+
+    {
+        let viewed_session = app.state.session_cache.get(&viewed).unwrap();
+        assert!(
+            viewed_session.messages.is_empty(),
+            "a background delta must not open a bubble in the viewed session"
+        );
+        assert!(
+            !app.replies.contains_key(&viewed),
+            "no attempt is opened for the viewed session"
+        );
+
+        let owner_session = app.state.session_cache.get(&owner).unwrap();
+        let text: String = owner_session
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                crate::types::Part::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "answer", "the answer lands in the turn's own transcript");
+    }
+
+    app.event_tx
+        .send(HarnessEvent::ToolCall {
+            tool: "read".into(),
+            input: serde_json::json!({"file": "src/lib.rs"}),
+            call_ref: None,
+        })
+        .ok();
+    app.event_tx
+        .send(HarnessEvent::ToolResult {
+            output: "ok".into(),
+            call_ref: None,
+        })
+        .ok();
+    app.poll_events();
+
+    {
+        let viewed_session = app.state.session_cache.get(&viewed).unwrap();
+        assert!(
+            viewed_session.messages.is_empty(),
+            "a background tool call must not paint the viewed transcript"
+        );
+
+        let owner_session = app.state.session_cache.get(&owner).unwrap();
+        let completed = owner_session
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .find_map(|p| match p {
+                crate::types::Part::Tool(t) if t.tool == "read" => Some(t),
+                _ => None,
+            })
+            .expect("the tool card belongs to the turn's own transcript");
+        assert_eq!(completed.status, crate::types::ToolStatus::Completed);
+        assert_eq!(completed.output.as_deref(), Some("ok"));
+        assert_eq!(
+            owner_session
+                .messages
+                .iter()
+                .filter(|m| m.role == crate::types::MessageRole::Assistant)
+                .count(),
+            1,
+            "reasoning, answer and the tool card share the attempt's bubble"
+        );
+    }
+}
+
+/// A break delta that ENDS the stream still survives: the token handler stages
+/// whitespace (it must never open a bubble or churn the spinner), so the
+/// terminal handler has to flush the staged run before dropping the attempt -
+/// otherwise the answer loses its final paragraph spacing.
+#[tokio::test]
+async fn turn_end_flushes_a_trailing_break_delta() {
+    use morpheus::harness::HarnessEvent;
+    use morpheus::harness::context::ContextManagerState;
+    let mut app = app_with_fresh_session("trailing break");
+    app.event_tx.send(HarnessEvent::BeginAssistant).ok();
+    app.event_tx
+        .send(HarnessEvent::Token {
+            text: "Hello".into(),
+        })
+        .ok();
+    app.event_tx
+        .send(HarnessEvent::Token {
+            text: "\n\n".into(),
+        })
+        .ok();
+    app.poll_events();
+    assert_eq!(
+        assistant_texts(&app),
+        vec!["Hello"],
+        "the break is staged while the stream runs"
+    );
+
+    app.event_tx
+        .send(HarnessEvent::Done {
+            context: ContextManagerState::default(),
+            checkup_verdict: None,
+        })
+        .ok();
+    app.poll_events();
+    assert_eq!(
+        assistant_texts(&app),
+        vec!["Hello\n\n"],
+        "the trailing break is flushed instead of dying with the attempt"
+    );
+}
+
 /// The spinner label follows the loop's activity: reasoning narrows it to
 /// "pondering", tool calls to "searching"/"recalling", and tool results /
 /// streamed tokens restore the default "working". Driven through the real

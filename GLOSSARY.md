@@ -17,6 +17,13 @@ modules after these terms; add a term here before naming a module after it.
   (desktop) or `start_agent_loop` (TUI) dispatches and `finish_turn` seals. A
   turn is one or more attempts.
 
+- **Loop owner** (`reply_owner`) — the session a running main loop's events
+  belong to: `active_loop_session_id`, falling back to the viewed session when
+  no owner is recorded. Harness events carry no session id, so every handler
+  that writes the transcript or the reply attempt resolves through it — using
+  the viewed session instead is how a background turn's deltas, tool cards and
+  errors leaked into whichever chat the user had switched to.
+
 - **Attempt** — one streaming try inside a turn. `BeginAssistant` starts one;
   `ClearAssistant` retries one after a mid-stream failure. A retried attempt
   replaces its partial answer in place — same message, same position — so the

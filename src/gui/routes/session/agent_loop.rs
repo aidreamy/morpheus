@@ -295,7 +295,7 @@ impl Chat {
                         Toast::new(verdict, toast::ToastVariant::Info).title("Termination checkup"),
                     ));
                 }
-                turn.reply.discard_retry(&mut self.session);
+                turn.reply.finish(&mut self.session);
                 let streamed_text = turn
                     .reply
                     .message_id()
@@ -458,7 +458,7 @@ impl Chat {
     ) {
         let had_attention = self.attention().is_some();
         let stopping = self.turn.take().is_some_and(|mut turn| {
-            turn.reply.discard_retry(&mut self.session);
+            turn.reply.finish(&mut self.session);
             turn.stopping
         });
         if had_attention {

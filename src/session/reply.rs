@@ -86,16 +86,17 @@ impl ReplyAttempt {
     /// attempt boundary then resets, so text after the tool opens a fresh
     /// bubble.
     pub fn tool_call(&mut self, session: &mut Session) {
-        self.discard_retry(session);
+        self.finish(session);
         self.begin();
     }
 
     /// Append an answer delta.
     ///
     /// A whitespace run (leading or mid-stream) is staged and flushed in
-    /// order with the next real delta: no empty bubble opens, the spinner
-    /// never churns on noise, and no space is lost, so inter-word spacing
-    /// and indentation survive.
+    /// order with the next real delta (or by [`Self::finish`], when the
+    /// stream ends on one): no empty bubble opens, the spinner never churns
+    /// on noise, and no space is lost, so inter-word spacing, indentation
+    /// and a trailing paragraph break survive.
     pub fn append(&mut self, text: &str, session: &mut Session) -> ReplyEffect {
         if text.is_empty() {
             return ReplyEffect::Unchanged;
@@ -113,15 +114,7 @@ impl ReplyAttempt {
             std::mem::take(&mut self.leading_text)
         };
         let (index, opened) = self.target(session);
-        let parts = &mut session.messages[index].parts;
-        if let Some(Part::Text(part)) = parts.last_mut() {
-            part.text.push_str(&text);
-        } else {
-            parts.push(Part::Text(TextPart {
-                text,
-                synthetic: false,
-            }));
-        }
+        push_text(session, index, text);
         effect(opened)
     }
 
@@ -149,10 +142,45 @@ impl ReplyAttempt {
         effect(opened)
     }
 
-    /// Terminal cleanup (`Done`/`Stopped`/`Error`): a retried attempt whose
-    /// replacement never arrived is discarded here, restoring the old
-    /// remove-on-reset semantics at turn end.
-    pub fn discard_retry(&mut self, session: &mut Session) {
+    /// Terminal cleanup (`Done`/`Stopped`/`Error`), and the tool-call
+    /// boundary: flush the whitespace staged by the last delta into the
+    /// attempt's live message (a stream can END on a newline-only chunk -
+    /// the break it sent must survive), then discard a retried partial whose
+    /// replacement never arrived.
+    pub fn finish(&mut self, session: &mut Session) {
+        self.flush_staged(session);
+        self.discard_retry(session);
+    }
+
+    /// Write the staged whitespace runs into the streaming target, if any.
+    /// Only a live `Streaming` slot has content to receive them: a `Retrying`
+    /// partial is either about to be replaced (its staging belongs to the
+    /// failed stream) or discarded by [`Self::discard_retry`].
+    fn flush_staged(&mut self, session: &mut Session) {
+        if self.leading_text.is_empty() && self.leading_reasoning.is_empty() {
+            return;
+        }
+        let Some(Slot::Streaming(id)) = &self.slot else {
+            return;
+        };
+        let id = id.clone();
+        let Some(index) = session.messages.iter().position(|m| m.id == id) else {
+            return;
+        };
+        // Reasoning first: it stays contiguous and before the answer.
+        let reasoning = std::mem::take(&mut self.leading_reasoning);
+        if !reasoning.is_empty() {
+            session.messages[index].push_reasoning(&reasoning);
+        }
+        let text = std::mem::take(&mut self.leading_text);
+        if !text.is_empty() {
+            push_text(session, index, text);
+        }
+    }
+
+    /// Drop a retried partial whose replacement never arrived, restoring the
+    /// old remove-on-reset semantics at the attempt's end.
+    fn discard_retry(&mut self, session: &mut Session) {
         if let Some(Slot::Retrying(id)) = &self.slot {
             let id = id.clone();
             if let Some(index) = session.messages.iter().position(|m| m.id == id) {
@@ -224,6 +252,21 @@ impl ReplyAttempt {
             slot: Some(Slot::Streaming(message_id.to_owned())),
             ..Self::default()
         }
+    }
+}
+
+/// Append `text` to the message at `index`: grow its trailing text part, or
+/// open a new one when the last part is something else (a tool call, or the
+/// reasoning block that precedes the answer).
+fn push_text(session: &mut Session, index: usize, text: String) {
+    let parts = &mut session.messages[index].parts;
+    if let Some(Part::Text(part)) = parts.last_mut() {
+        part.text.push_str(&text);
+    } else {
+        parts.push(Part::Text(TextPart {
+            text,
+            synthetic: false,
+        }));
     }
 }
 
@@ -351,14 +394,14 @@ mod tests {
     }
 
     #[test]
-    fn terminal_cleanup_discards_only_an_unreplaced_attempt() {
+    fn finish_discards_only_an_unreplaced_attempt() {
         let mut reply = ReplyAttempt::default();
         let mut session = empty_session();
         reply.append("Previous iteration", &mut session);
         reply.begin();
         reply.append("Interrupted response", &mut session);
         reply.retry();
-        reply.discard_retry(&mut session);
+        reply.finish(&mut session);
 
         assert!(reply.streaming_message_id().is_none());
         assert_eq!(session.messages.len(), 1);
@@ -411,12 +454,32 @@ mod tests {
             2,
             "the staged partial stays until the turn ends"
         );
-        reply.discard_retry(&mut session);
+        reply.finish(&mut session);
         assert!(
             !session.messages.iter().any(|m| m.id == stale),
             "the never-re-streamed partial is pruned at turn end"
         );
         assert_eq!(session.messages.len(), 1);
+    }
+
+    #[test]
+    fn a_stream_ending_on_a_break_keeps_it() {
+        let mut reply = ReplyAttempt::default();
+        let mut session = empty_session();
+        reply.begin();
+        reply.append("Hello", &mut session);
+
+        // The break is staged while the stream runs (it never opens a bubble
+        // on its own), and the turn ends right after it.
+        assert_eq!(reply.append("\n\n", &mut session), ReplyEffect::Unchanged);
+        assert_eq!(text(&session.messages[0]), "Hello");
+
+        reply.finish(&mut session);
+        assert_eq!(
+            text(&session.messages[0]),
+            "Hello\n\n",
+            "a trailing break must survive the attempt's end"
+        );
     }
 
     #[test]

@@ -23,7 +23,6 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 
 use crate::theme::Theme;
-use morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd;
 
 use crate::types::{Part, Session, ToolStatus};
 use crate::util::text_region::{TextRegion, extract_text_in_region};
@@ -33,7 +32,7 @@ use crate::component::spinner::SpinnerState;
 use morpheus_agents::SubAgent;
 
 use morpheus_agents::events::{
-    PlanEntry, PlanEntryStatus, SubagentEvent, ToolCallStatus, ToolKind,
+    PlanEntryStatus, SubagentEvent, ToolCallStatus, ToolKind,
 };
 
 /// Heuristic over the embedded diff string: does it look like a unified
@@ -1003,8 +1002,7 @@ impl PtySession {
 // reduces (ADR 0003): the panel keeps only its renderers and its PTY
 // windows, and imports the reducer through the crate interface.
 pub(crate) use morpheus_agents::activity::{
-    SUBAGENT_TEXT_ENTRY_BYTES, SUBAGENT_TIMELINE_MAX_ENTRIES, SubagentActivity,
-    SubagentTimelineEntry, SubagentToolCall, bounded_tail,
+    SubagentActivity, SubagentTimelineEntry, SubagentToolCall, bounded_tail,
 };
 
 /// Maximum bytes kept of the echoed main-agent prompt (`PtySession
@@ -4931,7 +4929,9 @@ mod tests {
 
     // ── Sub-agent live activity (Phase 3a) ────────────────────────────
 
-    use morpheus_agents::events::{PlanEntryPriority, PlanEntryStatus, ToolOutputBlock};
+    use morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd;
+    use morpheus_agents::activity::{SUBAGENT_TEXT_ENTRY_BYTES, SUBAGENT_TIMELINE_MAX_ENTRIES};
+    use morpheus_agents::events::{PlanEntry, PlanEntryPriority, PlanEntryStatus, ToolOutputBlock};
 
     fn tool_call_event(id: &str, title: &str) -> SubagentEvent {
         SubagentEvent::ToolCall {

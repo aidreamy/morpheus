@@ -274,13 +274,29 @@ impl App {
         Ok(false)
     }
 
-    /// Take the staged mid-stream-reset message as the CURRENT attempt's
-    /// re-stream target (see `ClearAssistant`). Returns the message id only
-    /// when the staged entry belongs to the given session; anything staged
-    /// for another session stays staged (its own turn may still resume).
-    /// The turn is over (`Done`/`Stopped`/`Error`): drop the attempt of the
-    /// sessions it could belong to and discard a retried partial that never
-    /// re-streamed. A background loop's owner is sealed alongside the viewed
+    /// The session the running main loop's events belong to.
+    ///
+    /// The loop's events carry no session id - the harness thread sends into
+    /// one app-wide channel - so the owner is the session the loop was started
+    /// for (`active_loop_session_id`), falling back to the viewed session when
+    /// no loop owner is recorded (legacy/terminal-less paths). The app runs at
+    /// most one main loop at a time (the global `Working` status is the submit
+    /// gate), which is what makes this mapping unambiguous.
+    ///
+    /// Every main-loop handler MUST resolve both the transcript and the reply
+    /// attempt through this one value: resolving the VIEWED session instead is
+    /// how a background turn's deltas, tool cards, find output and errors
+    /// ended up in whichever chat the user had switched to.
+    fn reply_owner(&self) -> Option<String> {
+        self.active_loop_session_id
+            .clone()
+            .or_else(|| self.state.current_session_id.clone())
+    }
+
+    /// The turn is over (`Done`/`Stopped`/`Error`): finish the attempt of the
+    /// sessions it could belong to - flushing the whitespace its last delta
+    /// staged and discarding a retried partial that never re-streamed - and
+    /// drop it. A background loop's owner is sealed alongside the viewed
     /// session so a late terminal event cannot leave a staged partial behind.
     fn seal_stream_attempt(&mut self) {
         let mut owners: Vec<String> = Vec::new();
@@ -295,7 +311,7 @@ impl App {
         for sid in owners {
             if let Some(mut attempt) = self.replies.remove(&sid) {
                 if let Some(session) = self.state.session_cache.get_mut(&sid) {
-                    attempt.discard_retry(session);
+                    attempt.finish(session);
                 }
             }
         }
@@ -864,7 +880,9 @@ impl App {
                     // A new streaming attempt starts: what follows belongs to
                     // THIS attempt. ClearAssistant may later discard only the
                     // message opened here - never older transcript content.
-                    if let Some(sid) = self.state.current_session_id.clone() {
+                    // The attempt is keyed by the loop's owner, so a
+                    // background turn never opens a bubble in the viewed chat.
+                    if let Some(sid) = self.reply_owner() {
                         self.replies.entry(sid).or_default().begin();
                     }
                 }
@@ -884,7 +902,7 @@ impl App {
                     // must never let a late reset reach another session's
                     // transcript. If no delta ever arrives, the terminal
                     // handlers prune the stale partial.
-                    if let Some(sid) = self.state.current_session_id.clone() {
+                    if let Some(sid) = self.reply_owner() {
                         self.replies.entry(sid).or_default().retry();
                     }
                 }
@@ -892,10 +910,10 @@ impl App {
                     // The attempt machine decides whether this delta is noise
                     // (staged whitespace) or visible; the surface only reacts
                     // to a visible change.
-                    let Some(sid) = self.state.current_session_id.clone() else {
+                    let Some(sid) = self.reply_owner() else {
                         continue;
                     };
-                    let Some(session) = self.state.current_session_mut() else {
+                    let Some(session) = self.state.session_cache.get_mut(&sid) else {
                         continue;
                     };
                     let effect = self.replies.entry(sid).or_default().append(&text, session);
@@ -928,8 +946,8 @@ impl App {
                     // never reach it. A retried partial whose replacement
                     // arrived as this tool call is discarded now, not left on
                     // screen until the turn ends.
-                    if let Some(sid) = self.state.current_session_id.clone()
-                        && let Some(session) = self.state.current_session_mut()
+                    if let Some(sid) = self.reply_owner()
+                        && let Some(session) = self.state.session_cache.get_mut(&sid)
                     {
                         self.replies.entry(sid).or_default().tool_call(session);
                     }
@@ -987,7 +1005,10 @@ impl App {
                     // Save a clone of input before it moves into the ToolPart
                     let input_clone = input.clone();
 
-                    let Some(session) = self.state.current_session_mut() else {
+                    let Some(owner) = self.reply_owner() else {
+                        continue;
+                    };
+                    let Some(session) = self.state.session_cache.get_mut(&owner) else {
                         continue;
                     };
                     let tool_call_id = format!(
@@ -1036,6 +1057,12 @@ impl App {
                     // under the generic key; spinner-less renderers skip - a
                     // pre-created entry under a key no renderer reads leaks
                     // one forever-Active spinner per call).
+                    // A background turn's tool never enters the VIEWED
+                    // session's render state: its card is drawn from its own
+                    // transcript when the user returns to that session.
+                    if self.state.current_session_id.as_deref() != Some(owner.as_str()) {
+                        continue;
+                    }
                     let display = crate::routes::session::tool_render::tool_display(&tool);
                     let part_idx = self
                         .state
@@ -1085,10 +1112,13 @@ impl App {
                 HarnessEvent::ToolResult { output, call_ref } => {
                     // The tool is done - back to the default working state
                     // (the model's next response or tool call re-narrows it).
-                    // Before the session borrow: `current_session_mut` below
-                    // holds `self.state` for the rest of the block.
+                    // Before the session borrow: the cache lookup below holds
+                    // `self.state` for the rest of the block.
                     self.set_agent_activity(crate::types::AgentActivity::Working);
-                    let Some(session) = self.state.current_session_mut() else {
+                    let Some(owner) = self.reply_owner() else {
+                        continue;
+                    };
+                    let Some(session) = self.state.session_cache.get_mut(&owner) else {
                         continue;
                     };
 
@@ -1224,11 +1254,14 @@ impl App {
                     self.telemetry_tool_error(&error);
                     // The failed tool is done - back to the default state.
                     // Before the session borrow (like ToolResult above): the
-                    // reset must also run when the session is gone
-                    // (`current_session_mut` → None) - a deleted session must
-                    // not leave the label stuck on the failed tool's state.
+                    // reset must also run when the owning session is gone
+                    // (cache lookup → None) - a deleted session must not
+                    // leave the label stuck on the failed tool's state.
                     self.set_agent_activity(crate::types::AgentActivity::Working);
-                    let Some(session) = self.state.current_session_mut() else {
+                    let Some(owner) = self.reply_owner() else {
+                        continue;
+                    };
+                    let Some(session) = self.state.session_cache.get_mut(&owner) else {
                         continue;
                     };
                     // The failing tool's name routes the panel failure: a
@@ -1294,7 +1327,10 @@ impl App {
                     // Everything else (bash, subagent) streams into the right
                     // panel PTY.
                     if matches!(tool.as_str(), "find_glob" | "find_grep") {
-                        let Some(session) = self.state.current_session_mut() else {
+                        let Some(owner) = self.reply_owner() else {
+                            continue;
+                        };
+                        let Some(session) = self.state.session_cache.get_mut(&owner) else {
                             continue;
                         };
                         let mut appended = false;
@@ -1432,7 +1468,10 @@ impl App {
                     // Emitted right before the matching ToolResult, while the
                     // fs tool part is still Running: attach the findings so
                     // the renderer can draw them below the output block.
-                    let Some(session) = self.state.current_session_mut() else {
+                    let Some(owner) = self.reply_owner() else {
+                        continue;
+                    };
+                    let Some(session) = self.state.session_cache.get_mut(&owner) else {
                         continue;
                     };
                     for part in session.messages.iter_mut().rev().flat_map(|m| &mut m.parts) {
@@ -1447,10 +1486,10 @@ impl App {
                 }
 
                 HarnessEvent::Reasoning { text } => {
-                    let Some(sid) = self.state.current_session_id.clone() else {
+                    let Some(sid) = self.reply_owner() else {
                         continue;
                     };
-                    let Some(session) = self.state.current_session_mut() else {
+                    let Some(session) = self.state.session_cache.get_mut(&sid) else {
                         continue;
                     };
                     let effect = self.replies.entry(sid).or_default().reasoning(&text, session);
@@ -1963,7 +2002,12 @@ impl App {
                     // describe a wait that no longer exists.)
                     self.awaiting_pane_reports = false;
 
-                    if let Some(session) = self.state.current_session_mut() {
+                    // The error line belongs to the loop's own transcript:
+                    // pushing it into the VIEWED session would stamp another
+                    // chat with a failure that is not its own.
+                    if let Some(owner) = self.reply_owner()
+                        && let Some(session) = self.state.session_cache.get_mut(&owner)
+                    {
                         if self.telemetry.enabled() {
                             self.session_telemetry.record_message();
                         }
@@ -2002,7 +2046,7 @@ impl App {
                     // Done/Stopped/snapshot: a prompt that never got a real
                     // answer is NOT dialog and must not pollute the sidebar
                     // with empty sessions.
-                    if let Some(id) = self.state.current_session_id.clone() {
+                    if let Some(id) = self.reply_owner() {
                         let should_save = self
                             .state
                             .session_cache
@@ -2224,11 +2268,23 @@ impl App {
     /// event so a crash/restart mid-run resumes from the latest context
     /// instead of the session-start state. Mirrors the Done/Stopped save
     /// logic and skips sessions with no valid dialog yet.
+    ///
+    /// The snapshot is the LOOP's context: it saves the loop owner's
+    /// transcript, never the viewed one - a switch mid-run must not write the
+    /// running turn's context into another session's JSONL.
     pub(super) fn persist_incrementally(&mut self, context: ContextManagerState) {
         if self.state.status != SessionStatus::Working && !self.manual_compaction_active {
             return;
         }
-        if let Some(id) = self.state.current_session_id.clone()
+        // A manual compaction runs OUTSIDE the agent loop: its snapshot
+        // targets the session being compacted (the viewed one), not whatever
+        // owner a previous turn left recorded.
+        let owner = if self.manual_compaction_active {
+            self.state.current_session_id.clone()
+        } else {
+            self.reply_owner()
+        };
+        if let Some(id) = owner
             && let Some(session) = self.state.session_cache.get_mut(&id)
             && is_valid_session(session)
         {

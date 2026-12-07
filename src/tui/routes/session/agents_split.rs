@@ -1401,6 +1401,7 @@ impl AgentsSplitState {
             worktree_command_entry(),
             crate::ui::slash_menu::undo_command_entry(),
             crate::ui::slash_menu::confidence_command_entry(),
+            morpheus::commands::Command::Issues.into(),
         ];
         entries.extend(
             pane.config_options

@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use chrono::{DateTime, Utc};
 use reqwest::{Client, Response, StatusCode, Url, header, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -16,6 +17,8 @@ use super::{
 const API_URL: &str = "https://api.github.com/";
 const API_VERSION: &str = "2026-03-10";
 
+mod dashboard;
+
 #[derive(Debug, Error)]
 pub enum GitHubClientError {
     #[error("invalid GitHub repository owner or name")]
@@ -24,6 +27,8 @@ pub enum GitHubClientError {
     InvalidToken,
     #[error("GitHub request returned HTTP {0}")]
     Http(StatusCode),
+    #[error("GitHub request limit reached")]
+    RateLimited,
     #[error("invalid or repeated GitHub pagination link")]
     InvalidPagination,
     #[error("GitHub request failed: {0}")]
@@ -35,6 +40,7 @@ pub enum GitHubClientError {
 pub struct GitHubClient {
     http: Client,
     base: Url,
+    authenticated: bool,
 }
 
 impl GitHubClient {
@@ -76,7 +82,11 @@ impl GitHubClient {
                 }
             }))
             .build()?;
-        Ok(Self { http, base })
+        Ok(Self {
+            http,
+            base,
+            authenticated: token.is_some(),
+        })
     }
 
     /// Capture open issues, including issues published by apps. GitHub also
@@ -90,28 +100,7 @@ impl GitHubClient {
         Ok(issues
             .into_iter()
             .filter(|issue| issue.pull_request.is_none())
-            .map(|issue| {
-                let mut provenance = issue.publication.provenance();
-                // GitHub can identify who created the ticket, but does not
-                // attest which conversation an app used to generate it.
-                if issue.publication.is_automated() {
-                    provenance.push(ProvenanceHop {
-                        role: ProvenanceRole::AutomationOrigin,
-                        actor: None,
-                    });
-                }
-                GitHubReport {
-                    repository: repository.clone(),
-                    kind: ReportKind::Issue,
-                    id: issue.publication.id,
-                    number: issue.number,
-                    html_url: issue.publication.html_url,
-                    title: issue.title,
-                    body: issue.publication.body,
-                    location: None,
-                    provenance,
-                }
-            })
+            .map(|issue| issue.into_report(repository))
             .collect())
     }
 
@@ -139,6 +128,18 @@ impl GitHubClient {
         let number_segment = number.to_string();
         let url = self.endpoint(repository, &["pulls", &number_segment]);
         let pull: PullRequest = self.get(url).await?.json().await?;
+        self.collect_pull_reports(repository, number, pull, None)
+            .await
+    }
+
+    async fn collect_pull_reports(
+        &self,
+        repository: &Repository,
+        number: NonZeroU64,
+        pull: PullRequest,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<GitHubReport>, GitHubClientError> {
+        let number_segment = number.to_string();
         let author = pull.user.as_ref().and_then(Account::actor);
         let endpoints = [
             ("issues", "comments", ReportKind::PullRequestComment),
@@ -150,7 +151,14 @@ impl GitHubClient {
         let mut pending_reviews = HashSet::new();
         // GitHub recommends serial requests to avoid secondary rate limits.
         for (resource, collection, kind) in endpoints {
-            let url = self.endpoint(repository, &[resource, &number_segment, collection]);
+            let mut url = self.endpoint(repository, &[resource, &number_segment, collection]);
+            // Inline roots may predate the window and still anchor a recent reply.
+            if kind == ReportKind::PullRequestComment
+                && let Some(since) = since
+            {
+                url.query_pairs_mut()
+                    .append_pair("since", &since.to_rfc3339());
+            }
             let mut items = self.pages::<PullRequestPublication>(url).await?;
             if kind == ReportKind::PullRequestReview {
                 pending_reviews.extend(
@@ -176,6 +184,12 @@ impl GitHubClient {
                 .collect();
             for item in items {
                 if item.state.as_deref() == Some("PENDING")
+                    || since.is_some_and(|cutoff| {
+                        item.updated_at
+                            .or(item.submitted_at)
+                            .or(item.created_at)
+                            .is_none_or(|time| time < cutoff)
+                    })
                     || item
                         .publication
                         .body
@@ -239,7 +253,13 @@ impl GitHubClient {
     async fn get(&self, url: Url) -> Result<Response, GitHubClientError> {
         let response = self.http.get(url).send().await?;
         if !response.status().is_success() {
-            return Err(GitHubClientError::Http(response.status()));
+            let status = response.status();
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || (status == StatusCode::FORBIDDEN && forbidden_rate_limit(response).await)
+            {
+                return Err(GitHubClientError::RateLimited);
+            }
+            return Err(GitHubClientError::Http(status));
         }
         Ok(response)
     }
@@ -261,6 +281,34 @@ impl GitHubClient {
 
         Ok(items)
     }
+}
+
+async fn forbidden_rate_limit(mut response: Response) -> bool {
+    let headers = response.headers();
+    if headers.contains_key(header::RETRY_AFTER)
+        || headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|remaining| remaining == "0")
+    {
+        return true;
+    }
+
+    // Secondary limits can omit both signals. Read only a small error body
+    // for classification, and leave all server-supplied text at this boundary.
+    const ERROR_BODY_LIMIT: usize = 8 * 1024;
+    #[derive(Deserialize)]
+    struct ForbiddenBody {
+        message: String,
+    }
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if chunk.len() > ERROR_BODY_LIMIT - body.len() {
+            return false;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<ForbiddenBody>(&body)
+        .is_ok_and(|error| error.message.to_ascii_lowercase().contains("rate limit"))
 }
 
 fn same_api(base: &Url, url: &Url) -> bool {
@@ -389,6 +437,32 @@ struct Issue {
     title: String,
     number: NonZeroU64,
     pull_request: Option<serde::de::IgnoredAny>,
+    state: Option<String>,
+}
+
+impl Issue {
+    fn into_report(self, repository: &Repository) -> GitHubReport {
+        let mut provenance = self.publication.provenance();
+        // The issue identifies the publisher. An app's upstream conversation
+        // is outside the provenance that this payload can attest.
+        if self.publication.is_automated() {
+            provenance.push(ProvenanceHop {
+                role: ProvenanceRole::AutomationOrigin,
+                actor: None,
+            });
+        }
+        GitHubReport {
+            repository: repository.clone(),
+            kind: ReportKind::Issue,
+            id: self.publication.id,
+            number: self.number,
+            html_url: self.publication.html_url,
+            title: self.title,
+            body: self.publication.body,
+            location: None,
+            provenance,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -407,6 +481,9 @@ struct PullRequestPublication {
     original_line: Option<u64>,
     in_reply_to_id: Option<NonZeroU64>,
     pull_request_review_id: Option<NonZeroU64>,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+    submitted_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(test)]

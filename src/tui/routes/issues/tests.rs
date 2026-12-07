@@ -1,0 +1,585 @@
+use chrono::Utc;
+use morpheus::github::{
+    Repository,
+    dashboard::{Evidence, Panel, Row, SampleCoverage, history::Month},
+};
+use morpheus_tui::core::types::MouseModifiers;
+use ratatui::buffer::Buffer;
+
+use super::*;
+
+fn fixture() -> IssuesView {
+    let today = Utc::now();
+    IssuesView {
+        loaded: Some(Loaded {
+            repository_id: 42.try_into().unwrap(),
+            snapshot: Dashboard {
+                repository: Repository::from_slug("aidreamy/morpheus").unwrap(),
+                since: today - chrono::Duration::days(29),
+                updated: today,
+                reviews: SampleCoverage {
+                    checked: 2,
+                    candidates: 3,
+                    error: None,
+                },
+                histories: SampleCoverage {
+                    checked: 3,
+                    candidates: 3,
+                    error: None,
+                },
+                observations: Vec::new(),
+                panels: std::array::from_fn(|index| Panel {
+                    title_count: "1 finding".into(),
+                    series: if index == 3 {
+                        vec![("Specified".into(), 1), ("Outcome".into(), 1)]
+                    } else {
+                        vec![("Parser".into(), 2), ("Sessions".into(), 1)]
+                    },
+                    rows: (0..8)
+                        .map(|n| Row {
+                            title: format!("Finding {n}"),
+                            summary: "#7 · check result".into(),
+                            impact: "A visible behavior needs validation.",
+                            evidence: vec![Evidence {
+                                number: 7.try_into().unwrap(),
+                                pull_request: false,
+                                label: "Issue #7".into(),
+                                text: "Expected messages to reappear.".into(),
+                                url: "https://github.com/aidreamy/morpheus/issues/7".into(),
+                            }],
+                            action: RowAction::Draft {
+                                label: "Draft test case",
+                                text: "Verify session restore.".into(),
+                            },
+                        })
+                        .collect(),
+                }),
+            },
+            rule_root: None,
+            history: Vec::new(),
+            private: false,
+            cached: false,
+            history_problem: None,
+        }),
+        ..IssuesView::default()
+    }
+}
+
+fn draw(view: &mut IssuesView, width: u16, height: u16) -> String {
+    let theme = crate::theme::ThemeRegistry::new();
+    let area = Rect::new(0, 0, width, height);
+    let mut buffer = Buffer::empty(area);
+    view.render(
+        &mut buffer,
+        Rect::new(0, 1, width, height - 1),
+        Rect::new(0, 0, width, 1),
+        theme.default_theme(),
+    );
+    buffer.content.iter().map(|cell| cell.symbol()).collect()
+}
+
+fn click(view: &mut IssuesView, action: Action) {
+    let (rect, _) = view
+        .hits
+        .iter()
+        .find(|(_, hit)| *hit == action)
+        .copied()
+        .expect("visible button");
+    let mouse = MouseEvent::new(
+        MouseEventType::Up,
+        MouseButton::Left,
+        rect.x,
+        rect.y,
+        MouseModifiers::none(),
+    );
+    assert_eq!(view.mouse(&mouse), Some(action));
+    view.activate(action);
+}
+
+#[test]
+fn issues_dashboard_renders_all_four_cards_at_wide_sizes_and_pages_on_narrow_sizes() {
+    let mut view = fixture();
+    let wide = draw(&mut view, 106, 31);
+    for metric in morpheus::github::dashboard::Metric::ALL {
+        assert!(wide.contains(metric.title()), "{metric:?}");
+    }
+    assert!(wide.contains("PR feedback     2/3"));
+    assert!(wide.contains('━'));
+    let narrow = draw(&mut view, 46, 19);
+    assert!(narrow.contains("Recurring practices"));
+    assert!(narrow.contains("Panels ›"));
+    click(&mut view, Action::PanelWindow(1));
+    let page = draw(&mut view, 46, 19);
+    assert!(page.contains("Regressions to cover"));
+    assert!(!page.contains("Recurring practices"));
+}
+
+#[test]
+fn issues_dashboard_mouse_drills_down_into_evidence_and_drafts() {
+    let mut view = fixture();
+    draw(&mut view, 106, 31);
+    click(&mut view, Action::Detail(0, 0));
+    let detail = draw(&mut view, 106, 31);
+    assert!(detail.contains("Sources"));
+    assert!(detail.contains("Draft test case"));
+    assert!(
+        view.hits
+            .iter()
+            .all(|(_, action)| !matches!(action, Action::Detail(_, _)))
+    );
+    click(&mut view, Action::Evidence(0));
+    let evidence = draw(&mut view, 106, 31);
+    assert!(evidence.contains("Expected messages to reappear."));
+    assert!(evidence.contains("Open GitHub"));
+    assert!(view.close_overlay());
+    draw(&mut view, 106, 31);
+    click(&mut view, Action::Prepare);
+    assert!(draw(&mut view, 106, 31).contains("Verify session restore."));
+    assert!(
+        view.hits
+            .iter()
+            .any(|(_, action)| *action == Action::CopyDraft)
+    );
+}
+
+#[test]
+fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
+    use ratatui::style::{Color, Style};
+    let mut view = fixture();
+    let data = &mut view.loaded.as_mut().unwrap().snapshot;
+    for panel in &mut data.panels {
+        panel.rows.clear();
+        for (_, count) in &mut panel.series {
+            *count = 0;
+        }
+    }
+    data.panels[0].series.clear();
+    data.panels[1].series.clear();
+    let area = Rect::new(0, 0, 120, 40);
+    let mut buffer = Buffer::empty(area);
+    let background = Color::Rgb(9, 12, 16);
+    buffer.set_style(area, Style::default().bg(background));
+    let theme = crate::theme::ThemeRegistry::new();
+    view.render(
+        &mut buffer,
+        Rect::new(0, 1, 120, 39),
+        Rect::new(0, 0, 120, 1),
+        theme.default_theme(),
+    );
+
+    let rows: Vec<String> = buffer
+        .content
+        .chunks(120)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect();
+    assert!(!rows[0].contains("Issues"));
+    assert!(rows[1].contains("Issues"));
+    assert!(rows[0].contains("Refresh"));
+    assert!(!rows[0].contains("GitHub"));
+    assert!(!rows.iter().any(|row| row.contains("Settings")));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains(['╭', '╮', '╰', '╯', '│', '─']))
+    );
+    let field_positions = ["Repository", "Period", "PR feedback", "Issue histories"].map(|field| {
+        let row = rows.iter().find(|row| row.contains(field)).unwrap();
+        let offset = row.find(field).unwrap();
+        unicode_width::UnicodeWidthStr::width(&row[..offset])
+    });
+    assert_eq!(field_positions[0], field_positions[1]);
+    assert_eq!(field_positions[2], field_positions[3]);
+    assert_ne!(field_positions[0], field_positions[2]);
+    assert_eq!(view.panel_rects.len(), 4);
+
+    let palette = super::palette::Palette::for_theme(theme.default_theme());
+    let panels: Vec<_> = view.panel_rects.iter().map(|(rect, _, _)| *rect).collect();
+    assert_eq!(panels[0].y, panels[1].y);
+    assert_eq!(panels[2].y, panels[3].y);
+    assert_eq!(panels[2].y - panels[0].bottom(), 1);
+    assert_eq!(panels[2].bottom(), 40);
+    assert_eq!(panels[3].right(), 119);
+
+    for (panel, metric, _) in &view.panel_rects {
+        let header = &buffer[(panel.x + 2, panel.y)];
+        assert_eq!(header.bg, palette.panel_heading);
+        for y in panel.y + 1..panel.bottom() {
+            assert_eq!(buffer[(panel.x, y)].bg, palette.panel);
+            assert_eq!(buffer[(panel.right() - 1, y)].bg, palette.panel);
+        }
+        let lines = (panel.y..panel.bottom())
+            .map(|y| {
+                (panel.x..panel.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let content = lines.join("\n");
+        let (chart_labels, indicator, action) = match metric {
+            0 => (["Occurrences", "0"], '░', "Preview rule"),
+            1 => (["Reports", "0"], '░', "Draft test"),
+            2 => (["W1 0", "W5 0"], '▁', "Draft validation"),
+            3 => (["Ready 0", "Both 0"], '░', "Draft question"),
+            _ => unreachable!(),
+        };
+        assert!(chart_labels.iter().all(|label| content.contains(label)));
+        assert!(content.contains(indicator));
+        assert!(content.contains("Findings") && content.contains(action));
+        assert!(content.find(indicator).unwrap() < content.find("Findings").unwrap());
+        assert!(content.find("Findings").unwrap() < content.find(action).unwrap());
+        assert!(lines[lines.len() - 2].contains("How counted"));
+        assert!(
+            view.hits
+                .iter()
+                .any(|(area, action)| panel.contains((area.x, area.y).into())
+                    && *action == Action::ExplainMetric(*metric))
+        );
+        assert!(
+            !view
+                .hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::PrepareRow(_, _)))
+        );
+    }
+
+    click(&mut view, Action::ExplainMetric(0));
+    let about = draw(&mut view, 120, 40);
+    assert!(about.contains("two distinct occurrences"));
+}
+
+#[test]
+fn refresh_uses_the_route_header_color_and_hit_box() {
+    let mut view = fixture();
+    let registry = crate::theme::ThemeRegistry::new();
+    let theme = registry.default_theme();
+    let area = Rect::new(0, 0, 100, 27);
+    let mut buffer = Buffer::empty(area);
+    let body = Rect::new(0, 1, 100, 26);
+    let header = Rect::new(0, 0, 100, 1);
+    view.render(&mut buffer, body, header, theme);
+    let refresh = view
+        .hits
+        .iter()
+        .find_map(|(area, action)| (*action == Action::Refresh).then_some(*area))
+        .unwrap();
+    assert_eq!(refresh.y, 0);
+    let idle = buffer[(refresh.x, 0)].clone();
+    assert_eq!(idle.fg, crate::theme::rgba_color(theme.text_muted));
+    view.pointer = Some(Position::new(refresh.x, 0));
+    view.render(&mut buffer, body, header, theme);
+    let hovered = &buffer[(refresh.x, 0)];
+    assert_eq!(hovered.fg, crate::theme::rgba_color(theme.text));
+    assert_eq!(hovered.bg, idle.bg);
+    let mouse = MouseEvent::new(
+        MouseEventType::Up,
+        MouseButton::Left,
+        refresh.x,
+        0,
+        MouseModifiers::none(),
+    );
+    assert_eq!(view.mouse(&mouse), Some(Action::Refresh));
+}
+
+#[test]
+fn refresh_animates_the_shared_spinner_until_the_request_finishes() {
+    use crate::component::spinner::SPINNER_FRAMES;
+
+    let mut view = fixture();
+    draw(&mut view, 106, 31);
+    let panel_rects = view.panel_rects.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let pending = |view: &mut IssuesView, spinner| {
+        let (tx, result) = oneshot::channel();
+        view.job = Some(Job {
+            cache: None,
+            result,
+            task: runtime.spawn(std::future::pending()),
+            spinner,
+        });
+        tx
+    };
+    let tx = pending(&mut view, Some(SpinnerState::new()));
+
+    let initial = draw(&mut view, 106, 31);
+    assert_eq!(initial.chars().nth(104), Some(SPINNER_FRAMES[0]));
+    assert_eq!(view.panel_rects, panel_rects);
+    assert!(view.is_refreshing());
+    assert!(!view.hits.iter().any(|(_, hit)| *hit == Action::Refresh));
+
+    view.tick(2);
+    let next = draw(&mut view, 106, 31);
+    assert_eq!(next.chars().nth(104), Some(SPINNER_FRAMES[1]));
+
+    assert!(tx.send(Ok(fixture().loaded.unwrap())).is_ok());
+    view.tick(0);
+    let done = draw(&mut view, 106, 31);
+    assert_eq!(&done[98..105], "Refresh");
+    assert!(!view.is_refreshing());
+    assert!(view.hits.iter().any(|(_, hit)| *hit == Action::Refresh));
+
+    view.close();
+    let tx = pending(&mut view, None);
+    let loading = draw(&mut view, 106, 31);
+    assert!(loading.contains("Issues"));
+    assert_eq!(&loading[98..105], "Refresh");
+    assert!(view.hits.iter().any(|(_, hit)| *hit == Action::Refresh));
+    assert!(loading.contains("Repository      _"));
+    assert!(loading.contains("Issue histories _"));
+    for metric in morpheus::github::dashboard::Metric::ALL {
+        assert!(loading.contains(metric.title()));
+    }
+    assert_eq!(view.panel_rects, panel_rects);
+    assert!(!loading.contains("Loading"));
+    view.refresh(
+        runtime.handle(),
+        PathBuf::new(),
+        String::new(),
+        RefreshTrigger::Requested,
+    );
+    assert_eq!(
+        draw(&mut view, 106, 31).chars().nth(104),
+        Some(SPINNER_FRAMES[0])
+    );
+
+    assert!(tx.send(Err(SourceProblem::AccountRequired.into())).is_ok());
+    view.tick(0);
+    let failed = draw(&mut view, 106, 31);
+    assert_eq!(&failed[98..105], "Refresh");
+    assert!(failed.contains("No GitHub account connected"));
+    assert!(failed.contains("Recurring practices"));
+    assert!(!view.is_refreshing());
+    assert!(view.hits.iter().any(|(_, hit)| *hit == Action::Refresh));
+}
+
+#[test]
+fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
+    let mut view = IssuesView::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (publish_cache, cache) = oneshot::channel();
+    let (publish_result, result) = oneshot::channel();
+    view.job = Some(Job {
+        cache: Some(cache),
+        result,
+        task: runtime.spawn(std::future::pending()),
+        spinner: None,
+    });
+    let mut data = fixture().loaded.unwrap();
+    for panel in &mut data.snapshot.panels {
+        panel.rows.clear();
+    }
+    data.cached = true;
+    data.history.push(Month {
+        month: "2026-12".into(),
+        collections: 2,
+        partial_reviews: 1,
+        practices: vec![("Ignored errors".into(), 3)],
+        awaiting_clarification: Some(0),
+        ..Month::default()
+    });
+    assert!(publish_cache.send(data).is_ok());
+    view.tick(0);
+    let cached = draw(&mut view, 112, 38);
+    assert!(cached.contains("Saved period"));
+    assert!(cached.contains("1 finding"));
+    assert!(view.is_refreshing());
+    assert!(
+        !view
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Action::PrepareRow(..)))
+    );
+    click(&mut view, Action::History);
+    let history = draw(&mut view, 112, 38);
+    assert!(history.contains("Issues history"));
+    assert!(history.contains("Practices ≥3"));
+    assert!(history.contains("To clarify 0"));
+    assert!(
+        publish_result
+            .send(Err(SourceProblem::Unavailable.into()))
+            .is_ok()
+    );
+    view.tick(0);
+    assert!(draw(&mut view, 112, 38).contains("2026-12"));
+    assert!(!view.is_refreshing());
+}
+
+#[test]
+fn summary_values_remain_visible_in_a_narrow_terminal() {
+    let mut view = fixture();
+    let narrow = draw(&mut view, 21, 19);
+    assert!(narrow.contains("Repo"));
+    assert!(narrow.contains("aidre"));
+    assert!(narrow.contains("2/3"));
+    assert!(narrow.contains("3/3"));
+}
+
+#[test]
+fn compact_cards_keep_actions_and_both_pagination_directions() {
+    let mut view = fixture();
+    view.panel_start = 2;
+    view.row_offsets[2] = 1;
+    for width in [16, 21] {
+        let text = draw(&mut view, width, 19);
+        assert!(text.contains("Check"));
+        assert!(text.contains("About"));
+        let (_, panel, page_size) = view.panel_rects[0];
+        assert_eq!(panel, 2);
+        for action in [
+            Action::PrepareRow(2, 1),
+            Action::ExplainMetric(2),
+            Action::RowPage(2, 0),
+            Action::RowPage(2, 1 + page_size),
+            Action::PanelWindow(1),
+            Action::PanelWindow(3),
+        ] {
+            assert!(
+                view.hits.iter().any(|(_, hit)| *hit == action),
+                "{action:?}"
+            );
+        }
+    }
+    click(&mut view, Action::PrepareRow(2, 1));
+    let draft = draw(&mut view, 16, 19);
+    assert!(draft.contains("Back") && draft.contains("Copy"));
+    assert_eq!(
+        view.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Some(Action::Back)
+    );
+    assert!(view.hits.iter().any(|(_, hit)| *hit == Action::CopyDraft));
+}
+
+#[test]
+fn clarification_graph_gives_rare_nonzero_values_a_visible_segment() {
+    let mut view = fixture();
+    view.loaded.as_mut().unwrap().snapshot.panels[3].series = vec![
+        ("Specified".into(), 10_000),
+        ("Outcome".into(), 1),
+        ("Reproduction".into(), 0),
+        ("Both".into(), 0),
+    ];
+    let registry = crate::theme::ThemeRegistry::new();
+    let theme = registry.default_theme();
+    let area = Rect::new(0, 0, 110, 30);
+    let mut buffer = Buffer::empty(area);
+    view.render(
+        &mut buffer,
+        Rect::new(0, 1, 110, 29),
+        Rect::new(0, 0, 110, 1),
+        theme,
+    );
+    let (panel, _, _) = view
+        .panel_rects
+        .iter()
+        .find(|(_, metric, _)| *metric == 3)
+        .unwrap();
+    let color = super::palette::Palette::for_theme(theme).clarification[1];
+    assert!(
+        (panel.y..panel.bottom()).any(|y| (panel.x..panel.right()).any(|x| {
+            let cell = &buffer[(x, y)];
+            cell.symbol() == "━" && cell.fg == color
+        }))
+    );
+}
+
+#[test]
+fn connection_required_has_the_same_readable_guidance_for_empty_and_partial_loads() {
+    let mut unavailable = IssuesView {
+        error: Some(Problem::from(SourceProblem::AccountRequired)),
+        ..IssuesView::default()
+    };
+    let mut partial = fixture();
+    partial.loaded.as_mut().unwrap().snapshot.reviews.error = Some(SourceProblem::AccountRequired);
+    for view in [&mut unavailable, &mut partial] {
+        let text = draw(view, 108, 33);
+        assert!(text.contains("No GitHub account connected"));
+        assert!(text.contains("/settings → Integrations"));
+        assert!(!text.contains("403"));
+        assert!(!text.contains("Forbidden"));
+        assert!(
+            view.hits
+                .iter()
+                .any(|(_, action)| *action == Action::Refresh)
+        );
+    }
+}
+
+#[test]
+fn a_finding_can_open_its_details_or_draft_directly_from_the_card() {
+    let mut view = fixture();
+    let text = draw(&mut view, 124, 42);
+    assert!(text.contains("Findings"));
+    assert!(text.contains("Actions"));
+    assert!(text.contains("Draft test"));
+    click(&mut view, Action::PrepareRow(1, 0));
+    let draft = draw(&mut view, 124, 42);
+    assert!(draft.contains("Verify session restore."));
+    assert!(
+        view.hits
+            .iter()
+            .any(|(_, action)| *action == Action::CopyDraft)
+    );
+
+    assert!(view.close_overlay());
+    assert!(view.close_overlay());
+    draw(&mut view, 124, 42);
+    click(&mut view, Action::Detail(1, 0));
+    assert!(draw(&mut view, 124, 42).contains("Issue #7"));
+}
+
+#[test]
+fn issues_grid_distributes_the_entire_viewport_on_wide_and_stacked_layouts() {
+    let theme = crate::theme::ThemeRegistry::new();
+    for (width, height, columns) in [
+        (80, 24, 2),
+        (98, 29, 2),
+        (125, 42, 2),
+        (191, 55, 2),
+        (46, 58, 1),
+        (47, 59, 1),
+    ] {
+        let mut view = fixture();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, height));
+        let viewport = Rect::new(0, 2, width, height - 3);
+        view.render(
+            &mut buffer,
+            viewport,
+            Rect::new(0, 0, width, 1),
+            theme.default_theme(),
+        );
+        let panels: Vec<_> = view.panel_rects.iter().map(|(rect, _, _)| *rect).collect();
+        assert_eq!(panels.len(), 4, "at {width}×{height}");
+        assert_eq!(panels.last().unwrap().bottom(), viewport.bottom());
+
+        for row in panels.chunks_exact(columns) {
+            assert_eq!(row[0].x, 1);
+            assert_eq!(row.last().unwrap().right(), width - 1);
+            assert!(
+                row.iter()
+                    .all(|rect| rect.y == row[0].y && rect.height == row[0].height)
+            );
+            if columns == 2 {
+                assert_eq!(row[1].x - row[0].right(), 2);
+                assert!(row[0].width.abs_diff(row[1].width) <= 1);
+            }
+        }
+        for (upper, lower) in panels
+            .iter()
+            .step_by(columns)
+            .zip(panels.iter().skip(columns).step_by(columns))
+        {
+            assert_eq!(lower.y - upper.bottom(), 1);
+            assert!(upper.height.abs_diff(lower.height) <= 1);
+        }
+        let covered: u32 = panels
+            .iter()
+            .map(|rect| u32::from(rect.width) * u32::from(rect.height))
+            .sum();
+        let total_width = width - 2 - 2 * (columns as u16 - 1);
+        let total_height = viewport.bottom() - panels[0].y - (4 / columns as u16 - 1);
+        assert_eq!(covered, u32::from(total_width) * u32::from(total_height));
+    }
+}

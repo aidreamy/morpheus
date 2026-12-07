@@ -48,9 +48,10 @@ mod commands;
 mod compaction;
 mod dialogs;
 mod download;
-mod explorer_menu;
 pub(crate) mod events;
+mod explorer_menu;
 mod gateway_recommendation;
+mod issues;
 mod keys;
 /// Right Panel feed for the MAIN agent in `/agents` mode: translates main-
 /// loop `HarnessEvent`s into the `SubagentEvent`s the subagent window
@@ -139,6 +140,7 @@ enum AppMode {
     InternalTools,
     AddProvider,
     Settings,
+    Issues,
     Download,
     Router,
     #[cfg(feature = "embed")]
@@ -246,6 +248,8 @@ pub struct App {
     pub add_provider_view: AddProviderView,
     pub show_add_provider: bool,
     pub settings_view: SettingsView,
+    issues_view: crate::routes::issues::IssuesView,
+    show_issues: bool,
     download_view: DownloadView,
     show_download: bool,
     /// None: agent picker; Some(None): add summarizer; Some(Some(i)): edit.
@@ -899,6 +903,8 @@ impl App {
             add_provider_view: AddProviderView::new(),
             show_add_provider: false,
             settings_view: SettingsView::new(),
+            issues_view: crate::routes::issues::IssuesView::default(),
+            show_issues: false,
             download_view: DownloadView::new(),
             show_download: false,
             summarization_model_edit: None,
@@ -1142,6 +1148,9 @@ impl App {
 
     // RAG helper methods (cfg-gated at method level, always compiles)
     fn mode(&self) -> AppMode {
+        if self.show_issues {
+            return AppMode::Issues;
+        }
         #[cfg(feature = "embed")]
         if self.show_rag {
             return AppMode::Rag;
@@ -1177,8 +1186,8 @@ impl App {
                 if self.handle_events()? {
                     break;
                 }
-                // If stop was requested, skip this render to respond instantly.
-                if self.stop_signal.load(Ordering::Relaxed) {
+                // An agent stop can still be set when the issues route opens.
+                if !self.show_issues && self.stop_signal.load(Ordering::Relaxed) {
                     self.poll_events();
                     continue;
                 }
@@ -1196,7 +1205,7 @@ impl App {
                     if event::poll(wait)? && self.handle_events()? {
                         break 'main;
                     }
-                    if self.stop_signal.load(Ordering::Relaxed) {
+                    if !self.show_issues && self.stop_signal.load(Ordering::Relaxed) {
                         self.poll_events();
                         continue 'main;
                     }
@@ -1546,7 +1555,7 @@ impl App {
             AppMode::InternalTools => Feature::Tools,
             AppMode::AddProvider => Feature::AddProvider,
             AppMode::Settings => Feature::Settings,
-            AppMode::Download => Feature::Other,
+            AppMode::Download | AppMode::Issues => Feature::Other,
             AppMode::Router => Feature::Other,
             #[cfg(feature = "embed")]
             AppMode::Rag => Feature::Rag,

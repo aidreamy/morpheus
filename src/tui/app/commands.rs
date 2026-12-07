@@ -1458,6 +1458,8 @@ impl App {
             self.show_add_provider = true;
         } else if cmd.name == "settings" {
             self.show_settings = true;
+        } else if cmd.name == "issues" {
+            self.open_issues();
         } else if cmd.name == "download" {
             self.open_download();
         } else if cmd.name == "tools" {

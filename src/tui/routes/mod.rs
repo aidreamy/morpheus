@@ -1,5 +1,6 @@
 pub mod add_provider;
 pub mod download;
+pub mod issues;
 #[cfg(feature = "embed")]
 pub mod rag;
 pub mod router;

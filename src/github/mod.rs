@@ -57,6 +57,7 @@
 //! ```
 
 mod client;
+pub mod dashboard;
 mod observer;
 mod policy;
 
@@ -71,6 +72,12 @@ use std::num::NonZeroU64;
 pub struct Repository {
     owner: String,
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RepositoryMetadata {
+    pub id: NonZeroU64,
+    pub private: bool,
 }
 
 impl Repository {
@@ -97,6 +104,13 @@ impl Repository {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn from_slug(slug: &str) -> Result<Self, GitHubClientError> {
+        let (owner, name) = slug
+            .split_once('/')
+            .ok_or(GitHubClientError::InvalidRepository)?;
+        Self::new(owner, name)
     }
 }
 

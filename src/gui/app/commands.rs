@@ -33,6 +33,7 @@ fn unavailable(command: Command) -> Option<&'static str> {
         Command::Confidence => Some("External agent panes are available in the terminal."),
         Command::Undo => Some("Session revert points are available in the terminal."),
         Command::Download => Some("The local model installer is available in the terminal."),
+        Command::Issues => Some("The issues dashboard is available in the terminal."),
         Command::Voice => Some("Automatic speech is available in voice-enabled terminal builds."),
         Command::Background | Command::Wallpaper | Command::Bell | Command::Spinner => {
             Some("This command controls the terminal interface.")

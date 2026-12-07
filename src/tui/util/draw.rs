@@ -5,6 +5,26 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub const SECTION_PAD: u16 = 2;
 pub const SECTION_ITEM_INDENT: u16 = 2;
 
+/// Route header controls use text alone, with the same hover and focus ink.
+pub fn draw_route_header_link(
+    buf: &mut Buffer,
+    area: ratatui::layout::Rect,
+    label: &str,
+    theme: &crate::theme::Theme,
+    active: bool,
+) {
+    if !area.is_empty() {
+        let ink = if active { theme.text } else { theme.text_muted };
+        buf.set_stringn(
+            area.x,
+            area.y,
+            label,
+            usize::from(area.width),
+            Style::default().fg(crate::theme::rgba_color(ink)),
+        );
+    }
+}
+
 /// Wrap at spaces or split words that exceed the available display width.
 pub fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 {

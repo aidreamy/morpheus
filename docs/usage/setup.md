@@ -55,6 +55,7 @@ sessions and caches; it does not change the location of `setup.json`.
 | `voice` | `/settings` → Voice, `speak` builds only | Local text-to-speech speaker, language and pace |
 | `lsp` | `/settings` → Environment | Language-server integration |
 | `mcp` | `/settings` → Integrations | External MCP servers |
+| `github` | `/settings` → Integrations | Repository for the issue dashboard |
 | `editor` | `/settings` → Environment | Editor opened by the file explorer |
 | `telemetry` | `/settings` → General | Usage telemetry (one-time consent box on first run) |
 | `whatsapp` | `/settings` → WhatsApp | Who may use the agent over `morpheus whatsapp` |
@@ -342,6 +343,18 @@ synthesis reloads it.
 | `editor` | `""` | `/settings` → Environment → Editor. Empty auto-detects `nvim`, then `vim`, then `nano`; otherwise use a command such as `nvim -u NONE` or `code -w`. |
 | `telemetry` | `true` | `/settings` → General → Telemetry. This is opt-out and applies on the next launch; `MORPHEUS_TELEMETRY=off` disables it. CI is always off. |
 | `telemetry_prompted` | `false` | Records that the one-time first-run telemetry consent box was answered. The box asks once; the answer is stored in `telemetry`. |
+
+### GitHub
+
+Use `/settings` → **Integrations** → **GitHub repository** to set
+`github.repository` to `owner/repository`. An empty value uses the GitHub
+origin of the main agent's checkout.
+
+Public repositories can use anonymous access. For private repositories,
+configure **GitHub access token** with read access to Issues and Pull requests.
+The token is saved in the OS keyring. Submit an empty token field to clear it.
+At runtime, Morpheus uses `MORPHEUS_GITHUB_TOKEN`, the saved token, `GH_TOKEN`,
+or `GITHUB_TOKEN`, in that order.
 
 ### `mcp`
 

@@ -59,6 +59,7 @@ pub struct Setup {
     /// Registered MCP servers (empty when the user never added one, so
     /// legacy files without the section keep loading unchanged).
     pub mcp: McpConfig,
+    pub github: GitHubSettings,
     /// User-registered ACP sub-agent harnesses (Settings screen). Each entry
     /// maps a public agent name to its launch command (`command args…`, the
     /// ACP registry's own convention). Empty when the user never registered
@@ -132,6 +133,7 @@ impl Default for Setup {
             decision: DecisionConfig::default(),
             lsp: true,
             mcp: McpConfig::default(),
+            github: GitHubSettings::default(),
             acp_agents: Vec::new(),
             native_transport: NativeTransport::default(),
             agent_confidence: Default::default(),
@@ -147,6 +149,13 @@ impl Default for Setup {
 }
 
 // Categories
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitHubSettings {
+    /// Empty uses the current project's GitHub origin. Credentials live in the keyring.
+    pub repository: String,
+}
 
 /// Voice output preferences (`setup.json` → `voice`).
 ///

@@ -85,6 +85,20 @@ impl App {
             || self.queue_choice_dialog.visible
             || self.free_gateway_dialog.visible;
 
+        if matches!(self.mode(), AppMode::Issues) && !self.dialog.visible() {
+            let header = event_type == MouseEventType::Up
+                && button == MouseButton::Left
+                && self
+                    .back_link_area
+                    .is_some_and(|area| area.contains((x, y).into()));
+            if header {
+                self.run_issues_action(crate::routes::issues::Action::Back);
+            } else if let Some(action) = self.issues_view.mouse(&mouse) {
+                self.run_issues_action(action);
+            }
+            return Ok(true);
+        }
+
         // The explorer's context menu floats above the panel and the chat:
         // while it is open it owns the pointer, and any modal box above it
         // simply closes it. A right press outside is deliberately NOT
@@ -2119,6 +2133,12 @@ impl App {
                     }
                     Some(crate::routes::settings::SettingsAction::OpenEditorInput) => {
                         self.open_editor_input();
+                    }
+                    Some(crate::routes::settings::SettingsAction::OpenGitHubRepositoryInput) => {
+                        self.open_github_repository_input();
+                    }
+                    Some(crate::routes::settings::SettingsAction::OpenGitHubTokenInput) => {
+                        self.open_github_token_input();
                     }
                     Some(crate::routes::settings::SettingsAction::OpenSkillsInput) => {
                         self.open_skills_input();

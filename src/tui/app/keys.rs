@@ -113,6 +113,18 @@ impl App {
                 return Ok(false);
             }
 
+            // The dashboard owns ordinary navigation while it covers the
+            // session. Chat selections and pane focus keep their state.
+            if matches!(self.mode(), AppMode::Issues)
+                && !self.dialog.visible()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                if let Some(action) = self.issues_view.key(key) {
+                    self.run_issues_action(action);
+                }
+                return Ok(false);
+            }
+
             // Explorer right-click menu: a light popup, so modal boxes (and
             // the question/permission requests, which are not part of
             // `modal_box_open`) outrank it. Arrow keys move, Enter picks,
@@ -1043,6 +1055,12 @@ impl App {
                             }
                             Some(crate::routes::settings::SettingsAction::OpenEditorInput) => {
                                 self.open_editor_input();
+                            }
+                            Some(crate::routes::settings::SettingsAction::OpenGitHubRepositoryInput) => {
+                                self.open_github_repository_input();
+                            }
+                            Some(crate::routes::settings::SettingsAction::OpenGitHubTokenInput) => {
+                                self.open_github_token_input();
                             }
                             Some(crate::routes::settings::SettingsAction::OpenSkillsInput) => {
                                 self.open_skills_input();

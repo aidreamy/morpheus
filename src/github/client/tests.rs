@@ -311,7 +311,7 @@ async fn rejects_cross_origin_navigation_cyclic_pages_and_partial_results() {
     let (address, server) = serve(vec![first, limited]).await;
     assert!(matches!(
         client(address).list_issues(&repo()).await,
-        Err(GitHubClientError::Http(StatusCode::TOO_MANY_REQUESTS))
+        Err(GitHubClientError::RateLimited)
     ));
     server.await.unwrap();
 }
@@ -520,4 +520,219 @@ async fn malformed_missing_duplicate_and_truncated_verdicts_never_clear_a_report
             ObservationFailure::PayloadTooLarge
         ))
     );
+}
+
+#[tokio::test]
+async fn repository_metadata_supplies_the_stable_history_key_and_visibility() {
+    let (address, server) = serve(vec![Reply::json(json!({"id": 514, "private": true}))]).await;
+    let metadata = client(address).repository_metadata(&repo()).await.unwrap();
+    assert_eq!(metadata.id, id(514));
+    assert!(metadata.private);
+    let requests = server.await.unwrap();
+    assert!(
+        requests[0]
+            .header
+            .starts_with("GET /repos/morpheus/demo HTTP/")
+    );
+}
+
+#[tokio::test]
+async fn private_history_permissions_can_be_checked_without_a_recent_pull_request() {
+    let mut denied = Reply::json(json!({"message": "permission denied"}));
+    denied.status = "403 Forbidden";
+    let (address, server) = serve(vec![Reply::json(json!([])), denied]).await;
+    let client = client(address);
+    assert!(client.check_pull_request_access(&repo()).await.is_ok());
+    assert!(matches!(
+        client.check_pull_request_access(&repo()).await,
+        Err(GitHubClientError::Http(StatusCode::FORBIDDEN))
+    ));
+    assert!(server.await.unwrap().iter().all(|request| {
+        request
+            .header
+            .starts_with("GET /repos/morpheus/demo/pulls?per_page=1 HTTP/")
+    }));
+}
+
+#[tokio::test]
+async fn dashboard_collects_closed_issue_history_and_recent_pr_feedback() {
+    use crate::github::dashboard::RowAction;
+    use chrono::TimeZone;
+
+    let report = |number, title, body, state| {
+        json!({
+            "id": number, "number": number, "title": title, "body": body,
+            "html_url": "https://untrusted.example/issue", "user": human(), "state": state,
+        })
+    };
+    let mut pull = report(12, "Update parser", "", "closed");
+    pull["pull_request"] = json!({});
+    let issue_one = report(
+        7,
+        "[Parser] Regression: session restore",
+        "Actual behavior: empty session\nExpected behavior: existing messages are restored\nSwallows the error while restoring.",
+        "open",
+    );
+    let issue_two = report(
+        8,
+        "Failed import",
+        "## Expected behavior\n<!-- fill this in -->\n_No response_\nSwallows the error while importing.",
+        "closed",
+    );
+    let echoed = json!({
+        "id": 10, "html_url": "https://github.com/morpheus/demo/pull/12#issuecomment-10",
+        "body": "Swallows the error on parse failure.", "user": bot(), "created_at": "2026-12-01T00:00:00Z",
+    });
+    let inline = json!({
+        "id": 11, "html_url": "https://github.com/morpheus/demo/pull/12#discussion_r11",
+        "body": "Swallows the error on parse failure.", "user": bot(), "path": "src/parser.rs",
+        "line": 15, "updated_at": "2026-12-01T00:00:00Z",
+    });
+    let withdrawn = json!({
+        "id": 13, "html_url": "https://github.com/morpheus/demo/pull/12#pullrequestreview-13",
+        "body": "Silently fails and ignores an error.", "state": "COMMENTED",
+        "user": bot(), "submitted_at": "2026-10-01T00:00:00Z",
+    });
+    let (address, server) = serve(vec![
+        Reply::json(json!([pull, issue_one, issue_two])),
+        Reply::json(json!([echoed])),
+        Reply::json(json!([withdrawn])),
+        Reply::json(json!([inline])),
+        Reply::json(json!([])),
+        Reply::json(json!([
+            {"id": 80, "event": "reopened", "created_at": "2026-11-25T00:00:00Z"},
+            {"id": 80, "event": "reopened", "created_at": "2026-11-25T00:00:00Z"},
+            {"id": 81, "event": "closed", "created_at": "2026-11-26T00:00:00Z"},
+            {"id": 82, "event": "reopened", "created_at": "2026-10-31T00:00:00Z"}
+        ])),
+    ])
+    .await;
+    let now = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap();
+    let data = client(address).dashboard(&repo(), now).await.unwrap();
+    let requests = server.await.unwrap();
+    assert!(requests[0].header.contains("state=all"));
+    assert!(requests[0].header.contains("since=2026-11-08"));
+    assert!(requests[1].header.contains("/issues/12/comments?"));
+    assert!(requests[5].header.contains("/issues/8/events?"));
+    assert_eq!((data.reviews.checked, data.histories.checked), (1, 2));
+    let [practices, regressions, reopened, clarify] = data.panels;
+    assert_eq!(practices.rows.len(), 1);
+    assert_eq!(practices.rows[0].summary, "3 hits · 2 issues / 1 PR");
+    assert_eq!(
+        practices.rows[0].evidence[0].url,
+        "https://github.com/morpheus/demo/pull/12#discussion_r11"
+    );
+    assert!(matches!(practices.rows[0].action, RowAction::Rule(_)));
+    assert_eq!(regressions.rows[0].summary, "#7 · coverage to verify");
+    assert_eq!(
+        regressions.rows[0].evidence[0].url,
+        "https://github.com/morpheus/demo/issues/7"
+    );
+    assert_eq!(reopened.title_count, "1 event");
+    assert_eq!(reopened.rows[0].summary, "#8 · 1 reopening");
+    assert_eq!(clarify.rows[0].summary, "#7 · Reproduction");
+}
+
+#[tokio::test]
+async fn dashboard_maps_guest_denials_and_authenticated_rate_limits() {
+    use crate::github::dashboard::SourceProblem;
+
+    for (token, status, headers, message, expected) in [
+        (
+            None,
+            "403 Forbidden",
+            "",
+            "denied",
+            SourceProblem::AccountRequired,
+        ),
+        (
+            None,
+            "403 Forbidden",
+            "x-ratelimit-remaining: 0\r\n",
+            "limited",
+            SourceProblem::AccountRequired,
+        ),
+        (
+            None,
+            "429 Too Many Requests",
+            "",
+            "limited",
+            SourceProblem::AccountRequired,
+        ),
+        (
+            Some("fixture"),
+            "401 Unauthorized",
+            "",
+            "bad credentials",
+            SourceProblem::CredentialsRejected,
+        ),
+        (
+            Some("fixture"),
+            "403 Forbidden",
+            "",
+            "denied",
+            SourceProblem::AccessDenied,
+        ),
+        (
+            Some("fixture"),
+            "403 Forbidden",
+            "retry-after: 60\r\n",
+            "limited",
+            SourceProblem::RateLimited,
+        ),
+        (
+            Some("fixture"),
+            "403 Forbidden",
+            "x-ratelimit-remaining: 5\r\n",
+            "You have exceeded a secondary rate limit.",
+            SourceProblem::RateLimited,
+        ),
+    ] {
+        let mut denied = Reply::json(json!({"message": message}));
+        denied.status = status;
+        denied.headers.push_str(headers);
+        let (address, server) = serve(vec![denied]).await;
+        let client =
+            GitHubClient::with_base(Url::parse(&format!("http://{address}/")).unwrap(), token)
+                .unwrap();
+        let result = client
+            .dashboard(&repo(), chrono::Utc::now())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            SourceProblem::from_request(&result, token.is_some()),
+            expected
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dashboard_preserves_partial_results_and_stops_requests_after_a_guest_rate_limit() {
+    use crate::github::dashboard::SourceProblem;
+
+    let mut limited = Reply::json(json!({"message": "untrusted service error"}));
+    limited.status = "403 Forbidden";
+    limited.headers.push_str("x-ratelimit-remaining: 0\r\n");
+    let (address, server) = serve(vec![
+        Reply::json(json!([
+            {"id": 105, "number": 1, "title": "Issue", "state": "open", "html_url": "https://github.com/issue", "user": human()},
+            {"id": 106, "number": 2, "title": "Pull request", "state": "open", "html_url": "https://github.com/pull", "user": human(), "pull_request": {}}
+        ])),
+        limited,
+    ]).await;
+    let client =
+        GitHubClient::with_base(Url::parse(&format!("http://{address}/")).unwrap(), None).unwrap();
+    let dashboard = client.dashboard(&repo(), chrono::Utc::now()).await.unwrap();
+    assert_eq!(
+        dashboard.reviews.error,
+        Some(SourceProblem::AccountRequired)
+    );
+    assert_eq!(
+        dashboard.histories.error,
+        Some(SourceProblem::AccountRequired)
+    );
+    assert_eq!(dashboard.histories.candidates, 1);
+    assert_eq!(dashboard.panels[3].rows.len(), 1);
+    server.await.unwrap();
 }

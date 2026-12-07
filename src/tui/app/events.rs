@@ -207,7 +207,7 @@ impl App {
     /// Dispatch a single input event. Returns `Ok(true)` when the app should
     /// quit. Extracted from `handle_events` so a whole buffered batch can be
     /// drained with the same per-event semantics.
-    fn process_event(&mut self, event: Event) -> io::Result<bool> {
+    pub(super) fn process_event(&mut self, event: Event) -> io::Result<bool> {
         match event {
             Event::Key(key) => {
                 if key.kind == KeyEventKind::Press {
@@ -239,6 +239,7 @@ impl App {
                         | DialogType::CacheTtlInput {
                             input, cursor_pos, ..
                         }
+                        | DialogType::GitHubRepositoryInput { input, cursor_pos }
                         | DialogType::CheckupMinConfidenceInput {
                             input, cursor_pos, ..
                         }

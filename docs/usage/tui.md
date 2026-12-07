@@ -32,6 +32,7 @@ Type `/` to open the command menu and keep typing to filter it.
 | `/providers` | Add a provider and enter its API key. |
 | `/router` | Fallback chain and the fallback prompt corrector. |
 | `/settings` | Every persistent setting, grouped by section. |
+| `/issues` | Issue and review metrics dashboard for the current project. |
 | `/tools` | Enable or disable internal tools. |
 | `/toolcall` | How tool calls are sent: native structured calls, or inline JSON text. |
 | `/agents` | Split the chat into agent panes. |
@@ -51,6 +52,38 @@ Type `/` to open the command menu and keep typing to filter it.
 With an `/agents` split open, the focused pane serves its own command list (the
 external agent's native commands); the Morpheus commands above apply to the main
 agent and to app-wide state.
+
+## Issues dashboard
+
+Open `/issues` for recurring practices, reported regressions, reopened issues,
+and open reports that may need clarification. The cards show recent GitHub
+activity from the last 30 UTC calendar days. Coverage counters show how many
+recent PRs and issue histories were checked. Use **Refresh** to update the
+snapshot in the background. The cards appear immediately with underscores for
+unknown values. A saved public snapshot supplies counts while GitHub responds.
+Private history becomes available once GitHub confirms read access to issues
+and pull requests. Fresh results include findings and their actions below
+each graph. Select a finding to open its evidence or **How counted** to see
+what qualifies for that metric.
+
+**History** shows UTC monthly measurements from the local SQLite database.
+Practice hits and regressions count once when first observed. Reopening counts
+are observed minimums grouped by GitHub event date. The clarification count is
+the latest sampled count in each month. History records coverage alongside the
+data. An underscore marks an unmeasured value, and `≥` marks a minimum observed
+count. The database builds history from captures and keeps chart summaries
+without report bodies, evidence excerpts or credentials.
+
+Practice and regression signals come from a local catalog and report text.
+The dashboard marks regression coverage as something to verify in the tests.
+
+**Preview rule** shows a local guidance rule before **Apply rule** appends it to
+the main agent checkout's `AGENTS.md` or creates the file. Rule editing is
+available when that checkout's GitHub origin matches the dashboard repository.
+The other cards offer drafts you can review and copy.
+
+Configure the repository and access token in **/settings → Integrations**.
+[GitHub settings](setup.md#github)
 
 ## Keyboard shortcuts
 

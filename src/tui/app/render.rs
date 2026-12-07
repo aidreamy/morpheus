@@ -39,6 +39,7 @@ impl App {
             (self.animation_tick_remainder + delta_time.max(0.0)).min(4.0 / 30.0);
         let animation_ticks = (self.animation_tick_remainder * 30.0) as u32;
         self.animation_tick_remainder -= f64::from(animation_ticks) / 30.0;
+        self.issues_view.tick(animation_ticks);
         // TODO completion strike-through: advance the per-item frame counters
         // (holds 2 frames, sweeps left-to-right over 12). Trailing frames are
         // consumed too - while a sweep runs the panel redraws every tick; when
@@ -82,6 +83,7 @@ impl App {
         live = live || agent_spinner_live;
         live = live || (self.prompt_correction_active && !agent_spinner_live);
         live = live || self.rag_spinner_active();
+        live = live || (self.show_issues && self.issues_view.is_refreshing());
         live = live || has_active_spinner;
         live = live || has_active_pane_spinner;
         // Free-gateway recommendation: its fake-streaming text advances per
@@ -157,22 +159,14 @@ impl App {
                     1,
                 )
             });
-            let back_link_fg = if let Some(link_area) = back_link_area
-                && self.last_mouse_x >= link_area.x
-                && self.last_mouse_x < link_area.right()
-                && self.last_mouse_y >= link_area.y
-                && self.last_mouse_y < link_area.bottom()
-            {
-                rgba_color(self.theme.text)
-            } else {
-                rgba_color(self.theme.text_muted)
-            };
-            let header_style = Style::default().fg(back_link_fg);
-            for (i, ch) in title_chars.iter().enumerate() {
-                if let Some(cell) = buf.cell_mut((area.x + 1 + i as u16, area.y)) {
-                    cell.set_char(*ch);
-                    cell.set_style(header_style);
-                }
+            if let Some(link) = back_link_area {
+                crate::util::draw::draw_route_header_link(
+                    buf,
+                    link,
+                    BACK_LINK_TEXT,
+                    &self.theme,
+                    link.contains((self.last_mouse_x, self.last_mouse_y).into()),
+                );
             }
             self.back_link_area = back_link_area;
 
@@ -675,6 +669,21 @@ impl App {
                     let settings_area = self.settings_route_area(area);
                     self.settings_view
                         .render(buf, settings_area, &self.theme, &self.setup);
+                }
+                AppMode::Issues => {
+                    self.prompt_view.blur();
+                    let route_area = Rect::new(
+                        main_area.x,
+                        area.y.saturating_add(2),
+                        main_area.width,
+                        area.height.saturating_sub(3),
+                    );
+                    self.issues_view.render(
+                        buf,
+                        route_area,
+                        Rect::new(area.x, area.y, area.width, 1),
+                        &self.theme,
+                    );
                 }
                 AppMode::Download => {
                     self.prompt_view.blur();

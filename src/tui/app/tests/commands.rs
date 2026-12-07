@@ -5923,3 +5923,41 @@ async fn confidence_with_a_shared_agent_model_stays_with_the_pane() {
     );
     assert_eq!(app.pane_profile(split, 1).unwrap().confidence, None);
 }
+
+#[tokio::test]
+async fn issues_and_settings_open_independently_from_the_slash_menu() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let project = tempfile::tempdir().unwrap();
+    let mut app = App::new(project.path().to_string_lossy().into_owned());
+    let menu = crate::ui::slash_menu::SlashMenu::morpheus_commands();
+    let issue = menu.iter().find(|item| item.name == "issues").unwrap();
+    app.run_slash_command(issue);
+    assert!(matches!(app.mode(), super::super::AppMode::Issues));
+    app.run_issues_action(crate::routes::issues::Action::Back);
+    assert!(!app.show_issues);
+    app.run_slash_command(&slash_cmd("settings"));
+    assert!(matches!(app.mode(), super::super::AppMode::Settings));
+    app.open_github_repository_input();
+    app.process_event(crossterm::event::Event::Paste("morpheus/exampleá".into()))
+        .unwrap();
+    for key in [KeyCode::Left, KeyCode::Delete, KeyCode::Enter] {
+        app.process_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(key, crossterm::event::KeyModifiers::NONE),
+        ))
+        .unwrap();
+    }
+    assert_eq!(app.setup.github.repository, "morpheus/example");
+    assert_eq!(
+        morpheus::setup::Setup::load().github.repository,
+        "morpheus/example"
+    );
+    assert!(!app.save_github_repository("not-a-repository".into()));
+    assert_eq!(app.setup.github.repository, "morpheus/example");
+    app.process_key_event(crossterm::event::KeyEvent::new(
+        KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    ))
+    .unwrap();
+    assert!(matches!(app.mode(), super::super::AppMode::Session));
+}

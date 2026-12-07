@@ -139,6 +139,7 @@ aiface = "0.3.1"
 morpheus-sdk = { path = "crates/morpheus-sdk", version = "0.1.6" }
 # toml = "1.1"
 chrono = "0.4"
+diesel = { version = "=2.4.0", default-features = false, features = ["sqlite"] }
 log = { version = "0.4", features = ["std"] }
 dotenvy = "0.15.7"
 # System-browser handoff for the Charm gateway device sign-in (same crate and

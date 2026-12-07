@@ -638,6 +638,10 @@ pub enum DialogType {
         input: String,
         cursor_pos: usize,
     },
+    GitHubRepositoryInput {
+        input: String,
+        cursor_pos: usize,
+    },
     /// Skill-directories entry (Settings → Skill directories). The user
     /// types colon-separated source directories for the `skills_*` tools
     /// (~ expands to $HOME) or leaves it blank to fall back to `~/.skills`.
@@ -941,6 +945,10 @@ impl std::fmt::Debug for DialogType {
                 .debug_struct("CacheTtlInput")
                 .field("setting", setting)
                 .field("input", input)
+                .field("cursor_pos", cursor_pos)
+                .finish(),
+            Self::GitHubRepositoryInput { cursor_pos, .. } => f
+                .debug_struct("GitHubRepositoryInput")
                 .field("cursor_pos", cursor_pos)
                 .finish(),
             Self::EditorInput { input, cursor_pos } => f
@@ -1745,7 +1753,11 @@ impl DialogState {
                     }
                 }
             }
-            DialogType::ApiKeyInput { input, .. } => {
+            DialogType::ApiKeyInput {
+                input,
+                device_login,
+                ..
+            } => {
                 // Same box geometry as render (`render_text_input_dialog`):
                 // the Login button lives on the box's bottom row, right-aligned.
                 let box_rect = text_input_dialog_box(area, input, true);
@@ -1757,8 +1769,9 @@ impl DialogState {
                 {
                     return DialogAction::Dismissed;
                 }
-                if api_key_login_button_area(area, input)
-                    .is_some_and(|r| x >= r.x && x < r.right() && y_click == r.y)
+                if *device_login
+                    && api_key_login_button_area(area, input)
+                        .is_some_and(|r| x >= r.x && x < r.right() && y_click == r.y)
                 {
                     return DialogAction::Login;
                 }
@@ -1787,6 +1800,7 @@ impl DialogState {
             DialogType::LocalUrlInput { input, .. }
             | DialogType::CacheTtlInput { input, .. }
             | DialogType::EditorInput { input, .. }
+            | DialogType::GitHubRepositoryInput { input, .. }
             | DialogType::SkillsInput { input, .. }
             | DialogType::VoiceSpeedInput { input, .. }
             | DialogType::WhatsAppListInput { input, .. }
@@ -2459,7 +2473,11 @@ impl DialogState {
                     now,
                     &instance.cursor,
                     &format!("API Key for {provider}"),
-                    &format!("({env_var})"),
+                    &if env_var == crate::routes::issues::GITHUB_TOKEN_KEY {
+                        "Empty clears the saved token".to_owned()
+                    } else {
+                        format!("({env_var})")
+                    },
                     true,
                     input,
                     *cursor_pos,
@@ -2568,6 +2586,20 @@ impl DialogState {
                     &instance.cursor,
                     "Prompt cache duration",
                     "e.g. 30m, 1h, 1h30m - empty or \"default\" resets",
+                    false,
+                    input,
+                    *cursor_pos,
+                );
+            }
+            DialogType::GitHubRepositoryInput { input, cursor_pos } => {
+                render_text_input_dialog(
+                    buf,
+                    area,
+                    theme,
+                    now,
+                    &instance.cursor,
+                    "GitHub repository",
+                    "owner/repository · empty uses project origin",
                     false,
                     input,
                     *cursor_pos,

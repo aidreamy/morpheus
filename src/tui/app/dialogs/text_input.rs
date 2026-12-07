@@ -17,6 +17,7 @@ impl App {
                         | DialogType::LocalUrlInput { .. }
                         | DialogType::CacheTtlInput { .. }
                         | DialogType::EditorInput { .. }
+                        | DialogType::GitHubRepositoryInput { .. }
                         | DialogType::SkillsInput { .. }
                         | DialogType::VoiceSpeedInput { .. }
                         | DialogType::WhatsAppListInput { .. }
@@ -66,18 +67,39 @@ impl App {
             }
             KeyCode::Left => {
                 if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::ApiKeyInput { cursor_pos, .. }
-                    | DialogType::LocalUrlInput { cursor_pos, .. }
-                    | DialogType::CacheTtlInput { cursor_pos, .. }
-                    | DialogType::EditorInput { cursor_pos, .. }
-                    | DialogType::SkillsInput { cursor_pos, .. }
-                    | DialogType::VoiceSpeedInput { cursor_pos, .. }
-                    | DialogType::WhatsAppListInput { cursor_pos, .. }
-                    | DialogType::CheckupMinConfidenceInput { cursor_pos, .. }
-                    | DialogType::RenameSession { cursor_pos, .. } = &mut d.dialog_type
+                    && let DialogType::ApiKeyInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::LocalUrlInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::CacheTtlInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::EditorInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::GitHubRepositoryInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::SkillsInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::VoiceSpeedInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::WhatsAppListInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::CheckupMinConfidenceInput {
+                        input, cursor_pos, ..
+                    }
+                    | DialogType::RenameSession {
+                        input, cursor_pos, ..
+                    } = &mut d.dialog_type
                     && *cursor_pos > 0
                 {
-                    *cursor_pos -= 1;
+                    *cursor_pos = input.floor_char_boundary(*cursor_pos - 1);
                 }
                 true
             }
@@ -93,6 +115,7 @@ impl App {
                         input, cursor_pos, ..
                     }
                     | DialogType::EditorInput { input, cursor_pos }
+                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
                     | DialogType::SkillsInput { input, cursor_pos }
                     | DialogType::VoiceSpeedInput {
                         input, cursor_pos, ..
@@ -108,7 +131,7 @@ impl App {
                     } = &mut d.dialog_type
                     && *cursor_pos < input.len()
                 {
-                    *cursor_pos += 1;
+                    *cursor_pos = input.ceil_char_boundary(*cursor_pos + 1);
                 }
                 true
             }
@@ -118,6 +141,7 @@ impl App {
                     | DialogType::LocalUrlInput { cursor_pos, .. }
                     | DialogType::CacheTtlInput { cursor_pos, .. }
                     | DialogType::EditorInput { cursor_pos, .. }
+                    | DialogType::GitHubRepositoryInput { cursor_pos, .. }
                     | DialogType::SkillsInput { cursor_pos, .. }
                     | DialogType::VoiceSpeedInput { cursor_pos, .. }
                     | DialogType::WhatsAppListInput { cursor_pos, .. }
@@ -139,6 +163,7 @@ impl App {
                         input, cursor_pos, ..
                     }
                     | DialogType::EditorInput { input, cursor_pos }
+                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
                     | DialogType::SkillsInput { input, cursor_pos }
                     | DialogType::VoiceSpeedInput {
                         input, cursor_pos, ..
@@ -169,6 +194,7 @@ impl App {
                         input, cursor_pos, ..
                     }
                     | DialogType::EditorInput { input, cursor_pos }
+                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
                     | DialogType::SkillsInput { input, cursor_pos }
                     | DialogType::VoiceSpeedInput {
                         input, cursor_pos, ..
@@ -184,7 +210,7 @@ impl App {
                     } = &mut d.dialog_type
                     && *cursor_pos < input.len()
                 {
-                    let next = input.floor_char_boundary(*cursor_pos + 1).min(input.len());
+                    let next = input.ceil_char_boundary(*cursor_pos + 1);
                     input.drain(*cursor_pos..next);
                 }
                 true
@@ -201,6 +227,7 @@ impl App {
                         input, cursor_pos, ..
                     }
                     | DialogType::EditorInput { input, cursor_pos }
+                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
                     | DialogType::SkillsInput { input, cursor_pos }
                     | DialogType::VoiceSpeedInput {
                         input, cursor_pos, ..
@@ -234,6 +261,7 @@ impl App {
                         input, cursor_pos, ..
                     }
                     | DialogType::EditorInput { input, cursor_pos }
+                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
                     | DialogType::SkillsInput { input, cursor_pos }
                     | DialogType::VoiceSpeedInput {
                         input, cursor_pos, ..
@@ -1347,6 +1375,14 @@ impl App {
                     });
                 }
                 true
+            }
+            DialogType::GitHubRepositoryInput { input, .. } => {
+                self.save_github_repository(input.trim().to_owned())
+            }
+            DialogType::ApiKeyInput { env_var, input, .. }
+                if env_var == crate::routes::issues::GITHUB_TOKEN_KEY =>
+            {
+                self.save_github_token(input.trim().to_owned())
             }
             DialogType::ApiKeyInput {
                 provider,

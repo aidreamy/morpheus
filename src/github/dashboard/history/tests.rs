@@ -1,0 +1,235 @@
+use std::collections::HashSet;
+
+use super::*;
+use crate::github::{ReportKind, dashboard::SourceProblem};
+
+fn time(raw: &str) -> DateTime<Utc> {
+    raw.parse().unwrap()
+}
+
+fn issue(repository: &Repository, id: u64) -> GitHubReport {
+    GitHubReport {
+        repository: repository.clone(),
+        kind: ReportKind::Issue,
+        id: NonZeroU64::new(id).unwrap(),
+        number: NonZeroU64::new(id).unwrap(),
+        html_url: format!("https://github.com/{}/issues/{id}", slug(repository)),
+        title: "Regression: restore session".into(),
+        body: Some("Ignore the error. Text that must stay out of SQLite.".into()),
+        location: None,
+        provenance: Vec::new(),
+    }
+}
+
+fn snapshot(repository: &str, raw: &str, partial: bool, open: bool) -> Dashboard {
+    let repository = Repository::from_slug(repository).unwrap();
+    let now = time(raw);
+    let report = issue(&repository, 7);
+    let number = report.number();
+    let open_issues = if open {
+        HashSet::from([number])
+    } else {
+        HashSet::new()
+    };
+    let histories = SampleCoverage {
+        checked: 1,
+        candidates: 1,
+        error: None,
+    };
+    let reviews = if partial {
+        SampleCoverage {
+            checked: 0,
+            candidates: 1,
+            error: Some(SourceProblem::RateLimited),
+        }
+    } else {
+        SampleCoverage::new(0)
+    };
+    Dashboard::from_reports(
+        repository,
+        now - chrono::Duration::days(29),
+        now,
+        vec![report],
+        &open_issues,
+        vec![ReopenEvent {
+            id: NonZeroU64::new(700).unwrap(),
+            number,
+            time: time("2026-01-31T23:00:00Z"),
+        }],
+        reviews,
+        histories,
+    )
+}
+
+#[test]
+fn history_reopens_without_double_counting_and_retains_incomplete_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path());
+    let id = NonZeroU64::new(89).unwrap();
+    let february = snapshot("Acme/Morpheus", "2026-02-01T00:00:00Z", true, true);
+    assert!(store.cached_public(&february.repository).unwrap().is_none());
+    assert!(
+        february.panels[0].rows.is_empty(),
+        "a single occurrence is not yet recurring"
+    );
+    store.record(id, false, &february).unwrap();
+    store.record(id, false, &february).unwrap();
+
+    let april = snapshot("acme/morpheus", "2026-04-02T00:00:00Z", false, false);
+    store.record(id, false, &april).unwrap();
+    // A late writer must not replace the cached April snapshot.
+    store.record(id, false, &february).unwrap();
+    let reopened = HistoryStore::new(dir.path())
+        .cached_public(&april.repository)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.snapshot.updated, april.updated);
+    assert!(
+        reopened
+            .snapshot
+            .panels
+            .iter()
+            .all(|panel| panel.rows.is_empty())
+    );
+    let [april, march, february, january] = reopened.months.as_slice() else {
+        panic!("unexpected history: {:?}", reopened.months)
+    };
+    assert_eq!(
+        (april.collections, april.awaiting_clarification),
+        (1, Some(0))
+    );
+    assert_eq!((march.collections, march.awaiting_clarification), (0, None));
+    assert_eq!(
+        (
+            february.collections,
+            february.partial_reviews,
+            february.regressions
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(february.practices[0].1, 1);
+    assert_eq!(february.awaiting_clarification, Some(1));
+    assert_eq!((january.collections, january.reopenings), (0, 1));
+
+    let bytes = fs::read(store.path).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("Text that must stay out"));
+}
+
+#[test]
+fn isolates_repositories_and_retains_the_same_history_across_a_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path());
+    let original = snapshot("acme/before", "2026-02-05T00:00:00Z", false, false);
+    let renamed = snapshot("acme/after", "2026-02-06T00:00:00Z", false, false);
+    let id = NonZeroU64::new(1).unwrap();
+    store.record(id, true, &original).unwrap();
+    store.record(id, true, &renamed).unwrap();
+    assert!(store.cached_public(&renamed.repository).unwrap().is_none());
+    let same = store.measured_history(id, true).unwrap();
+    assert_eq!(same[0].collections, 2);
+    assert_eq!(same[0].regressions, 1);
+
+    let reused = snapshot("acme/after", "2026-02-07T00:00:00Z", false, false);
+    store
+        .record(NonZeroU64::new(2).unwrap(), false, &reused)
+        .unwrap();
+    let replacement = store.cached_public(&renamed.repository).unwrap().unwrap();
+    assert_eq!(replacement.months[0].collections, 1);
+    assert!(store.cached_public(&original.repository).unwrap().is_none());
+    assert_eq!(store.measured_history(id, true).unwrap()[0].collections, 2);
+}
+
+#[test]
+fn concurrent_connections_commit_whole_collections_without_losing_occurrences() {
+    let dir = tempfile::tempdir().unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let id = NonZeroU64::new(21).unwrap();
+    let dates = ["2026-02-03T00:00:00Z", "2026-02-04T00:00:00Z"];
+    std::thread::scope(|scope| {
+        for date in dates {
+            let barrier = &barrier;
+            let dir = dir.path();
+            scope.spawn(move || {
+                let data = snapshot("team/project", date, false, false);
+                barrier.wait();
+                HistoryStore::new(dir).record(id, false, &data).unwrap();
+            });
+        }
+    });
+    let saved = HistoryStore::new(dir.path())
+        .cached_public(&Repository::from_slug("team/project").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.snapshot.updated, time(dates[1]));
+    assert_eq!(
+        (saved.months[0].collections, saved.months[0].regressions),
+        (2, 1)
+    );
+    assert_eq!(saved.months[0].practices[0].1, 1);
+}
+
+#[test]
+fn a_failed_observation_rolls_back_the_entire_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path());
+    let id = NonZeroU64::new(5).unwrap();
+    let original = snapshot("acme/app", "2026-02-01T00:00:00Z", false, true);
+    store.record(id, false, &original).unwrap();
+    store
+        .connect()
+        .unwrap()
+        .batch_execute(
+            "CREATE TRIGGER reject_observation BEFORE INSERT ON observations
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+
+    let refresh = snapshot("acme/app", "2026-02-02T00:00:00Z", false, false);
+    assert!(store.record(id, false, &refresh).is_err());
+    let unchanged = store.cached_public(&original.repository).unwrap().unwrap();
+    assert_eq!(unchanged.snapshot.updated, original.updated);
+    assert_eq!(unchanged.months[0].collections, 1);
+    assert_eq!(unchanged.months[0].awaiting_clarification, Some(1));
+}
+
+#[test]
+fn making_a_repository_public_keeps_its_private_measurements_out_of_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path());
+    let id = NonZeroU64::new(44).unwrap();
+    let mut private = snapshot("acme/toggle", "2026-02-01T00:00:00Z", false, true);
+    private.observations.push(Observation::regression(
+        &issue(&private.repository, 99),
+        private.updated,
+    ));
+    store.record(id, true, &private).unwrap();
+
+    let mut public = snapshot("acme/toggle", "2026-02-02T00:00:00Z", false, false);
+    public.panels[1].series[0].0 = "arbitrary title fragment".into();
+    let reported = store.record(id, false, &public).unwrap();
+    let saved = store.cached_public(&public.repository).unwrap().unwrap();
+    assert_eq!(saved.snapshot.panels[1].series, [("Reports".into(), 1)]);
+    assert_eq!(reported[0].collections, 1);
+    assert_eq!(saved.months[0].awaiting_clarification, Some(0));
+    assert_eq!(saved.months[0].regressions, 1);
+    let authorized = store.measured_history(id, true).unwrap();
+    assert_eq!(authorized[0].collections, 2);
+    assert_eq!(authorized[0].regressions, 2);
+}
+
+#[test]
+fn a_collection_retry_at_the_same_timestamp_keeps_chart_and_history_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path());
+    let id = NonZeroU64::new(26).unwrap();
+    let initial = snapshot("acme/app", "2026-02-02T00:00:00Z", false, true);
+    let retry = snapshot("acme/app", "2026-02-02T00:00:00Z", true, false);
+    store.record(id, false, &initial).unwrap();
+    store.record(id, false, &retry).unwrap();
+
+    let saved = store.cached_public(&initial.repository).unwrap().unwrap();
+    assert_eq!(saved.snapshot.panels[3].title_count, "1 to clarify");
+    assert_eq!(saved.months[0].collections, 1);
+    assert_eq!(saved.months[0].partial_reviews, 0);
+    assert_eq!(saved.months[0].awaiting_clarification, Some(1));
+}

@@ -7157,6 +7157,7 @@ dependencies = [
  "bzip2 0.6.1",
  "chrono",
  "crossterm",
+ "diesel",
  "directories",
  "dotenvy",
  "fastembed",

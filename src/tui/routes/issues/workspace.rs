@@ -71,9 +71,11 @@ pub(super) async fn load(
     let rule_root = match matching_root {
         Some(root) => git_value(&root, &["rev-parse", "--absolute-git-dir"])
             .await
-            .map(|git_dir| RuleTarget {
-                root,
-                lock: PathBuf::from(git_dir).join("morpheus-issues-agents.lock"),
+            .map(|git_dir| {
+                RuleTarget::new(
+                    root,
+                    PathBuf::from(git_dir).join("morpheus-issues-agents.lock"),
+                )
             }),
         None => None,
     };
@@ -188,6 +190,12 @@ fn parse_remote(remote: &str) -> Option<Repository> {
 pub(super) struct RuleTarget {
     root: PathBuf,
     lock: PathBuf,
+}
+
+impl RuleTarget {
+    pub(super) fn new(root: PathBuf, lock: PathBuf) -> Self {
+        Self { root, lock }
+    }
 }
 
 pub(super) struct RulePreview {

@@ -12,6 +12,8 @@ use super::{GitHubClientError, GitHubReport, ReportKind, Repository};
 use reqwest::StatusCode;
 
 pub mod history;
+#[cfg(debug_assertions)]
+pub mod mock;
 use history::Observation;
 
 pub const WINDOW_DAYS: u64 = 30;

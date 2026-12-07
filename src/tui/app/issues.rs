@@ -8,6 +8,14 @@ use morpheus::github::Repository;
 use super::App;
 
 impl App {
+    #[cfg(debug_assertions)]
+    pub(crate) fn open_mock_issues(&mut self) -> std::io::Result<()> {
+        self.issues_view.enable_mock()?;
+        self.sidebar.open = false;
+        self.open_issues();
+        Ok(())
+    }
+
     pub(super) fn open_issues(&mut self) {
         self.show_issues = true;
         self.refresh_issues(RefreshTrigger::Background);

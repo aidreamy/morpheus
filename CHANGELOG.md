@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The TUI's `/issues` dashboard summarizes recurring development practices,
+  reported regressions, reopened issues and reports that need clarification
+  from GitHub issues and pull request feedback. Configure the repository and
+  access under Settings → Integrations. The route refreshes in the background
+  and keeps monthly history and collection coverage in a local SQLite database.
+  Review suggested `AGENTS.md` rules and draft tests, validation checklists or
+  follow-up questions from the findings. [Issues dashboard](docs/usage/tui.md#issues-dashboard)
+
+- Debug builds accept `--mock-issues` to open the interactive dashboard with
+  offline fixtures for the charts, findings and history. Rule previews can be
+  applied to a temporary `AGENTS.md`. [Development mock](docs/usage/tui.md#development-mock)
+
 - `/agents` panes now keep ONE git worktree per agent instead of a new one per
   task. `agents_worktree assign` reuses what already exists - the pane's own
   worktree, an existing worktree on that branch (so a second agent continues

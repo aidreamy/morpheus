@@ -72,6 +72,7 @@ Prints the top-level help, or the page of the named command (`update`, `paths`,
 | `-h`, `--help` | Show help. `morpheus --help update` shows the update page. |
 | `-v`, `--version` | Print the version and exit. |
 | `--check-keyring` | Report whether API-key storage in the OS keyring is working. |
+| `--mock-issues` | Open `/issues` with offline fixtures in a debug build. See [Development mock](tui.md#development-mock). |
 
 ## Examples
 

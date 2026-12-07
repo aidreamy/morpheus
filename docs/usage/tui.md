@@ -55,35 +55,57 @@ agent and to app-wide state.
 
 ## Issues dashboard
 
-Open `/issues` for recurring practices, reported regressions, reopened issues,
-and open reports that may need clarification. The cards show recent GitHub
-activity from the last 30 UTC calendar days. Coverage counters show how many
-recent PRs and issue histories were checked. Use **Refresh** to update the
-snapshot in the background. The cards appear immediately with underscores for
-unknown values. A saved public snapshot supplies counts while GitHub responds.
-Private history becomes available once GitHub confirms read access to issues
-and pull requests. Fresh results include findings and their actions below
-each graph. Select a finding to open its evidence or **How counted** to see
-what qualifies for that metric.
+Open `/issues` to review the last 30 calendar days of GitHub activity in UTC.
+Morpheus uses the main agent checkout's GitHub origin by default. To choose a
+different repository or connect a private one, use [GitHub settings](setup.md#github).
+
+The repository, date range and coverage appear above the metric cards. The
+coverage counters show how many recent pull requests and issue histories were
+checked. Use **Refresh** to update the snapshot in the background. An underscore
+marks an unmeasured value. A saved public snapshot supplies counts
+while GitHub responds.
+
+| Card | What it shows | Action |
+| --- | --- | --- |
+| Recurring practices | Repeated matches from the local development-practice catalog. | **Preview rule** drafts guidance for `AGENTS.md`. |
+| Regressions to cover | Reports that describe behavior that used to work. | **Draft test** prepares a case to verify against the repository. |
+| Reopened issues | Reopening events grouped by week. | **Draft validation** prepares a checklist for rechecking the earlier fix. |
+| Reports to clarify | Open reports missing an expected outcome or, for bugs, steps to reproduce. | **Draft question** prepares a request for the missing information. |
+
+Select a finding by its title to read its evidence. **How counted** explains
+what qualifies for each metric. Drafts can be reviewed and copied. **Apply rule**
+appends the previewed rule to the checkout's `AGENTS.md` or creates the file.
+Rule editing is available when the checkout's origin matches the dashboard
+repository.
 
 **History** shows UTC monthly measurements from the local SQLite database.
 Practice hits and regressions count once when first observed. Reopening counts
 are observed minimums grouped by GitHub event date. The clarification count is
 the latest sampled count in each month. History records coverage alongside the
 data. An underscore marks an unmeasured value, and `≥` marks a minimum observed
-count. The database builds history from captures and keeps chart summaries
-without report bodies, evidence excerpts or credentials.
+count. Private history becomes available once GitHub confirms read access to
+issues and pull requests.
 
-Practice and regression signals come from a local catalog and report text.
-The dashboard marks regression coverage as something to verify in the tests.
+Morpheus keeps the database at `issues/github.sqlite3` under the data directory
+printed by `morpheus paths`. History grows with local collections, and a
+reopening can appear under its event month even when that month precedes the
+first collection. The database stores chart summaries, counts and source
+identifiers.
 
-**Preview rule** shows a local guidance rule before **Apply rule** appends it to
-the main agent checkout's `AGENTS.md` or creates the file. Rule editing is
-available when that checkout's GitHub origin matches the dashboard repository.
-The other cards offer drafts you can review and copy.
+### Development mock
 
-Configure the repository and access token in **/settings → Integrations**.
-[GitHub settings](setup.md#github)
+Run the debug build with fixture data when working on the dashboard layout or
+interactions.
+
+```sh
+cargo run --bin morpheus -- --mock-issues
+```
+
+This opens `/issues` with a fixed sample covering all four charts, findings,
+and monthly history. **Refresh** reloads the fixture with the shared spinner.
+The sample runs offline and stays active when you leave and reopen `/issues`.
+**Apply rule** writes to a temporary `AGENTS.md` so you can try the full rule
+workflow. Run `morpheus` normally to return to live GitHub data.
 
 ## Keyboard shortcuts
 

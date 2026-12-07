@@ -6,6 +6,8 @@ use morpheus_tui::core::types::{MouseButton, MouseEvent, MouseEventType};
 use ratatui::layout::{Position, Rect};
 use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
+#[cfg(debug_assertions)]
+mod mock;
 mod palette;
 mod render;
 mod workspace;
@@ -71,6 +73,8 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct IssuesView {
+    #[cfg(debug_assertions)]
+    mock_workspace: Option<tempfile::TempDir>,
     loaded: Option<Loaded>,
     job: Option<Job>,
     error: Option<Problem>,
@@ -160,6 +164,25 @@ enum DetailPage {
 }
 
 impl IssuesView {
+    #[cfg(debug_assertions)]
+    pub fn enable_mock(&mut self) -> std::io::Result<()> {
+        self.close();
+        self.mock_workspace = Some(
+            tempfile::Builder::new()
+                .prefix("morpheus-issues-mock-")
+                .tempdir()?,
+        );
+        Ok(())
+    }
+
+    fn source_links_enabled(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if self.mock_workspace.is_some() {
+            return false;
+        }
+        true
+    }
+
     pub fn refresh(
         &mut self,
         handle: &Handle,
@@ -175,7 +198,17 @@ impl IssuesView {
         }
         let (tx, result) = oneshot::channel();
         let (publish_cache, cache) = oneshot::channel();
+        #[cfg(debug_assertions)]
+        let mock_path = self
+            .mock_workspace
+            .as_ref()
+            .map(|workspace| workspace.path().to_owned());
         let task = handle.spawn(async move {
+            #[cfg(debug_assertions)]
+            if let Some(mock_path) = mock_path {
+                let _ = tx.send(Ok(mock::load(mock_path, trigger).await));
+                return;
+            }
             let _ = tx.send(workspace::load(cwd, repository, publish_cache).await);
         });
         self.error = None;
@@ -258,7 +291,11 @@ impl IssuesView {
     }
 
     pub fn close(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            #[cfg(debug_assertions)]
+            mock_workspace: self.mock_workspace.take(),
+            ..Self::default()
+        };
     }
 
     pub fn close_overlay(&mut self) -> bool {
@@ -429,6 +466,9 @@ impl IssuesView {
             }),
             Action::Evidence(index) => self.set_page(DetailPage::Evidence(index)),
             Action::OpenGitHub(index) => {
+                if !self.source_links_enabled() {
+                    return;
+                }
                 let url = self
                     .selected_row()
                     .and_then(|row| row.evidence.get(index))

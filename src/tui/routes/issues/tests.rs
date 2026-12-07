@@ -192,20 +192,31 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
     assert_ne!(field_positions[0], field_positions[2]);
     assert_eq!(view.panel_rects.len(), 4);
 
-    let palette = super::palette::Palette::for_theme(theme.default_theme());
     let panels: Vec<_> = view.panel_rects.iter().map(|(rect, _, _)| *rect).collect();
     assert_eq!(panels[0].y, panels[1].y);
     assert_eq!(panels[2].y, panels[3].y);
     assert_eq!(panels[2].y - panels[0].bottom(), 1);
     assert_eq!(panels[2].bottom(), 40);
     assert_eq!(panels[3].right(), 119);
+    for y in 1..panels[0].y {
+        for x in 0..area.width {
+            assert_eq!(buffer[(x, y)].bg, background, "global row at {x},{y}");
+        }
+    }
 
+    let card_background = Color::Rgb(30, 30, 30);
     for (panel, metric, _) in &view.panel_rects {
-        let header = &buffer[(panel.x + 2, panel.y)];
-        assert_eq!(header.bg, palette.panel_heading);
+        let header = &buffer[(panel.x + 2, panel.y + 1)];
+        assert_eq!(header.bg, card_background);
+        for y in [panel.y, panel.bottom() - 1] {
+            for x in panel.x..panel.right() {
+                assert_eq!(buffer[(x, y)].bg, card_background);
+                assert_eq!(buffer[(x, y)].symbol(), " ");
+            }
+        }
         for y in panel.y + 1..panel.bottom() {
-            assert_eq!(buffer[(panel.x, y)].bg, palette.panel);
-            assert_eq!(buffer[(panel.right() - 1, y)].bg, palette.panel);
+            assert_eq!(buffer[(panel.x, y)].bg, card_background);
+            assert_eq!(buffer[(panel.right() - 1, y)].bg, card_background);
         }
         let lines = (panel.y..panel.bottom())
             .map(|y| {
@@ -215,6 +226,8 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
             })
             .collect::<Vec<_>>();
         let content = lines.join("\n");
+        let title = morpheus::github::dashboard::Metric::ALL[*metric].title();
+        assert!(lines[1].trim_start().starts_with(title));
         let (chart_labels, indicator, action) = match metric {
             0 => (["Occurrences", "0"], '░', "Preview rule"),
             1 => (["Reports", "0"], '░', "Draft test"),
@@ -245,6 +258,80 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
     click(&mut view, Action::ExplainMetric(0));
     let about = draw(&mut view, 120, 40);
     assert!(about.contains("two distinct occurrences"));
+}
+
+#[test]
+fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
+    use morpheus_tui::core::lib::rgba::RGBA;
+    use ratatui::style::{Color, Modifier, Style};
+
+    let mut view = fixture();
+    view.loaded.as_mut().unwrap().history.push(Month {
+        month: "2026-12".into(),
+        collections: 1,
+        ..Month::default()
+    });
+    let registry = crate::theme::ThemeRegistry::new();
+    let mut theme = registry.default_theme().clone();
+    theme.background = RGBA::from_ints(246, 246, 246, 255);
+    let background = crate::theme::rgba_color(theme.background);
+    let area = Rect::new(0, 0, 112, 40);
+    let mut buffer = Buffer::empty(area);
+    buffer.set_style(area, Style::default().bg(background));
+    view.render(
+        &mut buffer,
+        Rect::new(0, 1, 112, 39),
+        Rect::new(0, 0, 112, 1),
+        &theme,
+    );
+
+    assert_eq!(buffer[(3, 1)].bg, background);
+    assert_eq!(buffer[(3, 2)].bg, background);
+    let (rect, _) = view
+        .hits
+        .iter()
+        .find(|(_, action)| *action == Action::Detail(0, 0))
+        .unwrap();
+    let title_cell = &buffer[(rect.x, rect.y)];
+    assert_eq!(title_cell.symbol(), "F");
+    assert_eq!(title_cell.bg, Color::Rgb(30, 30, 30));
+    assert_eq!(title_cell.fg, super::palette::Palette::CARDS.text);
+
+    let history = view
+        .hits
+        .iter()
+        .find(|(_, action)| *action == Action::History)
+        .unwrap()
+        .0;
+    let draft = view
+        .hits
+        .iter()
+        .find(|(_, action)| *action == Action::PrepareRow(1, 0))
+        .unwrap()
+        .0;
+    assert_eq!(buffer[(draft.x + 1, draft.y)].bg, Color::Rgb(30, 30, 30));
+    assert!(
+        buffer[(draft.x + 1, draft.y)]
+            .modifier
+            .contains(Modifier::BOLD)
+    );
+
+    view.focus = Some(Action::History);
+    view.pointer = Some(Position::new(draft.x, draft.y));
+    let mut buffer = Buffer::empty(area);
+    buffer.set_style(area, Style::default().bg(background));
+    view.render(
+        &mut buffer,
+        Rect::new(0, 1, 112, 39),
+        Rect::new(0, 0, 112, 1),
+        &theme,
+    );
+    let history_cell = &buffer[(history.x + 1, history.y)];
+    let draft_cell = &buffer[(draft.x + 1, draft.y)];
+    assert_eq!(history_cell.bg, background);
+    assert_eq!(draft_cell.bg, Color::Rgb(30, 30, 30));
+    assert!(history_cell.modifier.contains(Modifier::UNDERLINED));
+    assert!(draft_cell.modifier.contains(Modifier::UNDERLINED));
 }
 
 #[test]
@@ -407,6 +494,88 @@ fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
     assert!(!view.is_refreshing());
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn mock_issues_preserves_route_interactions_without_touching_the_checkout() {
+    use morpheus::github::dashboard::Metric;
+
+    let project = tempfile::tempdir().unwrap();
+    let project_rules = project.path().join("AGENTS.md");
+    std::fs::write(&project_rules, "Existing checkout rules\n").unwrap();
+    let mut view = IssuesView::default();
+    view.enable_mock().unwrap();
+    let mock_rules = view
+        .mock_workspace
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("AGENTS.md");
+
+    let refresh = |view: &mut IssuesView, trigger| {
+        view.refresh(
+            &Handle::current(),
+            project.path().to_owned(),
+            "invalid-repository".into(),
+            trigger,
+        );
+    };
+    refresh(&mut view, RefreshTrigger::Background);
+    assert!(view.job.as_ref().unwrap().spinner.is_none());
+    (&mut view.job.as_mut().unwrap().task).await.unwrap();
+    view.tick(0);
+    let chart = draw(&mut view, 128, 40);
+    assert!(chart.contains("fixtures/issues-demo"));
+    assert!(chart.contains("W2 0"));
+    for metric in Metric::ALL {
+        let panel = &view.loaded.as_ref().unwrap().snapshot.panels[metric as usize];
+        assert!(!panel.rows.is_empty(), "{metric:?}");
+        assert!(
+            panel.series.iter().any(|(_, value)| *value > 0),
+            "{metric:?}"
+        );
+    }
+
+    click(&mut view, Action::History);
+    assert!(draw(&mut view, 128, 40).contains("Issues history"));
+    assert!(view.close_overlay());
+    draw(&mut view, 128, 40);
+    click(&mut view, Action::Detail(0, 0));
+    draw(&mut view, 128, 40);
+    click(&mut view, Action::Evidence(0));
+    assert!(!draw(&mut view, 128, 40).contains("Open GitHub"));
+    assert!(view.close_overlay());
+    assert!(view.close_overlay());
+    draw(&mut view, 128, 40);
+
+    click(&mut view, Action::PrepareRow(0, 0));
+    let preview = draw(&mut view, 128, 40);
+    assert!(preview.contains("Create AGENTS.md"));
+    assert!(
+        view.hits
+            .iter()
+            .any(|(_, action)| *action == Action::SaveRule)
+    );
+    assert!(!mock_rules.exists());
+    view.activate(Action::SaveRule);
+    assert!(
+        std::fs::read_to_string(&mock_rules)
+            .unwrap()
+            .contains("Silently ignored errors")
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_rules).unwrap(),
+        "Existing checkout rules\n"
+    );
+
+    view.close();
+    refresh(&mut view, RefreshTrigger::Requested);
+    assert!(view.job.as_ref().unwrap().spinner.is_some());
+    (&mut view.job.as_mut().unwrap().task).await.unwrap();
+    view.tick(0);
+    assert!(draw(&mut view, 128, 40).contains("fixtures/issues-demo"));
+    assert!(mock_rules.exists());
+}
+
 #[test]
 fn summary_values_remain_visible_in_a_narrow_terminal() {
     let mut view = fixture();
@@ -476,7 +645,7 @@ fn clarification_graph_gives_rare_nonzero_values_a_visible_segment() {
         .iter()
         .find(|(_, metric, _)| *metric == 3)
         .unwrap();
-    let color = super::palette::Palette::for_theme(theme).clarification[1];
+    let color = super::palette::Palette::CARDS.clarification[1];
     assert!(
         (panel.y..panel.bottom()).any(|y| (panel.x..panel.right()).any(|x| {
             let cell = &buffer[(x, y)];
@@ -533,15 +702,20 @@ fn a_finding_can_open_its_details_or_draft_directly_from_the_card() {
 #[test]
 fn issues_grid_distributes_the_entire_viewport_on_wide_and_stacked_layouts() {
     let theme = crate::theme::ThemeRegistry::new();
-    for (width, height, columns) in [
-        (80, 24, 2),
-        (98, 29, 2),
-        (125, 42, 2),
-        (191, 55, 2),
-        (46, 58, 1),
-        (47, 59, 1),
+    for (width, height, columns, with_status) in [
+        (80, 23, 2, false),
+        (80, 24, 2, false),
+        (80, 24, 2, true),
+        (98, 29, 2, false),
+        (125, 42, 2, false),
+        (191, 55, 2, false),
+        (46, 58, 1, false),
+        (47, 59, 1, false),
     ] {
         let mut view = fixture();
+        if with_status {
+            view.error = Some(Problem::from(SourceProblem::Unavailable));
+        }
         let mut buffer = Buffer::empty(Rect::new(0, 0, width, height));
         let viewport = Rect::new(0, 2, width, height - 3);
         view.render(
@@ -564,6 +738,11 @@ fn issues_grid_distributes_the_entire_viewport_on_wide_and_stacked_layouts() {
             if columns == 2 {
                 assert_eq!(row[1].x - row[0].right(), 2);
                 assert!(row[0].width.abs_diff(row[1].width) <= 1);
+            }
+            for rect in row {
+                assert_eq!(buffer[(rect.x + 2, rect.y)].symbol(), " ");
+                assert_ne!(buffer[(rect.x + 2, rect.y + 1)].symbol(), " ");
+                assert_eq!(buffer[(rect.x + 2, rect.bottom() - 1)].symbol(), " ");
             }
         }
         for (upper, lower) in panels

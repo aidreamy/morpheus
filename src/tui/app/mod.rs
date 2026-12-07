@@ -710,6 +710,15 @@ pub struct App {
 
 impl App {
     pub fn new(cwd: String) -> Self {
+        Self::initialize(cwd, true)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn new_without_boot_refresh(cwd: String) -> Self {
+        Self::initialize(cwd, false)
+    }
+
+    fn initialize(cwd: String, run_startup_services: bool) -> Self {
         let mut state = AppState::new();
         state.working_directory = cwd.clone();
 
@@ -832,7 +841,9 @@ impl App {
         // hard-off) and load the persistent install id. Every capture point
         // is gated on `telemetry.enabled()`; nothing records when off.
         let telemetry = morpheus::telemetry::Telemetry::resolve(setup.telemetry);
-        let telemetry_install_id = morpheus::telemetry::install_id();
+        let telemetry_install_id = run_startup_services
+            .then(morpheus::telemetry::install_id)
+            .flatten();
 
         // (tx, rx) for update-related background tasks, created here so both
         // halves can be moved into the struct below.
@@ -843,29 +854,25 @@ impl App {
         // Failed; the UI thread drains it once per frame.
         let (gateway_event_tx, gateway_event_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        // Boot-time GitHub release check: announces a newer release on the
-        // home banner. Runs in the background so startup never blocks on the
-        // network; a failed or rate-limited check simply keeps the banner
-        // hidden. The result reaches the UI thread through `update_event_tx`.
-        tokio::runtime::Handle::current().spawn({
-            let update_event_tx = update_event_tx.clone();
-            async move {
-                let release = crate::update::fetch_latest_release().await;
-                let _ = update_event_tx.send(crate::update::UpdateEvent::CheckFinished(release));
-            }
-        });
-
-        // Boot-time refresh of the models.dev catalog: keeps context windows
-        // and reasoning metadata current instead of aging with the first-ever
-        // cached copy. Runs in the background so startup never blocks on the
-        // network; a failed refresh keeps the existing cache (validated before
-        // it can replace it). Stale data beats no data.
-        tokio::runtime::Handle::current().spawn(async {
-            if !aiface::connector::refresh_pricing_catalog(crate::usage::MODELS_DEV_CACHE_DIR).await
-            {
-                log::info!("models.dev catalog refresh at boot failed; keeping cached copy");
-            }
-        });
+        if run_startup_services {
+            // Both background jobs leave the existing UI or cached catalog
+            // usable if the network is unavailable.
+            tokio::runtime::Handle::current().spawn({
+                let update_event_tx = update_event_tx.clone();
+                async move {
+                    let release = crate::update::fetch_latest_release().await;
+                    let _ =
+                        update_event_tx.send(crate::update::UpdateEvent::CheckFinished(release));
+                }
+            });
+            tokio::runtime::Handle::current().spawn(async {
+                if !aiface::connector::refresh_pricing_catalog(crate::usage::MODELS_DEV_CACHE_DIR)
+                    .await
+                {
+                    log::info!("models.dev catalog refresh at boot failed; keeping cached copy");
+                }
+            });
+        }
 
         // Records loaded from disk get fresh unique runtime ids (see
         // UsageStore::load) so they never collide in in-memory maps.

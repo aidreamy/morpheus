@@ -15,7 +15,8 @@ use super::{
 use crate::theme::Theme;
 use crate::util::draw::{draw_route_header_link, wrap_words};
 
-const MIN_SECTION_HEIGHT: u16 = 7;
+const CARD_TOP_PADDING: u16 = 1;
+const MIN_SECTION_HEIGHT: u16 = 7 + CARD_TOP_PADDING;
 const MIN_SECTION_WIDTH: u16 = 34;
 const PANEL_GAP: u16 = 1;
 const COLUMN_GAP: u16 = 2;
@@ -24,11 +25,13 @@ impl IssuesView {
     pub fn render(&mut self, buf: &mut Buffer, area: Rect, header: Rect, theme: &Theme) {
         self.hits.clear();
         self.panel_rects.clear();
+        let route_palette = Palette::for_theme(theme);
         let mut painter = Painter {
             buf,
-            palette: Palette::for_theme(theme),
+            palette: route_palette.flat_actions(),
             pointer: self.pointer,
             focus: self.focus,
+            source_links: self.source_links_enabled(),
             hits: Vec::new(),
         };
         painter.header(header, theme, self.job.as_ref(), self.overlay.is_some());
@@ -46,24 +49,28 @@ impl IssuesView {
             .iter()
             .flat_map(|text| wrap_words(text, usize::from(area.width.saturating_sub(4))))
             .collect::<Vec<_>>();
-        let context_height = (if columns == 2 { 4 } else { 6 }) + status.len() as u16;
+        let context_height = (if columns == 2 { 3 } else { 5 }) + status.len() as u16;
+        let total_bands = 4 / columns;
+        let band_stride = usize::from(MIN_SECTION_HEIGHT + PANEL_GAP);
+        let minimum_full_grid = total_bands * band_stride - usize::from(PANEL_GAP);
+        let room = usize::from(area.height.saturating_sub(context_height));
+        // The padded cards need no extra gap when all four just fit.
+        let context_gap = u16::from(room != minimum_full_grid);
         let [context, gap, body] = Layout::vertical([
             Constraint::Length(context_height),
-            Constraint::Length(1),
+            Constraint::Length(context_gap),
             Constraint::Fill(1),
         ])
         .areas(area);
         painter.activity(context, self.loaded.as_ref(), columns, &status);
-        let total_bands = 4 / columns;
-        let band_stride = usize::from(MIN_SECTION_HEIGHT + PANEL_GAP);
-        let (grid, footer) =
-            if usize::from(body.height) + usize::from(PANEL_GAP) >= total_bands * band_stride {
-                (body, Rect::ZERO)
-            } else {
-                let [grid, footer] =
-                    Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(body);
-                (grid, footer)
-            };
+        painter.palette = route_palette;
+        let (grid, footer) = if usize::from(body.height) >= minimum_full_grid {
+            (body, Rect::ZERO)
+        } else {
+            let [grid, footer] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(body);
+            (grid, footer)
+        };
         if grid.height < MIN_SECTION_HEIGHT {
             painter.text(gap, "Resize to show the metrics", painter.caption());
         } else {
@@ -72,6 +79,7 @@ impl IssuesView {
             let visible = bands * columns;
             self.panel_window = (columns, visible);
             self.panel_start = self.panel_start.min(4 - visible);
+            painter.palette = Palette::CARDS;
             for (band, (y, height)) in grid_tracks(grid.height, bands, PANEL_GAP).enumerate() {
                 for (col, (x, width)) in grid_tracks(grid.width, columns, COLUMN_GAP).enumerate() {
                     let card = Rect::new(grid.x + x, grid.y + y, width, height);
@@ -81,6 +89,7 @@ impl IssuesView {
                     self.panel_rects.push((card, index, page_size));
                 }
             }
+            painter.palette = route_palette;
             if visible < 4 {
                 let compact = footer.width < 34;
                 let mut nav = Vec::new();
@@ -146,6 +155,7 @@ struct Painter<'a> {
     palette: Palette,
     pointer: Option<Position>,
     focus: Option<Action>,
+    source_links: bool,
     hits: Vec<(Rect, Action)>,
 }
 
@@ -202,7 +212,7 @@ impl Painter<'_> {
         }
         let active = self.focus == Some(action) || self.pointer.is_some_and(|at| rect.contains(at));
         let style = if active {
-            self.selection_style()
+            style.patch(self.selection_style())
         } else {
             style
         };
@@ -214,7 +224,12 @@ impl Painter<'_> {
     }
 
     fn selection_style(&self) -> Style {
-        ink(self.palette.selected_text).bg(self.palette.selected)
+        let style = ink(self.palette.selected_text);
+        if let Some(background) = self.palette.selected {
+            style.bg(background)
+        } else {
+            style.add_modifier(Modifier::UNDERLINED)
+        }
     }
 
     fn buttons_right(&mut self, area: Rect, buttons: &[(&str, Action)]) -> Rect {
@@ -238,12 +253,29 @@ impl Painter<'_> {
     }
 
     fn activity(&mut self, rect: Rect, data: Option<&Loaded>, columns: usize, status: &[String]) {
-        let content = self.section(rect, "Issues", "", self.palette.text, self.palette.panel);
+        let aligned = Rect::new(
+            rect.x + 2,
+            rect.y,
+            rect.width.saturating_sub(4),
+            rect.height,
+        );
+        let [heading, content] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(aligned);
+        self.text(
+            heading,
+            "Issues",
+            ink(self.palette.text).add_modifier(Modifier::BOLD),
+        );
         let fields = if let Some(data) = data {
             if !data.history.is_empty() {
-                let heading = Rect::new(content.x + 6, rect.y, content.width.saturating_sub(6), 1);
-                let label = if heading.width < 7 { "Past" } else { "History" };
-                self.buttons_right(heading, &[(label, Action::History)]);
+                let history = Rect::new(
+                    heading.x + 6,
+                    heading.y,
+                    heading.width.saturating_sub(6),
+                    heading.height,
+                );
+                let label = if history.width < 7 { "Past" } else { "History" };
+                self.buttons_right(history, &[(label, Action::History)]);
             }
             let data_snapshot = &data.snapshot;
             let repo = format!(
@@ -343,28 +375,33 @@ impl Painter<'_> {
         total: &str,
         accent: Color,
         surface: Color,
+        top_padding: u16,
     ) -> Rect {
-        if rect.width < 5 || rect.height < 3 {
+        if rect.width < 5 || rect.height < top_padding + 3 {
             return Rect::ZERO;
         }
         self.buf.set_style(rect, Style::default().bg(surface));
-        self.buf.set_style(
-            line(rect, 0),
-            Style::default().bg(self.palette.panel_heading),
-        );
+        let heading = line(rect, top_padding);
+        self.buf
+            .set_style(heading, Style::default().bg(self.palette.panel_heading));
         let total_width = total.width() as u16;
         let show_total = !total.is_empty() && total_width + title.width() as u16 + 7 <= rect.width;
         let available = rect.width - 4 - if show_total { total_width + 2 } else { 0 };
         self.text(
-            Rect::new(rect.x + 2, rect.y, available, 1),
+            Rect::new(rect.x + 2, heading.y, available, 1),
             title,
             ink(accent).add_modifier(Modifier::BOLD),
         );
         if show_total {
-            let number = Rect::new(rect.right() - total_width - 2, rect.y, total_width, 1);
+            let number = Rect::new(rect.right() - total_width - 2, heading.y, total_width, 1);
             self.text(number, total, ink(self.palette.text));
         }
-        Rect::new(rect.x + 2, rect.y + 1, rect.width - 4, rect.height - 2)
+        Rect::new(
+            rect.x + 2,
+            heading.y + 1,
+            rect.width - 4,
+            rect.height - top_padding - 2,
+        )
     }
 
     fn card(&mut self, rect: Rect, index: usize, data: Option<&Loaded>, offset: usize) -> usize {
@@ -376,7 +413,8 @@ impl Painter<'_> {
             metric.title(),
             panel.map_or("_", |panel| &panel.title_count),
             accent,
-            self.palette.panel,
+            Palette::CARD_BACKGROUND,
+            CARD_TOP_PADDING,
         );
         // Both rows of cards share the viewport. Within each card, the plot
         // grows with the terminal and the list and controls stay below it.
@@ -454,7 +492,7 @@ impl Painter<'_> {
                 self.focus == Some(action) || self.pointer.is_some_and(|at| result.contains(at));
             self.text(
                 title,
-                &format!("› {}", row.title),
+                &row.title,
                 ink(if hot { accent } else { self.palette.text }),
             );
             self.text(meta, &row.summary, self.caption());
@@ -464,7 +502,7 @@ impl Painter<'_> {
                     button,
                     action_label,
                     Action::PrepareRow(index, n),
-                    ink(self.palette.text).bg(self.palette.button),
+                    ink(self.palette.text).add_modifier(Modifier::BOLD),
                 );
             } else {
                 self.text(button, action_label, self.caption());
@@ -750,7 +788,7 @@ impl Painter<'_> {
             (DetailPage::Rule(_), _) => "Append to AGENTS.md",
             (_, None) => return 0,
         };
-        let inner = self.section(rect, title, "", self.palette.text, self.palette.overlay);
+        let inner = self.section(rect, title, "", self.palette.text, self.palette.overlay, 0);
         let width = inner.width;
         let compact = width < 18;
         let mut rows: Vec<(String, Option<Action>, Style)> = Vec::new();
@@ -816,12 +854,14 @@ impl Painter<'_> {
             (DetailPage::Evidence(index), Some(row)) => {
                 if let Some(source) = row.evidence.get(*index) {
                     add_lines(&mut rows, &source.text, width, text);
-                    rows.push((String::new(), None, text));
-                    add_lines(&mut rows, &source.url, width, muted);
-                    buttons.push((
-                        if compact { "Open" } else { "Open GitHub" },
-                        Action::OpenGitHub(*index),
-                    ));
+                    if self.source_links {
+                        rows.push((String::new(), None, text));
+                        add_lines(&mut rows, &source.url, width, muted);
+                        buttons.push((
+                            if compact { "Open" } else { "Open GitHub" },
+                            Action::OpenGitHub(*index),
+                        ));
+                    }
                 }
             }
             (DetailPage::Draft, Some(row)) => {

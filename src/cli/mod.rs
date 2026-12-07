@@ -54,6 +54,8 @@ pub struct LaunchOptions {
     pub continue_last: bool,
     /// `-s <id>` / `--session <id>`: resume one specific session.
     pub session_id: Option<String>,
+    #[cfg(debug_assertions)]
+    pub mock_issues: bool,
 }
 
 /// What this process should do, resolved from `argv`.
@@ -133,6 +135,8 @@ where
             "-h" | "--help" => return Ok(Invocation::Help(help_subject(&args[index + 1..])?)),
             "-v" | "--version" => return Ok(Invocation::Version),
             "-c" | "--continue" => launch.continue_last = true,
+            #[cfg(debug_assertions)]
+            "--mock-issues" => launch.mock_issues = true,
             "-s" | "--session" => {
                 let value = args.get(index + 1).ok_or_else(|| {
                     CliError::new("a session id is required: -s <id> / --session <id>")
@@ -259,6 +263,13 @@ mod tests {
     #[test]
     fn no_arguments_starts_the_tui() {
         assert_eq!(launch(&[]), LaunchOptions::default());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn mock_issues_is_an_opt_in_for_the_tui() {
+        assert!(launch(&["--mock-issues"]).mock_issues);
+        assert!(!launch(&[]).mock_issues);
     }
 
     #[test]

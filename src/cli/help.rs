@@ -102,6 +102,11 @@ const OVERVIEW: Page = Page {
                 Row::Item("-h, --help", "Show this help"),
                 Row::Item("-v, --version", "Print the version"),
                 Row::Item("--check-keyring", "Report API-key storage status"),
+                #[cfg(debug_assertions)]
+                Row::Item(
+                    "--mock-issues",
+                    "Open the issues dashboard with development fixtures",
+                ),
             ],
         },
         Section {

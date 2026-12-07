@@ -102,6 +102,17 @@ async fn run_tui(options: cli::LaunchOptions) {
         .ok()
         .and_then(|p| p.to_str().map(String::from))
         .unwrap_or_else(|| "?".to_string());
+    #[cfg(debug_assertions)]
+    let mock_issues = options.mock_issues;
+    #[cfg(not(debug_assertions))]
+    let mock_issues = false;
+    #[cfg(debug_assertions)]
+    let mut app = if mock_issues {
+        App::new_without_boot_refresh(cwd)
+    } else {
+        App::new(cwd)
+    };
+    #[cfg(not(debug_assertions))]
     let mut app = App::new(cwd);
     if let Some(session_id) = startup_session
         && !app.open_session_at_startup(&session_id)
@@ -110,8 +121,15 @@ async fn run_tui(options: cli::LaunchOptions) {
             "morpheus: session {session_id} is already open in another morpheus process - starting a new session."
         );
     }
-    app.show_welcome_toast();
-    app.show_telemetry_consent_prompt();
+    #[cfg(debug_assertions)]
+    if mock_issues && let Err(error) = app.open_mock_issues() {
+        eprintln!("morpheus: could not open the issues mock: {error}");
+        std::process::exit(1);
+    }
+    if !mock_issues {
+        app.show_welcome_toast();
+        app.show_telemetry_consent_prompt();
+    }
     if let Err(e) = app.run() {
         eprintln!("Error: {e}");
     }
@@ -119,7 +137,9 @@ async fn run_tui(options: cli::LaunchOptions) {
     // the session summary and flush the queue. Awaited so the bounded
     // upload cannot race process exit; no-op without consent or ingest
     // configuration.
-    app.telemetry_shutdown().await;
+    if !mock_issues {
+        app.telemetry_shutdown().await;
+    }
 }
 
 /// Diagnostic for the OS credential store backing the API keys.

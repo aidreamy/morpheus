@@ -392,6 +392,10 @@ pub struct App {
     /// by `routes::session::delete` to decide whether a deleted session
     /// owns the running loop.
     pub(crate) active_loop_session_id: Option<String>,
+    /// Set when the running loop's owner is deleted: late events from that
+    /// loop must be dropped - never rerouted to the viewed session as the
+    /// legacy no-owner fallback would. Cleared when a fresh loop starts.
+    pub(crate) deleted_loop_session_id: Option<String>,
     /// Pending-queue row (render order: next-loop rows first, then
     /// next-request rows) currently under the mouse cursor - drives the
     /// opencode-style hover highlight above the prompt. Identifies the
@@ -444,6 +448,10 @@ pub struct App {
     /// one-off compaction task runs (there is no loop status to read -
     /// between loops the app is Idle). Cleared by the CompactOnDemand event.
     manual_compaction_active: bool,
+    /// The session whose `/compact` was started. The compaction task runs
+    /// outside the agent loop, so a failure must be written back HERE even
+    /// if the user switched sessions while it ran.
+    manual_compaction_session_id: Option<String>,
     /// Windows paste-burst coalescer state (see `paste_burst` module docs):
     /// tracks the cadence of plain character keys so an Enter arriving in the
     /// middle of a console-paste burst is classified as a paste artifact
@@ -967,6 +975,7 @@ impl App {
             title_generated: false,
             command_mode_turn: false,
             manual_compaction_active: false,
+            manual_compaction_session_id: None,
             paste_burst: paste_burst::PasteBurstState::default(),
             replies: std::collections::HashMap::new(),
             #[cfg(feature = "embed")]
@@ -987,6 +996,7 @@ impl App {
             todo_wakes_left: crate::types::TODO_WAKE_BUDGET,
             todo_wake_in_flight: false,
             active_loop_session_id: None,
+            deleted_loop_session_id: None,
             hovered_queue_row: None,
             queue_actions_grace_until: None,
             edit_hold_queue: None,

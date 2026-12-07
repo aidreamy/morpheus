@@ -207,7 +207,7 @@ impl Chat {
                 }
             }
             HarnessEvent::BeginAssistant => {
-                turn.reply.begin();
+                turn.reply.begin(&mut self.session);
                 return false;
             }
             HarnessEvent::ClearAssistant => {

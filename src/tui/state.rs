@@ -52,6 +52,10 @@ pub struct AppState {
     pub session_summaries: Vec<SessionSummary>,
     /// Full session cache (LRU eviction, only recently accessed sessions stored).
     pub session_cache: LruCache<String, Session>,
+    /// Session pinned for the duration of its running turn. Every cache
+    /// insertion promotes it so LRU eviction can never drop the loop owner
+    /// mid-run (its events and the terminal save resolve by id).
+    pinned_session_id: Option<String>,
     /// Pending queued messages per session id (in-memory only).
     pub pending_queues: HashMap<String, PendingQueues>,
     pub current_session_id: Option<String>,
@@ -88,6 +92,7 @@ impl AppState {
         Self {
             session_summaries: vec![],
             session_cache: LruCache::new(NonZeroUsize::new(SESSION_CACHE_SIZE).unwrap()),
+            pinned_session_id: None,
             pending_queues: HashMap::new(),
             current_session_id: None,
             status: SessionStatus::Idle,
@@ -124,6 +129,9 @@ impl AppState {
         self.session_summaries
             .retain(|s| s.session_id != session_id);
         self.session_cache.pop(session_id);
+        if self.pinned_session_id.as_deref() == Some(session_id) {
+            self.pinned_session_id = None;
+        }
         self.pending_queues.remove(session_id);
         if self
             .current_session_id
@@ -132,6 +140,36 @@ impl AppState {
         {
             self.current_session_id = None;
         }
+    }
+
+    /// Pin a session for the duration of its running turn: cache insertions
+    /// promote it first, so LRU eviction cannot drop the loop owner mid-run.
+    pub fn pin_session(&mut self, session_id: &str) {
+        self.session_cache.promote(session_id);
+        self.pinned_session_id = Some(session_id.to_string());
+    }
+
+    /// Release the turn's cache pin (the turn ended).
+    pub fn unpin_session(&mut self) {
+        self.pinned_session_id = None;
+    }
+
+    /// The session pinned for the running turn, if any.
+    #[must_use]
+    pub fn pinned_session_id(&self) -> Option<&str> {
+        self.pinned_session_id.as_deref()
+    }
+
+    /// Insert into the LRU while keeping the pinned turn owner protected:
+    /// promote the pin before the insertion so the new key becomes MRU and
+    /// the pinned session cannot be the evicted (least-recently-used) one.
+    fn put_cached(&mut self, id: String, session: Session) {
+        if let Some(pinned) = self.pinned_session_id.as_ref()
+            && pinned != &id
+        {
+            self.session_cache.promote(pinned);
+        }
+        self.session_cache.put(id, session);
     }
 
     /// Add a full session (with its messages) and a matching summary.
@@ -156,7 +194,7 @@ impl AppState {
         };
         self.session_summaries.push(summary);
         self.pending_queues.entry(session.id.clone()).or_default();
-        self.session_cache.put(session.id.clone(), session);
+        self.put_cached(session.id.clone(), session);
     }
 
     /// Add a placeholder empty session to the cache. No summary is created yet -
@@ -164,7 +202,7 @@ impl AppState {
     /// it has valid content and has been saved to disk).
     pub fn add_empty_session(&mut self, id: String, title: String, created_at: u64) {
         self.pending_queues.entry(id.clone()).or_default();
-        self.session_cache.put(
+        self.put_cached(
             id.clone(),
             Session {
                 id: id.clone(),
@@ -226,7 +264,7 @@ impl AppState {
             // And live ids must never collide with this restored transcript's
             // ids (see `seed_tool_call_seq_beyond_session`).
             crate::app::events::seed_tool_call_seq_beyond_session(&session);
-            self.session_cache.put(session_id.to_string(), session);
+            self.put_cached(session_id.to_string(), session);
             true
         } else {
             false
@@ -305,7 +343,10 @@ impl AppState {
             // open-lock so another morpheus instance can take it over. Re-selecting
             // the session already being viewed must NOT release - the claim
             // just re-verified above is the one this process keeps holding.
-            if oid != &session_id {
+            // The running turn's pinned owner keeps its lock until the turn
+            // ends: a background loop still checkpoints and saves under it,
+            // and releasing would let another process interleave that JSONL.
+            if oid != &session_id && self.pinned_session_id.as_deref() != Some(oid.as_str()) {
                 store.release_session_lock(oid);
             }
         }

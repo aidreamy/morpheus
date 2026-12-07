@@ -404,11 +404,28 @@ impl SubagentActivity {
     ///   sub-agent's own final state, and fabricating a Completed mark
     ///   would misreport unfinished work.
     pub fn seal(&mut self, completed: bool, report_body: Option<&str>) {
+        // Only the CURRENT turn's streamed answer may dedupe against the
+        // report. The opening input entry (`open_turn_input`) is the turn
+        // boundary: a turn that streamed no `Message` (tool-only work) must
+        // leave the PREVIOUS turn's archived answer untouched. Without an
+        // opening input (a history replay) the whole timeline is searched,
+        // preserving the legacy behavior.
+        let turn_start = self
+            .timeline
+            .iter()
+            .rposition(|e| {
+                matches!(
+                    e,
+                    SubagentTimelineEntry::UserMessage { .. }
+                        | SubagentTimelineEntry::AgentMessage { .. }
+                )
+            })
+            .map_or(0, |pos| pos + 1);
         if completed
-            && let Some(pos) = self
-                .timeline
+            && let Some(pos) = self.timeline[turn_start..]
                 .iter()
                 .rposition(|e| matches!(e, SubagentTimelineEntry::Message { .. }))
+                .map(|pos| pos + turn_start)
         {
             // Same raw stream on both sides: the entry holds the message's
             // UNCLAMPED live text (the flow contract - no demotion happened
@@ -664,6 +681,19 @@ impl SubagentActivity {
         // tell "the pane finished" from "the pane was cut off and this is
         // what it had". `end_turn` stays bare - the normal case carries no
         // noise.
+        //
+        // After `seal` dropped the streamed copy, the marked report lands as
+        // its OWN archival entry - never through the live coalescer, which
+        // would append it to a preceding `Message` tail (an earlier turn's
+        // answer). The marker is preserved verbatim; only the report body is
+        // truncated to the entry budget it leaves available.
+        if end == AgentCoworkerTurnEnd::Partial {
+            let marker = format!("\n\n[turn {}] ", end.as_str());
+            let budget = SUBAGENT_TEXT_ENTRY_BYTES.saturating_sub(marker.len());
+            let text = format!("{marker}{}", bounded_tail(output, budget));
+            self.push_entry(SubagentTimelineEntry::Message { text });
+            return;
+        }
         let marker = if end.is_marked() {
             format!("\n\n[turn {}] {output}", end.as_str())
         } else {
@@ -782,6 +812,38 @@ mod tests {
         assert!(matches!(
             activity.timeline.last(),
             Some(SubagentTimelineEntry::Message { text }) if text == "the report"
+        ));
+    }
+
+    #[test]
+    fn close_turn_partial_appends_its_own_entry_without_touching_the_previous_answer() {
+        let mut activity = SubagentActivity::default();
+        // Previous turn already archived: prompt + answer.
+        activity.open_turn_input("first", true);
+        activity.apply(&SubagentEvent::Message {
+            text: "first answer".to_string(),
+        });
+        activity.close_turn("first answer", AgentCoworkerTurnEnd::EndTurn);
+
+        // The current turn streamed no Message (tool-only work) and closes
+        // partial: the previous answer must survive, and the marked report
+        // must be a fresh entry rather than merging into it.
+        activity.open_turn_input("second", true);
+        activity.apply(&tool_call_event("c1", "Reading a"));
+        activity.close_turn("second partial", AgentCoworkerTurnEnd::Partial);
+
+        assert!(activity.timeline.iter().any(|e| matches!(
+            e,
+            SubagentTimelineEntry::Message { text } if text == "first answer"
+        )));
+        assert!(matches!(
+            activity.timeline.last(),
+            Some(SubagentTimelineEntry::Message { text })
+                if text == "\n\n[turn partial] second partial"
+        ));
+        assert!(matches!(
+            &activity.timeline[activity.timeline.len() - 2],
+            SubagentTimelineEntry::Tool(call) if call.status == ToolCallStatus::Completed
         ));
     }
 

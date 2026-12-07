@@ -554,6 +554,54 @@ async fn a_background_turn_writes_to_its_owner_not_the_viewed_session() {
     }
 }
 
+/// Deleting a running loop's owner must tombstone it: its late `Token` and
+/// `Reasoning` events are rejected outright instead of falling back to the
+/// viewed session (the legacy no-owner path). The viewed transcript stays
+/// untouched and no reply attempt is opened for it.
+#[tokio::test]
+async fn late_events_from_a_deleted_owner_never_reach_the_viewed_session() {
+    use morpheus::harness::HarnessEvent;
+
+    let mut app = app_with_fresh_session("loop owner");
+    let owner = app.state.current_session_id.clone().unwrap();
+    app.active_loop_session_id = Some(owner.clone());
+    app.state.status = crate::types::SessionStatus::Working;
+
+    let viewed = "viewed-idle-delete".to_string();
+    app.state
+        .add_empty_session(viewed.clone(), "viewed".into(), 0);
+    app.state.current_session_id = Some(viewed.clone());
+
+    app.delete_session(&owner);
+
+    app.event_tx.send(HarnessEvent::BeginAssistant).ok();
+    app.event_tx
+        .send(HarnessEvent::Token {
+            text: "late answer".into(),
+        })
+        .ok();
+    app.event_tx
+        .send(HarnessEvent::Reasoning {
+            text: "late reasoning".into(),
+        })
+        .ok();
+    app.poll_events();
+
+    let viewed_session = app
+        .state
+        .session_cache
+        .get(&viewed)
+        .expect("the viewed session survives");
+    assert!(
+        viewed_session.messages.is_empty(),
+        "a deleted loop's late deltas must not create or extend a bubble in the viewed session"
+    );
+    assert!(
+        !app.replies.contains_key(&viewed),
+        "a deleted loop must not begin a reply attempt in the viewed session"
+    );
+}
+
 /// A break delta that ENDS the stream still survives: the token handler stages
 /// whitespace (it must never open a bubble or churn the spinner), so the
 /// terminal handler has to flush the staged run before dropping the attempt -

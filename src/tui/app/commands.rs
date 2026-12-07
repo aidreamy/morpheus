@@ -1643,6 +1643,12 @@ impl App {
         let stop_signal = self.stop_signal.clone();
         let event_tx = self.event_tx.clone();
         self.manual_compaction_active = true;
+        // The task outlives a session switch: remember the initiating
+        // session so a failure is written back there, never into whichever
+        // chat is viewed when the event lands. Pin it so it stays cached and
+        // keeps its open-lock for the whole compaction.
+        self.manual_compaction_session_id = Some(id.clone());
+        self.state.pin_session(&id);
         self.tokio_handle.spawn(async move {
             use morpheus::harness::ManualCompactionOutcome;
             let outcome = match build_manual_compaction_harness(

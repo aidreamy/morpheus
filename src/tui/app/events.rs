@@ -287,10 +287,29 @@ impl App {
     /// attempt through this one value: resolving the VIEWED session instead is
     /// how a background turn's deltas, tool cards, find output and errors
     /// ended up in whichever chat the user had switched to.
+    ///
+    /// A loop whose owner was deleted is rejected outright: the legacy
+    /// no-owner fallback must not reroute its late events to the viewed
+    /// session.
     fn reply_owner(&self) -> Option<String> {
+        if self.deleted_loop_session_id.is_some() {
+            return None;
+        }
         self.active_loop_session_id
             .clone()
             .or_else(|| self.state.current_session_id.clone())
+    }
+
+    /// Close the running turn's owner bookkeeping: release the cache pin
+    /// (the turn is over) and, when the owner was left in the background,
+    /// its session open-lock - the viewed owner keeps its own lock.
+    fn end_loop_owner_turn(&mut self) {
+        self.state.unpin_session();
+        if let Some(owner) = self.active_loop_session_id.clone()
+            && self.state.current_session_id.as_deref() != Some(owner.as_str())
+        {
+            self.session_store.release_session_lock(&owner);
+        }
     }
 
     /// The turn is over (`Done`/`Stopped`/`Error`): finish the attempt of the
@@ -658,9 +677,16 @@ impl App {
                     // reason from its own terminal event now, so a guard stop
                     // or a cut stream arrives as `incomplete`/`partial` and
                     // can never be mistaken for a deliberate interrupt.
-                    let end = morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd::parse(
+                    let mut end = morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd::parse(
                         &stop_reason,
                     );
+                    // A request-budget stop with NO assistant text produced
+                    // nothing the requester can use: that is an incomplete
+                    // turn, not a truncation with a report. With report text
+                    // present the `Partial` reading stands.
+                    if stop_reason == "max_turn_requests" && output.trim().is_empty() {
+                        end = morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd::Incomplete;
+                    }
                     let target =
                         either_split_mut(&mut self.agents_split, &mut self.parked_agents_split);
                     if let Some(split) = target {
@@ -882,8 +908,10 @@ impl App {
                     // message opened here - never older transcript content.
                     // The attempt is keyed by the loop's owner, so a
                     // background turn never opens a bubble in the viewed chat.
-                    if let Some(sid) = self.reply_owner() {
-                        self.replies.entry(sid).or_default().begin();
+                    if let Some(sid) = self.reply_owner()
+                        && let Some(session) = self.state.session_cache.get_mut(&sid)
+                    {
+                        self.replies.entry(sid).or_default().begin(session);
                     }
                 }
                 HarnessEvent::ClearAssistant => {
@@ -1116,9 +1144,18 @@ impl App {
                     // `self.state` for the rest of the block.
                     self.set_agent_activity(crate::types::AgentActivity::Working);
                     let Some(owner) = self.reply_owner() else {
+                        // The owning loop is gone (its session was deleted):
+                        // settle the bash PTY anyway so the panel cannot keep
+                        // a Running window with no matching tool behind it.
+                        self.state
+                            .right_panel
+                            .complete_last_bash_pty(output.clone());
                         continue;
                     };
                     let Some(session) = self.state.session_cache.get_mut(&owner) else {
+                        self.state
+                            .right_panel
+                            .complete_last_bash_pty(output.clone());
                         continue;
                     };
 
@@ -1259,9 +1296,14 @@ impl App {
                     // leave the label stuck on the failed tool's state.
                     self.set_agent_activity(crate::types::AgentActivity::Working);
                     let Some(owner) = self.reply_owner() else {
+                        // The owning loop is gone (its session was deleted):
+                        // fail the bash PTY anyway so the panel cannot keep a
+                        // Running window with no matching tool behind it.
+                        self.state.right_panel.fail_last_bash_pty(error.clone());
                         continue;
                     };
                     let Some(session) = self.state.session_cache.get_mut(&owner) else {
+                        self.state.right_panel.fail_last_bash_pty(error.clone());
                         continue;
                     };
                     // The failing tool's name routes the panel failure: a
@@ -1549,11 +1591,17 @@ impl App {
 
                     // Persist the OWNING session (TUI-A), never the viewed
                     // one. Owner gone (deleted mid-run) → skip save/title.
-                    let done_target = match self.active_loop_session_id.clone() {
-                        Some(owner) => terminated_loop_save_target(Some(owner.as_str()), |id| {
-                            self.state.session_cache.contains(id)
-                        }),
-                        None => self.state.current_session_id.clone(),
+                    let done_target = if self.deleted_loop_session_id.is_some() {
+                        None
+                    } else {
+                        match self.active_loop_session_id.clone() {
+                            Some(owner) => {
+                                terminated_loop_save_target(Some(owner.as_str()), |id| {
+                                    self.state.session_cache.contains(id)
+                                })
+                            }
+                            None => self.state.current_session_id.clone(),
+                        }
                     };
                     // Persist session to disk if it has valid dialog
                     if let Some(id) = done_target
@@ -1659,6 +1707,10 @@ impl App {
                         self.state.ensure_session_summary(&id);
                     }
 
+                    // The loop ended: release the turn pin/lock BEFORE any
+                    // queued next loop starts (a fresh loop pins its own
+                    // owner).
+                    self.end_loop_owner_turn();
                     // The loop ended: leftover "next request" messages become
                     // "next agent loop" candidates, and the first one starts a
                     // fresh loop (FIFO). If nothing is queued, the work is
@@ -1727,12 +1779,23 @@ impl App {
                     }
                     // Mirror the message into the owning session's history -
                     // never into whichever session happens to be selected
-                    // after a mid-run switch.
-                    let owner_matches = self
-                        .active_loop_session_id
+                    // after a mid-run switch. The prompt is acknowledged (and
+                    // therefore recorded) in its OWNER even while another
+                    // session is viewed; only the scroll follows the view.
+                    let owner = self.active_loop_session_id.clone();
+                    let target = if self.deleted_loop_session_id.is_some() {
+                        None
+                    } else {
+                        owner
+                            .clone()
+                            .or_else(|| self.state.current_session_id.clone())
+                    };
+                    let owner_is_viewed = owner
                         .as_ref()
                         .is_none_or(|owner| self.state.current_session_id.as_ref() == Some(owner));
-                    if owner_matches && let Some(session) = self.state.current_session_mut() {
+                    if let Some(id) = target
+                        && let Some(session) = self.state.session_cache.get_mut(&id)
+                    {
                         if self.telemetry.enabled() {
                             self.session_telemetry.record_message();
                         }
@@ -1750,6 +1813,8 @@ impl App {
                             agent: None,
                             model: None,
                         });
+                    }
+                    if owner_is_viewed {
                         self.session_view.scroll_to_bottom();
                     }
                 }
@@ -1779,11 +1844,17 @@ impl App {
                     // owner is gone (deleted mid-run) skip save + toast.
                     // `None` owner = legacy path without owner tracking:
                     // fall back to the current session to preserve behavior.
-                    let save_target = match self.active_loop_session_id.clone() {
-                        Some(owner) => terminated_loop_save_target(Some(owner.as_str()), |id| {
-                            self.state.session_cache.contains(id)
-                        }),
-                        None => self.state.current_session_id.clone(),
+                    let save_target = if self.deleted_loop_session_id.is_some() {
+                        None
+                    } else {
+                        match self.active_loop_session_id.clone() {
+                            Some(owner) => {
+                                terminated_loop_save_target(Some(owner.as_str()), |id| {
+                                    self.state.session_cache.contains(id)
+                                })
+                            }
+                            None => self.state.current_session_id.clone(),
+                        }
                     };
                     if save_target.is_some() {
                         self.toast_state.show(ToastOptions {
@@ -1804,6 +1875,9 @@ impl App {
                         self.state.ensure_session_summary(&id);
                     }
 
+                    // Release the turn pin/lock before a queued next loop may
+                    // start (it pins its own owner).
+                    self.end_loop_owner_turn();
                     let started_new_loop = self.handle_loop_end(true)
                         || resume_context.is_some_and(|context| {
                             self.wake_main_agent_with_reports(Some(context))
@@ -1864,6 +1938,17 @@ impl App {
                     use crate::ui::toast::{ToastOptions, ToastVariant};
                     use morpheus::harness::ManualCompactionOutcome as Outcome;
                     self.manual_compaction_active = false;
+                    let manual_id = self.manual_compaction_session_id.take();
+                    if let Some(id) = manual_id.as_ref()
+                        && self.state.pinned_session_id() == Some(id.as_str())
+                    {
+                        self.state.unpin_session();
+                    }
+                    if let Some(id) = manual_id
+                        && self.state.current_session_id.as_deref() != Some(id.as_str())
+                    {
+                        self.session_store.release_session_lock(&id);
+                    }
                     let (title, message, variant) = match outcome {
                         Outcome::Compacted => (
                             "Compacted",
@@ -1957,6 +2042,18 @@ impl App {
                     context,
                     checkup_verdict,
                 } => {
+                    // A manual `/compact` runs OUTSIDE the agent loop and
+                    // targets the session that STARTED it. A loop error
+                    // belongs to the loop owner. Keeping the two targets
+                    // distinct stops a failed compaction in session B from
+                    // writing into the previous loop's session A (or into
+                    // whichever chat happens to be viewed).
+                    let manual = self.manual_compaction_active;
+                    let error_target = if manual {
+                        self.manual_compaction_session_id.clone()
+                    } else {
+                        self.reply_owner()
+                    };
                     if self.telemetry.enabled() {
                         // This event has no typed cause. Preserve Unknown rather
                         // than guessing a provider category from free-form text.
@@ -1967,46 +2064,52 @@ impl App {
                             &message,
                         );
                     }
-                    // The decision model's audit of a heuristic guard stop:
-                    // an improper stop is never silent.
-                    // Record-everywhere, toast-on-disagreement: the verdict
-                    // is on the terminal event for observability, but a
-                    // guard stop the model AGREES with needs no toast.
-                    if let Some(verdict) = checkup_verdict.filter(|v| v.contains("not-terminated"))
-                    {
-                        self.toast_state.show(crate::ui::toast::ToastOptions {
-                            title: Some("Termination checkup".into()),
-                            message: verdict,
-                            variant: crate::ui::toast::ToastVariant::Info,
-                            duration_ms: 6000,
-                        });
-                    }
-                    // Push error as an assistant message so it appears inline in the chat
                     let error_text = format!("Error: {message}");
-                    // The main-agent mirror records the loop error inline
-                    // (the same `Message` entry a failed pane turn shows)
-                    // and seals the turn as Failed - BEFORE the status
-                    // flips.
-                    self.mirror_main_message(&error_text);
-                    self.mirror_main_done(true);
-                    self.state.status = SessionStatus::Retry {
-                        message: message.clone(),
-                        action: None,
-                    };
-                    self.set_agent_activity(crate::types::AgentActivity::Working);
-                    self.seal_stream_attempt();
-                    // The loop died mid-flight, so any pending "only waiting
-                    // for reports" state is gone with it. (Status becomes
-                    // `Retry`, not `Idle`, so the submit gate could not fire
-                    // on a stale flag anyway - but the flag must never
-                    // describe a wait that no longer exists.)
-                    self.awaiting_pane_reports = false;
+                    // The loop terminal handling belongs ONLY to errors that
+                    // ended the agent loop. A manual compaction failure keeps
+                    // the app Idle and does not park/requeue the loop queues.
+                    if !manual {
+                        // The decision model's audit of a heuristic guard stop:
+                        // an improper stop is never silent.
+                        // Record-everywhere, toast-on-disagreement: the verdict
+                        // is on the terminal event for observability, but a
+                        // guard stop the model AGREES with needs no toast.
+                        if let Some(verdict) =
+                            checkup_verdict.filter(|v| v.contains("not-terminated"))
+                        {
+                            self.toast_state.show(crate::ui::toast::ToastOptions {
+                                title: Some("Termination checkup".into()),
+                                message: verdict,
+                                variant: crate::ui::toast::ToastVariant::Info,
+                                duration_ms: 6000,
+                            });
+                        }
+                        // Push error as an assistant message so it appears inline in the chat
+                        // The main-agent mirror records the loop error inline
+                        // (the same `Message` entry a failed pane turn shows)
+                        // and seals the turn as Failed - BEFORE the status
+                        // flips.
+                        self.mirror_main_message(&error_text);
+                        self.mirror_main_done(true);
+                        self.state.status = SessionStatus::Retry {
+                            message: message.clone(),
+                            action: None,
+                        };
+                        self.set_agent_activity(crate::types::AgentActivity::Working);
+                        self.seal_stream_attempt();
+                        // The loop died mid-flight, so any pending "only
+                        // waiting for reports" state is gone with it. (Status
+                        // becomes `Retry`, not `Idle`, so the submit gate could
+                        // not fire on a stale flag anyway - but the flag must
+                        // never describe a wait that no longer exists.)
+                        self.awaiting_pane_reports = false;
+                    }
 
-                    // The error line belongs to the loop's own transcript:
+                    // The error line belongs to the target's own transcript:
                     // pushing it into the VIEWED session would stamp another
                     // chat with a failure that is not its own.
-                    if let Some(owner) = self.reply_owner()
-                        && let Some(session) = self.state.session_cache.get_mut(&owner)
+                    if let Some(owner) = error_target.as_ref()
+                        && let Some(session) = self.state.session_cache.get_mut(owner)
                     {
                         if self.telemetry.enabled() {
                             self.session_telemetry.record_message();
@@ -2046,13 +2149,13 @@ impl App {
                     // Done/Stopped/snapshot: a prompt that never got a real
                     // answer is NOT dialog and must not pollute the sidebar
                     // with empty sessions.
-                    if let Some(id) = self.reply_owner() {
+                    if let Some(id) = error_target.as_ref() {
                         let should_save = self
                             .state
                             .session_cache
-                            .get(&id)
+                            .get(id)
                             .is_some_and(crate::session::store::is_valid_session);
-                        if should_save && let Some(session) = self.state.session_cache.get_mut(&id)
+                        if should_save && let Some(session) = self.state.session_cache.get_mut(id)
                         {
                             match context {
                                 Some(ctx) => self
@@ -2063,34 +2166,38 @@ impl App {
                         }
                     }
 
-                    // The run failed: leave the queues parked (promote leftover
+                    // Only a loop error is a loop end: release the turn
+                    // pin/lock and leave the queues parked (promote leftover
                     // next-request messages to next-loop semantics but never
                     // auto-start - the user decides when to resend).
-                    self.handle_loop_end(false);
+                    if !manual {
+                        self.end_loop_owner_turn();
+                        self.handle_loop_end(false);
 
-                    // First failure of the keyless OpenCode path (missing key
-                    // or auth rejection): offer the one-time free-gateway
-                    // recommendation. Write-once - never offered again once answered.
-                    self.maybe_offer_gateway_on_error(&message);
+                        // First failure of the keyless OpenCode path (missing key
+                        // or auth rejection): offer the one-time free-gateway
+                        // recommendation. Write-once - never offered again once answered.
+                        self.maybe_offer_gateway_on_error(&message);
 
-                    // Image-failure retry: if this turn carried images and the
-                    // provider rejected the payload, retry once with the
-                    // original locations as plain text (no image attached).
-                    if self.turn_had_images
-                        && !self.image_retry_done
-                        && !self.last_image_sources.is_empty()
-                    {
-                        self.image_retry_done = true;
-                        self.turn_had_images = false;
-                        self.pending_user_images.clear();
-                        let sources = self.last_image_sources.join("\n");
-                        let retry_msg = if self.last_submitted_msg.trim().is_empty() {
-                            sources
-                        } else {
-                            format!("{}\n{}", self.last_submitted_msg, sources)
-                        };
-                        self.last_image_sources.clear();
-                        self.start_agent_loop(retry_msg);
+                        // Image-failure retry: if this turn carried images and the
+                        // provider rejected the payload, retry once with the
+                        // original locations as plain text (no image attached).
+                        if self.turn_had_images
+                            && !self.image_retry_done
+                            && !self.last_image_sources.is_empty()
+                        {
+                            self.image_retry_done = true;
+                            self.turn_had_images = false;
+                            self.pending_user_images.clear();
+                            let sources = self.last_image_sources.join("\n");
+                            let retry_msg = if self.last_submitted_msg.trim().is_empty() {
+                                sources
+                            } else {
+                                format!("{}\n{}", self.last_submitted_msg, sources)
+                            };
+                            self.last_image_sources.clear();
+                            self.start_agent_loop(retry_msg);
+                        }
                     }
                 }
 
@@ -2277,10 +2384,12 @@ impl App {
             return;
         }
         // A manual compaction runs OUTSIDE the agent loop: its snapshot
-        // targets the session being compacted (the viewed one), not whatever
-        // owner a previous turn left recorded.
+        // targets the session being compacted (the one that STARTED it, not
+        // whatever the user switched to since), not the loop owner.
         let owner = if self.manual_compaction_active {
-            self.state.current_session_id.clone()
+            self.manual_compaction_session_id
+                .clone()
+                .or_else(|| self.state.current_session_id.clone())
         } else {
             self.reply_owner()
         };

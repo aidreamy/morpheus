@@ -48,6 +48,10 @@ pub struct ReplyAttempt {
     slot: Option<Slot>,
     leading_text: String,
     leading_reasoning: String,
+    /// Last index the attempt's slot resolved to. Reused only while that
+    /// transcript slot still holds the expected message id (a reload or a
+    /// removal can move it); otherwise the ID search takes over.
+    last_index: Option<usize>,
 }
 
 impl ReplyAttempt {
@@ -57,11 +61,17 @@ impl ReplyAttempt {
     }
 
     /// A new streaming attempt starts (`BeginAssistant`): what follows belongs
-    /// to this attempt. A live streaming target is dropped so a fresh bubble
-    /// opens; a retrying target is kept so the retried stream replaces it.
-    pub fn begin(&mut self) {
+    /// to this attempt. A live streaming target is flushed and dropped so a
+    /// fresh bubble opens; a retrying target is kept so the retried stream
+    /// replaces it.
+    pub fn begin(&mut self, session: &mut Session) {
         if matches!(self.slot, Some(Slot::Streaming(_))) {
+            // The retiring attempt's staged trailing whitespace belongs to
+            // it: flush it before the slot is dropped. The live coalescer
+            // semantics are unchanged - only the timing of the flush moves.
+            self.flush_staged(session);
             self.slot = None;
+            self.last_index = None;
         }
         self.leading_text.clear();
         self.leading_reasoning.clear();
@@ -87,7 +97,7 @@ impl ReplyAttempt {
     /// bubble.
     pub fn tool_call(&mut self, session: &mut Session) {
         self.finish(session);
-        self.begin();
+        self.begin(session);
     }
 
     /// Append an answer delta.
@@ -187,6 +197,7 @@ impl ReplyAttempt {
                 session.messages.remove(index);
             }
             self.slot = None;
+            self.last_index = None;
         }
     }
 
@@ -195,6 +206,7 @@ impl ReplyAttempt {
         self.slot = None;
         self.leading_text.clear();
         self.leading_reasoning.clear();
+        self.last_index = None;
     }
 
     /// The id of the message this attempt is targeting (streaming into, or a
@@ -220,11 +232,24 @@ impl ReplyAttempt {
     fn target(&mut self, session: &mut Session) -> (usize, bool) {
         if let Some(slot) = &self.slot {
             let id = slot.message_id().to_owned();
-            if let Some(index) = session.messages.iter().position(|m| m.id == id) {
+            // Fast path: the cached slot still holds the expected message.
+            // A reload or an earlier removal can shift the index, so the
+            // cache is never trusted without checking the id.
+            let index = self
+                .last_index
+                .filter(|&index| {
+                    session
+                        .messages
+                        .get(index)
+                        .is_some_and(|message| message.id == id)
+                })
+                .or_else(|| session.messages.iter().position(|m| m.id == id));
+            if let Some(index) = index {
                 if matches!(slot, Slot::Retrying(_)) {
                     session.messages[index].parts.clear();
                     self.slot = Some(Slot::Streaming(id));
                 }
+                self.last_index = Some(index);
                 return (index, false);
             }
         }
@@ -239,6 +264,7 @@ impl ReplyAttempt {
             model: None,
         });
         self.slot = Some(Slot::Streaming(id));
+        self.last_index = Some(index);
         (index, true)
     }
 
@@ -313,12 +339,12 @@ mod tests {
         let mut reply = ReplyAttempt::default();
         let mut session = empty_session();
         reply.append("Previous iteration", &mut session);
-        reply.begin();
+        reply.begin(&mut session);
         reply.append("Interrupted response", &mut session);
         let id = session.messages[1].id.clone();
 
         reply.retry();
-        reply.begin();
+        reply.begin(&mut session);
         assert_eq!(reply.append("    ", &mut session), ReplyEffect::Unchanged);
         assert_eq!(text(&session.messages[1]), "Interrupted response");
         assert_eq!(reply.append("code", &mut session), ReplyEffect::Changed);
@@ -334,7 +360,7 @@ mod tests {
     fn a_tool_call_discards_an_unreplaced_retry_and_opens_a_new_bubble() {
         let mut reply = ReplyAttempt::default();
         let mut session = empty_session();
-        reply.begin();
+        reply.begin(&mut session);
         reply.append("Interrupted response", &mut session);
         reply.retry();
         let stale = session.messages[0].id.clone();
@@ -363,7 +389,7 @@ mod tests {
         assert!(matches!(&session.messages[0].parts[1], Part::Text(part) if part.text == "answer"));
 
         reply.retry();
-        reply.begin();
+        reply.begin(&mut session);
         reply.reasoning("replacement", &mut session);
         reply.append("new answer", &mut session);
         assert_eq!(session.messages.len(), 1);
@@ -398,7 +424,7 @@ mod tests {
         let mut reply = ReplyAttempt::default();
         let mut session = empty_session();
         reply.append("Previous iteration", &mut session);
-        reply.begin();
+        reply.begin(&mut session);
         reply.append("Interrupted response", &mut session);
         reply.retry();
         reply.finish(&mut session);
@@ -412,7 +438,7 @@ mod tests {
     fn mid_stream_reset_keeps_the_partial_in_place() {
         let mut reply = ReplyAttempt::default();
         let mut session = empty_session();
-        reply.begin();
+        reply.begin(&mut session);
         reply.reasoning("thinking hard", &mut session);
         reply.reasoning(" about the task", &mut session);
         let staged = session.messages[0].id.clone();
@@ -439,7 +465,7 @@ mod tests {
         reply.append("first", &mut session);
         assert_eq!(session.messages.len(), 1);
 
-        reply.begin();
+        reply.begin(&mut session);
         reply.append("second attempt partial", &mut session);
         assert_eq!(
             session.messages.len(),
@@ -466,7 +492,7 @@ mod tests {
     fn a_stream_ending_on_a_break_keeps_it() {
         let mut reply = ReplyAttempt::default();
         let mut session = empty_session();
-        reply.begin();
+        reply.begin(&mut session);
         reply.append("Hello", &mut session);
 
         // The break is staged while the stream runs (it never opens a bubble
@@ -483,14 +509,34 @@ mod tests {
     }
 
     #[test]
+    fn a_new_attempt_flushes_the_retired_streams_staged_break() {
+        let mut reply = ReplyAttempt::default();
+        let mut session = empty_session();
+        reply.begin(&mut session);
+        reply.append("Hello", &mut session);
+        // The break is staged on the live attempt.
+        assert_eq!(reply.append("\n\n", &mut session), ReplyEffect::Unchanged);
+
+        // The next attempt retires the streaming slot: its staged break must
+        // land in the old message before the slot is dropped.
+        reply.begin(&mut session);
+        assert_eq!(text(&session.messages[0]), "Hello\n\n");
+        assert!(reply.streaming_message_id().is_none());
+
+        reply.append("next", &mut session);
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(text(&session.messages[1]), "next");
+    }
+
+    #[test]
     fn reasoning_part_tracks_the_retried_attempt() {
         let mut reply = ReplyAttempt::default();
         let mut session = empty_session();
-        reply.begin();
+        reply.begin(&mut session);
         reply.reasoning("thinking", &mut session);
         reply.retry();
         assert_eq!(reply.append(" ", &mut session), ReplyEffect::Unchanged);
-        reply.begin();
+        reply.begin(&mut session);
         reply.reasoning("retried thought", &mut session);
         assert_eq!(session.messages.len(), 1);
         assert!(

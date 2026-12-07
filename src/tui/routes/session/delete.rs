@@ -123,6 +123,10 @@ impl App {
             // dead session, and would hide the "owner gone" signal the
             // `Stopped` handler needs (TUI-A).
             self.active_loop_session_id = None;
+            // Tombstone the deleted owner: its winding-down loop still emits
+            // late events, and the no-owner fallback in `reply_owner()` must
+            // not reroute them into the viewed session.
+            self.deleted_loop_session_id = Some(session_id.to_string());
             // Snapshot/clear the in-flight stream marker (TUI-G): late
             // `Streaming`/`Question` events keyed by the old id must not
             // append to whatever session is viewed next.

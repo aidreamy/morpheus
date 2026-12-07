@@ -30,7 +30,7 @@
 ///
 /// The wire spelling is snake_case (`as_str`) because it is persisted in
 /// `SubAgentCallOutput.stop_reason` and compared by
-/// [`crate::activity::SubagentActivity::close_turn`]; the `From<&str>`
+/// [`crate::activity::SubagentActivity::close_turn`]; the [`Self::parse`]
 /// direction is deliberately total (unknown → [`Self::EndTurn`])
 /// so a future variant from a newer build never traps an older reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

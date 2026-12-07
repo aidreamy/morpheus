@@ -405,6 +405,14 @@ impl App {
         self.queued_input = morpheus::harness::queued_input::QueuedInput::default();
         let queued_input = self.queued_input.clone();
         self.active_loop_session_id = self.state.current_session_id.clone();
+        // A fresh loop clears the deleted-owner tombstone (late events of the
+        // old loop were already dropped) and pins its owner in the session
+        // cache for the whole turn: LRU eviction must never make the loop's
+        // by-id event routing and terminal save lose their transcript.
+        self.deleted_loop_session_id = None;
+        if let Some(owner) = &self.active_loop_session_id {
+            self.state.pin_session(owner);
+        }
 
         let mut disabled_tools = self.internal_tools_view.disabled.clone();
 
@@ -603,6 +611,10 @@ impl App {
         // previous agent loop and would write this session's context records
         // into that unrelated session's JSONL.
         self.active_loop_session_id = self.state.current_session_id.clone();
+        self.deleted_loop_session_id = None;
+        if let Some(owner) = &self.active_loop_session_id {
+            self.state.pin_session(owner);
+        }
 
         // Display transcript: the command line as a user message (the
         // "terminal echo").

@@ -2162,6 +2162,7 @@ impl App {
         use morpheus::harness::agent_coworkers::{self, MAIN};
 
         if self.state.status == crate::types::SessionStatus::Working
+            || self.manual_compaction_active
             || self.state.mode == morpheus::harness::Mode::Command
             || self.state.current_session_id.is_none()
             || self
@@ -2218,7 +2219,7 @@ impl App {
         &mut self,
         todo: Option<&morpheus_tools::plan::types::TodoList>,
     ) {
-        if self.any_agent_running() {
+        if self.any_agent_running() || self.manual_compaction_active {
             return;
         }
         if self.state.mode == morpheus::harness::Mode::Command {

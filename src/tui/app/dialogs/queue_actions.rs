@@ -378,6 +378,30 @@ impl App {
     /// agent loop" starts, honoring the queue-actions hold via the deferred
     /// start flag.
     pub(in crate::app) fn submit_prompt_message(&mut self, text: String) {
+        // A manual `/compact` owns the session context. Queue the prompt
+        // instead of starting a loop alongside it - the compaction's
+        // snapshots and errors must stay attributable to it. The deferred
+        // start fires from `pump_queued_messages` once `CompactOnDemand`
+        // clears the guard.
+        if self.manual_compaction_active {
+            let target = match &self.edit_requeue_hint {
+                Some(h) if Some(&h.session_id) == self.state.current_session_id.as_ref() => h.queue,
+                _ => {
+                    self.edit_requeue_hint = None;
+                    QueueTarget::NextLoop
+                }
+            };
+            self.enqueue_pending_message(target, text);
+            self.edit_hold_queue = None;
+            if let Some(id) = self.state.current_session_id.clone() {
+                // The pending chain belongs to THIS session now: a stale
+                // owner from a previous loop would make the pump defer it
+                // after a session switch.
+                self.active_loop_session_id = Some(id);
+            }
+            self.queue_actions_deferred_start = true;
+            return;
+        }
         let target = match &self.edit_requeue_hint {
             // Only a hint belonging to the CURRENT session rewrites the
             // submit path; stale cross-session hints are dropped below.

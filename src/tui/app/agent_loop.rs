@@ -144,7 +144,10 @@ impl App {
         // message but was held; run it now that the hold expired. The
         // promotion of leftover "next request" messages happens here too -
         // never while a Queue Actions box holds indexes into the deque.
-        if self.queue_actions_deferred_start && self.state.status == SessionStatus::Idle {
+        if self.queue_actions_deferred_start
+            && self.state.status == SessionStatus::Idle
+            && !self.manual_compaction_active
+        {
             // The user is editing the head of the NEXT queue: the chain may
             // not start until the edited message is back in its slot (the
             // submit clears the hold and this branch fires).
@@ -204,6 +207,17 @@ impl App {
         msg: String,
         context: Option<morpheus::harness::ContextManagerState>,
     ) {
+        // A manual `/compact` owns the session's context stream. Starting a
+        // main turn (or a command turn) alongside it would interleave two
+        // `ContextSnapshot`/`Error` producers the app cannot tell apart, so a
+        // compaction checkpoint could be saved into this session and a loop
+        // error could be written into the compaction's session. Defer the
+        // turn instead: `submit_prompt_message` queues prompts, pane/todo
+        // wakes keep their reports parked, and the gateway keeps its message
+        // until the compaction ends.
+        if self.manual_compaction_active {
+            return;
+        }
         // The pending-todos wake budget: the wake flags its OWN start so the
         // state survives it; ANY other start (a user prompt, a queued
         // message, a wake promise) is fresh steering - it resets the budget

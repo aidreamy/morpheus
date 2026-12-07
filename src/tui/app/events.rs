@@ -2044,10 +2044,9 @@ impl App {
                 } => {
                     // A manual `/compact` runs OUTSIDE the agent loop and
                     // targets the session that STARTED it. A loop error
-                    // belongs to the loop owner. Keeping the two targets
-                    // distinct stops a failed compaction in session B from
-                    // writing into the previous loop's session A (or into
-                    // whichever chat happens to be viewed).
+                    // belongs to the loop owner. Main starts are deferred
+                    // while the guard is set (`start_agent_loop_with_context`),
+                    // so the flag cannot misclassify a concurrent loop error.
                     let manual = self.manual_compaction_active;
                     let error_target = if manual {
                         self.manual_compaction_session_id.clone()
@@ -2385,7 +2384,10 @@ impl App {
         }
         // A manual compaction runs OUTSIDE the agent loop: its snapshot
         // targets the session being compacted (the one that STARTED it, not
-        // whatever the user switched to since), not the loop owner.
+        // whatever the user switched to since), not the loop owner. Main
+        // starts are deferred while the guard is set
+        // (`start_agent_loop_with_context`), so every snapshot here belongs
+        // to the compaction.
         let owner = if self.manual_compaction_active {
             self.manual_compaction_session_id
                 .clone()

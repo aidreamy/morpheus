@@ -826,11 +826,13 @@ mod tests {
         activity.close_turn("first answer", AgentCoworkerTurnEnd::EndTurn);
 
         // The current turn streamed no Message (tool-only work) and closes
-        // partial: the previous answer must survive, and the marked report
-        // must be a fresh entry rather than merging into it.
+        // partial with the SAME text as the previous answer: turn-scoped
+        // deduplication must not mistake that archived answer for the current
+        // stream, and the marked report must be a fresh entry rather than
+        // merging into it.
         activity.open_turn_input("second", true);
         activity.apply(&tool_call_event("c1", "Reading a"));
-        activity.close_turn("second partial", AgentCoworkerTurnEnd::Partial);
+        activity.close_turn("first answer", AgentCoworkerTurnEnd::Partial);
 
         assert!(activity.timeline.iter().any(|e| matches!(
             e,
@@ -839,12 +841,44 @@ mod tests {
         assert!(matches!(
             activity.timeline.last(),
             Some(SubagentTimelineEntry::Message { text })
-                if text == "\n\n[turn partial] second partial"
+                if text == "\n\n[turn partial] first answer"
         ));
         assert!(matches!(
             &activity.timeline[activity.timeline.len() - 2],
             SubagentTimelineEntry::Tool(call) if call.status == ToolCallStatus::Completed
         ));
+    }
+
+    #[test]
+    fn close_turn_partial_keeps_a_retained_message_and_appends_its_report() {
+        let mut activity = SubagentActivity::default();
+        activity.open_turn_input("turn", true);
+        activity.apply(&SubagentEvent::Message {
+            text: "streamed tail".to_string(),
+        });
+
+        // The report does not carry the streamed text, so `seal` keeps the
+        // Message; the marked partial must still land as its own entry.
+        activity.close_turn("different partial", AgentCoworkerTurnEnd::Partial);
+
+        assert!(activity.timeline.iter().any(|e| matches!(
+            e,
+            SubagentTimelineEntry::Message { text } if text == "streamed tail"
+        )));
+        assert!(matches!(
+            activity.timeline.last(),
+            Some(SubagentTimelineEntry::Message { text })
+                if text == "\n\n[turn partial] different partial"
+        ));
+        assert_eq!(
+            activity
+                .timeline
+                .iter()
+                .filter(|e| matches!(e, SubagentTimelineEntry::Message { .. }))
+                .count(),
+            2,
+            "the retained stream and the marked report stay separate entries"
+        );
     }
 
     #[test]

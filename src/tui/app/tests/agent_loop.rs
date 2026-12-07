@@ -602,6 +602,56 @@ async fn late_events_from_a_deleted_owner_never_reach_the_viewed_session() {
     );
 }
 
+/// A manual `/compact` owns the session's context stream: a prompt submitted
+/// while it runs is queued (not started alongside) and the deferred start
+/// fires once the compaction guard clears.
+#[tokio::test]
+async fn a_prompt_submitted_during_manual_compaction_defers_until_it_ends() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = app_with_fresh_session("compacting");
+    let id = app.state.current_session_id.clone().unwrap();
+    app.manual_compaction_active = true;
+    app.state.status = crate::types::SessionStatus::Idle;
+
+    app.submit_prompt_message("wait for the compaction".into());
+    assert_eq!(app.state.status, crate::types::SessionStatus::Idle);
+    assert!(app.queue_actions_deferred_start);
+    assert_eq!(app.active_loop_session_id.as_deref(), Some(id.as_str()));
+    assert_eq!(
+        app.state
+            .pending_queues
+            .get(&id)
+            .unwrap()
+            .next_loop
+            .iter()
+            .collect::<Vec<_>>(),
+        ["wait for the compaction"]
+    );
+
+    // The pump must not start a loop while the compaction still owns the
+    // context stream.
+    app.pump_queued_messages();
+    assert_eq!(app.state.status, crate::types::SessionStatus::Idle);
+    assert_eq!(
+        app.state.pending_queues.get(&id).unwrap().next_loop.len(),
+        1
+    );
+
+    // Compaction ends; the deferred chain starts the queued prompt.
+    app.manual_compaction_active = false;
+    app.pump_queued_messages();
+    assert_eq!(app.state.status, crate::types::SessionStatus::Working);
+    assert!(
+        app.state
+            .pending_queues
+            .get(&id)
+            .unwrap()
+            .next_loop
+            .is_empty()
+    );
+}
+
 /// A break delta that ENDS the stream still survives: the token handler stages
 /// whitespace (it must never open a bubble or churn the spinner), so the
 /// terminal handler has to flush the staged run before dropping the attempt -

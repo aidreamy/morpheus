@@ -3012,6 +3012,71 @@ async fn a_main_initiated_pane_report_wakes_the_idle_main_agent() {
     );
 }
 
+/// A wake must not start a main turn while a manual `/compact` owns the
+/// context stream: the report stays parked and the wake fires after the
+/// compaction ends, preserving the promise without interleaving snapshots.
+#[tokio::test]
+async fn a_pane_wake_defers_until_manual_compaction_ends() {
+    use morpheus::harness::agent_coworkers::{self, ReplyMode};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.gateway_declined = true;
+    let session_id = crate::session::store::generate_session_id();
+    app.state
+        .add_empty_session(session_id.clone(), "wake deferral".into(), 0);
+    app.state.current_session_id = Some(session_id);
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "morpheus".into(),
+        instances: 1,
+    }]);
+    app.sync_agents_pane_registry();
+
+    let handle = agent_coworkers::enqueue(
+        "morpheus",
+        "delegate the work",
+        agent_coworkers::MAIN,
+        ReplyMode::Wait,
+    )
+    .expect("morpheus pane is addressable");
+    app.serve_agents_pane_queues();
+    drop(handle);
+    let requester = agent_coworkers::complete_request(
+        "morpheus",
+        agent_coworkers::AgentCoworkerReport::new(
+            Ok("the pane's report".to_string()),
+            agent_coworkers::AgentCoworkerTurnEnd::EndTurn,
+        ),
+    );
+    assert_eq!(requester, Some(agent_coworkers::MAIN));
+    app.agents_split.as_mut().unwrap().set_running(0, false);
+
+    app.manual_compaction_active = true;
+    app.wake_main_agent_if_promised(requester);
+    assert_eq!(
+        app.state.status,
+        crate::types::SessionStatus::Idle,
+        "a manual compaction must block the wake turn"
+    );
+    assert!(
+        agent_coworkers::has_wake_reports(agent_coworkers::MAIN),
+        "the deferred wake keeps the report parked"
+    );
+
+    app.manual_compaction_active = false;
+    app.wake_main_agent_if_promised(requester);
+    assert_eq!(
+        app.state.status,
+        crate::types::SessionStatus::Working,
+        "the report wakes the agent once the compaction guard clears"
+    );
+    assert!(
+        !agent_coworkers::has_wake_reports(agent_coworkers::MAIN),
+        "the wake consumes the report exactly once"
+    );
+}
+
 /// The other half of the wake promise: a pane turn the USER initiated
 /// (no `agents_call` request - the completion resolves nothing) must NOT
 /// wake an idle main agent. The pane works in harmony with the main agent.
@@ -3242,6 +3307,56 @@ async fn a_pending_todo_wakes_the_idle_main_agent_with_the_rerun_message() {
     // The wake started a loop: a second fire is refused while it runs -
     // a working main loop reconciles its own list.
     app.wake_main_agent_if_pending_todos(Some(&todo));
+}
+
+/// The pending-todos wake must not start a main turn during a manual
+/// `/compact` - and it must not consume its budget/markers before the
+/// deferred start actually happens.
+#[tokio::test]
+async fn a_pending_todo_wake_defers_until_manual_compaction_ends() {
+    use morpheus_tools::plan::types::{TodoItem, TodoList, TodoStatus};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.gateway_declined = true;
+    let session_id = crate::session::store::generate_session_id();
+    app.state
+        .add_empty_session(session_id.clone(), "todo wake deferral".into(), 0);
+    app.state.current_session_id = Some(session_id);
+
+    let todo = TodoList {
+        items: vec![TodoItem {
+            id: "task-1".into(),
+            description: "finish the analysis".into(),
+            status: TodoStatus::InProgress,
+            depends_on: vec![],
+        }],
+    };
+
+    app.manual_compaction_active = true;
+    app.wake_main_agent_if_pending_todos(Some(&todo));
+    assert_eq!(
+        app.state.status,
+        crate::types::SessionStatus::Idle,
+        "a manual compaction must block the todo wake"
+    );
+    assert_eq!(
+        app.todo_wakes_left,
+        crate::types::TODO_WAKE_BUDGET,
+        "the deferred wake must not spend the budget"
+    );
+    assert!(!app.todo_wake_in_flight);
+    assert!(app.todo_wake_last_items.is_none());
+
+    app.manual_compaction_active = false;
+    app.wake_main_agent_if_pending_todos(Some(&todo));
+    assert_eq!(
+        app.state.status,
+        crate::types::SessionStatus::Working,
+        "the todo wake fires once the compaction guard clears"
+    );
+    assert_eq!(app.todo_wakes_left, crate::types::TODO_WAKE_BUDGET - 1);
 }
 
 /// The pending-todos wake is silent exactly when it must be: an all-terminal

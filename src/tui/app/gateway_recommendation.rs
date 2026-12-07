@@ -355,7 +355,8 @@ impl App {
         if self.gateway_model_pick && !self.is_model_dialog_visible() {
             self.gateway_model_pick = false;
             let idle_session = matches!(self.mode(), AppMode::Session)
-                && !matches!(self.state.status, crate::types::SessionStatus::Working);
+                && !matches!(self.state.status, crate::types::SessionStatus::Working)
+                && !self.manual_compaction_active;
             if let Some(msg) = self.pending_gateway_message.take() {
                 if idle_session && !self.dialog.visible() {
                     self.toast_state.show(ToastOptions {
@@ -436,7 +437,8 @@ impl App {
                     // agent loop, and start_agent_loop from another route
                     // would fire it in the wrong place.
                     let idle_session = matches!(self.mode(), AppMode::Session)
-                        && !matches!(self.state.status, crate::types::SessionStatus::Working);
+                        && !matches!(self.state.status, crate::types::SessionStatus::Working)
+                        && !self.manual_compaction_active;
                     // Model picker ONLY when the user kept the box up, no
                     // other modal owns the screen, and nothing is running -
                     // `open_model_dialog` REPLACES the dialog stack, so an

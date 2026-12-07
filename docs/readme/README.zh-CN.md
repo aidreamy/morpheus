@@ -4,7 +4,7 @@
 
 <img width="1697" height="927" alt="Morpheus 终端界面" src="https://github.com/user-attachments/assets/7b3404d6-acd3-4f5e-a32a-5b941be99c9e" />
 
-Morpheus 是一个运行在终端中的通用编码智能体（coding agent）。它提供软件工程工具，以及可与图形应用程序交互的 *computer tools*。
+Morpheus 是一个运行在终端中的智能体工作空间。它提供软件工程工具，以及可与图形应用程序交互的 *computer tools*。
 
 ## 为什么选择 Morpheus？
 

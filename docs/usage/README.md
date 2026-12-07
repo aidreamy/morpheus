@@ -1,6 +1,6 @@
 # Morpheus usage
 
-Morpheus is a general-purpose coding agent for the terminal. It ships software
+Morpheus is a workspace for agents in the terminal. It ships software
 engineering tools (files, shell, search, web, LSP, plans, sub-agents) and
 *computer tools* that drive graphical applications through the accessibility
 tree, falling back to screenshots only when needed.

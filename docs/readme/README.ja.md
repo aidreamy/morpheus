@@ -4,7 +4,7 @@
 
 <img width="1697" height="927" alt="Morpheus のターミナル画面" src="https://github.com/user-attachments/assets/7b3404d6-acd3-4f5e-a32a-5b941be99c9e" />
 
-Morpheus はターミナル上で動作する汎用コーディングエージェントです。ソフトウェア開発ツールに加え、グラフィカルアプリケーションと対話できる *computer tools* を備えています。
+Morpheus はターミナル上のエージェント用ワークスペースです。ソフトウェア開発ツールに加え、グラフィカルアプリケーションと対話できる *computer tools* を備えています。
 
 ## なぜ Morpheus なのか？
 

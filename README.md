@@ -4,7 +4,7 @@
 
 <img width="1697" height="927" alt="ASCIITerminal" src="https://github.com/user-attachments/assets/7b3404d6-acd3-4f5e-a32a-5b941be99c9e" />
 
-Morpheus is a general-purpose coding agent for the terminal. It ships software engineering tools plus *computer tools* that let it interact with graphical applications.
+Morpheus is a workspace for agents in the terminal. It ships software engineering tools plus *computer tools* that let it interact with graphical applications.
 
 ## Why Morpheus?
 

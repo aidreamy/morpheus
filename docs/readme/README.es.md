@@ -4,7 +4,7 @@
 
 <img width="1697" height="927" alt="Interfaz de terminal de Morpheus" src="https://github.com/user-attachments/assets/7b3404d6-acd3-4f5e-a32a-5b941be99c9e" />
 
-Morpheus es un coding agent de propósito general para la terminal. Incluye herramientas de ingeniería de software y *computer tools* que le permiten interactuar con aplicaciones gráficas.
+Morpheus es un espacio de trabajo para agentes en la terminal. Incluye herramientas de ingeniería de software y *computer tools* que le permiten interactuar con aplicaciones gráficas.
 
 ## ¿Por qué Morpheus?
 

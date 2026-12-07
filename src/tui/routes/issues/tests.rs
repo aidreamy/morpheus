@@ -159,12 +159,13 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
     let mut buffer = Buffer::empty(area);
     let background = Color::Rgb(9, 12, 16);
     buffer.set_style(area, Style::default().bg(background));
-    let theme = crate::theme::ThemeRegistry::new();
+    let registry = crate::theme::ThemeRegistry::new();
+    let theme = registry.default_theme();
     view.render(
         &mut buffer,
         Rect::new(0, 1, 120, 39),
         Rect::new(0, 0, 120, 1),
-        theme.default_theme(),
+        theme,
     );
 
     let rows: Vec<String> = buffer
@@ -204,7 +205,9 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
         }
     }
 
-    let card_background = Color::Rgb(30, 30, 30);
+    let card_background = super::palette::Palette::for_theme(theme)
+        .cards(theme)
+        .surface;
     for (panel, metric, _) in &view.panel_rects {
         let header = &buffer[(panel.x + 2, panel.y + 1)];
         assert_eq!(header.bg, card_background);
@@ -261,9 +264,92 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
 }
 
 #[test]
-fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
+fn card_surfaces_follow_the_active_theme_even_with_a_transparent_viewport() {
     use morpheus_tui::core::lib::rgba::RGBA;
-    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::style::{Color, Style};
+
+    let registry = crate::theme::ThemeRegistry::new();
+    let mut view = fixture();
+    let area = Rect::new(0, 0, 112, 40);
+    let mut previous_surface = None;
+    for (name, transparent) in [
+        ("morpheus", false),
+        ("indigo", false),
+        ("sakura", false),
+        ("sakura", true),
+    ] {
+        let mut theme = registry.get(name).unwrap().clone();
+        let (r, g, b, _) = theme.background.to_ints();
+        if transparent {
+            theme.background = RGBA::from_ints(r, g, b, 0);
+        }
+        let background = crate::theme::rgba_color(theme.background);
+        let mut buffer = Buffer::empty(area);
+        buffer.set_style(area, Style::default().bg(background));
+        view.render(
+            &mut buffer,
+            Rect::new(0, 1, area.width, area.height - 1),
+            Rect::new(0, 0, area.width, 1),
+            &theme,
+        );
+
+        assert_eq!(buffer[(3, 2)].bg, background);
+        assert_eq!(view.panel_rects.len(), 4);
+        let (text_r, text_g, text_b, _) = theme.text.to_ints();
+        let channel = |base: u8, text: u8| {
+            (f64::from(base) + (f64::from(text) - f64::from(base)) / 10.0).round() as u8
+        };
+        let surface = Color::Rgb(channel(r, text_r), channel(g, text_g), channel(b, text_b));
+        for (card, _, _) in &view.panel_rects {
+            assert_eq!(buffer[(card.x, card.y)].bg, surface, "{name}");
+        }
+        assert_eq!(Some(surface) == previous_surface, transparent, "{name}");
+        previous_surface = Some(surface);
+    }
+}
+
+#[test]
+fn card_text_and_chart_tracks_keep_contrast_in_every_builtin_theme() {
+    use ratatui::style::Color;
+
+    fn relative_luminance(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else {
+            panic!("expected an RGB card color, got {color:?}");
+        };
+        let linear = |channel: u8| {
+            let srgb = f64::from(channel) / 255.0;
+            if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    let registry = crate::theme::ThemeRegistry::new();
+    for name in registry.names() {
+        let theme = registry.get(name).unwrap();
+        let cards = super::palette::Palette::for_theme(theme).cards(theme);
+        let background = relative_luminance(cards.surface);
+        let contrast = |color| {
+            let foreground = relative_luminance(color);
+            (background.max(foreground) + 0.05) / (background.min(foreground) + 0.05)
+        };
+        for color in [cards.text, cards.caption]
+            .into_iter()
+            .chain(cards.metrics)
+            .chain(cards.clarification)
+        {
+            assert!(contrast(color) >= 4.5, "{name} text {color:?}");
+        }
+        assert!(contrast(cards.track) >= 3.0, "{name} chart track");
+    }
+}
+
+#[test]
+fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
+    use ratatui::style::{Modifier, Style};
 
     let mut view = fixture();
     view.loaded.as_mut().unwrap().history.push(Month {
@@ -272,8 +358,8 @@ fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
         ..Month::default()
     });
     let registry = crate::theme::ThemeRegistry::new();
-    let mut theme = registry.default_theme().clone();
-    theme.background = RGBA::from_ints(246, 246, 246, 255);
+    let theme = registry.get("sakura").unwrap();
+    let cards = super::palette::Palette::for_theme(theme).cards(theme);
     let background = crate::theme::rgba_color(theme.background);
     let area = Rect::new(0, 0, 112, 40);
     let mut buffer = Buffer::empty(area);
@@ -282,7 +368,7 @@ fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
         &mut buffer,
         Rect::new(0, 1, 112, 39),
         Rect::new(0, 0, 112, 1),
-        &theme,
+        theme,
     );
 
     assert_eq!(buffer[(3, 1)].bg, background);
@@ -294,8 +380,8 @@ fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
         .unwrap();
     let title_cell = &buffer[(rect.x, rect.y)];
     assert_eq!(title_cell.symbol(), "F");
-    assert_eq!(title_cell.bg, Color::Rgb(30, 30, 30));
-    assert_eq!(title_cell.fg, super::palette::Palette::CARDS.text);
+    assert_eq!(title_cell.bg, cards.surface);
+    assert_eq!(title_cell.fg, cards.text);
 
     let history = view
         .hits
@@ -309,7 +395,7 @@ fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
         .find(|(_, action)| *action == Action::PrepareRow(1, 0))
         .unwrap()
         .0;
-    assert_eq!(buffer[(draft.x + 1, draft.y)].bg, Color::Rgb(30, 30, 30));
+    assert_eq!(buffer[(draft.x + 1, draft.y)].bg, cards.surface);
     assert!(
         buffer[(draft.x + 1, draft.y)]
             .modifier
@@ -324,12 +410,12 @@ fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
         &mut buffer,
         Rect::new(0, 1, 112, 39),
         Rect::new(0, 0, 112, 1),
-        &theme,
+        theme,
     );
     let history_cell = &buffer[(history.x + 1, history.y)];
     let draft_cell = &buffer[(draft.x + 1, draft.y)];
     assert_eq!(history_cell.bg, background);
-    assert_eq!(draft_cell.bg, Color::Rgb(30, 30, 30));
+    assert_eq!(draft_cell.bg, cards.surface);
     assert!(history_cell.modifier.contains(Modifier::UNDERLINED));
     assert!(draft_cell.modifier.contains(Modifier::UNDERLINED));
 }
@@ -645,7 +731,9 @@ fn clarification_graph_gives_rare_nonzero_values_a_visible_segment() {
         .iter()
         .find(|(_, metric, _)| *metric == 3)
         .unwrap();
-    let color = super::palette::Palette::CARDS.clarification[1];
+    let color = super::palette::Palette::for_theme(theme)
+        .cards(theme)
+        .clarification[1];
     assert!(
         (panel.y..panel.bottom()).any(|y| (panel.x..panel.right()).any(|x| {
             let cell = &buffer[(x, y)];

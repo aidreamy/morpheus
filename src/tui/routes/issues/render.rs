@@ -79,7 +79,7 @@ impl IssuesView {
             let visible = bands * columns;
             self.panel_window = (columns, visible);
             self.panel_start = self.panel_start.min(4 - visible);
-            painter.palette = Palette::CARDS;
+            painter.palette = route_palette.cards(theme);
             for (band, (y, height)) in grid_tracks(grid.height, bands, PANEL_GAP).enumerate() {
                 for (col, (x, width)) in grid_tracks(grid.width, columns, COLUMN_GAP).enumerate() {
                     let card = Rect::new(grid.x + x, grid.y + y, width, height);
@@ -374,13 +374,13 @@ impl Painter<'_> {
         title: &str,
         total: &str,
         accent: Color,
-        surface: Color,
         top_padding: u16,
     ) -> Rect {
         if rect.width < 5 || rect.height < top_padding + 3 {
             return Rect::ZERO;
         }
-        self.buf.set_style(rect, Style::default().bg(surface));
+        self.buf
+            .set_style(rect, Style::default().bg(self.palette.surface));
         let heading = line(rect, top_padding);
         self.buf
             .set_style(heading, Style::default().bg(self.palette.panel_heading));
@@ -413,7 +413,6 @@ impl Painter<'_> {
             metric.title(),
             panel.map_or("_", |panel| &panel.title_count),
             accent,
-            Palette::CARD_BACKGROUND,
             CARD_TOP_PADDING,
         );
         // Both rows of cards share the viewport. Within each card, the plot
@@ -788,7 +787,7 @@ impl Painter<'_> {
             (DetailPage::Rule(_), _) => "Append to AGENTS.md",
             (_, None) => return 0,
         };
-        let inner = self.section(rect, title, "", self.palette.text, self.palette.overlay, 0);
+        let inner = self.section(rect, title, "", self.palette.text, 0);
         let width = inner.width;
         let compact = width < 18;
         let mut rows: Vec<(String, Option<Action>, Style)> = Vec::new();

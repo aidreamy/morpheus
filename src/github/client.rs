@@ -1,0 +1,413 @@
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+    time::Duration,
+};
+
+use reqwest::{Client, Response, StatusCode, Url, header, redirect};
+use serde::{Deserialize, de::DeserializeOwned};
+use thiserror::Error;
+
+use super::{
+    GitHubActor, GitHubIdentity, GitHubReport, ProvenanceHop, ProvenanceRole, ReportKind,
+    ReportLocation, Repository,
+};
+
+const API_URL: &str = "https://api.github.com/";
+const API_VERSION: &str = "2026-03-10";
+
+#[derive(Debug, Error)]
+pub enum GitHubClientError {
+    #[error("invalid GitHub repository owner or name")]
+    InvalidRepository,
+    #[error("invalid GitHub access token")]
+    InvalidToken,
+    #[error("GitHub request returned HTTP {0}")]
+    Http(StatusCode),
+    #[error("invalid or repeated GitHub pagination link")]
+    InvalidPagination,
+    #[error("GitHub request failed: {0}")]
+    Request(#[from] reqwest::Error),
+}
+
+/// GitHub.com REST client. Capture runs only when called by the host.
+#[derive(Clone)]
+pub struct GitHubClient {
+    http: Client,
+    base: Url,
+}
+
+impl GitHubClient {
+    /// Use `None` for public repositories. For private ones, the caller can
+    /// supply a short-lived installation token or a fine-grained token.
+    pub fn new(token: Option<&str>) -> Result<Self, GitHubClientError> {
+        Self::with_base(Url::parse(API_URL).expect("valid GitHub API URL"), token)
+    }
+
+    fn with_base(base: Url, token: Option<&str>) -> Result<Self, GitHubClientError> {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static("application/vnd.github+json"),
+        );
+        headers.insert(
+            "x-github-api-version",
+            header::HeaderValue::from_static(API_VERSION),
+        );
+        if let Some(token) = token {
+            if token.is_empty() || token.bytes().any(|byte| byte.is_ascii_whitespace()) {
+                return Err(GitHubClientError::InvalidToken);
+            }
+            let mut value = header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| GitHubClientError::InvalidToken)?;
+            value.set_sensitive(true);
+            headers.insert(header::AUTHORIZATION, value);
+        }
+        let api = base.clone();
+        let http = Client::builder()
+            .user_agent(concat!("morpheus/", env!("CARGO_PKG_VERSION")))
+            .default_headers(headers)
+            .timeout(Duration::from_secs(30))
+            .redirect(redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() < 10 && same_api(&api, attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .build()?;
+        Ok(Self { http, base })
+    }
+
+    /// Capture open issues, including issues published by apps. GitHub also
+    /// returns pull requests from this endpoint, so filter by its PR marker.
+    pub async fn list_issues(
+        &self,
+        repository: &Repository,
+    ) -> Result<Vec<GitHubReport>, GitHubClientError> {
+        let url = self.endpoint(repository, &["issues"]);
+        let issues = self.pages::<Issue>(url).await?;
+        Ok(issues
+            .into_iter()
+            .filter(|issue| issue.pull_request.is_none())
+            .map(|issue| {
+                let mut provenance = issue.publication.provenance();
+                // GitHub can identify who created the ticket, but does not
+                // attest which conversation an app used to generate it.
+                if issue.publication.is_automated() {
+                    provenance.push(ProvenanceHop {
+                        role: ProvenanceRole::AutomationOrigin,
+                        actor: None,
+                    });
+                }
+                GitHubReport {
+                    repository: repository.clone(),
+                    kind: ReportKind::Issue,
+                    id: issue.publication.id,
+                    number: issue.number,
+                    html_url: issue.publication.html_url,
+                    title: issue.title,
+                    body: issue.publication.body,
+                    location: None,
+                    provenance,
+                }
+            })
+            .collect())
+    }
+
+    /// Discover open pull requests without fetching every discussion.
+    pub async fn list_open_pull_requests(
+        &self,
+        repository: &Repository,
+    ) -> Result<Vec<NonZeroU64>, GitHubClientError> {
+        #[derive(Deserialize)]
+        struct PullRequestNumber {
+            number: NonZeroU64,
+        }
+        let url = self.endpoint(repository, &["pulls"]);
+        let pulls = self.pages::<PullRequestNumber>(url).await?;
+        Ok(pulls.into_iter().map(|pull| pull.number).collect())
+    }
+
+    /// Capture discussion comments, submitted reviews with a body, and inline
+    /// comments. The parent PR supplies the upstream author for each report.
+    pub async fn pull_request_reports(
+        &self,
+        repository: &Repository,
+        number: NonZeroU64,
+    ) -> Result<Vec<GitHubReport>, GitHubClientError> {
+        let number_segment = number.to_string();
+        let url = self.endpoint(repository, &["pulls", &number_segment]);
+        let pull: PullRequest = self.get(url).await?.json().await?;
+        let author = pull.user.as_ref().and_then(Account::actor);
+        let endpoints = [
+            ("issues", "comments", ReportKind::PullRequestComment),
+            ("pulls", "reviews", ReportKind::PullRequestReview),
+            ("pulls", "comments", ReportKind::PullRequestReviewComment),
+        ];
+
+        let mut reports = Vec::new();
+        let mut pending_reviews = HashSet::new();
+        // GitHub recommends serial requests to avoid secondary rate limits.
+        for (resource, collection, kind) in endpoints {
+            let url = self.endpoint(repository, &[resource, &number_segment, collection]);
+            let mut items = self.pages::<PullRequestPublication>(url).await?;
+            if kind == ReportKind::PullRequestReview {
+                pending_reviews.extend(
+                    items
+                        .iter()
+                        .filter(|item| item.state.as_deref() == Some("PENDING"))
+                        .map(|item| item.publication.id),
+                );
+            }
+            if kind == ReportKind::PullRequestReviewComment {
+                // An authenticated reviewer can see their own draft comments.
+                items.retain(|item| {
+                    item.pull_request_review_id
+                        .is_none_or(|id| !pending_reviews.contains(&id))
+                });
+            }
+            let thread_authors: HashMap<_, _> = items
+                .iter()
+                .filter(|item| {
+                    kind == ReportKind::PullRequestReviewComment && item.in_reply_to_id.is_none()
+                })
+                .map(|item| (item.publication.id, item.publication.provenance()))
+                .collect();
+            for item in items {
+                if item.state.as_deref() == Some("PENDING")
+                    || item
+                        .publication
+                        .body
+                        .as_deref()
+                        .is_none_or(|body| body.trim().is_empty())
+                {
+                    continue;
+                }
+                let mut provenance = item.publication.provenance();
+                if kind == ReportKind::PullRequestReviewComment
+                    && let Some(parent_id) = item.in_reply_to_id
+                {
+                    // GitHub links inline replies directly to the top-level
+                    // comment. An unavailable parent is an unresolved hop.
+                    if let Some(parent) = thread_authors.get(&parent_id) {
+                        provenance.extend(parent.iter().map(|hop| ProvenanceHop {
+                            role: ProvenanceRole::ReviewThreadAuthor,
+                            actor: hop.actor.clone(),
+                        }));
+                    } else {
+                        provenance.push(ProvenanceHop {
+                            role: ProvenanceRole::ReviewThreadAuthor,
+                            actor: None,
+                        });
+                    }
+                }
+                provenance.push(ProvenanceHop {
+                    role: ProvenanceRole::PullRequestAuthor,
+                    actor: author.clone(),
+                });
+                reports.push(GitHubReport {
+                    repository: repository.clone(),
+                    kind,
+                    id: item.publication.id,
+                    number,
+                    html_url: item.publication.html_url,
+                    title: pull.title.clone(),
+                    body: item.publication.body,
+                    location: item.path.map(|path| ReportLocation {
+                        path,
+                        line: item.line,
+                        original_line: item.original_line,
+                    }),
+                    provenance,
+                });
+            }
+        }
+        Ok(reports)
+    }
+
+    fn endpoint(&self, repository: &Repository, suffix: &[&str]) -> Url {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .expect("GitHub API URL has path segments")
+            .pop_if_empty()
+            .extend(["repos", &repository.owner, &repository.name])
+            .extend(suffix.iter().copied());
+        url
+    }
+
+    async fn get(&self, url: Url) -> Result<Response, GitHubClientError> {
+        let response = self.http.get(url).send().await?;
+        if !response.status().is_success() {
+            return Err(GitHubClientError::Http(response.status()));
+        }
+        Ok(response)
+    }
+
+    async fn pages<T: DeserializeOwned>(&self, mut url: Url) -> Result<Vec<T>, GitHubClientError> {
+        url.query_pairs_mut().append_pair("per_page", "100");
+        let mut next = Some(url);
+        let mut visited = HashSet::new();
+        let mut items = Vec::new();
+
+        while let Some(url) = next {
+            if !same_api(&self.base, &url) || !visited.insert(url.clone()) {
+                return Err(GitHubClientError::InvalidPagination);
+            }
+            let response = self.get(url).await?;
+            next = next_page(&response)?;
+            items.extend(response.json::<Vec<T>>().await?);
+        }
+
+        Ok(items)
+    }
+}
+
+fn same_api(base: &Url, url: &Url) -> bool {
+    base.origin() == url.origin() && url.username().is_empty() && url.password().is_none()
+}
+
+fn next_page(response: &Response) -> Result<Option<Url>, GitHubClientError> {
+    for value in response.headers().get_all(header::LINK) {
+        let mut links = value
+            .to_str()
+            .map_err(|_| GitHubClientError::InvalidPagination)?
+            .trim();
+        while !links.is_empty() {
+            let (target, relations) = links
+                .strip_prefix('<')
+                .and_then(|link| link.split_once('>'))
+                .ok_or(GitHubClientError::InvalidPagination)?;
+            let (parameters, remaining) = relations.split_once(',').unwrap_or((relations, ""));
+            if parameters
+                .split(';')
+                .any(|param| param.trim() == r#"rel="next""#)
+            {
+                return response
+                    .url()
+                    .join(target)
+                    .map(Some)
+                    .map_err(|_| GitHubClientError::InvalidPagination);
+            }
+            links = remaining.trim_start();
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Deserialize)]
+struct Account {
+    id: Option<NonZeroU64>,
+    login: String,
+    #[serde(rename = "type")]
+    kind: AccountKind,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+enum AccountKind {
+    User,
+    Bot,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Account {
+    fn actor(&self) -> Option<GitHubActor> {
+        let id = self.id?;
+        let identity = match self.kind {
+            AccountKind::User => GitHubIdentity::User(id),
+            AccountKind::Bot => GitHubIdentity::Bot(id),
+            AccountKind::Unknown => return None,
+        };
+        Some(GitHubActor {
+            identity,
+            name: self.login.clone(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct App {
+    id: Option<NonZeroU64>,
+    slug: Option<String>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Publication {
+    id: NonZeroU64,
+    user: Option<Account>,
+    html_url: String,
+    body: Option<String>,
+    performed_via_github_app: Option<App>,
+}
+
+impl Publication {
+    fn is_automated(&self) -> bool {
+        self.performed_via_github_app.is_some()
+            || self
+                .user
+                .as_ref()
+                .is_some_and(|user| user.kind == AccountKind::Bot)
+    }
+
+    fn provenance(&self) -> Vec<ProvenanceHop> {
+        let account = self.user.as_ref().and_then(Account::actor);
+        let Some(app) = &self.performed_via_github_app else {
+            return vec![ProvenanceHop {
+                role: ProvenanceRole::Publisher,
+                actor: account,
+            }];
+        };
+
+        let mut hops = vec![ProvenanceHop {
+            role: ProvenanceRole::Publisher,
+            actor: app.id.map(|id| GitHubActor {
+                identity: GitHubIdentity::App(id),
+                name: app.slug.as_ref().unwrap_or(&app.name).clone(),
+            }),
+        }];
+        // An App token publishes as its bot account. An App acting on
+        // behalf of a person has a second principal to verify.
+        if !matches!(
+            account.as_ref().map(|actor| actor.identity),
+            Some(GitHubIdentity::Bot(_))
+        ) {
+            hops.push(ProvenanceHop {
+                role: ProvenanceRole::PublisherAccount,
+                actor: account,
+            });
+        }
+        hops
+    }
+}
+
+#[derive(Deserialize)]
+struct Issue {
+    #[serde(flatten)]
+    publication: Publication,
+    title: String,
+    number: NonZeroU64,
+    pull_request: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct PullRequest {
+    title: String,
+    user: Option<Account>,
+}
+
+#[derive(Deserialize)]
+struct PullRequestPublication {
+    #[serde(flatten)]
+    publication: Publication,
+    state: Option<String>,
+    path: Option<String>,
+    line: Option<u64>,
+    original_line: Option<u64>,
+    in_reply_to_id: Option<NonZeroU64>,
+    pull_request_review_id: Option<NonZeroU64>,
+}
+
+#[cfg(test)]
+mod tests;

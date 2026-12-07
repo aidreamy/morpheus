@@ -8,6 +8,7 @@ pub mod coordinator;
 pub mod daemon;
 pub mod fallback;
 pub mod git;
+pub mod github;
 pub mod harness;
 pub mod mcp;
 pub mod models;

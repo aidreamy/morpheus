@@ -20,6 +20,7 @@ use crate::component::spinner::SpinnerState;
 use workspace::RulePreview;
 
 pub const GITHUB_TOKEN_KEY: &str = "MORPHEUS_GITHUB_TOKEN";
+pub const GITHUB_DEVICE_SIGN_IN: &str = "github-issues";
 
 struct Loaded {
     repository_id: NonZeroU64,
@@ -130,11 +131,11 @@ impl From<SourceProblem> for Problem {
         let (title, next_step) = match problem {
             AccountRequired => (
                 "No GitHub account connected",
-                "Add a GitHub access token in /settings → Integrations.",
+                "Connect your GitHub account in /settings → Integrations.",
             ),
             CredentialsRejected => (
-                "GitHub rejected the access token",
-                "Update the GitHub access token in /settings → Integrations.",
+                "GitHub rejected the credentials",
+                "Reconnect your account or update the access token in /settings → Integrations.",
             ),
             AccessDenied => (
                 "GitHub access denied",
@@ -212,11 +213,17 @@ impl ReportHandoff {
 
     pub async fn model_input(self) -> Result<String, String> {
         let message = |problem: Problem| format!("{}. {}", problem.title, problem.next_step);
-        let current_report = workspace::load_report(&self.source)
+        let (client, current_report) = workspace::load_report(&self.source)
             .await
             .map_err(message)?;
         if current_report != self.reviewed {
             return Err("GitHub report changed. Refresh Issues and review it again.".into());
+        }
+        if !self.report.verify_authenticated_user(&client).await {
+            return Err(
+                "Could not verify the GitHub account that approved the report. Review it again."
+                    .into(),
+            );
         }
         let current = tokio::task::spawn_blocking(morpheus::setup::Setup::load)
             .await
@@ -487,8 +494,8 @@ impl IssuesView {
         let (tx, result) = oneshot::channel();
         let task = handle.spawn(async move {
             let checked = async {
-                let report = workspace::load_report(&source).await?;
-                let review = report.review(&observer, &policy).await;
+                let (client, report) = workspace::load_report(&source).await?;
+                let review = report.review_with_client(&observer, &policy, &client).await;
                 Ok(CheckedReport {
                     source,
                     report,
@@ -872,22 +879,6 @@ impl IssuesView {
             RowAction::Draft { .. } => self.set_page(DetailPage::Draft),
         }
     }
-}
-
-fn read_token() -> Option<String> {
-    let env_token = |name| {
-        std::env::var(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    };
-    env_token(GITHUB_TOKEN_KEY)
-        .or_else(|| {
-            keyring::Entry::new(morpheus::KEYRING_SERVICE, GITHUB_TOKEN_KEY)
-                .ok()?
-                .get_password()
-                .ok()
-        })
-        .or_else(|| ["GH_TOKEN", "GITHUB_TOKEN"].into_iter().find_map(env_token))
 }
 
 #[cfg(test)]

@@ -1,11 +1,12 @@
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 
 use super::observer::report_payload;
 use super::{
-    GitHubIdentity, GitHubObserver, GitHubReport, ObservationFailure, PromptInjectionVerdict,
-    ProvenanceHop,
+    GitHubClient, GitHubIdentity, GitHubObserver, GitHubReport, ObservationFailure,
+    PromptInjectionVerdict, ProvenanceHop,
 };
 
 const DELEGATED_AGENT_INSTRUCTION: &str = "\
@@ -80,6 +81,7 @@ impl ReportReview {
 #[derive(Debug, PartialEq, Eq)]
 pub struct DelegatedReport {
     untrusted_payload: String,
+    authenticated_user: Option<NonZeroU64>,
 }
 
 impl DelegatedReport {
@@ -96,6 +98,17 @@ impl DelegatedReport {
     pub fn untrusted_payload(&self) -> &str {
         &self.untrusted_payload
     }
+
+    /// Automatic approval that relied on the connected account must still
+    /// hold when the caller revalidates the report for delivery.
+    pub async fn verify_authenticated_user(&self, client: &GitHubClient) -> bool {
+        match self.authenticated_user {
+            Some(id) => {
+                matches!(client.authenticated_user_id().await, Ok(Some(current)) if current == id)
+            }
+            None => true,
+        }
+    }
 }
 
 impl GitHubReport {
@@ -108,8 +121,45 @@ impl GitHubReport {
     }
 
     pub async fn review(&self, observer: &GitHubObserver, policy: &ApprovalPolicy) -> ReportReview {
+        self.review_with_authentication(observer, policy, None)
+            .await
+    }
+
+    /// Review with the same client that read this report. The connected
+    /// account may satisfy its own provenance hops without a saved entry.
+    pub async fn review_with_client(
+        &self,
+        observer: &GitHubObserver,
+        policy: &ApprovalPolicy,
+        client: &GitHubClient,
+    ) -> ReportReview {
+        self.review_with_authentication(observer, policy, Some(client))
+            .await
+    }
+
+    async fn review_with_authentication(
+        &self,
+        observer: &GitHubObserver,
+        policy: &ApprovalPolicy,
+        client: Option<&GitHubClient>,
+    ) -> ReportReview {
         let payload = report_payload(self);
         let observation = observer.observe_payload(&payload).await;
+        if observation == Ok(PromptInjectionVerdict::NoPromptInjectionDetected)
+            && let Some(client) = client
+            && let ApprovalPolicy::AskUnlessAllowlisted { approved } = policy
+            && let Some(id) = self.unapproved_user(approved)
+            && matches!(client.authenticated_user_id().await, Ok(Some(current)) if current == id)
+        {
+            let mut approved = approved.clone();
+            approved.insert(GitHubIdentity::User(id));
+            let effective_policy = ApprovalPolicy::AskUnlessAllowlisted { approved };
+            let mut review = self.review_observation(observation, &effective_policy, payload);
+            if let ReportAssessment::Ready(report) = &mut review.assessment {
+                report.authenticated_user = Some(id);
+            }
+            return review;
+        }
         self.review_observation(observation, policy, payload)
     }
 
@@ -122,6 +172,7 @@ impl GitHubReport {
         let reason = self.review_reason(observation, policy);
         let report = DelegatedReport {
             untrusted_payload: payload,
+            authenticated_user: None,
         };
         match reason {
             Ok(Some(reason)) => ReportReview {
@@ -159,16 +210,33 @@ impl GitHubReport {
             return Ok(Some(ReviewReason::ApprovalRequired));
         };
 
-        for hop in &self.provenance {
-            if hop
-                .actor
+        Ok(self
+            .unapproved_hops(approved)
+            .next()
+            .map(|hop| ReviewReason::SourceNotAllowlisted(hop.clone())))
+    }
+
+    fn unapproved_hops<'a>(
+        &'a self,
+        approved: &'a HashSet<GitHubIdentity>,
+    ) -> impl Iterator<Item = &'a ProvenanceHop> {
+        self.provenance.iter().filter(|hop| {
+            hop.actor
                 .as_ref()
                 .is_none_or(|actor| !approved.contains(&actor.identity))
-            {
-                return Ok(Some(ReviewReason::SourceNotAllowlisted(hop.clone())));
-            }
-        }
+        })
+    }
 
-        Ok(None)
+    fn unapproved_user(&self, approved: &HashSet<GitHubIdentity>) -> Option<NonZeroU64> {
+        let mut missing = self
+            .unapproved_hops(approved)
+            .map(|hop| hop.actor.as_ref().map(|actor| actor.identity));
+        let Some(Some(GitHubIdentity::User(id))) = missing.next() else {
+            return None;
+        };
+        // The account can authorize only its own hops.
+        missing
+            .all(|identity| identity == Some(GitHubIdentity::User(id)))
+            .then_some(id)
     }
 }

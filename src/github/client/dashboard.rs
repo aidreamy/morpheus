@@ -72,7 +72,7 @@ impl GitHubClient {
                 open_issues.insert(issue.number);
             }
         }
-        let (pull_limit, history_limit) = if self.authenticated {
+        let (pull_limit, history_limit) = if self.authenticated() {
             (PULL_REQUEST_LIMIT, ISSUE_HISTORY_LIMIT)
         } else {
             (PUBLIC_PULL_REQUEST_LIMIT, PUBLIC_ISSUE_HISTORY_LIMIT)
@@ -98,7 +98,7 @@ impl GitHubClient {
                 }
                 Err(error @ GitHubClientError::RepositoryUnverified) => return Err(error),
                 Err(error) => {
-                    let problem = SourceProblem::from_request(&error, self.authenticated);
+                    let problem = SourceProblem::from_request(&error, self.authenticated());
                     reviews.error = Some(problem);
                     if matches!(error, GitHubClientError::RateLimited) && !issues.is_empty() {
                         histories.error = Some(problem);
@@ -122,7 +122,8 @@ impl GitHubClient {
                 }
                 Err(error @ GitHubClientError::RepositoryUnverified) => return Err(error),
                 Err(error) => {
-                    histories.error = Some(SourceProblem::from_request(&error, self.authenticated));
+                    histories.error =
+                        Some(SourceProblem::from_request(&error, self.authenticated()));
                     break;
                 }
             }

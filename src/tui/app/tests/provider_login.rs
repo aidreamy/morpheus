@@ -261,3 +261,43 @@ async fn esc_pops_the_box_but_keeps_the_flow_polling() {
     ));
     assert!(!app.gateway_signing_in);
 }
+
+#[tokio::test]
+async fn github_account_login_keeps_the_account_picker_until_authorized() {
+    use crate::routes::issues::GITHUB_DEVICE_SIGN_IN;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.show_device_login(GITHUB_DEVICE_SIGN_IN);
+    app.gateway_signing_in = true;
+    let tx = app.gateway_event_tx.clone();
+    tx.send(DeviceSignInEvent::GitHubAccountStatus(Ok(true)))
+        .unwrap();
+    app.pump_gateway_events();
+    assert!(!app.gateway_signing_in);
+    assert!(app.is_provider_key_choice_visible());
+
+    app.show_device_login(GITHUB_DEVICE_SIGN_IN);
+    app.gateway_signing_in = true;
+    tx.send(DeviceSignInEvent::Failed {
+        origin: SignInOrigin::ProviderDialog,
+        provider: GITHUB_DEVICE_SIGN_IN.into(),
+        error: "The GitHub sign-in code expired.".into(),
+    })
+    .unwrap();
+    app.pump_gateway_events();
+    assert!(!app.gateway_signing_in);
+    assert!(app.is_provider_key_choice_visible());
+
+    app.show_device_login(GITHUB_DEVICE_SIGN_IN);
+    app.gateway_signing_in = true;
+    tx.send(DeviceSignInEvent::Authorized {
+        origin: SignInOrigin::ProviderDialog,
+        provider: GITHUB_DEVICE_SIGN_IN.into(),
+    })
+    .unwrap();
+    app.pump_gateway_events();
+    assert!(!app.gateway_signing_in);
+    assert!(!app.dialog.visible());
+}

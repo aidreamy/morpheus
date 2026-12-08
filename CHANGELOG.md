@@ -21,7 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Integrations. Turning it off displays the allowlist in Settings with
   individual removal controls and an add-entry dialog. Send a selected
   source to the current agent after an independent prompt injection check.
+  The verified GitHub account satisfies its own approval checks automatically.
   [Sending a report to the agent](docs/usage/tui.md#sending-a-report-to-the-agent)
+
+- `/issues` can sign in through a GitHub App using Device Flow. Open
+  **GitHub account** in Settings → Integrations to connect or disconnect.
+  Morpheus stores and renews the session through the OS keyring.
+  [GitHub setup](docs/usage/setup.md#github)
 
 - Debug builds accept `--mock-issues` to open the interactive dashboard with
   offline fixtures for the charts, findings and history. Rule previews can be

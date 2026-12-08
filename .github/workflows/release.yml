@@ -179,6 +179,7 @@ jobs:
         shell: bash
         env:
           MORPHEUS_TELEMETRY_PUBLISHABLE_KEY: ${{ secrets.MORPHEUS_TELEMETRY_PUBLISHABLE_KEY }}
+          MORPHEUS_GITHUB_CLIENT_ID: ${{ vars.MORPHEUS_GITHUB_CLIENT_ID }}
         run: cargo build --release --locked ${{ steps.vars.outputs.bins }} --target ${{ matrix.target }} ${{ steps.vars.outputs.features }}
 
       - name: Package GitHub Release asset

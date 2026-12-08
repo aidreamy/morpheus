@@ -79,6 +79,7 @@ fn prepare_plain_command(scope: &str) {
 
 /// Start the interactive TUI.
 async fn run_tui(options: cli::LaunchOptions) {
+    morpheus::github::oauth::capture_launch_configuration();
     dotenv().ok();
 
     // Initialize debug file logger.

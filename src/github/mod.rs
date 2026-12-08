@@ -36,7 +36,12 @@
 //! `always_ask` is the default. `ask_unless_allowlisted` lets a clean report
 //! through once every provenance hop is approved. Check the publisher before
 //! the upstream contributors to surface the first approval gap. GitHub IDs
-//! survive renames and distinguish people, bot accounts, and apps. A bot ID
+//! survive renames and distinguish people, bot accounts, and apps. A personal
+//! account verified by the credential can satisfy its own hops. Morpheus
+//! rechecks that account before sending a report approved on that basis.
+//! [Get the authenticated user](https://docs.github.com/en/rest/users/users?apiVersion=2026-03-10#get-the-authenticated-user)
+//!
+//! A bot ID
 //! can appear on endpoints that omit the associated app ID. For a reply to an
 //! inline review comment, GitHub's parent comment ID adds the thread author
 //! to the chain. An app-created standalone issue has no verified upstream
@@ -58,8 +63,11 @@
 
 mod client;
 pub mod dashboard;
+pub mod oauth;
 mod observer;
 mod policy;
+#[cfg(test)]
+mod test_support;
 
 pub use client::{GitHubClient, GitHubClientError};
 pub use observer::{GitHubObserver, ObservationFailure, PromptInjectionVerdict};

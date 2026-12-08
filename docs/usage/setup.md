@@ -350,17 +350,33 @@ Use `/settings` → **Integrations** → **GitHub repository** to set
 `github.repository` to `owner/repository`. An empty value uses the GitHub
 origin of the main agent's checkout.
 
-Public repositories can use anonymous access. For private repositories,
-configure **GitHub access token** with read access to Issues and Pull requests.
-The token is saved in the OS keyring. Submit an empty token field to clear it.
-At runtime, Morpheus uses `MORPHEUS_GITHUB_TOKEN`, the saved token, `GH_TOKEN`,
-or `GITHUB_TOKEN`, in that order.
+Select **GitHub account** under **Integrations** to sign in. Copy the code
+shown in the TUI and enter it on GitHub in your browser. Morpheus saves the
+session in the OS keyring and renews it when needed. Open **GitHub account**
+again to sign in with another account or remove the saved session from
+Morpheus. Revoke the app from GitHub's authorized apps settings to remove
+the authorization on GitHub as well.
+
+To enable sign-in, register a GitHub App with Device Flow enabled and read
+access to Issues and Pull requests. Install it on the repositories you want
+Morpheus to access. Set `MORPHEUS_GITHUB_CLIENT_ID` to the app's public client
+ID in your terminal before starting Morpheus. Distributors can set the same
+variable at build time, including as a repository variable for GitHub release
+builds. [GitHub App setup](https://docs.github.com/en/apps/creating-github-apps/writing-code-for-a-github-app/building-a-cli-with-a-github-app)
+
+**GitHub access token** also accepts a token with read access to Issues and
+Pull requests. Submit an empty field to clear the saved token. Morpheus
+tries the connected account, `MORPHEUS_GITHUB_TOKEN`, the saved access token,
+`GH_TOKEN`, and `GITHUB_TOKEN`, in that order. Public repositories can use
+anonymous access when no credential is configured.
 
 In **Integrations**, **Always ask for GitHub approval** is on by default.
 Turn it off to display the allowlist directly below the switch.
 A clean report can skip confirmation only when every identity in its source
 chain is approved. Morpheus checks the publisher first, then the upstream
-authors. An unverified source requires confirmation.
+authors. The personal account verified by the GitHub token is approved for
+its own contributions automatically. For feedback on your own PR, add the
+app or bot shown as the publisher. An unverified source requires confirmation.
 
 Select **+ Add GitHub identity** to open the empty add-entry dialog.
 Paste IDs from **Copy source IDs** in a report review, or enter them as

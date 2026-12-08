@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
     ops::RangeInclusive,
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -17,6 +18,7 @@ use super::{
 
 const API_URL: &str = "https://api.github.com/";
 const API_VERSION: &str = "2026-03-10";
+static API_TRANSPORT: OnceLock<Option<Client>> = OnceLock::new();
 
 mod dashboard;
 
@@ -36,6 +38,8 @@ pub enum GitHubClientError {
     RepositoryUnverified,
     #[error("GitHub request failed: {0}")]
     Request(#[from] reqwest::Error),
+    #[error("GitHub HTTPS transport could not be initialized")]
+    TransportUnavailable,
 }
 
 /// GitHub.com REST client. Capture runs only when called by the host.
@@ -43,17 +47,34 @@ pub enum GitHubClientError {
 pub struct GitHubClient {
     http: Client,
     base: Url,
-    authenticated: bool,
+    authorization: Option<header::HeaderValue>,
 }
 
 impl GitHubClient {
     /// Use `None` for public repositories. For private ones, the caller can
     /// supply a short-lived installation token or a fine-grained token.
     pub fn new(token: Option<&str>) -> Result<Self, GitHubClientError> {
-        Self::with_base(Url::parse(API_URL).expect("valid GitHub API URL"), token)
+        let base = Url::parse(API_URL).expect("valid GitHub API URL");
+        Self::with_transport(base, Self::live_transport()?.clone(), token)
     }
 
+    pub(super) fn live_transport() -> Result<&'static Client, GitHubClientError> {
+        API_TRANSPORT
+            .get_or_init(|| {
+                let base = Url::parse(API_URL).expect("valid GitHub API URL");
+                Self::build_transport(&base).ok()
+            })
+            .as_ref()
+            .ok_or(GitHubClientError::TransportUnavailable)
+    }
+
+    #[cfg(test)]
     fn with_base(base: Url, token: Option<&str>) -> Result<Self, GitHubClientError> {
+        let http = Self::build_transport(&base)?;
+        Self::with_transport(base, http, token)
+    }
+
+    fn build_transport(base: &Url) -> Result<Client, reqwest::Error> {
         let mut headers = header::HeaderMap::new();
         headers.insert(
             header::ACCEPT,
@@ -63,17 +84,8 @@ impl GitHubClient {
             "x-github-api-version",
             header::HeaderValue::from_static(API_VERSION),
         );
-        if let Some(token) = token {
-            if token.is_empty() || token.bytes().any(|byte| byte.is_ascii_whitespace()) {
-                return Err(GitHubClientError::InvalidToken);
-            }
-            let mut value = header::HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| GitHubClientError::InvalidToken)?;
-            value.set_sensitive(true);
-            headers.insert(header::AUTHORIZATION, value);
-        }
         let api = base.clone();
-        let http = Client::builder()
+        Client::builder()
             .user_agent(concat!("morpheus/", env!("CARGO_PKG_VERSION")))
             .default_headers(headers)
             .timeout(Duration::from_secs(30))
@@ -84,11 +96,53 @@ impl GitHubClient {
                     attempt.stop()
                 }
             }))
-            .build()?;
+            .build()
+    }
+
+    fn with_transport(
+        base: Url,
+        http: Client,
+        token: Option<&str>,
+    ) -> Result<Self, GitHubClientError> {
+        let authorization = token
+            .map(|token| {
+                if token.is_empty() || token.bytes().any(|byte| byte.is_ascii_whitespace()) {
+                    return Err(GitHubClientError::InvalidToken);
+                }
+                let mut value = header::HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| GitHubClientError::InvalidToken)?;
+                value.set_sensitive(true);
+                Ok(value)
+            })
+            .transpose()?;
         Ok(Self {
             http,
             base,
-            authenticated: token.is_some(),
+            authorization,
+        })
+    }
+
+    fn authenticated(&self) -> bool {
+        self.authorization.is_some()
+    }
+
+    /// Resolve the personal account represented by this client's credential.
+    pub async fn authenticated_user_id(&self) -> Result<Option<NonZeroU64>, GitHubClientError> {
+        if !self.authenticated() {
+            return Ok(None);
+        }
+        let url = Self::extend_endpoint(self.base.clone(), &["user"]);
+        let response = self.get(url.clone()).await?;
+        // A public profile reached through a redirect does not prove who
+        // authenticated the request.
+        if response.url() != &url {
+            return Ok(None);
+        }
+        let account: Account = response.json().await?;
+        Ok(if account.kind == AccountKind::User {
+            account.id
+        } else {
+            None
         })
     }
 
@@ -324,7 +378,11 @@ impl GitHubClient {
     }
 
     async fn get(&self, url: Url) -> Result<Response, GitHubClientError> {
-        let response = self.http.get(url.clone()).send().await?;
+        let mut request = self.http.get(url.clone());
+        if let Some(value) = &self.authorization {
+            request = request.header(header::AUTHORIZATION, value.clone());
+        }
+        let response = request.send().await?;
         if self.bound_endpoint(&url) && response.url().path() != url.path() {
             return Err(GitHubClientError::RepositoryUnverified);
         }

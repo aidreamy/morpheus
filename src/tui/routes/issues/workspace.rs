@@ -13,7 +13,54 @@ use tokio::sync::oneshot;
 #[cfg(test)]
 use std::fs;
 
-use super::{HistoryProblem, Loaded, Problem, ReportSource, read_token};
+use super::{GITHUB_TOKEN_KEY, HistoryProblem, Loaded, Problem, ReportSource};
+
+async fn read_token() -> Result<Option<String>, Problem> {
+    match morpheus::github::oauth::access_token().await {
+        Ok(Some(token)) => return Ok(Some(token)),
+        Ok(None) => {}
+        Err(error) => {
+            use morpheus::github::oauth::OAuthError;
+            let (title, next_step) = match error {
+                OAuthError::Reconnect | OAuthError::InvalidClientId => (
+                    "GitHub account needs attention",
+                    "Reconnect your account in /settings → Integrations.",
+                ),
+                OAuthError::Keyring => (
+                    "GitHub account credentials are unavailable",
+                    "Check the OS keyring and refresh Issues.",
+                ),
+                _ => (
+                    "GitHub sign-in unavailable",
+                    "Wait a moment and refresh Issues.",
+                ),
+            };
+            return Err(Problem {
+                hide_private: true,
+                ..Problem::new(title, next_step)
+            });
+        }
+    }
+    if let Some(token) = env_token(GITHUB_TOKEN_KEY) {
+        return Ok(Some(token));
+    }
+    let saved = tokio::task::spawn_blocking(|| {
+        keyring::Entry::new(morpheus::KEYRING_SERVICE, GITHUB_TOKEN_KEY)
+            .ok()?
+            .get_password()
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(saved.or_else(|| ["GH_TOKEN", "GITHUB_TOKEN"].into_iter().find_map(env_token)))
+}
+
+fn env_token(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
 
 pub(super) async fn verify_report_checkout(source: &ReportSource) -> Result<(), Problem> {
     let origin = git_value(&source.cwd, &["remote", "get-url", "origin"])
@@ -28,9 +75,11 @@ pub(super) async fn verify_report_checkout(source: &ReportSource) -> Result<(), 
     Ok(())
 }
 
-pub(super) async fn load_report(source: &ReportSource) -> Result<GitHubReport, Problem> {
+pub(super) async fn load_report(
+    source: &ReportSource,
+) -> Result<(GitHubClient, GitHubReport), Problem> {
     verify_report_checkout(source).await?;
-    let token = tokio::task::spawn_blocking(read_token).await.ok().flatten();
+    let token = read_token().await?;
     let problem = |error| source_problem(error, token.is_some());
     let client = GitHubClient::new(token.as_deref()).map_err(problem)?;
     let metadata = client
@@ -40,14 +89,15 @@ pub(super) async fn load_report(source: &ReportSource) -> Result<GitHubReport, P
     if metadata.id != source.repository_id {
         return Err(repository_changed());
     }
-    client
+    let report = client
         .report(&source.repository, source.repository_id, source.reference)
         .await
         .map_err(problem)?
         .ok_or(Problem::new(
             "Report no longer available",
             "Refresh Issues to see current sources.",
-        ))
+        ))?;
+    Ok((client, report))
 }
 
 fn same_repository(a: &Repository, b: &Repository) -> bool {
@@ -109,7 +159,7 @@ pub(super) async fn load(
             .as_ref()
             .is_some_and(|origin| same_repository(origin, &repository))
     });
-    let token = tokio::task::spawn_blocking(read_token).await.ok().flatten();
+    let token = read_token().await?;
     let problem = |error| source_problem(error, token.is_some());
     let client = GitHubClient::new(token.as_deref()).map_err(problem)?;
     let metadata = client

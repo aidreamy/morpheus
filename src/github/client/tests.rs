@@ -1,12 +1,8 @@
 use std::net::SocketAddr;
 
+use crate::github::test_support::{Reply, serve};
 use aiface::connector::{Connector, ToolCallMode, ToolDefinition, ToolFunction};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-    task::JoinHandle,
-};
 
 use super::*;
 use crate::github::{
@@ -21,87 +17,39 @@ fn repo() -> Repository {
     Repository::new("morpheus", "demo").unwrap()
 }
 
-struct Reply {
-    status: &'static str,
-    headers: String,
-    body: String,
-}
-
-impl Reply {
-    fn json(value: Value) -> Self {
-        Self {
-            status: "200 OK",
-            headers: "Content-Type: application/json\r\n".into(),
-            body: value.to_string(),
-        }
-    }
-
-    fn sse(body: String) -> Self {
-        Self {
-            status: "200 OK",
-            headers: "Content-Type: text/event-stream\r\n".into(),
-            body,
-        }
-    }
-}
-
-struct Request {
-    header: String,
-    body: Vec<u8>,
-}
-
-async fn serve(replies: Vec<Reply>) -> (SocketAddr, JoinHandle<Vec<Request>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        let expected = replies.len();
-        for (index, reply) in replies.into_iter().enumerate() {
-            let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-                .await
-                .unwrap_or_else(|_| panic!("missing HTTP request {} of {expected}", index + 1))
-                .unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut header = String::new();
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = length.trim().parse().unwrap();
-                }
-                header.push_str(&line);
-            }
-            let mut body = vec![0; content_length];
-            reader.read_exact(&mut body).await.unwrap();
-            requests.push(Request { header, body });
-            let response = format!(
-                "HTTP/1.1 {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                reply.status,
-                reply.headers,
-                reply.body.len(),
-                reply.body,
-            );
-            reader
-                .get_mut()
-                .write_all(response.as_bytes())
-                .await
-                .unwrap();
-        }
-        requests
-    });
-    (address, server)
-}
-
 fn client(address: SocketAddr) -> GitHubClient {
     GitHubClient::with_base(
         Url::parse(&format!("http://{address}/")).unwrap(),
         Some("test-token"),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn shared_transport_keeps_authorization_on_each_client() {
+    let metadata = || Reply::json(json!({"id": 514, "private": false}));
+    let (address, server) = serve(vec![metadata(), metadata(), metadata()]).await;
+    let base = Url::parse(&format!("http://{address}/")).unwrap();
+    let transport = GitHubClient::build_transport(&base).unwrap();
+    for token in [Some("account-a"), None, Some("account-b")] {
+        GitHubClient::with_transport(base.clone(), transport.clone(), token)
+            .unwrap()
+            .repository_metadata(&repo())
+            .await
+            .unwrap();
+    }
+    let requests = server.await.unwrap();
+    assert!(
+        requests[0]
+            .header
+            .contains("authorization: Bearer account-a")
+    );
+    assert!(!requests[1].header.contains("authorization:"));
+    assert!(
+        requests[2]
+            .header
+            .contains("authorization: Bearer account-b")
+    );
 }
 
 fn human() -> Value {
@@ -395,6 +343,101 @@ fn allow(approved: impl IntoIterator<Item = GitHubIdentity>) -> ApprovalPolicy {
     ApprovalPolicy::AskUnlessAllowlisted {
         approved: approved.into_iter().collect(),
     }
+}
+
+#[tokio::test]
+async fn github_approval_recognizes_the_connected_pr_author_and_rechecks_the_account() {
+    let other = json!({"id": 43, "login": "renamed", "type": "User"});
+    let (address, server) = serve(vec![
+        verdict(CLEAN),
+        Reply::json(human()),
+        Reply::json(human()),
+        Reply::json(other.clone()),
+        verdict(CLEAN),
+        Reply::json(other),
+        verdict(CLEAN),
+        verdict(CLEAN),
+        verdict(r#"{"verdict":"explicit_prompt_injection"}"#),
+    ])
+    .await;
+    let observer = observer(address);
+    let client = client(address);
+    let report = sample_report();
+    let bot_only = allow([GitHubIdentity::App(id(101))]);
+
+    let review = report
+        .review_with_client(&observer, &bot_only, &client)
+        .await;
+    let delegation = review.into_delegation(false).expect("verified PR author");
+    assert!(delegation.verify_authenticated_user(&client).await);
+    assert!(!delegation.verify_authenticated_user(&client).await);
+
+    let review = report
+        .review_with_client(&observer, &bot_only, &client)
+        .await;
+    assert_eq!(
+        review.assessment(),
+        &ReportAssessment::AwaitingHumanApproval(ReviewReason::SourceNotAllowlisted(
+            report.provenance()[1].clone()
+        ),)
+    );
+    let review = report
+        .review_with_client(&observer, &allow([]), &client)
+        .await;
+    assert_eq!(
+        review.assessment(),
+        &ReportAssessment::AwaitingHumanApproval(ReviewReason::SourceNotAllowlisted(
+            report.provenance()[0].clone()
+        ),)
+    );
+    let review = report
+        .review_with_client(&observer, &ApprovalPolicy::AlwaysAsk, &client)
+        .await;
+    assert_eq!(
+        review.assessment(),
+        &ReportAssessment::AwaitingHumanApproval(ReviewReason::ApprovalRequired)
+    );
+    let review = report
+        .review_with_client(&observer, &bot_only, &client)
+        .await;
+    assert_eq!(review.assessment(), &ReportAssessment::Blocked);
+
+    let requests = server.await.unwrap();
+    let identity_requests: Vec<_> = requests
+        .iter()
+        .filter(|request| request.header.starts_with("GET /user "))
+        .collect();
+    assert_eq!(identity_requests.len(), 4);
+    assert!(identity_requests.iter().all(|request| {
+        request
+            .header
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-token\r\n")
+    }));
+}
+
+#[tokio::test]
+async fn github_authenticated_user_rejects_public_profiles_and_non_user_credentials() {
+    let (address, server) = serve(vec![
+        Reply {
+            status: "302 Found",
+            headers: "Location: /users/renamed\r\n".into(),
+            body: String::new(),
+        },
+        Reply::json(human()),
+        Reply::json(bot()),
+    ])
+    .await;
+    let authenticated = client(address);
+    let public = GitHubClient::with_base(authenticated.base.clone(), None).unwrap();
+    assert_eq!(public.authenticated_user_id().await.unwrap(), None);
+    assert_eq!(authenticated.authenticated_user_id().await.unwrap(), None);
+    assert_eq!(authenticated.authenticated_user_id().await.unwrap(), None);
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].header.starts_with("GET /user "));
+    assert!(requests[1].header.starts_with("GET /users/renamed "));
+    assert!(requests[2].header.starts_with("GET /user "));
 }
 
 #[tokio::test]

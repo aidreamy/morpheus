@@ -7,6 +7,7 @@ use crate::ui::dialogs::{DeviceLoginPhase, DialogType};
 use crate::ui::toast::{ToastOptions, ToastVariant};
 
 use crate::routes::add_provider::provider_env_var_name;
+use crate::routes::issues::GITHUB_DEVICE_SIGN_IN;
 
 use aiface::connector::copilot_oauth;
 use aiface::connector::openai_compatible::charm_oauth::{self, CharmOAuthConfig};
@@ -54,6 +55,8 @@ pub(super) enum DeviceSignInEvent {
         provider: String,
         error: String,
     },
+    GitHubAccountStatus(Result<bool, morpheus::github::oauth::OAuthError>),
+    GitHubDisconnected(Result<(), morpheus::github::oauth::OAuthError>),
 }
 
 /// The display name of a provider id, for toasts. Known providers map to
@@ -62,6 +65,7 @@ fn provider_display(provider: &str) -> String {
     match provider {
         "charm" => "Charm".into(),
         "copilot" => "GitHub Copilot".into(),
+        GITHUB_DEVICE_SIGN_IN => "GitHub".into(),
         other => other.into(),
     }
 }
@@ -246,12 +250,16 @@ impl App {
             });
             return;
         }
+        self.show_device_login(provider);
+        self.start_provider_device_login(provider);
+    }
+
+    pub(super) fn show_device_login(&mut self, provider: &str) {
         self.dialog.show(DialogType::DeviceLogin {
             provider: provider.to_string(),
             label: provider_display(provider),
             phase: DeviceLoginPhase::Connecting,
         });
-        self.start_provider_device_login(provider);
     }
 
     /// Whether the device sign-in box is on top of the dialog stack.
@@ -312,14 +320,24 @@ impl App {
                 self.dialog.current().map(|d| &d.dialog_type),
                 Some(DialogType::ApiKeyInput { provider: input_provider, .. })
                     if input_provider == provider
+            ) || matches!(
+                self.dialog.current().map(|d| &d.dialog_type),
+                Some(DialogType::ProviderKeyChoice { provider: account, .. })
+                    if provider == GITHUB_DEVICE_SIGN_IN && account == provider
             ) {
                 self.dialog.pop();
             }
         }
-        self.model_cache.invalidate(&provider.to_string());
+        let message = if provider == GITHUB_DEVICE_SIGN_IN {
+            self.github_credentials_changed();
+            "Account connected. You can use it from /issues."
+        } else {
+            self.model_cache.invalidate(&provider.to_string());
+            "Token saved to your OS keyring. Your provider is ready to use."
+        };
         self.toast_state.show(ToastOptions {
             title: Some(format!("{} authorized", provider_display(provider))),
-            message: "Token saved to your OS keyring. Your provider is ready to use.".into(),
+            message: message.into(),
             variant: ToastVariant::Success,
             duration_ms: 8000,
         });
@@ -382,6 +400,12 @@ impl App {
         }
         while let Ok(event) = self.gateway_event_rx.try_recv() {
             match event {
+                DeviceSignInEvent::GitHubAccountStatus(result) => {
+                    self.github_account_status(result);
+                }
+                DeviceSignInEvent::GitHubDisconnected(result) => {
+                    self.github_account_disconnected(result);
+                }
                 DeviceSignInEvent::Started {
                     origin,
                     provider,
@@ -634,20 +658,22 @@ fn spawn_device_sign_in(
         // The owned clones move INTO the inner task: `tokio::spawn` needs
         // a 'static future, so the borrow must live inside it, not in the
         // outer block.
-        if let Err(join_error) =
+        let outcome =
             tokio::spawn(
                 async move { device_sign_in_inner(origin, &inner_provider, &inner_tx).await },
             )
             .await
-        {
-            let _ = tx.send(DeviceSignInEvent::Failed {
+            .map_err(|error| format!("the sign-in task crashed: {error}"))
+            .and_then(|result| result);
+        let event = match outcome {
+            Ok(()) => DeviceSignInEvent::Authorized { origin, provider },
+            Err(error) => DeviceSignInEvent::Failed {
                 origin,
                 provider,
-                error: format!("the sign-in task crashed: {join_error}"),
-            });
-            return;
-        }
-        let _ = tx.send(DeviceSignInEvent::Authorized { origin, provider });
+                error,
+            },
+        };
+        let _ = tx.send(event);
     });
 }
 
@@ -662,6 +688,21 @@ async fn device_sign_in_inner(
     provider: &str,
     tx: &UnboundedSender<DeviceSignInEvent>,
 ) -> Result<(), String> {
+    if provider == GITHUB_DEVICE_SIGN_IN {
+        use morpheus::github::oauth::{DeviceAuthorization, VERIFICATION_URL};
+
+        let auth = DeviceAuthorization::begin()
+            .await
+            .map_err(|error| error.to_string())?;
+        announce_device_transaction(
+            tx,
+            origin,
+            GITHUB_DEVICE_SIGN_IN,
+            VERIFICATION_URL,
+            auth.user_code(),
+        );
+        return auth.authorize().await.map_err(|error| error.to_string());
+    }
     let tokens = match provider {
         "charm" => charm_device_sign_in(origin, tx).await?,
         "copilot" => copilot_device_sign_in(origin, tx).await?,

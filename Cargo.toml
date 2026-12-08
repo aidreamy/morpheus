@@ -160,7 +160,7 @@ http = "1"
 url = "2"
 # GitHub release check for the home update banner (same crate/version the
 # morpheus-sdk connector already uses for its catalog fetches).
-reqwest = { version = "0.13", features = ["json", "blocking"] }
+reqwest = { version = "0.13", features = ["json", "blocking", "form"] }
 # Kokoro bundles are published as `.tar.bz2`; the download router unpacks them
 # in-process. Both crates are already in the workspace graph, and bzip2's
 # default feature is the pure-Rust decoder (no system libbz2 to link).

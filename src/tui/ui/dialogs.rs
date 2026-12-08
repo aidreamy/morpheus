@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use ratatui::buffer::{Buffer, CellDiffOption};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
 use morpheus::ModelEntry;
@@ -231,6 +231,39 @@ fn shortcuts_max_visible(area: Rect) -> usize {
 pub fn shortcuts_max_scroll(area: Rect) -> usize {
     SHORTCUTS.len().saturating_sub(shortcuts_max_visible(area))
 }
+const KEY_CHOICE_GAP: u16 = 4;
+
+fn provider_key_choice_layout(area: Rect, provider: &str) -> (Rect, String, [&'static str; 2]) {
+    let (message, actions) = if provider == crate::routes::issues::GITHUB_DEVICE_SIGN_IN {
+        (
+            "A GitHub account is saved".into(),
+            ["Disconnect", "Sign in again"],
+        )
+    } else {
+        (
+            format!("An API key is already saved for {provider}"),
+            ["Forget key", "Overwrite key"],
+        )
+    };
+    let width = (key_choice_width(actions) + 8)
+        .max(message.len() as u16 + 6)
+        .max(34)
+        .min(area.width.saturating_sub(4))
+        .max(16);
+    let height = 7;
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    (rect, message, actions)
+}
+
+fn key_choice_width(actions: [&str; 2]) -> u16 {
+    actions[0].len() as u16 + KEY_CHOICE_GAP + actions[1].len() as u16
+}
+
 /// Message and option row of the [`DialogType::ProviderKeyChoice`] box,
 /// drawn inside the border the caller already painted (message at +2,
 /// "Forget key" / "Overwrite key" side by side at +4 - the selected option
@@ -1271,44 +1304,24 @@ impl DialogState {
                 DialogAction::Consumed
             }
 
-            DialogType::ProviderKeyChoice { .. } => {
-                let opt_forget = "Forget key";
-                let opt_overwrite = "Overwrite key";
-                let gap: u16 = 4;
-                let opts_total = opt_forget.len() as u16 + gap + opt_overwrite.len() as u16;
-                let dialog_w = (opts_total + 8)
-                    .max(34)
-                    .min(area.width.saturating_sub(4))
-                    .max(16);
-                let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
-                let dialog_h = 7;
-                let dialog_y = area.y + area.height.saturating_sub(dialog_h) / 2;
-                let opts_x = dialog_x + dialog_w.saturating_sub(opts_total) / 2;
-                let opts_y = dialog_y + 4;
-
-                // Check within dialog bounds
-                if x < dialog_x
-                    || x >= dialog_x + dialog_w
-                    || y_click < dialog_y
-                    || y_click >= dialog_y + dialog_h
-                {
+            DialogType::ProviderKeyChoice { provider, .. } => {
+                let (rect, _, actions) = provider_key_choice_layout(area, provider);
+                if !rect.contains(Position::new(x, y_click)) {
                     return DialogAction::Dismissed;
                 }
-
-                // Check Forget key
-                if y_click == opts_y {
-                    if x >= opts_x && x < opts_x + opt_forget.len() as u16 {
+                if y_click == rect.y + 4 {
+                    let start = rect.x + rect.width.saturating_sub(key_choice_width(actions)) / 2;
+                    let split = start + actions[0].len() as u16;
+                    let second = split + KEY_CHOICE_GAP;
+                    if (start..split).contains(&x) {
                         instance.selected = 0;
                         return DialogAction::Confirmed;
                     }
-                    // Check Overwrite key
-                    let ow_x = opts_x + opt_forget.len() as u16 + gap;
-                    if x >= ow_x && x < ow_x + opt_overwrite.len() as u16 {
+                    if (second..second + actions[1].len() as u16).contains(&x) {
                         instance.selected = 1;
                         return DialogAction::Confirmed;
                     }
                 }
-
                 DialogAction::Consumed
             }
 
@@ -2211,52 +2224,22 @@ impl DialogState {
                 );
             }
 
-            DialogType::ProviderKeyChoice {
-                provider,
-                env_var: _,
-            } => {
-                // Same box language as Confirm: border OUTER edge, content
-                // inside with 1 row of padding, options row at +4.
-                let message = format!("An API key is already saved for {provider}");
-                let opt_forget = "Forget key";
-                let opt_overwrite = "Overwrite key";
-                let gap: u16 = 4;
-                let opts_total = opt_forget.len() as u16 + gap + opt_overwrite.len() as u16;
-                let dialog_w = (opts_total + 8)
-                    .max(message.len() as u16 + 6)
-                    .max(34)
-                    .min(area.width.saturating_sub(4))
-                    .max(16);
-                let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
-                let dialog_h = 7;
-                let dialog_y = area.y + area.height.saturating_sub(dialog_h) / 2;
-
-                // Fill interior with theme background
-                let bg_color = rgba_color(theme.background);
-                clear_dialog_surface(
-                    buf,
-                    Rect::new(dialog_x, dialog_y, dialog_w, dialog_h),
-                    bg_color,
-                );
-
-                draw_rounded_border(
-                    buf,
-                    Rect::new(dialog_x, dialog_y, dialog_w, dialog_h),
-                    rgba_color(theme.border_active),
-                );
-
+            DialogType::ProviderKeyChoice { provider, .. } => {
+                let (rect, message, actions) = provider_key_choice_layout(area, provider);
+                clear_dialog_surface(buf, rect, rgba_color(theme.background));
+                draw_rounded_border(buf, rect, rgba_color(theme.border_active));
                 draw_provider_key_choice_content(
                     buf,
                     theme,
                     instance.selected,
                     &message,
-                    dialog_x,
-                    dialog_y,
-                    dialog_w,
-                    opts_total,
-                    opt_forget,
-                    opt_overwrite,
-                    gap,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    key_choice_width(actions),
+                    actions[0],
+                    actions[1],
+                    KEY_CHOICE_GAP,
                 );
             }
 

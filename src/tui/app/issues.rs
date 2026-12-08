@@ -1,12 +1,12 @@
 use aiface::connector::Connector;
 use ratatui::layout::Rect;
 
-use crate::routes::issues::{Action, GITHUB_TOKEN_KEY, RefreshTrigger};
+use crate::routes::issues::{Action, GITHUB_DEVICE_SIGN_IN, GITHUB_TOKEN_KEY, RefreshTrigger};
 use crate::ui::{
     dialogs::DialogType,
     toast::{ToastOptions, ToastVariant},
 };
-use morpheus::github::{GitHubIdentity, GitHubObserver, Repository};
+use morpheus::github::{GitHubIdentity, GitHubObserver, Repository, oauth};
 use morpheus::harness::Mode;
 use morpheus::setup::{GitHubApprovalMode, GitHubSettings};
 
@@ -198,6 +198,83 @@ impl App {
             cursor_pos: 0,
             device_login: false,
         });
+    }
+
+    pub(super) fn open_github_account(&mut self) {
+        if !self.github_account_action_available() {
+            return;
+        }
+        self.show_device_login(GITHUB_DEVICE_SIGN_IN);
+        self.gateway_signing_in = true;
+        let tx = self.gateway_event_tx.clone();
+        self.tokio_handle.spawn(async move {
+            let result = oauth::has_session().await;
+            let _ = tx.send(
+                super::gateway_recommendation::DeviceSignInEvent::GitHubAccountStatus(result),
+            );
+        });
+    }
+
+    pub(super) fn github_account_status(&mut self, result: Result<bool, oauth::OAuthError>) {
+        self.gateway_signing_in = false;
+        if self.current_device_login_provider().as_deref() != Some(GITHUB_DEVICE_SIGN_IN) {
+            return;
+        }
+        match result {
+            Ok(false) => self.start_provider_device_login(GITHUB_DEVICE_SIGN_IN),
+            Ok(true) => {
+                self.dialog.pop();
+                self.dialog.show(DialogType::ProviderKeyChoice {
+                    provider: GITHUB_DEVICE_SIGN_IN.into(),
+                    env_var: GITHUB_TOKEN_KEY.into(),
+                });
+            }
+            Err(error) => self.provider_login_failed(GITHUB_DEVICE_SIGN_IN, &error.to_string()),
+        }
+    }
+
+    pub(super) fn disconnect_github_account(&mut self) {
+        if !self.github_account_action_available() {
+            return;
+        }
+        self.dialog.pop();
+        self.dialog.pop();
+        self.gateway_signing_in = true;
+        let tx = self.gateway_event_tx.clone();
+        self.tokio_handle.spawn(async move {
+            let result = oauth::disconnect().await;
+            let _ = tx
+                .send(super::gateway_recommendation::DeviceSignInEvent::GitHubDisconnected(result));
+        });
+    }
+
+    fn github_account_action_available(&mut self) -> bool {
+        if self.gateway_signing_in {
+            return self.github_setting_feedback(Err(
+                "A sign-in or disconnect is already in progress.".into(),
+            ));
+        }
+        true
+    }
+
+    pub(super) fn github_account_disconnected(&mut self, result: Result<(), oauth::OAuthError>) {
+        self.gateway_signing_in = false;
+        if result.is_ok() {
+            self.github_credentials_changed();
+        }
+        self.github_setting_feedback(
+            result
+                .map(|()| "GitHub account disconnected.")
+                .map_err(|error| error.to_string()),
+        );
+    }
+
+    pub(super) fn github_credentials_changed(&mut self) {
+        self.issues_handoff = None;
+        self.issues_view.close();
+        if self.show_issues {
+            self.refresh_issues(RefreshTrigger::Background);
+        }
     }
 
     pub(super) fn toggle_github_approval(&mut self) {

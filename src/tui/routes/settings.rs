@@ -114,6 +114,7 @@ enum ChoiceInput {
     /// Editor-command input (the file explorer launches it).
     Editor,
     GitHubRepository,
+    GitHubAccount,
     GitHubToken,
     /// Skill-directories input (`setup.skills.dirs`).
     Skills,
@@ -284,6 +285,12 @@ const INTEGRATIONS: SettingsSection = SettingsSection {
             kind: SettingKind::Choice(ChoiceInput::GitHubRepository),
         },
         SettingsItem {
+            id: "github_account",
+            label: "GitHub account",
+            description: "Sign in through GitHub to give /issues access to selected repositories",
+            kind: SettingKind::Choice(ChoiceInput::GitHubAccount),
+        },
+        SettingsItem {
             id: "github_token",
             label: "GitHub access token",
             description: "Read-only Issues and Pull requests access. Stored in the OS keyring",
@@ -445,7 +452,7 @@ fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
         } else {
             setup.github.repository.clone()
         }),
-        "github_token" => Some("Configure".into()),
+        "github_account" | "github_token" => Some("Configure".into()),
         "editor" => Some(if setup.editor.trim().is_empty() {
             "auto (nvim › vim › nano)".into()
         } else {
@@ -984,6 +991,7 @@ pub enum SettingsAction {
     /// Ctrl+F file explorer). Blank = auto-detect (nvim → vim → nano).
     OpenEditorInput,
     OpenGitHubRepositoryInput,
+    OpenGitHubAccount,
     OpenGitHubTokenInput,
     ToggleGitHubApproval,
     /// Open the skill-directories input box (Settings → Skill directories;
@@ -1226,6 +1234,9 @@ impl SettingsView {
                     }
                     SettingKind::Choice(ChoiceInput::GitHubRepository) => {
                         return Some(SettingsAction::OpenGitHubRepositoryInput);
+                    }
+                    SettingKind::Choice(ChoiceInput::GitHubAccount) => {
+                        return Some(SettingsAction::OpenGitHubAccount);
                     }
                     SettingKind::Choice(ChoiceInput::GitHubToken) => {
                         return Some(SettingsAction::OpenGitHubTokenInput);
@@ -2411,6 +2422,7 @@ mod tests {
                 cat("skill_dirs"),
                 cat("lsp"),
                 cat("github_repository"),
+                cat("github_account"),
                 cat("github_token"),
                 cat("github_approval"),
                 cat("mcp"),
@@ -2464,6 +2476,7 @@ mod tests {
                 cat("skill_dirs"),
                 cat("lsp"),
                 cat("github_repository"),
+                cat("github_account"),
                 cat("github_token"),
                 cat("github_approval"),
                 cat("mcp"),

@@ -2,6 +2,7 @@ use super::super::App;
 use super::super::providers::forget_provider_api_key;
 use crossterm::event::KeyCode;
 
+use crate::routes::issues::GITHUB_DEVICE_SIGN_IN;
 use crate::ui::dialogs::DialogType;
 use crate::ui::toast::{ToastOptions, ToastVariant};
 
@@ -58,7 +59,15 @@ impl App {
             return;
         };
 
-        if selected == 1 {
+        if provider == GITHUB_DEVICE_SIGN_IN {
+            if selected == 1 {
+                self.begin_device_login(GITHUB_DEVICE_SIGN_IN);
+            } else {
+                self.dialog.show(DialogType::Confirm {
+                    message: "Disconnect this GitHub account from Morpheus?".into(),
+                });
+            }
+        } else if selected == 1 {
             // Overwrite: replace the picker with the regular key input.
             self.dialog.replace(DialogType::ApiKeyInput {
                 provider: provider.clone(),
@@ -101,6 +110,11 @@ impl App {
         let Some((provider, env_var)) = self.confirm_over_provider_key_choice() else {
             return false;
         };
+
+        if provider == GITHUB_DEVICE_SIGN_IN {
+            self.disconnect_github_account();
+            return true;
+        }
 
         match forget_provider_api_key(&env_var) {
             Ok(()) => {

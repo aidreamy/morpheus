@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use super::{
     DiffSide, GitHubActor, GitHubIdentity, GitHubReport, ProvenanceHop, ProvenanceRole, ReportKind,
-    ReportLocation, Repository,
+    ReportLocation, ReportRef, Repository,
 };
 
 const API_URL: &str = "https://api.github.com/";
@@ -139,6 +139,42 @@ impl GitHubClient {
             None,
         )
         .await
+    }
+
+    /// Refresh a selected report using the same repository and provenance
+    /// boundary as the dashboard. Deleted reports and unpublished drafts
+    /// cannot be delegated from an old dashboard row.
+    pub async fn report(
+        &self,
+        repository: &Repository,
+        repository_id: NonZeroU64,
+        reference: ReportRef,
+    ) -> Result<Option<GitHubReport>, GitHubClientError> {
+        let number = reference.number.to_string();
+        if reference.kind == ReportKind::Issue {
+            let url = self.repository_endpoint(repository_id, &["issues", &number]);
+            let issue: Issue = self.get(url).await?.json().await?;
+            if issue.pull_request.is_some() {
+                return Ok(None);
+            }
+            let report = issue.into_report(repository);
+            return Ok((report.reference() == reference).then_some(report));
+        }
+
+        let url = self.repository_endpoint(repository_id, &["pulls", &number]);
+        let pull: PullRequest = self.get(url).await?.json().await?;
+        let reports = self
+            .collect_pull_reports(
+                repository,
+                self.repository_endpoint(repository_id, &[]),
+                reference.number,
+                pull,
+                None,
+            )
+            .await?;
+        Ok(reports
+            .into_iter()
+            .find(|report| report.reference() == reference))
     }
 
     async fn collect_pull_reports(

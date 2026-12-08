@@ -5,7 +5,7 @@ use std::{
 };
 
 use morpheus::github::{
-    GitHubClient, GitHubClientError, Repository,
+    GitHubClient, GitHubClientError, GitHubReport, Repository,
     dashboard::{Practice, SampleCoverage, SourceProblem, history::HistoryStore},
 };
 use tokio::sync::oneshot;
@@ -13,7 +13,46 @@ use tokio::sync::oneshot;
 #[cfg(test)]
 use std::fs;
 
-use super::{HistoryProblem, Loaded, Problem, read_token};
+use super::{HistoryProblem, Loaded, Problem, ReportSource, read_token};
+
+pub(super) async fn verify_report_checkout(source: &ReportSource) -> Result<(), Problem> {
+    let origin = git_value(&source.cwd, &["remote", "get-url", "origin"])
+        .await
+        .and_then(|remote| parse_remote(&remote));
+    if origin
+        .as_ref()
+        .is_none_or(|origin| !same_repository(origin, &source.repository))
+    {
+        return Err(repository_changed());
+    }
+    Ok(())
+}
+
+pub(super) async fn load_report(source: &ReportSource) -> Result<GitHubReport, Problem> {
+    verify_report_checkout(source).await?;
+    let token = tokio::task::spawn_blocking(read_token).await.ok().flatten();
+    let problem = |error| source_problem(error, token.is_some());
+    let client = GitHubClient::new(token.as_deref()).map_err(problem)?;
+    let metadata = client
+        .repository_metadata(&source.repository)
+        .await
+        .map_err(problem)?;
+    if metadata.id != source.repository_id {
+        return Err(repository_changed());
+    }
+    client
+        .report(&source.repository, source.repository_id, source.reference)
+        .await
+        .map_err(problem)?
+        .ok_or(Problem::new(
+            "Report no longer available",
+            "Refresh Issues to see current sources.",
+        ))
+}
+
+fn same_repository(a: &Repository, b: &Repository) -> bool {
+    a.owner().eq_ignore_ascii_case(b.owner()) && a.name().eq_ignore_ascii_case(b.name())
+}
 
 pub(super) async fn load(
     cwd: PathBuf,
@@ -66,16 +105,12 @@ pub(super) async fn load(
         Err(error) => log::warn!("Issues history read interrupted: {error}"),
     }
     let rule_root = root.filter(|_| {
-        origin.as_ref().is_some_and(|origin| {
-            origin.owner().eq_ignore_ascii_case(repository.owner())
-                && origin.name().eq_ignore_ascii_case(repository.name())
-        })
+        origin
+            .as_ref()
+            .is_some_and(|origin| same_repository(origin, &repository))
     });
     let token = tokio::task::spawn_blocking(read_token).await.ok().flatten();
-    let problem = |error| match error {
-        GitHubClientError::RepositoryUnverified => repository_changed(),
-        error => Problem::from(SourceProblem::from_request(&error, token.is_some())),
-    };
+    let problem = |error| source_problem(error, token.is_some());
     let client = GitHubClient::new(token.as_deref()).map_err(problem)?;
     let metadata = client
         .repository_metadata(&repository)
@@ -150,9 +185,16 @@ fn repository_changed() -> Problem {
     Problem {
         hide_private: true,
         ..Problem::new(
-            "Repository changed during refresh",
-            "Refresh to read the current repository.",
+            "GitHub repository changed",
+            "Refresh Issues to verify the current repository.",
         )
+    }
+}
+
+fn source_problem(error: GitHubClientError, authenticated: bool) -> Problem {
+    match error {
+        GitHubClientError::RepositoryUnverified => repository_changed(),
+        error => Problem::from(SourceProblem::from_request(&error, authenticated)),
     }
 }
 

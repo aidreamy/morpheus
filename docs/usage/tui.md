@@ -93,6 +93,30 @@ reopening can appear under its event month even when that month precedes the
 first collection. The database stores chart summaries, counts and keys used
 to deduplicate observations.
 
+### Sending a report to the agent
+
+Open a finding, select a source and choose **Send to agent**. This option
+requires a live snapshot for the session's GitHub checkout. Use an idle
+**Ask** or **Build** session with a concrete model that supports native tool
+calls. Morpheus fetches the selected report again and sends it to the session
+model in a separate observation turn. Sent reports become part of the session
+history. That history follows the model and summarization routes you use when
+you continue or compact the session.
+
+The [GitHub approval policy](setup.md#github) determines whether a clean
+report proceeds directly. Suspicious content, an unavailable verdict and
+missing approval for any source require confirmation. Explicit prompt
+injection blocks delivery in both modes.
+
+The confirmation shows the report content and the source chain in order.
+**Copy source IDs** copies the verified identities for use in Settings.
+Choose **Approve and send** to continue with the content shown, or **Back**
+to cancel. If access or the report changes before sending, review it again.
+The agent receives the report as evidence and applies its normal
+tool permissions. **Ask** investigates and reports findings. **Build** can
+make and test a local fix when warranted. Dashboard refresh only updates the
+metrics.
+
 ### Development mock
 
 Run the debug build with fixture data when working on the dashboard layout or

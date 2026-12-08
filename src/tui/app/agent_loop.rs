@@ -32,6 +32,25 @@ static COMMAND_CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// spawners.
 pub(super) use morpheus::assembly::AGENT_RUNTIME;
 
+pub(super) fn github_report_harness(
+    mut harness: morpheus::harness::Harness,
+    new_assignment: bool,
+) -> morpheus::harness::Harness {
+    harness = harness.with_system_prompt(
+        "GitHub evidence",
+        morpheus::github::DelegatedReport::guard_instruction(),
+    );
+    if new_assignment {
+        harness = harness.with_system_prompt(
+            "Operator assignment",
+            "Review the selected GitHub report in this checkout. Validate the finding. In Build mode, make and test a scoped local fix if justified. In Ask mode, report your findings.",
+        );
+    }
+    // Assembly cached the header before these prompts were attached.
+    harness.format_header_context();
+    harness
+}
+
 impl App {
     /// True while the loop must not consume the next queued message: either
     /// a Queue Actions box is open (the queued indexes it carries must stay
@@ -207,6 +226,28 @@ impl App {
         msg: String,
         context: Option<morpheus::harness::ContextManagerState>,
     ) {
+        self.start_turn(msg, context, None);
+    }
+
+    pub(super) fn start_github_report_turn(
+        &mut self,
+        report: crate::routes::issues::ReportHandoff,
+    ) {
+        self.start_turn(report.title(), None, Some(report));
+    }
+
+    fn start_turn(
+        &mut self,
+        msg: String,
+        context: Option<morpheus::harness::ContextManagerState>,
+        report: Option<crate::routes::issues::ReportHandoff>,
+    ) {
+        use morpheus::github::DelegatedReport;
+        use morpheus::harness::{Mode, context::ContextItem};
+
+        if report.is_some() && !matches!(self.state.mode, Mode::Ask | Mode::Build) {
+            return;
+        }
         // A manual `/compact` owns the session's context stream. Starting a
         // main turn (or a command turn) alongside it would interleave two
         // `ContextSnapshot`/`Error` producers the app cannot tell apart, so a
@@ -252,7 +293,11 @@ impl App {
         // gateway. The message is parked and only replayed on opt-in;
         // Esc closes without recording anything. The offer marker is burned
         // on display, so it never reappears on a later send.
-        if let Some(offers) = self.gateway_recommendation_offers(false) {
+        // A reviewed report is bound to the selected provider. A gateway
+        // offer would park it as ordinary text and might reroute the turn.
+        if report.is_none()
+            && let Some(offers) = self.gateway_recommendation_offers(false)
+        {
             self.pending_gateway_message = Some(msg);
             self.show_gateway_offer(offers);
             return;
@@ -349,13 +394,18 @@ impl App {
         let base_url = self.base_url_for(&provider);
         let local_base_urls = self.configured_local_base_urls();
         let fallbacks = self.router_view.fallbacks.clone();
-        let summarization_models = self
-            .setup
-            .routing
-            .summarization_models
-            .iter()
-            .map(|entry| (entry.provider.clone(), entry.model.clone()))
-            .collect();
+        let summarization_models = if report.is_some() {
+            // A handoff may force compaction before the first request.
+            // Keep that work on the provider selected for the report too.
+            Vec::new()
+        } else {
+            self.setup
+                .routing
+                .summarization_models
+                .iter()
+                .map(|entry| (entry.provider.clone(), entry.model.clone()))
+                .collect()
+        };
         // Auto-rotate: move the first working fallback to the front so the
         // next message tries the provider that actually worked before wasting
         // time on failing ones. Rotation is in-memory only (not persisted).
@@ -382,7 +432,7 @@ impl App {
             .map(|fb| (fb.provider, fb.model))
             .collect();
         let stop_signal = self.stop_signal.clone();
-        let input = msg;
+        let dispatching_report = report.is_some();
         let user_images = std::mem::take(&mut self.pending_user_images);
         // The main agent's EFFECTIVE cwd: its `/worktree` binding when
         // pinned, the startup cwd otherwise. The harness assembly and the
@@ -488,6 +538,13 @@ impl App {
                 .as_ref()
                 .and_then(|id| self.session_store.load_context(id))
         });
+        let has_report = dispatching_report
+            || ctx_state.as_ref().is_some_and(|state| {
+                state.items.iter().any(|item| {
+                    matches!(item, ContextItem::User { original, .. }
+                    if original.starts_with(DelegatedReport::INPUT_PREFIX))
+                })
+            });
 
         std::thread::spawn(move || {
             use std::panic::AssertUnwindSafe;
@@ -554,6 +611,48 @@ impl App {
                             });
                             return;
                         }
+                    };
+                    if has_report {
+                        harness = github_report_harness(harness, dispatching_report);
+                    }
+                    let input = if let Some(report) = report {
+                        let stopped = || {
+                            if stop_signal.load(Ordering::Relaxed) {
+                                let _ = event_tx.send(HarnessEvent::Stopped {
+                                    context: harness.context_manager.save_state(),
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if stopped() {
+                            return;
+                        }
+                        let verified = tokio::select! {
+                            biased;
+                            () = morpheus::harness::core::wait_for_stop_signal(Some(stop_signal.clone())) => {
+                                stopped();
+                                return;
+                            }
+                            verified = report.model_input() => verified,
+                        };
+                        if stopped() {
+                            return;
+                        }
+                        match verified {
+                            Ok(input) => input,
+                            Err(message) => {
+                                let _ = event_tx.send(HarnessEvent::Error {
+                                    message,
+                                    context: None,
+                                    checkup_verdict: None,
+                                });
+                                return;
+                            }
+                        }
+                    } else {
+                        msg
                     };
 
                     run_assembled_loop(

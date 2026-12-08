@@ -55,7 +55,7 @@ sessions and caches; it does not change the location of `setup.json`.
 | `voice` | `/settings` → Voice, `speak` builds only | Local text-to-speech speaker, language and pace |
 | `lsp` | `/settings` → Environment | Language-server integration |
 | `mcp` | `/settings` → Integrations | External MCP servers |
-| `github` | `/settings` → Integrations | Repository for the issue dashboard |
+| `github` | `/settings` → Integrations | Repository, approval policy and contributor and app allowlist |
 | `editor` | `/settings` → Environment | Editor opened by the file explorer |
 | `telemetry` | `/settings` → General | Usage telemetry (one-time consent box on first run) |
 | `whatsapp` | `/settings` → WhatsApp | Who may use the agent over `morpheus whatsapp` |
@@ -355,6 +355,23 @@ configure **GitHub access token** with read access to Issues and Pull requests.
 The token is saved in the OS keyring. Submit an empty token field to clear it.
 At runtime, Morpheus uses `MORPHEUS_GITHUB_TOKEN`, the saved token, `GH_TOKEN`,
 or `GITHUB_TOKEN`, in that order.
+
+Set **GitHub approval policy** to **Always ask** (default) to confirm each
+report before sending it to the agent. **Ask outside allowlist** skips
+confirmation when the observer gives a clean verdict and every identity in
+the source chain is approved. Morpheus checks the publisher first, then the
+upstream authors. An unverified source requires confirmation.
+
+Open **GitHub contributor and app allowlist** to edit the approved identities.
+Paste IDs copied via **Copy source IDs** in a report review, or enter them
+using the same format, such as `app:101, user:42`. Use `bot:ID` when GitHub
+identifies the publisher by its bot account. Keep only the identities you
+intend to approve. An empty field clears the list.
+The list is saved in `setup.json` and remains available when you switch
+approval modes. Changing these settings applies to subsequent report reviews.
+
+See [Sending a report to the agent](tui.md#sending-a-report-to-the-agent) for
+the confirmation flow.
 
 ### `mcp`
 

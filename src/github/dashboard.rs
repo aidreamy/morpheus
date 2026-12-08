@@ -128,6 +128,7 @@ pub enum RowAction {
 
 #[derive(Debug)]
 pub struct Evidence {
+    pub report: super::ReportRef,
     pub number: NonZeroU64,
     pub pull_request: bool,
     pub label: String,
@@ -657,6 +658,7 @@ fn source(report: &GitHubReport, line: &str) -> Evidence {
             |url| url.to_string(),
         );
     Evidence {
+        report: report.reference(),
         number: report.number(),
         pull_request,
         label: format!(

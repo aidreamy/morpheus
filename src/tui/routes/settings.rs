@@ -121,6 +121,8 @@ enum ChoiceInput {
     Editor,
     GitHubRepository,
     GitHubToken,
+    GitHubApprovalMode,
+    GitHubAllowlist,
     /// Skill-directories input (`setup.skills.dirs`).
     Skills,
     /// Comma-separated WhatsApp allowlist (`setup.whatsapp.contacts` /
@@ -296,6 +298,18 @@ const INTEGRATIONS: SettingsSection = SettingsSection {
             kind: SettingKind::Choice(ChoiceInput::GitHubToken),
         },
         SettingsItem {
+            id: "github_approval_mode",
+            label: "GitHub approval policy",
+            description: "Always ask or skip confirmation for clean reports with every source approved",
+            kind: SettingKind::Choice(ChoiceInput::GitHubApprovalMode),
+        },
+        SettingsItem {
+            id: "github_allowlist",
+            label: "GitHub contributor and app allowlist",
+            description: "Approved users, bots and apps. Matches every identity in the source chain",
+            kind: SettingKind::Choice(ChoiceInput::GitHubAllowlist),
+        },
+        SettingsItem {
             id: "mcp",
             label: "MCP servers",
             description: "External tool servers connected over stdio or HTTP",
@@ -446,6 +460,20 @@ fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
             setup.github.repository.clone()
         }),
         "github_token" => Some("Configure".into()),
+        "github_approval_mode" => Some(
+            match setup.github.approval_mode {
+                morpheus::setup::GitHubApprovalMode::AlwaysAsk => "Always ask",
+                morpheus::setup::GitHubApprovalMode::AskUnlessAllowlisted => {
+                    "Ask outside allowlist"
+                }
+            }
+            .into(),
+        ),
+        "github_allowlist" => Some(if setup.github.allowlist.is_empty() {
+            "Empty".into()
+        } else {
+            format!("{} approved", setup.github.allowlist.len())
+        }),
         "editor" => Some(if setup.editor.trim().is_empty() {
             "auto (nvim › vim › nano)".into()
         } else {
@@ -958,6 +986,8 @@ pub enum SettingsAction {
     OpenEditorInput,
     OpenGitHubRepositoryInput,
     OpenGitHubTokenInput,
+    ToggleGitHubApprovalMode,
+    OpenGitHubAllowlistInput,
     /// Open the skill-directories input box (Settings → Skill directories;
     /// setup.json `skills.dirs`). Blank = the `~/.skills` default.
     OpenSkillsInput,
@@ -1204,6 +1234,12 @@ impl SettingsView {
                     }
                     SettingKind::Choice(ChoiceInput::GitHubToken) => {
                         return Some(SettingsAction::OpenGitHubTokenInput);
+                    }
+                    SettingKind::Choice(ChoiceInput::GitHubApprovalMode) => {
+                        return Some(SettingsAction::ToggleGitHubApprovalMode);
+                    }
+                    SettingKind::Choice(ChoiceInput::GitHubAllowlist) => {
+                        return Some(SettingsAction::OpenGitHubAllowlistInput);
                     }
                     SettingKind::Choice(ChoiceInput::Skills) => {
                         return Some(SettingsAction::OpenSkillsInput);
@@ -2398,6 +2434,8 @@ mod tests {
                 cat("lsp"),
                 cat("github_repository"),
                 cat("github_token"),
+                cat("github_approval_mode"),
+                cat("github_allowlist"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
                 cat("acp_agents"),
@@ -2450,6 +2488,8 @@ mod tests {
                 cat("lsp"),
                 cat("github_repository"),
                 cat("github_token"),
+                cat("github_approval_mode"),
+                cat("github_allowlist"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
                 cat("acp_agents"),

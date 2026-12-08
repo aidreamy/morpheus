@@ -2,6 +2,10 @@ use std::{num::NonZeroU64, path::PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use morpheus::github::dashboard::{Dashboard, RowAction, SourceProblem, history::Month};
+use morpheus::github::{
+    DelegatedReport, GitHubObserver, GitHubReport, ReportAssessment, ReportRef, ReportReview,
+    Repository,
+};
 use morpheus_tui::core::types::{MouseButton, MouseEvent, MouseEventType};
 use ratatui::layout::{Position, Rect};
 use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
@@ -72,6 +76,9 @@ pub enum Action {
     History,
     Evidence(usize),
     OpenGitHub(usize),
+    SendToAgent(usize),
+    ApproveReport,
+    CopySourceIdentities,
     Prepare,
     SaveRule,
     CopyRulePatch,
@@ -170,6 +177,82 @@ enum DetailPage {
     Evidence(usize),
     Draft,
     Rule(RulePreview),
+    Review(ReviewPage),
+}
+
+struct ReportSource {
+    cwd: PathBuf,
+    settings: morpheus::setup::GitHubSettings,
+    repository: Repository,
+    repository_id: NonZeroU64,
+    reference: ReportRef,
+}
+
+struct CheckedReport {
+    source: ReportSource,
+    report: GitHubReport,
+    review: ReportReview,
+}
+
+pub struct ReportHandoff {
+    source: ReportSource,
+    reviewed: GitHubReport,
+    report: DelegatedReport,
+}
+
+impl ReportHandoff {
+    pub fn title(&self) -> String {
+        let kind = if self.source.reference.kind == morpheus::github::ReportKind::Issue {
+            "issue"
+        } else {
+            "pull request feedback"
+        };
+        format!("Review GitHub {kind} #{}", self.source.reference.number)
+    }
+
+    pub async fn model_input(self) -> Result<String, String> {
+        let message = |problem: Problem| format!("{}. {}", problem.title, problem.next_step);
+        let current_report = workspace::load_report(&self.source)
+            .await
+            .map_err(message)?;
+        if current_report != self.reviewed {
+            return Err("GitHub report changed. Refresh Issues and review it again.".into());
+        }
+        let current = tokio::task::spawn_blocking(morpheus::setup::Setup::load)
+            .await
+            .map_err(|_| "Could not verify the saved GitHub policy.".to_owned())?;
+        if current.github != self.source.settings {
+            return Err(
+                "GitHub settings changed. Reopen Morpheus and review the report again.".into(),
+            );
+        }
+        workspace::verify_report_checkout(&self.source)
+            .await
+            .map_err(message)?;
+        Ok(format!(
+            "{}{}",
+            DelegatedReport::INPUT_PREFIX,
+            self.report.untrusted_payload()
+        ))
+    }
+}
+
+struct ReviewJob {
+    result: oneshot::Receiver<Result<CheckedReport, Problem>>,
+    task: JoinHandle<()>,
+    spinner: SpinnerState,
+}
+
+impl Drop for ReviewJob {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+enum ReviewPage {
+    Checking(ReviewJob),
+    Checked(Box<CheckedReport>),
+    Failed(Problem),
 }
 
 impl IssuesView {
@@ -257,6 +340,29 @@ impl IssuesView {
 
     pub fn tick(&mut self, animation_ticks: u32) {
         use oneshot::error::TryRecvError;
+        if let Some(Overlay {
+            page: DetailPage::Review(ReviewPage::Checking(review)),
+            ..
+        }) = &mut self.overlay
+        {
+            match review.result.try_recv() {
+                Ok(result) => {
+                    let page = match result {
+                        Ok(checked) => ReviewPage::Checked(Box::new(checked)),
+                        Err(problem) => ReviewPage::Failed(problem),
+                    };
+                    self.set_page(DetailPage::Review(page));
+                }
+                Err(TryRecvError::Empty) => {
+                    for _ in 0..animation_ticks {
+                        review.spinner.advance();
+                    }
+                }
+                Err(TryRecvError::Closed) => {
+                    self.fail_review("Report check interrupted", "Open the source and try again.")
+                }
+            }
+        }
         let Some(job) = self.job.as_mut() else { return };
         if let Some(cache) = job.cache.as_mut() {
             match cache.try_recv() {
@@ -320,6 +426,123 @@ impl IssuesView {
                 self.error = Some(error);
             }
         }
+    }
+
+    pub fn is_checking_report(&self) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|overlay| &overlay.page),
+            Some(DetailPage::Review(ReviewPage::Checking(_)))
+        )
+    }
+
+    pub fn has_report_review(&self) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|overlay| &overlay.page),
+            Some(DetailPage::Review(_))
+        )
+    }
+
+    pub fn fail_review(&mut self, title: &'static str, next_step: &'static str) {
+        self.set_page(DetailPage::Review(ReviewPage::Failed(Problem::new(
+            title, next_step,
+        ))));
+    }
+
+    pub fn check_report(
+        &mut self,
+        index: usize,
+        cwd: PathBuf,
+        settings: &morpheus::setup::GitHubSettings,
+        observer: GitHubObserver,
+        handle: &Handle,
+    ) -> bool {
+        let Some(DetailPage::Evidence(shown)) = self.overlay.as_ref().map(|overlay| &overlay.page)
+        else {
+            return false;
+        };
+        let target = RefreshTarget {
+            cwd,
+            repository: settings.repository.trim().to_owned(),
+        };
+        let Some(data) = &self.loaded else {
+            return false;
+        };
+        if *shown != index
+            || !self.can_send_report()
+            || self.loaded_target.as_ref() != Some(&target)
+        {
+            return false;
+        }
+        let Some(evidence) = self.selected_row().and_then(|row| row.evidence.get(index)) else {
+            return false;
+        };
+        let source = ReportSource {
+            cwd: target.cwd,
+            settings: settings.clone(),
+            repository: data.snapshot.repository.clone(),
+            repository_id: data.repository_id,
+            reference: evidence.report,
+        };
+        let policy = settings.approval_policy();
+        let (tx, result) = oneshot::channel();
+        let task = handle.spawn(async move {
+            let checked = async {
+                let report = workspace::load_report(&source).await?;
+                let review = report.review(&observer, &policy).await;
+                Ok(CheckedReport {
+                    source,
+                    report,
+                    review,
+                })
+            }
+            .await;
+            let _ = tx.send(checked);
+        });
+        self.set_page(DetailPage::Review(ReviewPage::Checking(ReviewJob {
+            result,
+            task,
+            spinner: SpinnerState::new(),
+        })));
+        true
+    }
+
+    fn can_send_report(&self) -> bool {
+        self.job.is_none()
+            && self.source_links_enabled()
+            && self.loaded.as_ref().is_some_and(|data| {
+                !data.cached
+                    && data.rule_root.is_some()
+                    && data.history_problem != Some(HistoryProblem::RepositoryUnverified)
+            })
+    }
+
+    pub fn take_delegation(&mut self, human_approved: bool) -> Option<ReportHandoff> {
+        let overlay = self.overlay.as_mut()?;
+        let DetailPage::Review(ReviewPage::Checked(checked)) = &overlay.page else {
+            return None;
+        };
+        match checked.review.assessment() {
+            ReportAssessment::Ready(_) if !human_approved => {}
+            ReportAssessment::AwaitingHumanApproval(_) if human_approved => {}
+            _ => return None,
+        }
+        let DetailPage::Review(ReviewPage::Checked(checked)) =
+            std::mem::replace(&mut overlay.page, DetailPage::Summary)
+        else {
+            unreachable!()
+        };
+        let CheckedReport {
+            source,
+            report: reviewed,
+            review,
+        } = *checked;
+        review
+            .into_delegation(human_approved)
+            .map(|report| ReportHandoff {
+                source,
+                reviewed,
+                report,
+            })
     }
 
     pub fn close(&mut self) {
@@ -434,7 +657,11 @@ impl IssuesView {
                     .iter()
                     .find(|(rect, _)| rect.contains(at))
                     .map(|(_, action)| *action)?;
-                if action == Action::SaveRule && pressed != Some(action) {
+                if matches!(
+                    action,
+                    Action::SaveRule | Action::ApproveReport | Action::SendToAgent(_)
+                ) && pressed != Some(action)
+                {
                     return None;
                 }
                 self.focus = Some(action);
@@ -566,6 +793,25 @@ impl IssuesView {
                     });
                 }
             }
+            Action::CopySourceIdentities => {
+                if let Some(DetailPage::Review(ReviewPage::Checked(checked))) =
+                    self.overlay.as_ref().map(|overlay| &overlay.page)
+                {
+                    let ids = checked
+                        .report
+                        .provenance()
+                        .iter()
+                        .filter_map(|hop| hop.actor.as_ref())
+                        .map(|actor| actor.identity.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.feedback = Some(if crate::util::selection::copy_to_clipboard(&ids) {
+                        "Source IDs copied.".into()
+                    } else {
+                        "Clipboard unavailable.".into()
+                    });
+                }
+            }
             Action::ScrollDetails(amount) => {
                 if let Some(overlay) = &mut self.overlay {
                     overlay.scroll = overlay
@@ -574,7 +820,7 @@ impl IssuesView {
                         .min(self.overlay_scroll_limit);
                 }
             }
-            Action::Refresh | Action::Back => {}
+            Action::Refresh | Action::Back | Action::SendToAgent(_) | Action::ApproveReport => {}
         }
     }
 

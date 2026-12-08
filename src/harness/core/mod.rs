@@ -83,8 +83,9 @@ pub(crate) use compaction::annotate_summary_tool_set;
 use compaction::discovered_context_window;
 use compaction::{
     CompactionErr, MAP_CONCURRENCY, MIN_SUMMARY_OUTPUT_HEADROOM, compaction_retry_backoff,
-    looks_like_argument_error, wait_for_stop_signal,
+    looks_like_argument_error,
 };
+pub use compaction::wait_for_stop_signal;
 
 use prefix_cache::PrefixCacheProbe;
 pub use tool_catalog::HarnessTool;

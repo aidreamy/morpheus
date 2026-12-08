@@ -143,7 +143,7 @@ pub(super) fn looks_like_argument_error(err: &str) -> bool {
     .any(|pattern| lowered.contains(pattern))
 }
 
-pub(super) async fn wait_for_stop_signal(stop_signal: Option<Arc<AtomicBool>>) {
+pub async fn wait_for_stop_signal(stop_signal: Option<Arc<AtomicBool>>) {
     let Some(stop_signal) = stop_signal else {
         std::future::pending::<()>().await;
         return;

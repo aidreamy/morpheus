@@ -19,6 +19,7 @@ fn text_input_parts(dialog: &mut DialogType) -> Option<(&mut String, &mut usize)
             input, cursor_pos, ..
         }
         | DialogType::EditorInput { input, cursor_pos }
+        | DialogType::GitHubAllowlistInput { input, cursor_pos }
         | DialogType::GitHubRepositoryInput { input, cursor_pos }
         | DialogType::SkillsInput { input, cursor_pos }
         | DialogType::VoiceSpeedInput { input, cursor_pos }
@@ -45,6 +46,7 @@ impl App {
                         | DialogType::LocalUrlInput { .. }
                         | DialogType::CacheTtlInput { .. }
                         | DialogType::EditorInput { .. }
+                        | DialogType::GitHubAllowlistInput { .. }
                         | DialogType::GitHubRepositoryInput { .. }
                         | DialogType::SkillsInput { .. }
                         | DialogType::VoiceSpeedInput { .. }
@@ -1252,6 +1254,9 @@ impl App {
                     });
                 }
                 true
+            }
+            DialogType::GitHubAllowlistInput { input, .. } => {
+                self.save_github_allowlist(input.clone())
             }
             DialogType::GitHubRepositoryInput { input, .. } => {
                 self.save_github_repository(input.trim().to_owned())

@@ -6,6 +6,7 @@
 //! changes through [`Setup::save`]. A missing or corrupt file is treated as
 //! defaults.
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -150,11 +151,33 @@ impl Default for Setup {
 
 // Categories
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GitHubSettings {
     /// Empty uses the current project's GitHub origin. Credentials live in the keyring.
     pub repository: String,
+    pub approval_mode: GitHubApprovalMode,
+    pub allowlist: Vec<crate::github::GitHubIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHubApprovalMode {
+    #[default]
+    AlwaysAsk,
+    AskUnlessAllowlisted,
+}
+
+impl GitHubSettings {
+    pub fn approval_policy(&self) -> crate::github::ApprovalPolicy {
+        use crate::github::ApprovalPolicy;
+        match self.approval_mode {
+            GitHubApprovalMode::AlwaysAsk => ApprovalPolicy::AlwaysAsk,
+            GitHubApprovalMode::AskUnlessAllowlisted => ApprovalPolicy::AskUnlessAllowlisted {
+                approved: self.allowlist.iter().copied().collect(),
+            },
+        }
+    }
 }
 
 /// Voice output preferences (`setup.json` → `voice`).
@@ -1330,6 +1353,7 @@ impl Setup {
                 // The baseline moves to exactly what this write produced, so
                 // the NEXT save compares against it - a value reverted back
                 // to a pre-session state still registers as a change.
+                self.github = merged.github;
                 self.disk_snapshot = Some(json);
                 true
             }
@@ -1382,8 +1406,35 @@ impl Setup {
         if section_differs(&self.whatsapp, &baseline.whatsapp) {
             merged.whatsapp = self.whatsapp.clone();
         }
-        if section_differs(&self.github, &baseline.github) {
-            merged.github = self.github.clone();
+        // Editing the repository or mode in a stale process must not
+        // undo allowlist revocations saved by another process.
+        if self.github.repository != baseline.github.repository {
+            merged.github.repository.clone_from(&self.github.repository);
+        }
+        if self.github.approval_mode != baseline.github.approval_mode {
+            merged.github.approval_mode = self.github.approval_mode;
+        }
+        if self.github.allowlist != baseline.github.allowlist {
+            if merged.github.allowlist == baseline.github.allowlist {
+                merged.github.allowlist.clone_from(&self.github.allowlist);
+            } else {
+                // Apply only the local additions and removals to the disk
+                // list. Resubmitting an unchanged ID is not a new approval.
+                let before: HashSet<_> = baseline.github.allowlist.iter().copied().collect();
+                let after: HashSet<_> = self.github.allowlist.iter().copied().collect();
+                merged
+                    .github
+                    .allowlist
+                    .retain(|id| !before.contains(id) || after.contains(id));
+                let mut saved: HashSet<_> = merged.github.allowlist.iter().copied().collect();
+                merged.github.allowlist.extend(
+                    self.github
+                        .allowlist
+                        .iter()
+                        .copied()
+                        .filter(|id| !before.contains(id) && saved.insert(*id)),
+                );
+            }
         }
         if section_differs(&self.voice, &baseline.voice) {
             merged.voice = self.voice.clone();
@@ -2141,6 +2192,38 @@ mod tests {
             reloaded.persisted_model(),
             Some("openai/gpt-oss-120b"),
             "process A's own change must persist too"
+        );
+    }
+
+    #[test]
+    fn stale_github_settings_cannot_restore_a_revoked_allowlist_entry() {
+        let _env_guard = ENV_LOCK.lock();
+        let _isolated = IsolatedConfig::new();
+        let mut seed = Setup::default();
+        seed.github.allowlist = vec!["user:42".parse().unwrap(), "app:101".parse().unwrap()];
+        assert!(seed.save());
+
+        let mut security = Setup::load();
+        let mut repository = Setup::load();
+        let mut allowlist_editor = Setup::load();
+        security.github.allowlist.remove(0);
+        assert!(security.save());
+
+        repository.github.repository = "morpheus/demo".into();
+        assert!(repository.save());
+        assert_eq!(repository.github.allowlist, security.github.allowlist);
+        repository.github.approval_mode = super::GitHubApprovalMode::AskUnlessAllowlisted;
+        assert!(repository.save());
+        assert_eq!(Setup::load().github, repository.github);
+
+        allowlist_editor
+            .github
+            .allowlist
+            .push("user:43".parse().unwrap());
+        assert!(allowlist_editor.save());
+        assert_eq!(
+            Setup::load().github.allowlist,
+            ["app:101", "user:43"].map(|id| id.parse().unwrap())
         );
     }
 

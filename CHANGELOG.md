@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Review suggested `AGENTS.md` rules and draft tests, validation checklists or
   follow-up questions from the findings. [Issues dashboard](docs/usage/tui.md#issues-dashboard)
 
+- GitHub report handoff in the TUI adds an approval policy and an allowlist for
+  contributors, bots and apps under Settings → Integrations. Send a selected
+  source to the current agent after an independent prompt injection check.
+  [Sending a report to the agent](docs/usage/tui.md#sending-a-report-to-the-agent)
+
 - Debug builds accept `--mock-issues` to open the interactive dashboard with
   offline fixtures for the charts, findings and history. Rule previews can be
   applied to a temporary `AGENTS.md`. [Development mock](docs/usage/tui.md#development-mock)

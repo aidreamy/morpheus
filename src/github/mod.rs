@@ -63,7 +63,7 @@ mod policy;
 
 pub use client::{GitHubClient, GitHubClientError};
 pub use observer::{GitHubObserver, ObservationFailure, PromptInjectionVerdict};
-pub use policy::{ApprovalPolicy, DelegatedReport, ReportAssessment, ReviewReason};
+pub use policy::{ApprovalPolicy, DelegatedReport, ReportAssessment, ReportReview, ReviewReason};
 
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
@@ -123,6 +123,36 @@ pub enum GitHubIdentity {
     App(NonZeroU64),
 }
 
+impl std::fmt::Display for GitHubIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, id) = match self {
+            Self::User(id) => ("user", id),
+            Self::Bot(id) => ("bot", id),
+            Self::App(id) => ("app", id),
+        };
+        write!(f, "{kind}:{id}")
+    }
+}
+
+impl std::str::FromStr for GitHubIdentity {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "Use user:ID, bot:ID or app:ID with a positive numeric GitHub ID.";
+        let (kind, id) = value.split_once(':').ok_or(INVALID)?;
+        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        let id = id.parse().map_err(|_| INVALID)?;
+        match kind {
+            "user" => Ok(Self::User(id)),
+            "bot" => Ok(Self::Bot(id)),
+            "app" => Ok(Self::App(id)),
+            _ => Err(INVALID),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GitHubActor {
     pub identity: GitHubIdentity,
@@ -152,6 +182,14 @@ pub enum ReportKind {
     PullRequestComment,
     PullRequestReview,
     PullRequestReviewComment,
+}
+
+/// Identifies a report within a verified repository. URLs are display data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportRef {
+    pub kind: ReportKind,
+    pub id: NonZeroU64,
+    pub number: NonZeroU64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
@@ -187,6 +225,14 @@ pub struct GitHubReport {
 }
 
 impl GitHubReport {
+    pub fn reference(&self) -> ReportRef {
+        ReportRef {
+            kind: self.kind,
+            id: self.id,
+            number: self.number,
+        }
+    }
+
     pub fn repository(&self) -> &Repository {
         &self.repository
     }

@@ -41,6 +41,7 @@ impl App {
         let animation_ticks = (self.animation_tick_remainder * 30.0) as u32;
         self.animation_tick_remainder -= f64::from(animation_ticks) / 30.0;
         self.issues_view.tick(animation_ticks);
+        self.finish_issues_handoff(false);
         // TODO completion strike-through: advance the per-item frame counters
         // (holds 2 frames, sweeps left-to-right over 12). Trailing frames are
         // consumed too - while a sweep runs the panel redraws every tick; when
@@ -84,7 +85,9 @@ impl App {
         live = live || agent_spinner_live;
         live = live || (self.prompt_correction_active && !agent_spinner_live);
         live = live || self.rag_spinner_active();
-        live = live || (self.show_issues && self.issues_view.is_refreshing());
+        live = live
+            || (self.show_issues
+                && (self.issues_view.is_refreshing() || self.issues_view.is_checking_report()));
         live = live || has_active_spinner;
         live = live || has_active_pane_spinner;
         // Free-gateway recommendation: its fake-streaming text advances per

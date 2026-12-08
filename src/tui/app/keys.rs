@@ -1051,6 +1051,12 @@ impl App {
                             Some(crate::routes::settings::SettingsAction::OpenGitHubTokenInput) => {
                                 self.open_github_token_input();
                             }
+                            Some(crate::routes::settings::SettingsAction::ToggleGitHubApprovalMode) => {
+                                self.toggle_github_approval_mode();
+                            }
+                            Some(crate::routes::settings::SettingsAction::OpenGitHubAllowlistInput) => {
+                                self.open_github_allowlist_input();
+                            }
                             Some(crate::routes::settings::SettingsAction::OpenSkillsInput) => {
                                 self.open_skills_input();
                             }

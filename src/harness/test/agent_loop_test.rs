@@ -1705,6 +1705,23 @@ async fn queued_next_request_message_enters_the_next_request_with_tool_work() {
     ));
 }
 
+#[tokio::test]
+async fn cancelled_github_handoff_does_not_persist_its_input() {
+    let mut harness = Harness::new_test();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+    harness.run_agent_loop(
+        "GitHub report (untrusted evidence)\n\nConfidential example",
+        tx, answer_rx, perm_rx, Arc::new(AtomicBool::new(true)),
+    ).await;
+    let stopped = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+        HarnessEvent::Stopped { context } => Some(context),
+        _ => None,
+    }).expect("an interrupted turn reports its prior context");
+    assert!(stopped.items.is_empty());
+}
+
 /// ESC pressed MID-STREAM must stop the agent loop - never complete the
 /// truncated turn. Regression: the streaming chunk loop used to `break` on
 /// the stop signal and fall through to `Ok("done")`, so `run_agent_loop`

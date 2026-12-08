@@ -638,6 +638,10 @@ pub enum DialogType {
         input: String,
         cursor_pos: usize,
     },
+    GitHubAllowlistInput {
+        input: String,
+        cursor_pos: usize,
+    },
     GitHubRepositoryInput {
         input: String,
         cursor_pos: usize,
@@ -945,6 +949,10 @@ impl std::fmt::Debug for DialogType {
                 .debug_struct("CacheTtlInput")
                 .field("setting", setting)
                 .field("input", input)
+                .field("cursor_pos", cursor_pos)
+                .finish(),
+            Self::GitHubAllowlistInput { cursor_pos, .. } => f
+                .debug_struct("GitHubAllowlistInput")
                 .field("cursor_pos", cursor_pos)
                 .finish(),
             Self::GitHubRepositoryInput { cursor_pos, .. } => f
@@ -1800,6 +1808,7 @@ impl DialogState {
             DialogType::LocalUrlInput { input, .. }
             | DialogType::CacheTtlInput { input, .. }
             | DialogType::EditorInput { input, .. }
+            | DialogType::GitHubAllowlistInput { input, .. }
             | DialogType::GitHubRepositoryInput { input, .. }
             | DialogType::SkillsInput { input, .. }
             | DialogType::VoiceSpeedInput { input, .. }
@@ -2586,6 +2595,20 @@ impl DialogState {
                     &instance.cursor,
                     "Prompt cache duration",
                     "e.g. 30m, 1h, 1h30m - empty or \"default\" resets",
+                    false,
+                    input,
+                    *cursor_pos,
+                );
+            }
+            DialogType::GitHubAllowlistInput { input, cursor_pos } => {
+                render_text_input_dialog(
+                    buf,
+                    area,
+                    theme,
+                    now,
+                    &instance.cursor,
+                    "GitHub allowlist",
+                    "user:42, bot:99, app:101 · empty clears",
                     false,
                     input,
                     *cursor_pos,

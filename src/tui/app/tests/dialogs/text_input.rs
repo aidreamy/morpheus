@@ -2,6 +2,55 @@ use super::super::{App, CLIPBOARD_LOCK, HOME_LOCK, isolate_home, key, mod_key};
 use crate::ui::dialogs::DialogType;
 use crossterm::event::{KeyCode, KeyModifiers};
 
+#[tokio::test]
+async fn github_allowlist_input_and_approval_mode_survive_reload() {
+    use morpheus::setup::{GitHubApprovalMode, Setup};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.open_github_allowlist_input();
+    for ch in "app:101, user:42, app:101, bot:42".chars() {
+        assert!(app.handle_text_input_dialog_key(KeyCode::Char(ch)));
+    }
+    app.handle_text_input_dialog_key(KeyCode::Enter);
+    assert!(!app.dialog.visible());
+    let allowlist = Setup::load().github.allowlist;
+    assert_eq!(
+        allowlist,
+        ["app:101", "user:42", "bot:42"].map(|id| id.parse().unwrap())
+    );
+
+    app.toggle_github_approval_mode();
+    let settings = Setup::load().github;
+    assert_eq!(
+        settings.approval_mode,
+        GitHubApprovalMode::AskUnlessAllowlisted
+    );
+    assert_eq!(settings.allowlist, allowlist);
+    app.toggle_github_approval_mode();
+    assert_eq!(
+        Setup::load().github.approval_mode,
+        GitHubApprovalMode::AlwaysAsk
+    );
+    assert_eq!(Setup::load().github.allowlist, allowlist);
+
+    app.dialog.show(DialogType::GitHubAllowlistInput {
+        input: "user:0".into(),
+        cursor_pos: 6,
+    });
+    app.handle_text_input_dialog_key(KeyCode::Enter);
+    assert!(app.dialog.visible());
+    assert_eq!(Setup::load().github.allowlist, allowlist);
+
+    app.dialog.show(DialogType::GitHubAllowlistInput {
+        input: String::new(),
+        cursor_pos: 0,
+    });
+    app.handle_text_input_dialog_key(KeyCode::Enter);
+    assert!(Setup::load().github.allowlist.is_empty());
+}
+
 /// The hook registration box saves a valid hook into setup (in-memory)
 /// and closes; an invalid one keeps the box open.
 #[tokio::test]

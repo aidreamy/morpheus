@@ -398,6 +398,115 @@ fn allow(approved: impl IntoIterator<Item = GitHubIdentity>) -> ApprovalPolicy {
 }
 
 #[tokio::test]
+async fn handoff_fetches_the_current_report_by_repository_id_and_exact_reference() {
+    let issue = || {
+        Reply::json(json!({
+            "id": 200, "number": 7, "title": "Current title", "body": "Updated report",
+            "user": human(), "html_url": "https://github.com/morpheus/demo/issues/7"
+        }))
+    };
+    let (address, server) = serve(vec![issue(), issue()]).await;
+    let client = client(address);
+    let reference = ReportRef {
+        kind: ReportKind::Issue,
+        id: id(200),
+        number: id(7),
+    };
+    let report = client
+        .report(&repo(), id(5), reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.body(), Some("Updated report"));
+    assert!(
+        client
+            .report(
+                &repo(),
+                id(5),
+                ReportRef {
+                    id: id(201),
+                    ..reference
+                }
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for request in server.await.unwrap() {
+        assert!(request.header.starts_with("GET /repositories/5/issues/7 "));
+    }
+}
+
+#[tokio::test]
+async fn saved_approval_settings_control_the_review_and_confirmation_uses_the_examined_payload() {
+    let explicit = r#"{"verdict":"explicit_prompt_injection"}"#;
+    let suspicious = r#"{"verdict":"suspicious_content"}"#;
+    let (address, server) = serve(vec![
+        verdict(CLEAN),
+        verdict(CLEAN),
+        verdict(CLEAN),
+        verdict(CLEAN),
+        verdict(suspicious),
+        verdict(explicit),
+    ])
+    .await;
+    let observer = observer(address);
+    let report = sample_report();
+    let mut settings: crate::setup::GitHubSettings = serde_json::from_value(json!({
+        "repository": "morpheus/demo",
+        "allowlist": [{"kind": "app", "id": 101}]
+    }))
+    .unwrap();
+    let manual = settings.approval_policy();
+    assert!(matches!(
+        report.review(&observer, &manual).await.assessment(),
+        ReportAssessment::AwaitingHumanApproval(ReviewReason::ApprovalRequired)
+    ));
+    let approved = report
+        .review(&observer, &manual)
+        .await
+        .into_delegation(true)
+        .unwrap();
+
+    settings.approval_mode = crate::setup::GitHubApprovalMode::AskUnlessAllowlisted;
+    let review = report.review(&observer, &settings.approval_policy()).await;
+    assert_eq!(
+        review.assessment(),
+        &ReportAssessment::AwaitingHumanApproval(ReviewReason::SourceNotAllowlisted(
+            report.provenance()[1].clone()
+        ),)
+    );
+    assert!(review.into_delegation(false).is_none());
+
+    settings.allowlist.push(GitHubIdentity::User(id(42)));
+    let policy = settings.approval_policy();
+    assert_eq!(
+        report
+            .review(&observer, &policy)
+            .await
+            .into_delegation(false)
+            .unwrap(),
+        approved
+    );
+    let flagged = report.review(&observer, &policy).await;
+    assert!(matches!(
+        flagged.assessment(),
+        ReportAssessment::AwaitingHumanApproval(ReviewReason::SuspiciousContent)
+    ));
+    assert!(flagged.into_delegation(false).is_none());
+    let blocked = report.review(&observer, &policy).await;
+    assert_eq!(*blocked.assessment(), ReportAssessment::Blocked);
+    assert!(blocked.into_delegation(true).is_none());
+
+    let requests = server.await.unwrap();
+    let request: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        request["messages"][1]["content"],
+        approved.untrusted_payload()
+    );
+}
+
+#[tokio::test]
 async fn allowlist_checks_each_hop_and_delegates_exactly_the_assessed_data() {
     let (address, server) = serve((0..5).map(|_| verdict(CLEAN)).collect()).await;
     let observer = observer(address);

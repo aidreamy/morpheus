@@ -44,6 +44,11 @@ fn fixture() -> IssuesView {
                             summary: "#7 · check result".into(),
                             impact: "A visible behavior needs validation.",
                             evidence: vec![Evidence {
+                                report: morpheus::github::ReportRef {
+                                    kind: morpheus::github::ReportKind::Issue,
+                                    id: 7.try_into().unwrap(),
+                                    number: 7.try_into().unwrap(),
+                                },
                                 number: 7.try_into().unwrap(),
                                 pull_request: false,
                                 label: "Issue #7".into(),
@@ -167,6 +172,30 @@ fn issues_dashboard_mouse_drills_down_into_evidence_and_drafts() {
             .iter()
             .any(|(_, action)| *action == Action::CopyDraft)
     );
+}
+
+#[test]
+fn report_handoff_needs_a_live_matching_checkout_and_an_intentional_click() {
+    let mut view = fixture();
+    view.activate(Action::Detail(0, 0));
+    view.activate(Action::Evidence(0));
+    assert!(!draw(&mut view, 106, 31).contains("Send to agent"));
+
+    view.loaded.as_mut().unwrap().rule_root = Some("/tmp/checkout".into());
+    assert!(draw(&mut view, 106, 31).contains("Send to agent"));
+    assert_eq!(
+        mouse_action(&mut view, Action::SendToAgent(0), MouseEventType::Up),
+        None
+    );
+    mouse_action(&mut view, Action::SendToAgent(0), MouseEventType::Down);
+    assert_eq!(
+        mouse_action(&mut view, Action::SendToAgent(0), MouseEventType::Up),
+        Some(Action::SendToAgent(0))
+    );
+
+    view.loaded.as_mut().unwrap().cached = true;
+    assert!(!draw(&mut view, 106, 31).contains("Send to agent"));
+    assert!(view.take_delegation(true).is_none());
 }
 
 #[test]
@@ -629,7 +658,9 @@ async fn mock_issues_preserves_route_interactions_without_touching_the_checkout(
     click(&mut view, Action::Detail(0, 0));
     draw(&mut view, 128, 40);
     click(&mut view, Action::Evidence(0));
-    assert!(!draw(&mut view, 128, 40).contains("Open GitHub"));
+    let evidence = draw(&mut view, 128, 40);
+    assert!(!evidence.contains("Open GitHub"));
+    assert!(!evidence.contains("Send to agent"));
     assert!(view.close_overlay());
     assert!(view.close_overlay());
     draw(&mut view, 128, 40);

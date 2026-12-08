@@ -287,10 +287,7 @@ impl Harness {
             morpheus.set_stop_signal(stop_signal.clone());
         }
 
-        log::debug!(
-            "run_agent_loop ENTER input={:?}",
-            &input[..input.floor_char_boundary(input.len().min(80))]
-        );
+        log::debug!("run_agent_loop ENTER input_len={}", input.len());
 
         // Populate native tool definitions for the API so the model
         // uses the native tool-calling mechanism instead of inline JSON.
@@ -360,6 +357,12 @@ impl Harness {
         // the user turn (transport-only). Always reset so a previous run's
         // images cannot leak onto this turn.
         self.context_manager.user_images = std::mem::take(&mut self.user_images);
+        if stop_signal.load(Ordering::Relaxed) {
+            let _ = tx.send(HarnessEvent::Stopped {
+                context: self.context_manager.save_state(),
+            });
+            return;
+        }
         // Add the initial user input to the context manager (the single owner
         // of the conversation) so the model sees it as a proper `user` message.
         // Skip when it is already the trailing protected user turn (e.g. it was

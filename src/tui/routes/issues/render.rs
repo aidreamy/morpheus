@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
-use morpheus::github::dashboard::{Metric, Panel, RowAction};
+use morpheus::github::{
+    ProvenanceRole, ReportAssessment, ReviewReason,
+    dashboard::{Metric, Panel, RowAction},
+};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Position, Rect},
@@ -10,7 +13,8 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    Action, DetailPage, HistoryProblem, IssuesView, Job, Loaded, Problem, palette::Palette,
+    Action, DetailPage, HistoryProblem, IssuesView, Job, Loaded, Problem, ReviewPage,
+    palette::Palette,
 };
 use crate::theme::Theme;
 use crate::util::draw::{draw_route_header_link, wrap_words};
@@ -32,6 +36,7 @@ impl IssuesView {
             pointer: self.pointer,
             focus: self.focus,
             source_links: self.source_links_enabled(),
+            can_send_report: self.can_send_report(),
             hits: Vec::new(),
         };
         painter.header(header, theme, self.job.as_ref(), self.overlay.is_some());
@@ -186,6 +191,7 @@ struct Painter<'a> {
     pointer: Option<Position>,
     focus: Option<Action>,
     source_links: bool,
+    can_send_report: bool,
     hits: Vec<(Rect, Action)>,
 }
 
@@ -848,6 +854,7 @@ impl Painter<'_> {
             },
             (DetailPage::Rule(preview), _) if preview.creates_file() => "Create AGENTS.md",
             (DetailPage::Rule(_), _) => "AGENTS.md patch",
+            (DetailPage::Review(_), _) => "GitHub report review",
             (_, None) => return 0,
         };
         let inner = self.section(rect, title, "", self.palette.text, 0);
@@ -929,8 +936,139 @@ impl Painter<'_> {
                             Action::OpenGitHub(*index),
                         ));
                     }
+                    if self.can_send_report {
+                        add_lines(
+                            &mut rows,
+                            "The session model checks this report. Sending saves it in the session history.",
+                            width,
+                            muted,
+                        );
+                        buttons.push((
+                            if compact { "Send" } else { "Send to agent" },
+                            Action::SendToAgent(*index),
+                        ));
+                    }
                 }
             }
+            (DetailPage::Review(page), _) => match page {
+                ReviewPage::Checking(job) => add_lines(
+                    &mut rows,
+                    &format!("{} Checking GitHub report", job.spinner.current_char()),
+                    width,
+                    text,
+                ),
+                ReviewPage::Failed(problem) => {
+                    add_lines(&mut rows, problem.title, width, text);
+                    add_lines(&mut rows, problem.next_step, width, muted);
+                }
+                ReviewPage::Checked(checked) => {
+                    let assessment = checked.review.assessment();
+                    let status = match assessment {
+                        ReportAssessment::Blocked => "Blocked. Explicit prompt injection detected.",
+                        ReportAssessment::Ready(_) => "Report check passed.",
+                        ReportAssessment::AwaitingHumanApproval(reason) => {
+                            buttons.push((
+                                if compact {
+                                    "Approve"
+                                } else {
+                                    "Approve and send"
+                                },
+                                Action::ApproveReport,
+                            ));
+                            match reason {
+                                ReviewReason::ApprovalRequired => {
+                                    "The policy requires your approval."
+                                }
+                                ReviewReason::SourceNotAllowlisted(hop) if hop.actor.is_none() => {
+                                    "A source in the chain could not be verified."
+                                }
+                                ReviewReason::SourceNotAllowlisted(_) => {
+                                    "A source in the chain is outside the allowlist."
+                                }
+                                ReviewReason::SuspiciousContent => {
+                                    "The observer flagged suspicious content. Review before sending."
+                                }
+                                ReviewReason::ObserverUnavailable(_) => {
+                                    "The observer could not classify this report. Review before sending."
+                                }
+                            }
+                        }
+                    };
+                    add_lines(&mut rows, status, width, ink(self.palette.metrics[0]));
+                    let repository = checked.report.repository();
+                    add_lines(
+                        &mut rows,
+                        &format!(
+                            "{}/{} #{}",
+                            repository.owner(),
+                            repository.name(),
+                            checked.report.number()
+                        ),
+                        width,
+                        muted,
+                    );
+                    rows.push((String::new(), None, text));
+                    add_lines(&mut rows, "Source chain", width, muted);
+                    for hop in checked.report.provenance() {
+                        let role = match hop.role {
+                            ProvenanceRole::Publisher => "Publisher",
+                            ProvenanceRole::PublisherAccount => "Publishing account",
+                            ProvenanceRole::ReviewThreadAuthor => "Review thread author",
+                            ProvenanceRole::PullRequestAuthor => "Pull request author",
+                            ProvenanceRole::AutomationOrigin => "Automation origin",
+                        };
+                        let actor = hop.actor.as_ref().map_or_else(
+                            || "Unverified".into(),
+                            |actor| format!("{} ({})", report_text(&actor.name), actor.identity),
+                        );
+                        let needs_approval = matches!(assessment,
+                            ReportAssessment::AwaitingHumanApproval(
+                                ReviewReason::SourceNotAllowlisted(source)) if source == hop);
+                        let label = if needs_approval {
+                            format!("{role} · {actor} · approval required")
+                        } else {
+                            format!("{role} · {actor}")
+                        };
+                        add_lines(&mut rows, &label, width, text);
+                    }
+                    if checked
+                        .report
+                        .provenance()
+                        .iter()
+                        .any(|hop| hop.actor.is_some())
+                    {
+                        buttons.insert(
+                            1,
+                            (
+                                if compact { "IDs" } else { "Copy source IDs" },
+                                Action::CopySourceIdentities,
+                            ),
+                        );
+                    }
+                    rows.push((String::new(), None, text));
+                    add_lines(&mut rows, "Report content", width, muted);
+                    add_lines(&mut rows, &report_text(checked.report.title()), width, text);
+                    if let Some(location) = checked.report.location() {
+                        add_lines(
+                            &mut rows,
+                            &format!("File · {}", report_text(&location.path)),
+                            width,
+                            muted,
+                        );
+                        if let Some(line) = location.line.or(location.original_line) {
+                            let side = match location.side {
+                                Some(morpheus::github::DiffSide::Left) => " · left",
+                                Some(morpheus::github::DiffSide::Right) => " · right",
+                                _ => "",
+                            };
+                            add_lines(&mut rows, &format!("Line {line}{side}"), width, muted);
+                        }
+                    }
+                    if let Some(body) = checked.report.body() {
+                        add_lines(&mut rows, &report_text(body), width, text);
+                    }
+                }
+            },
             (DetailPage::Draft, Some(row)) => {
                 if let RowAction::Draft { text: draft, .. } = &row.action {
                     add_lines(&mut rows, draft, width, text);
@@ -1037,6 +1175,20 @@ impl Painter<'_> {
             .sort_by_key(|(_, action)| u8::from(*action != Action::Back));
         max_scroll
     }
+}
+
+fn report_text(input: &str) -> String {
+    let mut text = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch != '\n'
+            && (ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            text.extend(ch.escape_unicode());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
 }
 
 struct Period {

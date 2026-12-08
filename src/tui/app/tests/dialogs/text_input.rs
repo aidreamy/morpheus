@@ -3,52 +3,100 @@ use crate::ui::dialogs::DialogType;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[tokio::test]
-async fn github_allowlist_input_and_approval_mode_survive_reload() {
+async fn github_allowlist_removes_entries_in_settings_and_adds_from_an_empty_dialog() {
+    use crate::routes::settings::{SettingsRow, selectable_rows};
+    use crate::ui::dialogs::Allowlist;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use morpheus::setup::{GitHubApprovalMode, Setup};
+    use ratatui::buffer::Buffer;
 
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".into());
-    app.open_github_allowlist_input();
-    for ch in "app:101, user:42, app:101, bot:42".chars() {
-        assert!(app.handle_text_input_dialog_key(KeyCode::Char(ch)));
-    }
-    app.handle_text_input_dialog_key(KeyCode::Enter);
-    assert!(!app.dialog.visible());
-    let allowlist = Setup::load().github.allowlist;
-    assert_eq!(
-        allowlist,
-        ["app:101", "user:42", "bot:42"].map(|id| id.parse().unwrap())
-    );
-
-    app.toggle_github_approval_mode();
-    let settings = Setup::load().github;
-    assert_eq!(
-        settings.approval_mode,
-        GitHubApprovalMode::AskUnlessAllowlisted
-    );
-    assert_eq!(settings.allowlist, allowlist);
-    app.toggle_github_approval_mode();
+    app.set_test_size(110, 85);
+    app.show_settings = true;
+    app.toggle_github_approval();
     assert_eq!(
         Setup::load().github.approval_mode,
-        GitHubApprovalMode::AlwaysAsk
+        GitHubApprovalMode::AskUnlessAllowlisted
     );
-    assert_eq!(Setup::load().github.allowlist, allowlist);
 
-    app.dialog.show(DialogType::GitHubAllowlistInput {
-        input: "user:0".into(),
-        cursor_pos: 6,
-    });
-    app.handle_text_input_dialog_key(KeyCode::Enter);
+    let open_add = |app: &mut App| {
+        let add = SettingsRow::AddAllowlistEntry {
+            list: Allowlist::GitHub,
+        };
+        app.settings_view.selection.selected_index = selectable_rows(&app.setup)
+            .iter()
+            .position(|row| *row == add)
+            .unwrap();
+        app.process_key_event(key(KeyCode::Enter)).unwrap();
+        assert!(matches!(&app.dialog.current().unwrap().dialog_type,
+            DialogType::AllowlistInput { list: Allowlist::GitHub, input, cursor_pos: 0 } if input.is_empty()));
+    };
+    open_add(&mut app);
+    app.paste_text_input("user:0");
+    app.process_key_event(key(KeyCode::Enter)).unwrap();
     assert!(app.dialog.visible());
-    assert_eq!(Setup::load().github.allowlist, allowlist);
-
-    app.dialog.show(DialogType::GitHubAllowlistInput {
-        input: String::new(),
-        cursor_pos: 0,
-    });
-    app.handle_text_input_dialog_key(KeyCode::Enter);
     assert!(Setup::load().github.allowlist.is_empty());
+    app.process_key_event(key(KeyCode::Esc)).unwrap();
+
+    open_add(&mut app);
+    app.paste_text_input("user:42, app:101, bot:99, user:42");
+    app.process_key_event(key(KeyCode::Enter)).unwrap();
+    assert!(!app.dialog.visible());
+    let expected = ["user:42", "app:101", "bot:99"].map(|id| id.parse().unwrap());
+    assert_eq!(Setup::load().github.allowlist, expected);
+
+    let first = SettingsRow::AllowlistEntry {
+        list: Allowlist::GitHub,
+        index: 0,
+    };
+    app.settings_view.selection.selected_index = selectable_rows(&app.setup)
+        .iter()
+        .position(|row| *row == first)
+        .unwrap();
+    app.process_key_event(key(KeyCode::Backspace)).unwrap();
+    assert_eq!(Setup::load().github.allowlist, expected);
+    app.process_key_event(key(KeyCode::Delete)).unwrap();
+    assert_eq!(Setup::load().github.allowlist, expected[1..]);
+
+    open_add(&mut app);
+    app.process_key_event(key(KeyCode::Enter)).unwrap();
+    assert_eq!(Setup::load().github.allowlist, expected[1..]);
+
+    let area = app.settings_route_area(app.terminal_size());
+    let mut buffer = Buffer::empty(area);
+    app.settings_view
+        .render(&mut buffer, area, &app.theme, &app.setup);
+    let (column, row) = (area.y..area.bottom())
+        .find_map(|y| {
+            let line: String = (area.x..area.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            let index = line.find('🗑')?;
+            line.contains("bot:99")
+                .then_some((area.x + line[..index].chars().count() as u16, y))
+        })
+        .unwrap();
+    let mouse = |kind, column| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), column - 1))
+        .unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), column))
+        .unwrap();
+    assert_eq!(Setup::load().github.allowlist, expected[1..]);
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), column))
+        .unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), column))
+        .unwrap();
+    assert_eq!(Setup::load().github.allowlist, [expected[1]]);
+    open_add(&mut app);
+    app.process_key_event(key(KeyCode::Esc)).unwrap();
+    assert_eq!(Setup::load().github.allowlist, [expected[1]]);
 }
 
 /// The hook registration box saves a valid hook into setup (in-memory)

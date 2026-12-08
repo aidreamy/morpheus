@@ -12,6 +12,8 @@
 //! hooks hides the sub-lists entirely. Activating a hook opens the shared
 //! [`crate::ui::dialogs::DialogType::HookInput`] registration box.
 
+use std::borrow::Cow;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -20,10 +22,10 @@ use unicode_width::UnicodeWidthStr;
 use morpheus_tui::core::types::MouseEvent;
 
 use crate::theme::{Theme, rgba_color};
-use crate::ui::dialogs::WhatsAppList;
+use crate::ui::dialogs::Allowlist;
 use crate::util::draw::{
-    SECTION_ITEM_INDENT, SECTION_PAD, draw_section_bottom, draw_section_top, draw_section_walls,
-    wrap_words,
+    SECTION_ITEM_INDENT, SECTION_PAD, TRASH_W, draw_section_bottom, draw_section_top,
+    draw_section_walls, draw_trash, setting_switch, trash_hit, truncate, wrap_words,
 };
 use crate::util::list_selection::ListSelection;
 use morpheus::setup::{HookEntry, Setup, WhatsAppEntry};
@@ -41,15 +43,6 @@ const BOX_PAD: usize = SECTION_PAD as usize;
 /// Reorder/remove controls drawn on summarizer-model rows. Render and the
 /// mouse hit zones must agree on this width.
 const SUMMARIZER_CONTROLS: &str = "[ ↑ ] [ ↓ ] [ × ]";
-/// The 🗑 remove glyph drawn at the right edge of MCP/ACP sub-rows. The
-/// hit zone is TWO columns - glyph + the cleared cell after it - the same
-/// width the sessions list reserves (`SessionListLayout::TRASH_W`), so
-/// emoji-wide terminals still land inside the target.
-const TRASH_GLYPH: &str = "🗑";
-/// Columns the 🗑 slot occupies (glyph + cleared cell), mirroring the
-/// sessions list's `TRASH_W`.
-const TRASH_W: u16 = 2;
-
 // Catalog
 
 /// One top-level entry of the Settings list. `id` keys dialogs and tests;
@@ -80,12 +73,13 @@ enum SettingKind {
     ProviderList,
     /// Boolean switch flipped in place on activation.
     Switch(SwitchAction),
-    /// Value row rendered as "label: value"; activation opens an input box.
+    /// Opens a dialog. Most rows display the current value.
     Choice(ChoiceInput),
 }
 
 #[derive(PartialEq, Eq)]
 enum SwitchAction {
+    GitHubAlwaysAsk,
     /// Flip `setup.lsp`; the caller resyncs the harness's process-wide flag.
     Lsp,
     /// Flip telemetry consent; effective on the next launch.
@@ -121,13 +115,11 @@ enum ChoiceInput {
     Editor,
     GitHubRepository,
     GitHubToken,
-    GitHubApprovalMode,
-    GitHubAllowlist,
     /// Skill-directories input (`setup.skills.dirs`).
     Skills,
     /// Comma-separated WhatsApp allowlist (`setup.whatsapp.contacts` /
     /// `setup.whatsapp.groups`).
-    WhatsAppAllowlist(WhatsAppList),
+    Allowlist(Allowlist),
     /// Searchable voice picker: language + model + speaker in one list
     /// (`setup.voice.speaker` and `setup.voice.language` are applied
     /// together).
@@ -298,16 +290,10 @@ const INTEGRATIONS: SettingsSection = SettingsSection {
             kind: SettingKind::Choice(ChoiceInput::GitHubToken),
         },
         SettingsItem {
-            id: "github_approval_mode",
-            label: "GitHub approval policy",
-            description: "Always ask or skip confirmation for clean reports with every source approved",
-            kind: SettingKind::Choice(ChoiceInput::GitHubApprovalMode),
-        },
-        SettingsItem {
-            id: "github_allowlist",
-            label: "GitHub contributor and app allowlist",
-            description: "Approved users, bots and apps. Matches every identity in the source chain",
-            kind: SettingKind::Choice(ChoiceInput::GitHubAllowlist),
+            id: "github_approval",
+            label: "Always ask for GitHub approval",
+            description: "Require approval for every GitHub report. Turn off to use the allowlist",
+            kind: SettingKind::Switch(SwitchAction::GitHubAlwaysAsk),
         },
         SettingsItem {
             id: "mcp",
@@ -359,13 +345,13 @@ const WHATSAPP: SettingsSection = SettingsSection {
             id: "whatsapp_contacts",
             label: "Allowed contacts",
             description: "One-to-one contacts that may use the agent (comma-separated)",
-            kind: SettingKind::Choice(ChoiceInput::WhatsAppAllowlist(WhatsAppList::Contacts)),
+            kind: SettingKind::Choice(ChoiceInput::Allowlist(Allowlist::WhatsAppContacts)),
         },
         SettingsItem {
             id: "whatsapp_groups",
             label: "Allowed groups",
             description: "Groups that may use the agent (comma-separated ids)",
-            kind: SettingKind::Choice(ChoiceInput::WhatsAppAllowlist(WhatsAppList::Groups)),
+            kind: SettingKind::Choice(ChoiceInput::Allowlist(Allowlist::WhatsAppGroups)),
         },
         // Pacing, not access: the default simulated typing state. A chat's
         // own `/human on|off` outranks it, so the switch is what a fresh
@@ -460,20 +446,6 @@ fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
             setup.github.repository.clone()
         }),
         "github_token" => Some("Configure".into()),
-        "github_approval_mode" => Some(
-            match setup.github.approval_mode {
-                morpheus::setup::GitHubApprovalMode::AlwaysAsk => "Always ask",
-                morpheus::setup::GitHubApprovalMode::AskUnlessAllowlisted => {
-                    "Ask outside allowlist"
-                }
-            }
-            .into(),
-        ),
-        "github_allowlist" => Some(if setup.github.allowlist.is_empty() {
-            "Empty".into()
-        } else {
-            format!("{} approved", setup.github.allowlist.len())
-        }),
         "editor" => Some(if setup.editor.trim().is_empty() {
             "auto (nvim › vim › nano)".into()
         } else {
@@ -517,6 +489,9 @@ fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
 /// into the other event.
 fn is_enabled(item: &SettingsItem, setup: &Setup) -> bool {
     match item.kind {
+        SettingKind::Switch(SwitchAction::GitHubAlwaysAsk) => {
+            setup.github.approval_mode == morpheus::setup::GitHubApprovalMode::AlwaysAsk
+        }
         SettingKind::HookList(event) => setup.hooks.is_event_enabled(event),
         SettingKind::Switch(SwitchAction::Lsp) => setup.lsp,
         SettingKind::Switch(SwitchAction::Telemetry) => setup.telemetry,
@@ -539,10 +514,40 @@ fn is_enabled(item: &SettingsItem, setup: &Setup) -> bool {
 }
 
 /// Entries of a `setup.json` → `whatsapp` allowlist.
-fn whatsapp_entries<'a>(setup: &'a Setup, list: WhatsAppList) -> &'a [WhatsAppEntry] {
+fn whatsapp_entries(setup: &Setup, list: Allowlist) -> &[WhatsAppEntry] {
     match list {
-        WhatsAppList::Contacts => &setup.whatsapp.contacts,
-        WhatsAppList::Groups => &setup.whatsapp.groups,
+        Allowlist::WhatsAppContacts => &setup.whatsapp.contacts,
+        Allowlist::WhatsAppGroups => &setup.whatsapp.groups,
+        Allowlist::GitHub => unreachable!(),
+    }
+}
+
+fn allowlist_len(setup: &Setup, list: Allowlist) -> usize {
+    match list {
+        Allowlist::GitHub => setup.github.allowlist.len(),
+        _ => whatsapp_entries(setup, list).len(),
+    }
+}
+
+fn allowlist_entry(
+    setup: &Setup,
+    list: Allowlist,
+    index: usize,
+) -> Option<(Cow<'_, str>, Option<bool>)> {
+    match list {
+        Allowlist::GitHub => Some((setup.github.allowlist.get(index)?.to_string().into(), None)),
+        _ => {
+            let entry = whatsapp_entries(setup, list).get(index)?;
+            Some((entry.id.as_str().into(), Some(entry.enabled)))
+        }
+    }
+}
+
+fn add_allowlist_label(list: Allowlist) -> &'static str {
+    match list {
+        Allowlist::GitHub => "+ Add GitHub identity",
+        Allowlist::WhatsAppContacts => "+ Add contact",
+        Allowlist::WhatsAppGroups => "+ Add group",
     }
 }
 
@@ -560,15 +565,6 @@ fn allowlist_summary(entries: &[WhatsAppEntry]) -> String {
         (allowed, 1) => format!("{allowed} allowed, 1 disabled"),
         (1, disabled) => format!("1 allowed, {disabled} disabled"),
         (allowed, disabled) => format!("{allowed} allowed, {disabled} disabled"),
-    }
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{cut}…")
     }
 }
 
@@ -614,16 +610,14 @@ pub enum SettingsRow {
     Provider(usize),
     /// Register a new custom provider.
     AddProvider,
-    /// One allowed origin of a `setup.json` → `whatsapp` allowlist
-    /// (index into that list's entries).
-    WhatsAppEntry {
-        list: WhatsAppList,
+    /// One entry in a Settings allowlist.
+    AllowlistEntry {
+        list: Allowlist,
         index: usize,
     },
-    /// Add an origin to a WhatsApp allowlist (opens the same box as the
-    /// category row).
-    AddWhatsAppEntry {
-        list: WhatsAppList,
+    /// Open the add-entry dialog for the list.
+    AddAllowlistEntry {
+        list: Allowlist,
     },
 }
 
@@ -671,12 +665,12 @@ enum Line {
         index: usize,
     },
     AddProvider,
-    WhatsAppEntry {
-        list: WhatsAppList,
+    AllowlistEntry {
+        list: Allowlist,
         index: usize,
     },
-    AddWhatsAppEntry {
-        list: WhatsAppList,
+    AddAllowlistEntry {
+        list: Allowlist,
     },
 }
 
@@ -698,11 +692,13 @@ impl Line {
             Line::AddAcpAgent => Some(SettingsRow::AddAcpAgent),
             Line::Provider { index } => Some(SettingsRow::Provider(*index)),
             Line::AddProvider => Some(SettingsRow::AddProvider),
-            Line::WhatsAppEntry { list, index } => Some(SettingsRow::WhatsAppEntry {
+            Line::AllowlistEntry { list, index } => Some(SettingsRow::AllowlistEntry {
                 list: *list,
                 index: *index,
             }),
-            Line::AddWhatsAppEntry { list } => Some(SettingsRow::AddWhatsAppEntry { list: *list }),
+            Line::AddAllowlistEntry { list } => {
+                Some(SettingsRow::AddAllowlistEntry { list: *list })
+            }
             Line::Title | Line::SectionBorder { .. } | Line::Blank | Line::Description(_) => None,
         }
     }
@@ -848,25 +844,28 @@ fn build_layout(setup: &Setup, width: u16) -> Vec<LayoutLine> {
                     });
                     y += 1;
                 }
-                // One row per allowed origin, like the MCP/ACP/provider
-                // sub-lists: a ✔/✗ toggle per entry plus the shared 🗑
-                // removal glyph, then the "+ Add" action.
-                SettingKind::Choice(ChoiceInput::WhatsAppAllowlist(list)) => {
-                    for index in 0..whatsapp_entries(setup, list).len() {
-                        lines.push(LayoutLine {
-                            y,
-                            line: Line::WhatsAppEntry { list, index },
-                        });
-                        y += 1;
-                    }
+                _ => {}
+            }
+            let allowlist = match item.kind {
+                SettingKind::Choice(ChoiceInput::Allowlist(list)) => Some(list),
+                SettingKind::Switch(SwitchAction::GitHubAlwaysAsk) if !is_enabled(item, setup) => {
+                    Some(Allowlist::GitHub)
+                }
+                _ => None,
+            };
+            if let Some(list) = allowlist {
+                for index in 0..allowlist_len(setup, list) {
                     lines.push(LayoutLine {
                         y,
-                        line: Line::AddWhatsAppEntry { list },
+                        line: Line::AllowlistEntry { list, index },
                     });
                     y += 1;
                 }
-                // Switches and choices are a single toggle row.
-                _ => {}
+                lines.push(LayoutLine {
+                    y,
+                    line: Line::AddAllowlistEntry { list },
+                });
+                y += 1;
             }
         }
         lines.push(LayoutLine {
@@ -986,17 +985,13 @@ pub enum SettingsAction {
     OpenEditorInput,
     OpenGitHubRepositoryInput,
     OpenGitHubTokenInput,
-    ToggleGitHubApprovalMode,
-    OpenGitHubAllowlistInput,
+    ToggleGitHubApproval,
     /// Open the skill-directories input box (Settings → Skill directories;
     /// setup.json `skills.dirs`). Blank = the `~/.skills` default.
     OpenSkillsInput,
-    /// Open the empty allowlist input box (Settings → WhatsApp; setup.json
-    /// `whatsapp.contacts` / `whatsapp.groups`). Typed entries are APPENDED
-    /// to the list as enabled items; enabling, disabling and removal happen
-    /// on the list itself.
-    OpenWhatsAppListInput {
-        list: WhatsAppList,
+    /// Open the empty add-entry dialog for the list.
+    OpenAllowlistInput {
+        list: Allowlist,
     },
     /// Open the checkup-model picker (`english` / `multilingual` /
     /// `typed-decisions`). Custom checkpoints stay setup.json-only.
@@ -1146,12 +1141,12 @@ impl SettingsView {
             Some(SettingsRow::McpServer(_))
                 | Some(SettingsRow::AcpAgent(_))
                 | Some(SettingsRow::Provider(_))
-                | Some(SettingsRow::WhatsAppEntry { .. })
+                | Some(SettingsRow::AllowlistEntry { .. })
         ) {
             let max_row_w = max_row_width(setup, area.width) as u16;
             let box_x = area.x + (area.width.saturating_sub(max_row_w)) / 2;
             let row_x = box_x + BOX_PAD as u16;
-            if trash_hit(mouse.x, box_x, max_row_w, row_x) {
+            if trash_hit(mouse.x, trash_x_for_row(box_x, max_row_w, row_x)) {
                 return Some(SettingsAction::RemoveSelected);
             }
         }
@@ -1235,17 +1230,14 @@ impl SettingsView {
                     SettingKind::Choice(ChoiceInput::GitHubToken) => {
                         return Some(SettingsAction::OpenGitHubTokenInput);
                     }
-                    SettingKind::Choice(ChoiceInput::GitHubApprovalMode) => {
-                        return Some(SettingsAction::ToggleGitHubApprovalMode);
-                    }
-                    SettingKind::Choice(ChoiceInput::GitHubAllowlist) => {
-                        return Some(SettingsAction::OpenGitHubAllowlistInput);
+                    SettingKind::Switch(SwitchAction::GitHubAlwaysAsk) => {
+                        return Some(SettingsAction::ToggleGitHubApproval);
                     }
                     SettingKind::Choice(ChoiceInput::Skills) => {
                         return Some(SettingsAction::OpenSkillsInput);
                     }
-                    SettingKind::Choice(ChoiceInput::WhatsAppAllowlist(list)) => {
-                        return Some(SettingsAction::OpenWhatsAppListInput { list: *list });
+                    SettingKind::Choice(ChoiceInput::Allowlist(list)) => {
+                        return Some(SettingsAction::OpenAllowlistInput { list: *list });
                     }
                     SettingKind::Choice(ChoiceInput::VoicePicker) => {
                         return Some(SettingsAction::OpenVoicePicker);
@@ -1371,20 +1363,14 @@ impl SettingsView {
                 index: Some(*index),
             }),
             SettingsRow::AddProvider => Some(SettingsAction::OpenProviderFormFor { index: None }),
-            // An allowlist entry row opens the same comma-separated box as
-            // its category row; only the 🗑 glyph (or Delete/Backspace)
-            // removes the entry itself.
-            SettingsRow::AddWhatsAppEntry { list } => {
-                Some(SettingsAction::OpenWhatsAppListInput { list: *list })
+            SettingsRow::AddAllowlistEntry { list } => {
+                Some(SettingsAction::OpenAllowlistInput { list: *list })
             }
-            // Each entry row is a switch of its own, like an MCP server:
-            // flipping it keeps the item saved but stops it from granting
-            // access. Editing happens through the category/Add box; only
-            // the 🗑 glyph (or Delete/Backspace) removes the entry.
-            SettingsRow::WhatsAppEntry { list, index } => {
+            SettingsRow::AllowlistEntry { list, index } => {
                 let entries = match list {
-                    WhatsAppList::Contacts => &mut setup.whatsapp.contacts,
-                    WhatsAppList::Groups => &mut setup.whatsapp.groups,
+                    Allowlist::GitHub => return None,
+                    Allowlist::WhatsAppContacts => &mut setup.whatsapp.contacts,
+                    Allowlist::WhatsAppGroups => &mut setup.whatsapp.groups,
                 };
                 if let Some(entry) = entries.get_mut(*index) {
                     entry.enabled = !entry.enabled;
@@ -1451,25 +1437,37 @@ impl SettingsView {
         Some(removed.name)
     }
 
-    /// Remove the WhatsApp allowlist entry selected in the settings list,
-    /// if any. Returns whether anything was removed; the caller saves.
-    pub fn remove_selected_whatsapp_entry(&mut self, setup: &mut Setup) -> bool {
+    pub fn remove_selected_allowlist_entry(
+        &mut self,
+        setup: &mut Setup,
+        area: Rect,
+    ) -> Option<Allowlist> {
         let rows = selectable_rows(setup);
-        let (list, index) = match rows.get(self.selection.selected_index) {
-            Some(SettingsRow::WhatsAppEntry { list, index }) => (*list, *index),
-            _ => return false,
+        let SettingsRow::AllowlistEntry { list, index } =
+            *rows.get(self.selection.selected_index)?
+        else {
+            return None;
         };
-        let entries = match list {
-            WhatsAppList::Contacts => &mut setup.whatsapp.contacts,
-            WhatsAppList::Groups => &mut setup.whatsapp.groups,
-        };
-        if index >= entries.len() {
-            return false;
+        match list {
+            Allowlist::GitHub => {
+                let width = max_row_width(setup, area.width) as u16;
+                let identity = setup.github.allowlist.get(index)?;
+                if visible_rows(area) == 0
+                    || identity.to_string().len() > allowlist_name_width(width, area.width)
+                {
+                    return None;
+                }
+                setup.github.allowlist.remove(index);
+            }
+            Allowlist::WhatsAppContacts => {
+                setup.whatsapp.contacts.remove(index);
+            }
+            Allowlist::WhatsAppGroups => {
+                setup.whatsapp.groups.remove(index);
+            }
         }
-        entries.remove(index);
-        let rows = selectable_rows(setup);
-        self.selection.clamp(rows.len());
-        true
+        self.selection.clamp(selectable_rows(setup).len());
+        Some(list)
     }
 
     pub fn handle_mouse(&self, mouse: &MouseEvent, area: Rect, setup: &Setup) -> Option<usize> {
@@ -1645,13 +1643,13 @@ impl SettingsView {
                         continue;
                     }
 
-                    let enabled = is_enabled(item, setup);
-                    // List headers have no toggle of their own.
+                    // Dialog launchers and list headers have no toggle of their own.
                     if matches!(
                         item.kind,
                         SettingKind::ServerList
                             | SettingKind::AcpAgentList
                             | SettingKind::ProviderList
+                            | SettingKind::Choice(_)
                     ) {
                         draw_text(
                             buf,
@@ -1663,10 +1661,8 @@ impl SettingsView {
                         );
                         continue;
                     }
-                    let symbol = if enabled { "✔" } else { "✗" };
-                    let sym_color = if enabled { Color::Green } else { Color::Red };
-
-                    draw_text(buf, symbol, row_x, y, area, Style::default().fg(sym_color));
+                    let (symbol, style) = setting_switch(is_enabled(item, setup), theme);
+                    draw_text(buf, symbol, row_x, y, area, style);
                     draw_text(
                         buf,
                         item.label,
@@ -1889,11 +1885,11 @@ impl SettingsView {
                     draw_text(buf, &preview, col_x, y, area, Style::default().fg(muted));
                     draw_trash(buf, trash_x, y, area, muted);
                 }
-                Line::WhatsAppEntry { list, index } => {
+                Line::AllowlistEntry { list, index } => {
                     let idx = rows.iter().position(|r| {
                         matches!(
                             r,
-                            SettingsRow::WhatsAppEntry { list: l, index: i }
+                            SettingsRow::AllowlistEntry { list: l, index: i }
                                 if l == list && i == index
                         )
                     });
@@ -1901,53 +1897,36 @@ impl SettingsView {
                     if !in_window(idx, visible, self.selection.scroll_offset) {
                         continue;
                     }
-                    let Some(entry) = whatsapp_entries(setup, *list).get(*index) else {
+                    let Some((name, enabled)) = allowlist_entry(setup, *list, *index) else {
                         continue;
                     };
-                    // Same row shape as an MCP server: the ✔/✗ toggle at the
-                    // sub-list glyph column, the address at the shared +4
-                    // indent, and the 🗑 removal glyph on the right edge.
                     let trash_x = trash_x_for_row(box_x, max_w as u16, row_x);
-                    let symbol = if entry.enabled { "✔" } else { "✗" };
-                    let sym_color = if entry.enabled {
-                        Color::Green
-                    } else {
-                        Color::Red
-                    };
+                    if let Some(enabled) = enabled {
+                        let (glyph, style) = setting_switch(enabled, theme);
+                        draw_text(buf, glyph, row_x + 2, y, area, style);
+                    }
+                    let name_width = allowlist_name_width(max_w as u16, area.width);
                     draw_text(
                         buf,
-                        symbol,
-                        row_x + 2,
-                        y,
-                        area,
-                        Style::default().fg(sym_color),
-                    );
-                    let text = truncate(
-                        &entry.id,
-                        (trash_x.saturating_sub(row_x + 4).saturating_sub(1)) as usize,
-                    );
-                    draw_text(
-                        buf,
-                        &text,
+                        &truncate(&name, name_width),
                         row_x + 4,
                         y,
                         area,
                         Style::default().fg(if is_selected { primary } else { fg }),
                     );
-                    draw_trash(buf, trash_x, y, area, muted);
+                    if *list != Allowlist::GitHub || name.len() <= name_width {
+                        draw_trash(buf, trash_x, y, area, muted);
+                    }
                 }
-                Line::AddWhatsAppEntry { list } => {
+                Line::AddAllowlistEntry { list } => {
                     let idx = rows.iter().position(
-                        |r| matches!(r, SettingsRow::AddWhatsAppEntry { list: l } if l == list),
+                        |r| matches!(r, SettingsRow::AddAllowlistEntry { list: l } if l == list),
                     );
                     let is_selected = idx == Some(selected_idx);
                     if !in_window(idx, visible, self.selection.scroll_offset) {
                         continue;
                     }
-                    let label = match list {
-                        WhatsAppList::Contacts => "+ Add contact",
-                        WhatsAppList::Groups => "+ Add group",
-                    };
+                    let label = add_allowlist_label(*list);
                     draw_text(
                         buf,
                         label,
@@ -2090,14 +2069,24 @@ fn max_row_width(setup: &Setup, width: u16) -> usize {
         width = width.max(len.min(width_cap));
     }
     width = width.max(4 + "+ Add provider".len());
-    // WhatsApp allowlist rows (same indent, same 🗑 slot at the right edge).
-    for entries in [&setup.whatsapp.contacts, &setup.whatsapp.groups] {
-        for entry in entries {
-            let len = 4 + entry.id.chars().count() + TRASH_W as usize;
-            width = width.max(len.min(width_cap));
+    for list in [
+        Allowlist::GitHub,
+        Allowlist::WhatsAppContacts,
+        Allowlist::WhatsAppGroups,
+    ] {
+        if list == Allowlist::GitHub
+            && setup.github.approval_mode == morpheus::setup::GitHubApprovalMode::AlwaysAsk
+        {
+            continue;
         }
+        for index in 0..allowlist_len(setup, list) {
+            if let Some((name, _)) = allowlist_entry(setup, list, index) {
+                let len = 4 + name.chars().count() + usize::from(TRASH_W) + 1;
+                width = width.max(len.min(width_cap));
+            }
+        }
+        width = width.max(4 + add_allowlist_label(list).len());
     }
-    width = width.max(4 + "+ Add contact".len());
     // The contour must enclose the padded content: plus the breathing room
     // on each side, so `╭…╮` extends past the widest drawn row.
     width + 2 * BOX_PAD
@@ -2116,22 +2105,11 @@ fn trash_x_for_row(box_x: u16, max_w: u16, row_x: u16) -> u16 {
         .max(row_x)
 }
 
-/// Draw the 🗑 remove glyph at `(x, y)` and clear the cell after it - one
-/// span drives both writes and the hit-test, so a visible glyph is always
-/// clickable and vice versa (the sessions-list contract).
-fn draw_trash(buf: &mut Buffer, x: u16, y: u16, area: Rect, muted: Color) {
-    draw_text(buf, TRASH_GLYPH, x, y, area, Style::default().fg(muted));
-    if let Some(cell) = buf.cell_mut(((x + TRASH_GLYPH.width() as u16).min(x + TRASH_W - 1), y)) {
-        cell.set_char(' ');
-        cell.set_style(Style::default());
-    }
-}
-
-/// Hit-test a click against a sub-row's 🗑 slot: the exact columns the
-/// slot occupies - never a half-row region (the sessions-list contract).
-pub fn trash_hit(mouse_x: u16, box_x: u16, max_w: u16, row_x: u16) -> bool {
-    let trash_x = trash_x_for_row(box_x, max_w, row_x);
-    mouse_x >= trash_x && mouse_x < trash_x + TRASH_W
+fn allowlist_name_width(box_width: u16, viewport_width: u16) -> usize {
+    let box_x = viewport_width.saturating_sub(box_width) / 2;
+    let row_x = box_x + SECTION_PAD;
+    let text_end = trash_x_for_row(box_x, box_width, row_x).min(viewport_width);
+    usize::from(text_end.saturating_sub(row_x + 5))
 }
 
 fn draw_text(buf: &mut Buffer, text: &str, x: u16, y: u16, area: Rect, style: Style) {
@@ -2434,8 +2412,7 @@ mod tests {
                 cat("lsp"),
                 cat("github_repository"),
                 cat("github_token"),
-                cat("github_approval_mode"),
-                cat("github_allowlist"),
+                cat("github_approval"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
                 cat("acp_agents"),
@@ -2446,12 +2423,12 @@ mod tests {
                 cat("kilo_native_transport"),
                 cat("whatsapp_self_chat"),
                 cat("whatsapp_contacts"),
-                SettingsRow::AddWhatsAppEntry {
-                    list: WhatsAppList::Contacts
+                SettingsRow::AddAllowlistEntry {
+                    list: Allowlist::WhatsAppContacts
                 },
                 cat("whatsapp_groups"),
-                SettingsRow::AddWhatsAppEntry {
-                    list: WhatsAppList::Groups
+                SettingsRow::AddAllowlistEntry {
+                    list: Allowlist::WhatsAppGroups
                 },
                 cat("whatsapp_humanize"),
                 cat("telemetry"),
@@ -2488,8 +2465,7 @@ mod tests {
                 cat("lsp"),
                 cat("github_repository"),
                 cat("github_token"),
-                cat("github_approval_mode"),
-                cat("github_allowlist"),
+                cat("github_approval"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
                 cat("acp_agents"),
@@ -2500,12 +2476,12 @@ mod tests {
                 cat("kilo_native_transport"),
                 cat("whatsapp_self_chat"),
                 cat("whatsapp_contacts"),
-                SettingsRow::AddWhatsAppEntry {
-                    list: WhatsAppList::Contacts
+                SettingsRow::AddAllowlistEntry {
+                    list: Allowlist::WhatsAppContacts
                 },
                 cat("whatsapp_groups"),
-                SettingsRow::AddWhatsAppEntry {
-                    list: WhatsAppList::Groups
+                SettingsRow::AddAllowlistEntry {
+                    list: Allowlist::WhatsAppGroups
                 },
                 cat("whatsapp_humanize"),
                 cat("telemetry"),
@@ -2618,6 +2594,65 @@ mod tests {
         assert!(all.contains("Anthropic cache TTL: 1h30m"));
         assert!(all.contains("OpenAI cache retention: 24h"));
         assert!(!all.contains("✗ Anthropic cache TTL"));
+    }
+
+    #[test]
+    fn github_approval_shows_its_allowlist_below_an_in_place_switch() {
+        use morpheus::setup::GitHubApprovalMode;
+
+        let mut setup = Setup::default();
+        setup.github.allowlist = vec!["app:101".parse().unwrap(), "user:42".parse().unwrap()];
+        let row = SettingsRow::Category(catalog_index("github_approval"));
+        let add = SettingsRow::AddAllowlistEntry {
+            list: Allowlist::GitHub,
+        };
+        let mut view = SettingsView::new();
+        let rows = selectable_rows(&setup);
+        let index = rows.iter().position(|r| *r == row).unwrap();
+        assert!(!rows.contains(&add));
+        view.selection.selected_index = index;
+        assert_eq!(
+            view.activate_selected(&mut setup),
+            Some(SettingsAction::ToggleGitHubApproval)
+        );
+
+        setup.github.approval_mode = GitHubApprovalMode::AskUnlessAllowlisted;
+        let rows = selectable_rows(&setup);
+        assert_eq!(
+            rows[index + 1..index + 4],
+            [
+                SettingsRow::AllowlistEntry {
+                    list: Allowlist::GitHub,
+                    index: 0
+                },
+                SettingsRow::AllowlistEntry {
+                    list: Allowlist::GitHub,
+                    index: 1
+                },
+                add,
+            ]
+        );
+
+        let area = Rect::new(0, 0, 100, 80);
+        let mut buf = Buffer::empty(area);
+        view.render(&mut buf, area, &test_theme(), &setup);
+        let screen: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        let policy = screen.find("Always ask for GitHub approval").unwrap();
+        let first_id = screen.find("app:101").unwrap();
+        let add = screen.find("+ Add GitHub identity").unwrap();
+        assert!(policy < first_id && first_id < add);
+
+        setup.github.allowlist[0] = "user:12345678901".parse().unwrap();
+        view.selection.selected_index = index + 1;
+        assert!(
+            view.remove_selected_allowlist_entry(&mut setup, Rect::new(0, 0, 19, 35))
+                .is_none()
+        );
+        assert!(
+            view.remove_selected_allowlist_entry(&mut setup, Rect::new(0, 0, 100, 3))
+                .is_none()
+        );
+        assert_eq!(setup.github.allowlist.len(), 2);
     }
 
     /// The LSP row is a standalone switch: activating it flips
@@ -2939,15 +2974,15 @@ mod tests {
         view.selection.selected_index = row(&setup, "whatsapp_contacts");
         assert_eq!(
             view.activate_selected(&mut setup),
-            Some(SettingsAction::OpenWhatsAppListInput {
-                list: WhatsAppList::Contacts
+            Some(SettingsAction::OpenAllowlistInput {
+                list: Allowlist::WhatsAppContacts
             })
         );
         view.selection.selected_index = row(&setup, "whatsapp_groups");
         assert_eq!(
             view.activate_selected(&mut setup),
-            Some(SettingsAction::OpenWhatsAppListInput {
-                list: WhatsAppList::Groups
+            Some(SettingsAction::OpenAllowlistInput {
+                list: Allowlist::WhatsAppGroups
             })
         );
         assert!(setup.whatsapp.contacts.is_empty());
@@ -2993,6 +3028,7 @@ mod tests {
     /// new origins.
     #[test]
     fn whatsapp_allowlist_entries_toggle_and_remove() {
+        let area = Rect::new(0, 0, 120, 120);
         let mut setup = Setup::default();
         setup.whatsapp.contacts = vec![WhatsAppEntry::new("5511912345678")];
         setup.whatsapp.groups = vec![
@@ -3006,8 +3042,8 @@ mod tests {
             .position(|r| {
                 matches!(
                     r,
-                    SettingsRow::WhatsAppEntry {
-                        list: WhatsAppList::Contacts,
+                    SettingsRow::AllowlistEntry {
+                        list: Allowlist::WhatsAppContacts,
                         index: 0
                     }
                 )
@@ -3034,8 +3070,8 @@ mod tests {
             .position(|r| {
                 matches!(
                     r,
-                    SettingsRow::AddWhatsAppEntry {
-                        list: WhatsAppList::Contacts
+                    SettingsRow::AddAllowlistEntry {
+                        list: Allowlist::WhatsAppContacts
                     }
                 )
             })
@@ -3043,8 +3079,8 @@ mod tests {
         view.selection.selected_index = add_row;
         assert_eq!(
             view.activate_selected(&mut setup),
-            Some(SettingsAction::OpenWhatsAppListInput {
-                list: WhatsAppList::Contacts
+            Some(SettingsAction::OpenAllowlistInput {
+                list: Allowlist::WhatsAppContacts
             })
         );
         assert_eq!(setup.whatsapp.contacts.len(), 1);
@@ -3052,7 +3088,10 @@ mod tests {
         // Removal drops exactly the selected entry and persists via the
         // caller (never another list).
         view.selection.selected_index = contact_row;
-        assert!(view.remove_selected_whatsapp_entry(&mut setup));
+        assert!(
+            view.remove_selected_allowlist_entry(&mut setup, area)
+                .is_some()
+        );
         assert!(setup.whatsapp.contacts.is_empty());
         assert_eq!(setup.whatsapp.groups.len(), 2);
 
@@ -3062,15 +3101,18 @@ mod tests {
             .position(|r| {
                 matches!(
                     r,
-                    SettingsRow::WhatsAppEntry {
-                        list: WhatsAppList::Groups,
+                    SettingsRow::AllowlistEntry {
+                        list: Allowlist::WhatsAppGroups,
                         index: 1
                     }
                 )
             })
             .expect("second group row exists");
         view.selection.selected_index = last_group;
-        assert!(view.remove_selected_whatsapp_entry(&mut setup));
+        assert!(
+            view.remove_selected_allowlist_entry(&mut setup, area)
+                .is_some()
+        );
         assert_eq!(
             setup.whatsapp.groups,
             vec![WhatsAppEntry::new("120363012345678901@g.us")]
@@ -3079,7 +3121,6 @@ mod tests {
         // The remaining entry renders as an enabled switch row with the
         // shared 🗑 glyph; the groups count shrinks in the summary.
         let theme = test_theme();
-        let area = Rect::new(0, 0, 120, 120);
         let mut buf = Buffer::empty(area);
         view.render(&mut buf, area, &theme, &setup);
         let all: String = (area.y..area.bottom())

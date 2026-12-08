@@ -3,7 +3,7 @@ use super::super::providers::{is_valid_local_url, save_provider_api_key};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
-use crate::ui::dialogs::{DialogType, WhatsAppList};
+use crate::ui::dialogs::{Allowlist, DialogType};
 use crate::util::field_selection::DragSelection;
 use morpheus::setup::WhatsAppEntry;
 
@@ -19,11 +19,10 @@ fn text_input_parts(dialog: &mut DialogType) -> Option<(&mut String, &mut usize)
             input, cursor_pos, ..
         }
         | DialogType::EditorInput { input, cursor_pos }
-        | DialogType::GitHubAllowlistInput { input, cursor_pos }
         | DialogType::GitHubRepositoryInput { input, cursor_pos }
         | DialogType::SkillsInput { input, cursor_pos }
         | DialogType::VoiceSpeedInput { input, cursor_pos }
-        | DialogType::WhatsAppListInput {
+        | DialogType::AllowlistInput {
             input, cursor_pos, ..
         }
         | DialogType::CheckupMinConfidenceInput {
@@ -46,11 +45,10 @@ impl App {
                         | DialogType::LocalUrlInput { .. }
                         | DialogType::CacheTtlInput { .. }
                         | DialogType::EditorInput { .. }
-                        | DialogType::GitHubAllowlistInput { .. }
                         | DialogType::GitHubRepositoryInput { .. }
                         | DialogType::SkillsInput { .. }
                         | DialogType::VoiceSpeedInput { .. }
-                        | DialogType::WhatsAppListInput { .. }
+                        | DialogType::AllowlistInput { .. }
                         | DialogType::CheckupMinConfidenceInput { .. }
                         | DialogType::RenameSession { .. },
                 )
@@ -149,7 +147,10 @@ impl App {
             dialog.dialog_type,
             DialogType::EditorInput { .. }
                 | DialogType::SkillsInput { .. }
-                | DialogType::WhatsAppListInput { .. }
+                | DialogType::AllowlistInput {
+                    list: Allowlist::WhatsAppContacts | Allowlist::WhatsAppGroups,
+                    ..
+                }
         ) {
             return;
         }
@@ -1204,12 +1205,9 @@ impl App {
         });
     }
 
-    /// Open the EMPTY allowlist input box (Settings → WhatsApp). Confirming
-    /// appends the typed entries to the configured list; the box is never
-    /// prefilled, so the list rows are the only representation of what is
-    /// configured and a confirm can never overwrite it.
-    pub(in crate::app) fn open_whatsapp_list_input(&mut self, list: WhatsAppList) {
-        self.dialog.show(DialogType::WhatsAppListInput {
+    /// Add entries to the list shown in Settings.
+    pub(in crate::app) fn open_allowlist_input(&mut self, list: Allowlist) {
+        self.dialog.show(DialogType::AllowlistInput {
             list,
             cursor_pos: 0,
             input: String::new(),
@@ -1254,9 +1252,6 @@ impl App {
                     });
                 }
                 true
-            }
-            DialogType::GitHubAllowlistInput { input, .. } => {
-                self.save_github_allowlist(input.clone())
             }
             DialogType::GitHubRepositoryInput { input, .. } => {
                 self.save_github_repository(input.trim().to_owned())
@@ -1345,7 +1340,12 @@ impl App {
                 self.setup.save();
                 true
             }
-            DialogType::WhatsAppListInput { list, input, .. } => {
+            DialogType::AllowlistInput {
+                list: Allowlist::GitHub,
+                input,
+                ..
+            } => self.add_github_allowlist_entries(input.clone()),
+            DialogType::AllowlistInput { list, input, .. } => {
                 // ADDITIVE on purpose: the box adds entries, the list rows
                 // toggle and remove them. Comma-separated entries are stored
                 // exactly as typed - the matcher ignores `@server`, `+`,
@@ -1353,8 +1353,9 @@ impl App {
                 // lose what the user wrote - skipping ones already listed so
                 // the same origin never appears twice.
                 let entries = match list {
-                    WhatsAppList::Contacts => &mut self.setup.whatsapp.contacts,
-                    WhatsAppList::Groups => &mut self.setup.whatsapp.groups,
+                    Allowlist::WhatsAppContacts => &mut self.setup.whatsapp.contacts,
+                    Allowlist::WhatsAppGroups => &mut self.setup.whatsapp.groups,
+                    Allowlist::GitHub => unreachable!(),
                 };
                 for id in input.split(',').map(str::trim).filter(|id| !id.is_empty()) {
                     if !entries.iter().any(|entry| entry.id == id) {
@@ -1535,7 +1536,7 @@ impl App {
     /// Remove the entry selected in the settings list - an MCP server (its
     /// keyring credential is purged too), a user-registered ACP agent (the
     /// process registry is re-published without it), a user-registered
-    /// provider, or a WhatsApp allowlist entry. Shared by the
+    /// provider, or an allowlist entry. Shared by the
     /// Delete/Backspace key path and the 🗑 glyph click, exactly the
     /// sessions-list pairing. Returns whether anything was removed.
     pub(in crate::app) fn remove_selected_settings_entry(&mut self) -> bool {
@@ -1596,14 +1597,22 @@ impl App {
             }
             return true;
         }
-        if self
+        let area = self.settings_route_area(self.terminal_size());
+        let previous_github = self.setup.github.clone();
+        match self
             .settings_view
-            .remove_selected_whatsapp_entry(&mut self.setup)
+            .remove_selected_allowlist_entry(&mut self.setup, area)
         {
-            self.setup.save();
-            return true;
+            Some(Allowlist::GitHub) => {
+                self.save_github_settings(previous_github, "GitHub identity removed.");
+                true
+            }
+            Some(_) => {
+                self.setup.save();
+                true
+            }
+            None => false,
         }
-        false
     }
 
     /// Validate and persist the MCP registration form. `build_mcp_entry`

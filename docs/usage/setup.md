@@ -356,19 +356,18 @@ The token is saved in the OS keyring. Submit an empty token field to clear it.
 At runtime, Morpheus uses `MORPHEUS_GITHUB_TOKEN`, the saved token, `GH_TOKEN`,
 or `GITHUB_TOKEN`, in that order.
 
-Set **GitHub approval policy** to **Always ask** (default) to confirm each
-report before sending it to the agent. **Ask outside allowlist** skips
-confirmation when the observer gives a clean verdict and every identity in
-the source chain is approved. Morpheus checks the publisher first, then the
-upstream authors. An unverified source requires confirmation.
+In **Integrations**, **Always ask for GitHub approval** is on by default.
+Turn it off to display the allowlist directly below the switch.
+A clean report can skip confirmation only when every identity in its source
+chain is approved. Morpheus checks the publisher first, then the upstream
+authors. An unverified source requires confirmation.
 
-Open **GitHub contributor and app allowlist** to edit the approved identities.
-Paste IDs copied via **Copy source IDs** in a report review, or enter them
-using the same format, such as `app:101, user:42`. Use `bot:ID` when GitHub
-identifies the publisher by its bot account. Keep only the identities you
-intend to approve. An empty field clears the list.
-The list is saved in `setup.json` and remains available when you switch
-approval modes. Changing these settings applies to subsequent report reviews.
+Select **+ Add GitHub identity** to open the empty add-entry dialog.
+Paste IDs from **Copy source IDs** in a report review, or enter them as
+`app:101, user:42`. Use `bot:ID` for a bot account. **Enter** adds the IDs
+and returns to the list. **Esc** or a click outside discards the input.
+Use the trash icon or **Delete** on a selected row to remove an ID immediately.
+Turning the switch back on hides the list and preserves the saved IDs.
 
 See [Sending a report to the agent](tui.md#sending-a-report-to-the-agent) for
 the confirmation flow.

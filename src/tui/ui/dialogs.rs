@@ -458,33 +458,30 @@ pub enum DeviceLoginPhase {
     Authorizing { url: String, user_code: String },
 }
 
-/// Which `setup.json` → `whatsapp` allowlist a
-/// [`DialogType::WhatsAppListInput`] edits. The kind travels with the
-/// dialog so render and save agree on the title and the target field.
+/// The target of the Settings add-entry dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WhatsAppList {
-    /// One-to-one contacts (`whatsapp.contacts`).
-    Contacts,
-    /// Groups (`whatsapp.groups`).
-    Groups,
+pub enum Allowlist {
+    GitHub,
+    WhatsAppContacts,
+    WhatsAppGroups,
 }
 
-impl WhatsAppList {
+impl Allowlist {
     /// Dialog title naming the list being edited.
     pub fn title(self) -> &'static str {
         match self {
-            Self::Contacts => "WhatsApp allowed contacts",
-            Self::Groups => "WhatsApp allowed groups",
+            Self::GitHub => "Add GitHub identities",
+            Self::WhatsAppContacts => "WhatsApp allowed contacts",
+            Self::WhatsAppGroups => "WhatsApp allowed groups",
         }
     }
 
-    /// Hint shown above the input: the shape of ONE entry for this list
-    /// (a phone number for contacts, a group id for groups), then how to
-    /// write several. Kept short enough to fit the box width uncut.
+    /// An example of the identities accepted by this list.
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Contacts => "e.g. +55 11 91234-5678, comma-separated",
-            Self::Groups => "e.g. 120363012345678901@g.us, comma-separated",
+            Self::GitHub => "user:42, bot:99, app:101",
+            Self::WhatsAppContacts => "e.g. +55 11 91234-5678, comma-separated",
+            Self::WhatsAppGroups => "e.g. 120363012345678901@g.us, comma-separated",
         }
     }
 }
@@ -638,10 +635,6 @@ pub enum DialogType {
         input: String,
         cursor_pos: usize,
     },
-    GitHubAllowlistInput {
-        input: String,
-        cursor_pos: usize,
-    },
     GitHubRepositoryInput {
         input: String,
         cursor_pos: usize,
@@ -658,11 +651,9 @@ pub enum DialogType {
         input: String,
         cursor_pos: usize,
     },
-    /// One `setup.json` → `whatsapp` allowlist (Settings → WhatsApp),
-    /// comma-separated. Blank clears the list, which denies every origin of
-    /// that kind (self-chat stays governed by its own switch).
-    WhatsAppListInput {
-        list: WhatsAppList,
+    /// Add entries to an existing allowlist.
+    AllowlistInput {
+        list: Allowlist,
         input: String,
         cursor_pos: usize,
     },
@@ -951,10 +942,6 @@ impl std::fmt::Debug for DialogType {
                 .field("input", input)
                 .field("cursor_pos", cursor_pos)
                 .finish(),
-            Self::GitHubAllowlistInput { cursor_pos, .. } => f
-                .debug_struct("GitHubAllowlistInput")
-                .field("cursor_pos", cursor_pos)
-                .finish(),
             Self::GitHubRepositoryInput { cursor_pos, .. } => f
                 .debug_struct("GitHubRepositoryInput")
                 .field("cursor_pos", cursor_pos)
@@ -974,12 +961,12 @@ impl std::fmt::Debug for DialogType {
                 .field("input", input)
                 .field("cursor_pos", cursor_pos)
                 .finish(),
-            Self::WhatsAppListInput {
+            Self::AllowlistInput {
                 list,
                 input,
                 cursor_pos,
             } => f
-                .debug_struct("WhatsAppListInput")
+                .debug_struct("AllowlistInput")
                 .field("list", list)
                 .field("input", input)
                 .field("cursor_pos", cursor_pos)
@@ -1808,11 +1795,10 @@ impl DialogState {
             DialogType::LocalUrlInput { input, .. }
             | DialogType::CacheTtlInput { input, .. }
             | DialogType::EditorInput { input, .. }
-            | DialogType::GitHubAllowlistInput { input, .. }
             | DialogType::GitHubRepositoryInput { input, .. }
             | DialogType::SkillsInput { input, .. }
             | DialogType::VoiceSpeedInput { input, .. }
-            | DialogType::WhatsAppListInput { input, .. }
+            | DialogType::AllowlistInput { input, .. }
             | DialogType::CheckupMinConfidenceInput { input, .. } => {
                 // Click outside the dialog box → dismiss. The box grows with
                 // its wrapped input, so its rect comes from the same helper
@@ -2504,23 +2490,11 @@ impl DialogState {
                 // where the input row used to be, the gateway offer box's
                 // "box becomes the device code" mechanic.
                 let box_rect = input_dialog_box(area, 1);
-                let bg_color = rgba_color(theme.background_panel);
-                clear_dialog_surface(buf, box_rect, bg_color);
-                draw_rounded_border(buf, box_rect, rgba_color(theme.border_active));
+                draw_input_dialog_frame(buf, box_rect, theme, &format!("Sign in to {label}"));
 
                 let content_x = box_rect.x + 2;
                 let content_w = box_rect.width.saturating_sub(4);
 
-                draw_text_line_compact(
-                    buf,
-                    &format!("Sign in to {label}"),
-                    content_x,
-                    box_rect.y + 1,
-                    content_w,
-                    Style::default()
-                        .fg(rgba_color(theme.text))
-                        .add_modifier(Modifier::BOLD),
-                );
                 draw_text_line_compact(
                     buf,
                     "(device code - paste it at the URL)",
@@ -2600,20 +2574,6 @@ impl DialogState {
                     *cursor_pos,
                 );
             }
-            DialogType::GitHubAllowlistInput { input, cursor_pos } => {
-                render_text_input_dialog(
-                    buf,
-                    area,
-                    theme,
-                    now,
-                    &instance.cursor,
-                    "GitHub allowlist",
-                    "user:42, bot:99, app:101 · empty clears",
-                    false,
-                    input,
-                    *cursor_pos,
-                );
-            }
             DialogType::GitHubRepositoryInput { input, cursor_pos } => {
                 render_text_input_dialog(
                     buf,
@@ -2670,7 +2630,7 @@ impl DialogState {
                     *cursor_pos,
                 );
             }
-            DialogType::WhatsAppListInput {
+            DialogType::AllowlistInput {
                 list,
                 input,
                 cursor_pos,
@@ -4074,11 +4034,29 @@ fn text_input_first_row(caret_row: usize, rows: usize, max_rows: u16) -> usize {
 /// viewport allows are scrolled, not drawn, so the box height is capped at
 /// [`input_dialog_max_rows`].
 fn input_dialog_box(area: Rect, rows: u16) -> Rect {
-    let dialog_w = input_dialog_width(area);
-    let dialog_h = 6 + rows.min(input_dialog_max_rows(area));
-    let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
-    let dialog_y = area.y + area.height.saturating_sub(dialog_h) / 2;
-    Rect::new(dialog_x, dialog_y, dialog_w, dialog_h)
+    let width = input_dialog_width(area);
+    let height = 6 + rows.min(input_dialog_max_rows(area));
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
+fn draw_input_dialog_frame(buf: &mut Buffer, area: Rect, theme: &Theme, title: &str) {
+    clear_dialog_surface(buf, area, rgba_color(theme.background_panel));
+    draw_rounded_border(buf, area, rgba_color(theme.border_active));
+    draw_text_line_compact(
+        buf,
+        title,
+        area.x + 2,
+        area.y + 1,
+        area.width.saturating_sub(4),
+        Style::default()
+            .fg(rgba_color(theme.text))
+            .add_modifier(Modifier::BOLD),
+    );
 }
 
 /// What the input rows show: masked entries become one `*` per character,
@@ -4198,31 +4176,9 @@ fn render_text_input_dialog(
     let display = text_input_display(input, masked);
     let wrapped = word_wrap_spans(&display, content_w);
     let box_rect = input_dialog_box(area, wrapped.len() as u16);
-    let dialog_x = box_rect.x;
     let dialog_y = box_rect.y;
-
-    // Fill background with the LEFT PANEL color - the modal box reads as
-    // the same surface layer as the sidebar (the hook registration form
-    // already follows this rule).
-    let bg_color = rgba_color(theme.background_panel);
-    clear_dialog_surface(buf, box_rect, bg_color);
-
-    draw_rounded_border(buf, box_rect, rgba_color(theme.border_active));
-
-    // Content area
-    let content_x = dialog_x + 2;
-
-    // Title
-    draw_text_line_compact(
-        buf,
-        title,
-        content_x,
-        dialog_y + 1,
-        content_w,
-        Style::default()
-            .fg(rgba_color(theme.text))
-            .add_modifier(Modifier::BOLD),
-    );
+    let content_x = box_rect.x + 2;
+    draw_input_dialog_frame(buf, box_rect, theme, title);
 
     // Subtitle (env var or URL example)
     draw_text_line_compact(
@@ -4233,14 +4189,6 @@ fn render_text_input_dialog(
         content_w,
         Style::default().fg(rgba_color(theme.text_muted)),
     );
-
-    // Input rows (blinking cursor at cursor_pos) - same surface as the box
-    // itself (the left panel color), never the old element color. The text is
-    // wrapped by the same call that sized the box, so nothing is ever drawn
-    // past the border.
-    let input_x = content_x;
-    let input_y = dialog_y + 4;
-    let bg_element = bg_color;
 
     // Caret geometry: the wrapped row holding `cursor_pos` and the display
     // column inside it. Each row starts at its first kept grapheme, so the
@@ -4254,15 +4202,12 @@ fn render_text_input_dialog(
         caret_at
     };
     let (caret_row, caret_col) = wrapped_caret(&wrapped, &display, caret);
-
-    // Visible window at the box's capped height: it follows the caret, so the
-    // rows above scroll out as new ones arrive.
+    let input_x = content_x;
+    let input_y = dialog_y + 4;
+    let bg_element = rgba_color(theme.background_panel);
     let max_rows = input_dialog_max_rows(area);
     let first_row = text_input_first_row(caret_row, wrapped.len(), max_rows);
-    let visible_rows = (wrapped.len() as u16).min(max_rows).max(1) as usize;
-
-    // Cursor's terminal_focused is synced from app.rs before render
-    let cursor_state = cursor.current_state(now);
+    let visible_rows = wrapped.len().min(usize::from(max_rows));
 
     for (row, (line, _)) in wrapped
         .iter()
@@ -4312,7 +4257,7 @@ fn render_text_input_dialog(
         // Transparent style: the glyph under the caret stays visible.
         paint_cursor_cell(
             cell,
-            cursor_state,
+            cursor.current_state(now),
             bg_element,
             rgba_color(theme.text),
             rgba_color(theme.text_muted),

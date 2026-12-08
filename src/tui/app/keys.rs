@@ -1051,11 +1051,8 @@ impl App {
                             Some(crate::routes::settings::SettingsAction::OpenGitHubTokenInput) => {
                                 self.open_github_token_input();
                             }
-                            Some(crate::routes::settings::SettingsAction::ToggleGitHubApprovalMode) => {
-                                self.toggle_github_approval_mode();
-                            }
-                            Some(crate::routes::settings::SettingsAction::OpenGitHubAllowlistInput) => {
-                                self.open_github_allowlist_input();
+                            Some(crate::routes::settings::SettingsAction::ToggleGitHubApproval) => {
+                                self.toggle_github_approval();
                             }
                             Some(crate::routes::settings::SettingsAction::OpenSkillsInput) => {
                                 self.open_skills_input();
@@ -1073,11 +1070,11 @@ impl App {
                                 self.open_voice_speed_input();
                             }
                             Some(
-                                crate::routes::settings::SettingsAction::OpenWhatsAppListInput {
+                                crate::routes::settings::SettingsAction::OpenAllowlistInput {
                                     list,
                                 },
                             ) => {
-                                self.open_whatsapp_list_input(list);
+                                self.open_allowlist_input(list);
                             }
                             #[cfg(feature = "onnx")]
                             Some(
@@ -1145,7 +1142,11 @@ impl App {
                                 crate::routes::settings::SettingsRow::McpServer(_)
                                     | crate::routes::settings::SettingsRow::AcpAgent(_)
                                     | crate::routes::settings::SettingsRow::Provider(_)
-                                    | crate::routes::settings::SettingsRow::WhatsAppEntry { .. }
+                                    | crate::routes::settings::SettingsRow::AllowlistEntry {
+                                        list: crate::ui::dialogs::Allowlist::WhatsAppContacts
+                                            | crate::ui::dialogs::Allowlist::WhatsAppGroups,
+                                        ..
+                                    }
                             )
                         ) =>
                     {

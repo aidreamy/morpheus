@@ -200,56 +200,39 @@ impl App {
         });
     }
 
-    pub(super) fn toggle_github_approval_mode(&mut self) {
-        use GitHubApprovalMode::*;
-        let previous = self.setup.github.approval_mode;
-        self.setup.github.approval_mode = match previous {
-            AlwaysAsk => AskUnlessAllowlisted,
-            AskUnlessAllowlisted => AlwaysAsk,
+    pub(super) fn toggle_github_approval(&mut self) {
+        let previous = self.setup.github.clone();
+        self.setup.github.approval_mode = match previous.approval_mode {
+            GitHubApprovalMode::AlwaysAsk => GitHubApprovalMode::AskUnlessAllowlisted,
+            GitHubApprovalMode::AskUnlessAllowlisted => GitHubApprovalMode::AlwaysAsk,
         };
-        let result = if self.setup.save() {
-            Ok("GitHub approval policy saved.")
-        } else {
-            self.setup.github.approval_mode = previous;
-            Err("Could not save the approval policy.".into())
-        };
-        self.github_setting_feedback(result);
+        self.save_github_settings(previous, "GitHub approval settings saved.");
     }
 
-    pub(super) fn open_github_allowlist_input(&mut self) {
-        let input = self
-            .setup
-            .github
-            .allowlist
-            .iter()
-            .map(GitHubIdentity::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        self.dialog.show(DialogType::GitHubAllowlistInput {
-            cursor_pos: input.len(),
-            input,
-        });
-    }
-
-    pub(super) fn save_github_allowlist(&mut self, value: String) -> bool {
-        let allowlist = value
+    pub(super) fn add_github_allowlist_entries(&mut self, input: String) -> bool {
+        let added = input
             .split(|ch: char| ch.is_whitespace() || ch == ',')
             .filter(|entry| !entry.is_empty())
             .map(str::parse::<GitHubIdentity>)
             .collect::<Result<Vec<_>, _>>();
-        let mut allowlist = match allowlist {
-            Ok(allowlist) => allowlist,
+        let added = match added {
+            Ok(added) => added,
             Err(error) => return self.github_setting_feedback(Err(error.into())),
         };
-        let mut seen = std::collections::HashSet::new();
-        allowlist.retain(|identity| seen.insert(*identity));
-        let previous = std::mem::replace(&mut self.setup.github.allowlist, allowlist);
-        if !self.setup.save() {
-            self.setup.github.allowlist = previous;
-            return self
-                .github_setting_feedback(Err("Could not save the GitHub allowlist.".into()));
+        let previous = self.setup.github.clone();
+        let allowlist = &mut self.setup.github.allowlist;
+        let mut seen: std::collections::HashSet<_> = allowlist.iter().copied().collect();
+        allowlist.extend(added.into_iter().filter(|identity| seen.insert(*identity)));
+        self.save_github_settings(previous, "GitHub allowlist saved.")
+    }
+
+    pub(super) fn save_github_settings(&mut self, previous: GitHubSettings, message: &str) -> bool {
+        if self.setup.save() {
+            self.github_setting_feedback(Ok(message))
+        } else {
+            self.setup.github = previous;
+            self.github_setting_feedback(Err("Could not save GitHub settings.".into()))
         }
-        self.github_setting_feedback(Ok("GitHub allowlist saved."))
     }
 
     pub(super) fn save_github_repository(&mut self, value: String) -> bool {

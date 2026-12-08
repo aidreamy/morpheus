@@ -2186,11 +2186,8 @@ impl App {
                     Some(crate::routes::settings::SettingsAction::OpenGitHubTokenInput) => {
                         self.open_github_token_input();
                     }
-                    Some(crate::routes::settings::SettingsAction::ToggleGitHubApprovalMode) => {
-                        self.toggle_github_approval_mode();
-                    }
-                    Some(crate::routes::settings::SettingsAction::OpenGitHubAllowlistInput) => {
-                        self.open_github_allowlist_input();
+                    Some(crate::routes::settings::SettingsAction::ToggleGitHubApproval) => {
+                        self.toggle_github_approval();
                     }
                     Some(crate::routes::settings::SettingsAction::OpenSkillsInput) => {
                         self.open_skills_input();
@@ -2204,10 +2201,8 @@ impl App {
                     Some(crate::routes::settings::SettingsAction::OpenVoiceSpeed) => {
                         self.open_voice_speed_input();
                     }
-                    Some(crate::routes::settings::SettingsAction::OpenWhatsAppListInput {
-                        list,
-                    }) => {
-                        self.open_whatsapp_list_input(list);
+                    Some(crate::routes::settings::SettingsAction::OpenAllowlistInput { list }) => {
+                        self.open_allowlist_input(list);
                     }
                     #[cfg(feature = "onnx")]
                     Some(crate::routes::settings::SettingsAction::OpenCheckupModelDialog) => {
@@ -2223,6 +2218,18 @@ impl App {
                         self.setup.save();
                     }
                     Some(crate::routes::settings::SettingsAction::RemoveSelected) => {
+                        if self.release_was_drag
+                            && matches!(
+                                crate::routes::settings::selectable_rows(&self.setup)
+                                    .get(clicked_idx),
+                                Some(crate::routes::settings::SettingsRow::AllowlistEntry {
+                                    list: crate::ui::dialogs::Allowlist::GitHub,
+                                    ..
+                                })
+                            )
+                        {
+                            return Ok(true);
+                        }
                         self.remove_selected_settings_entry();
                     }
                     Some(crate::routes::settings::SettingsAction::TelemetryToggled) => {

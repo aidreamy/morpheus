@@ -1,9 +1,50 @@
 use ratatui::buffer::Buffer;
-use ratatui::style::Style;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const SECTION_PAD: u16 = 2;
 pub const SECTION_ITEM_INDENT: u16 = 2;
+const TRASH_GLYPH: &str = "🗑";
+pub const TRASH_W: u16 = 2;
+
+/// The same two columns belong to the remove glyph and its mouse target.
+pub fn draw_trash(buf: &mut Buffer, x: u16, y: u16, area: Rect, muted: Color) {
+    draw_text_line_compact(
+        buf,
+        TRASH_GLYPH,
+        x,
+        y,
+        area.right().saturating_sub(x),
+        Style::default().fg(muted),
+    );
+    if let Some(cell) = buf.cell_mut(((x + TRASH_GLYPH.width() as u16).min(x + TRASH_W - 1), y)) {
+        cell.set_char(' ');
+        cell.set_style(Style::default());
+    }
+}
+
+pub fn trash_hit(mouse_x: u16, trash_x: u16) -> bool {
+    mouse_x >= trash_x && mouse_x < trash_x + TRASH_W
+}
+
+pub fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+pub fn setting_switch(enabled: bool, theme: &crate::theme::Theme) -> (&'static str, Style) {
+    let (glyph, color) = if enabled {
+        ("✔", theme.success)
+    } else {
+        ("✗", theme.error)
+    };
+    (glyph, Style::default().fg(crate::theme::rgba_color(color)))
+}
 
 /// Route header controls use text alone, with the same hover and focus ink.
 pub fn draw_route_header_link(

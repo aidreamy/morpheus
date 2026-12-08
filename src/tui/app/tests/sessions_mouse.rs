@@ -777,3 +777,24 @@ async fn delete_all_footer_row_outside_the_button_does_nothing() {
         );
     }
 }
+
+#[tokio::test]
+async fn issues_sidebar_accepts_wheel_and_clicks_outside_the_dashboard() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = build_many();
+    app.show_issues = true;
+    app.set_test_size(120, 30);
+    app.sidebar.selection.selected_index = 0;
+    app.last_scroll_time = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    app.handle_mouse_event(mouse(CKind::ScrollDown, 5, 4))
+        .unwrap();
+    assert_eq!(app.sidebar.selection.selected_index, 1);
+    let previous = app.state.current_session_id.clone();
+    app.handle_mouse_event(mouse(CKind::Down(CBtn::Left), 5, 5))
+        .unwrap();
+    app.handle_mouse_event(mouse(CKind::Up(CBtn::Left), 5, 5))
+        .unwrap();
+    assert_ne!(app.state.current_session_id, previous);
+    assert!(!app.show_issues);
+}

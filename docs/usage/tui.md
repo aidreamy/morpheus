@@ -74,9 +74,10 @@ while GitHub responds.
 
 Select a finding by its title to read its evidence. **How counted** explains
 what qualifies for each metric. Drafts can be reviewed and copied. **Apply rule**
-appends the previewed rule to the checkout's `AGENTS.md` or creates the file.
-Rule editing is available when the checkout's origin matches the dashboard
-repository.
+creates `AGENTS.md` when the checkout has no such file. For an existing file,
+**Copy patch** lets you review and apply the addition using Git. This protects
+edits made by an editor while the preview is open. Rule previews are available
+when the checkout's origin matches the dashboard repository.
 
 **History** shows UTC monthly measurements from the local SQLite database.
 Practice hits and regressions count once when first observed. Reopening counts

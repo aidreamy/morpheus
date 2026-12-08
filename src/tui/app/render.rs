@@ -4,6 +4,7 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::widgets::{Clear, Widget};
 
 use super::{App, AppMode, BACK_LINK_TEXT, MIN_PROMPT_RESERVE_ROWS, SessionArea};
 use crate::component::budget::{budget_bar_style, budget_block, budget_pct_style};
@@ -672,18 +673,28 @@ impl App {
                 }
                 AppMode::Issues => {
                     self.prompt_view.blur();
-                    let route_area = Rect::new(
-                        main_area.x,
-                        area.y.saturating_add(2),
-                        main_area.width,
-                        area.height.saturating_sub(3),
-                    );
+                    let route_area = self.issues_route_area(area);
                     self.issues_view.render(
                         buf,
                         route_area,
                         Rect::new(area.x, area.y, area.width, 1),
                         &self.theme,
                     );
+                    if self.permission_dialog.visible {
+                        if let Some(permission_area) = self.issues_permission_area(area) {
+                            Clear.render(permission_area, buf);
+                            self.permission_dialog
+                                .render(buf, permission_area, &self.theme);
+                        } else if !route_area.is_empty() {
+                            buf.set_stringn(
+                                route_area.x,
+                                route_area.y,
+                                "Resize to review permission",
+                                usize::from(route_area.width),
+                                Style::default().fg(rgba_color(self.theme.warning)),
+                            );
+                        }
+                    }
                 }
                 AppMode::Download => {
                     self.prompt_view.blur();

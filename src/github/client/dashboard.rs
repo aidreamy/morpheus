@@ -25,9 +25,9 @@ impl GitHubClient {
 
     pub async fn check_pull_request_access(
         &self,
-        repository: &Repository,
+        repository_id: NonZeroU64,
     ) -> Result<(), GitHubClientError> {
-        let mut url = self.endpoint(repository, &["pulls"]);
+        let mut url = self.repository_endpoint(repository_id, &["pulls"]);
         url.query_pairs_mut().append_pair("per_page", "1");
         self.get(url).await?;
         Ok(())
@@ -38,6 +38,7 @@ impl GitHubClient {
     pub async fn dashboard(
         &self,
         repository: &Repository,
+        repository_id: NonZeroU64,
         now: DateTime<Utc>,
     ) -> Result<Dashboard, GitHubClientError> {
         let since = now
@@ -45,7 +46,8 @@ impl GitHubClient {
             .checked_sub_days(Days::new(WINDOW_DAYS - 1))
             .and_then(|day| day.and_hms_opt(0, 0, 0))
             .map_or(now, |time| time.and_utc());
-        let mut url = self.endpoint(repository, &["issues"]);
+        let base = self.repository_endpoint(repository_id, &[]);
+        let mut url = Self::extend_endpoint(base.clone(), &["issues"]);
         url.query_pairs_mut()
             .append_pair("state", "all")
             .append_pair("sort", "updated")
@@ -81,13 +83,20 @@ impl GitHubClient {
                 user: pull.publication.user,
             };
             match self
-                .collect_pull_reports(repository, pull.number, details, Some(since))
+                .collect_pull_reports(
+                    repository,
+                    base.clone(),
+                    pull.number,
+                    details,
+                    Some(since..=now),
+                )
                 .await
             {
                 Ok(items) => {
                     reviews.checked += 1;
                     reports.extend(items);
                 }
+                Err(error @ GitHubClientError::RepositoryUnverified) => return Err(error),
                 Err(error) => {
                     let problem = SourceProblem::from_request(&error, self.authenticated);
                     reviews.error = Some(problem);
@@ -104,13 +113,14 @@ impl GitHubClient {
             history_limit
         }) {
             match self
-                .reopen_events(repository, issue.number, since, now)
+                .reopen_events(base.clone(), issue.number, since, now)
                 .await
             {
                 Ok(events) => {
                     histories.checked += 1;
                     reopens.extend(events);
                 }
+                Err(error @ GitHubClientError::RepositoryUnverified) => return Err(error),
                 Err(error) => {
                     histories.error = Some(SourceProblem::from_request(&error, self.authenticated));
                     break;
@@ -136,7 +146,7 @@ impl GitHubClient {
 
     async fn reopen_events(
         &self,
-        repository: &Repository,
+        base: Url,
         number: NonZeroU64,
         since: DateTime<Utc>,
         now: DateTime<Utc>,
@@ -148,7 +158,7 @@ impl GitHubClient {
             created_at: DateTime<Utc>,
         }
 
-        let url = self.endpoint(repository, &["issues", &number.to_string(), "events"]);
+        let url = Self::extend_endpoint(base, &["issues", &number.to_string(), "events"]);
         let events = self.pages::<IssueEvent>(url).await?;
         Ok(events
             .into_iter()

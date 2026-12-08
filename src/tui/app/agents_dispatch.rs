@@ -894,6 +894,9 @@ impl App {
         };
         self.permission_dialog.visible = false;
         self.permission_dialog.request = None;
+        if self.show_issues {
+            self.mouse_down_pos = None;
+        }
         // Re-show a harness permission request that was parked while this
         // ask held the box: the main loop's own permission gate is next.
         if let Some(held) = self.pending_permission_request.take() {
@@ -2710,6 +2713,9 @@ impl App {
                     op.coworker
                 ),
             };
+            if self.show_issues {
+                self.mouse_down_pos = None;
+            }
             self.permission_dialog.request =
                 Some(crate::routes::session::permission::PermissionRequest {
                     tool: "agents_worktree".to_string(),

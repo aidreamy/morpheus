@@ -55,8 +55,12 @@ async fn serve(replies: Vec<Reply>) -> (SocketAddr, JoinHandle<Vec<Request>>) {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for reply in replies {
-            let (socket, _) = listener.accept().await.unwrap();
+        let expected = replies.len();
+        for (index, reply) in replies.into_iter().enumerate() {
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("missing HTTP request {} of {expected}", index + 1))
+                .unwrap();
             let mut reader = BufReader::new(socket);
             let mut header = String::new();
             let mut content_length = 0;
@@ -179,19 +183,19 @@ async fn captures_review_channels_with_publisher_before_original_contributor() {
              "performed_via_github_app": app(), "body": "Posted on behalf of a contributor"},
         ])),
         Reply::json(json!([
-            {"id": 12, "html_url": "https://github.com/review", "user": bot(), "body": "Confirmed", "state": "COMMENTED"},
-            {"id": 13, "html_url": "https://github.com/review", "user": bot(), "body": "Draft", "state": "PENDING"},
-            {"id": 14, "html_url": "https://github.com/review", "user": human(), "body": "", "state": "APPROVED"},
-        ])),
-        Reply::json(json!([
             {"id": 15, "html_url": "https://github.com/inline", "user": bot(), "body": "Off by one",
-             "path": "src/parser.rs", "line": null, "original_line": 12, "in_reply_to_id": 16},
+             "path": "src/parser.rs", "line": null, "original_line": 12, "side": "LEFT", "in_reply_to_id": 16},
             {"id": 16, "html_url": "https://github.com/inline", "body": "Please look at this line",
              "user": {"login": "reviewer", "id": 17, "type": "User"}},
             {"id": 18, "html_url": "https://github.com/inline", "user": bot(), "body": "Reply",
              "in_reply_to_id": 19},
             {"id": 20, "html_url": "https://github.com/inline", "user": bot(), "body": "Unsubmitted draft",
              "pull_request_review_id": 13},
+        ])),
+        Reply::json(json!([
+            {"id": 12, "html_url": "https://github.com/review", "user": bot(), "body": "Confirmed", "state": "COMMENTED"},
+            {"id": 13, "html_url": "https://github.com/review", "user": bot(), "body": "Draft", "state": "PENDING"},
+            {"id": 14, "html_url": "https://github.com/review", "user": human(), "body": "", "state": "APPROVED"},
         ])),
     ]).await;
     let client = client(address);
@@ -206,8 +210,8 @@ async fn captures_review_channels_with_publisher_before_original_contributor() {
         "/pulls?per_page=100",
         "/pulls/7",
         "/issues/7/comments?per_page=100",
-        "/pulls/7/reviews?per_page=100",
         "/pulls/7/comments?per_page=100",
+        "/pulls/7/reviews?per_page=100",
     ]) {
         assert!(
             request
@@ -243,6 +247,12 @@ async fn captures_review_channels_with_publisher_before_original_contributor() {
         GitHubIdentity::Bot(id(99))
     );
     assert_eq!(reports[3].location().unwrap().original_line, Some(12));
+    assert_eq!(reports[3].location().unwrap().side, Some(DiffSide::Left));
+    assert!(
+        !reports
+            .iter()
+            .any(|report| [id(13), id(20)].contains(&report.id()))
+    );
     assert_eq!(reports[3].location().unwrap().path, "src/parser.rs");
     let root_author = &reports[3].provenance()[1];
     assert_eq!(root_author.role, ProvenanceRole::ReviewThreadAuthor);
@@ -542,15 +552,15 @@ async fn private_history_permissions_can_be_checked_without_a_recent_pull_reques
     denied.status = "403 Forbidden";
     let (address, server) = serve(vec![Reply::json(json!([])), denied]).await;
     let client = client(address);
-    assert!(client.check_pull_request_access(&repo()).await.is_ok());
+    assert!(client.check_pull_request_access(id(514)).await.is_ok());
     assert!(matches!(
-        client.check_pull_request_access(&repo()).await,
+        client.check_pull_request_access(id(514)).await,
         Err(GitHubClientError::Http(StatusCode::FORBIDDEN))
     ));
     assert!(server.await.unwrap().iter().all(|request| {
         request
             .header
-            .starts_with("GET /repos/morpheus/demo/pulls?per_page=1 HTTP/")
+            .starts_with("GET /repositories/514/pulls?per_page=1 HTTP/")
     }));
 }
 
@@ -593,23 +603,37 @@ async fn dashboard_collects_closed_issue_history_and_recent_pr_feedback() {
         "body": "Silently fails and ignores an error.", "state": "COMMENTED",
         "user": bot(), "submitted_at": "2026-10-01T00:00:00Z",
     });
+    let mut future_feedback = echoed.clone();
+    future_feedback["id"] = json!(14);
+    future_feedback["body"] = json!("Silently ignores an error on a future run.");
+    future_feedback["created_at"] = json!("2026-12-07T00:00:01Z");
     let (address, server) = serve(vec![
         Reply::json(json!([pull, issue_one, issue_two])),
-        Reply::json(json!([echoed])),
-        Reply::json(json!([withdrawn])),
+        Reply::json(json!([echoed, future_feedback])),
         Reply::json(json!([inline])),
+        Reply::json(json!([withdrawn])),
         Reply::json(json!([])),
         Reply::json(json!([
             {"id": 80, "event": "reopened", "created_at": "2026-11-25T00:00:00Z"},
             {"id": 80, "event": "reopened", "created_at": "2026-11-25T00:00:00Z"},
             {"id": 81, "event": "closed", "created_at": "2026-11-26T00:00:00Z"},
-            {"id": 82, "event": "reopened", "created_at": "2026-10-31T00:00:00Z"}
+            {"id": 82, "event": "reopened", "created_at": "2026-10-31T00:00:00Z"},
+            {"id": 83, "event": "reopened", "created_at": "2026-12-07T00:00:01Z"}
         ])),
     ])
     .await;
     let now = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap();
-    let data = client(address).dashboard(&repo(), now).await.unwrap();
+    let data = client(address)
+        .dashboard(&repo(), id(514), now)
+        .await
+        .unwrap();
     let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.header.starts_with("GET /repositories/514/"))
+    );
     assert!(requests[0].header.contains("state=all"));
     assert!(requests[0].header.contains("since=2026-11-08"));
     assert!(requests[1].header.contains("/issues/12/comments?"));
@@ -696,7 +720,7 @@ async fn dashboard_maps_guest_denials_and_authenticated_rate_limits() {
             GitHubClient::with_base(Url::parse(&format!("http://{address}/")).unwrap(), token)
                 .unwrap();
         let result = client
-            .dashboard(&repo(), chrono::Utc::now())
+            .dashboard(&repo(), id(514), chrono::Utc::now())
             .await
             .unwrap_err();
         assert_eq!(
@@ -723,7 +747,10 @@ async fn dashboard_preserves_partial_results_and_stops_requests_after_a_guest_ra
     ]).await;
     let client =
         GitHubClient::with_base(Url::parse(&format!("http://{address}/")).unwrap(), None).unwrap();
-    let dashboard = client.dashboard(&repo(), chrono::Utc::now()).await.unwrap();
+    let dashboard = client
+        .dashboard(&repo(), id(514), chrono::Utc::now())
+        .await
+        .unwrap();
     assert_eq!(
         dashboard.reviews.error,
         Some(SourceProblem::AccountRequired)
@@ -735,4 +762,19 @@ async fn dashboard_preserves_partial_results_and_stops_requests_after_a_guest_ra
     assert_eq!(dashboard.histories.candidates, 1);
     assert_eq!(dashboard.panels[3].rows.len(), 1);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn bound_history_requests_reject_a_response_redirected_to_another_repository() {
+    let redirect = Reply {
+        status: "301 Moved Permanently",
+        headers: "Location: /repositories/515/pulls?per_page=1\r\n".into(),
+        body: String::new(),
+    };
+    let (address, server) = serve(vec![redirect, Reply::json(json!([]))]).await;
+    assert!(matches!(
+        client(address).check_pull_request_access(id(514)).await,
+        Err(GitHubClientError::RepositoryUnverified)
+    ));
+    assert_eq!(server.await.unwrap().len(), 2);
 }

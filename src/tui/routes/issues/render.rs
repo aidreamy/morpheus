@@ -49,20 +49,42 @@ impl IssuesView {
             .iter()
             .flat_map(|text| wrap_words(text, usize::from(area.width.saturating_sub(4))))
             .collect::<Vec<_>>();
-        let context_height = (if columns == 2 { 3 } else { 5 }) + status.len() as u16;
+        let activity_width = area.width.saturating_sub(4) / columns as u16;
+        let period = Period::new(self.loaded.as_ref(), activity_width);
+        let context_height =
+            (if columns == 2 { 3 } else { 5 }) + period.extra_rows() + status.len() as u16;
+        let card_inner_width = grid_tracks(area.width, columns, COLUMN_GAP)
+            .map(|(_, width)| width.saturating_sub(4))
+            .min()
+            .unwrap_or_default();
+        let minimum_height = MIN_SECTION_HEIGHT
+            + self.loaded.as_ref().map_or(0, |data| {
+                clarification_legend_rows(
+                    card_inner_width,
+                    &data.snapshot.panels[Metric::Clarify as usize],
+                ) - 1
+            });
         let total_bands = 4 / columns;
-        let band_stride = usize::from(MIN_SECTION_HEIGHT + PANEL_GAP);
+        let band_stride = usize::from(minimum_height + PANEL_GAP);
         let minimum_full_grid = total_bands * band_stride - usize::from(PANEL_GAP);
         let room = usize::from(area.height.saturating_sub(context_height));
-        // The padded cards need no extra gap when all four just fit.
-        let context_gap = u16::from(room != minimum_full_grid);
+        let visible_bands = |height: usize| {
+            // A partial grid needs a navigation row. A full grid uses it for cards.
+            let grid = if height >= minimum_full_grid {
+                height
+            } else {
+                height.saturating_sub(1)
+            };
+            ((grid + usize::from(PANEL_GAP)) / band_stride).min(total_bands)
+        };
+        let context_gap = u16::from(room > 0 && visible_bands(room) == visible_bands(room - 1));
         let [context, gap, body] = Layout::vertical([
             Constraint::Length(context_height),
             Constraint::Length(context_gap),
             Constraint::Fill(1),
         ])
         .areas(area);
-        painter.activity(context, self.loaded.as_ref(), columns, &status);
+        painter.activity(context, self.loaded.as_ref(), columns, &status, &period);
         painter.palette = route_palette;
         let (grid, footer) = if usize::from(body.height) >= minimum_full_grid {
             (body, Rect::ZERO)
@@ -71,11 +93,15 @@ impl IssuesView {
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(body);
             (grid, footer)
         };
-        if grid.height < MIN_SECTION_HEIGHT {
-            painter.text(gap, "Resize to show the metrics", painter.caption());
+        let bands = visible_bands(usize::from(body.height));
+        if bands == 0 {
+            self.panel_window = (columns, 0);
+            painter.text(
+                if gap.is_empty() { line(body, 0) } else { gap },
+                "Resize to show the metrics",
+                painter.caption(),
+            );
         } else {
-            let bands = ((usize::from(grid.height) + usize::from(PANEL_GAP)) / band_stride)
-                .min(total_bands);
             let visible = bands * columns;
             self.panel_window = (columns, visible);
             self.panel_start = self.panel_start.min(4 - visible);
@@ -126,13 +152,17 @@ impl IssuesView {
                     width,
                     height,
                 );
-                self.overlay_scroll_limit = painter.overlay(
+                let limit = painter.overlay(
                     rect,
                     overlay,
                     data,
                     self.selected_row(),
                     self.feedback.as_deref(),
                 );
+                self.overlay_scroll_limit = limit;
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.scroll = overlay.scroll.min(limit);
+                }
             }
         }
         self.hits = painter.hits;
@@ -252,7 +282,14 @@ impl Painter<'_> {
         Rect::new(area.x, area.y, end - area.x, area.height)
     }
 
-    fn activity(&mut self, rect: Rect, data: Option<&Loaded>, columns: usize, status: &[String]) {
+    fn activity(
+        &mut self,
+        rect: Rect,
+        data: Option<&Loaded>,
+        columns: usize,
+        status: &[String],
+        period: &Period,
+    ) {
         let aligned = Rect::new(
             rect.x + 2,
             rect.y,
@@ -283,11 +320,6 @@ impl Painter<'_> {
                 data_snapshot.repository.owner(),
                 data_snapshot.repository.name()
             );
-            let period = format!(
-                "{} – {} UTC",
-                data_snapshot.since.format("%d %b"),
-                data_snapshot.updated.format("%d %b")
-            );
             let reviews = &data_snapshot.reviews;
             let histories = &data_snapshot.histories;
             [
@@ -298,7 +330,7 @@ impl Painter<'_> {
                     } else {
                         "Period"
                     },
-                    period,
+                    String::new(),
                     false,
                 ),
                 (
@@ -320,8 +352,17 @@ impl Painter<'_> {
         let column_width = content.width / columns as u16;
         for (index, (label, value, partial)) in fields.into_iter().enumerate() {
             let column = index / rows_per_column;
-            let row = line(content, (index % rows_per_column) as u16);
-            let label_width = (column_width / 2).min(16);
+            let extra = if columns == 1 && index > 1 {
+                period.extra_rows()
+            } else {
+                0
+            };
+            let offset = (index % rows_per_column) as u16 + extra;
+            let row = line(content, offset);
+            if row.is_empty() {
+                continue;
+            }
+            let label_width = activity_label_width(column_width);
             let label = if label.width() > usize::from(label_width) {
                 [
                     "Repo",
@@ -349,6 +390,21 @@ impl Painter<'_> {
                 row.height,
             );
             self.text(label_area, label, self.caption());
+            if index == 1 {
+                for (index, text) in period.lines.iter().enumerate() {
+                    let row = line(
+                        content,
+                        offset + index as u16 + u16::from(period.full_column),
+                    );
+                    let field = if period.full_column {
+                        Rect::new(label_area.x, row.y, column_width, row.height)
+                    } else {
+                        Rect::new(value_area.x, row.y, value_area.width, row.height)
+                    };
+                    self.text(field, text, ink(self.palette.text));
+                }
+                continue;
+            }
             self.text(
                 value_area,
                 &value,
@@ -361,7 +417,10 @@ impl Painter<'_> {
         }
         for (index, status) in status.iter().enumerate() {
             self.text(
-                line(content, (rows_per_column + index) as u16),
+                line(
+                    content,
+                    (rows_per_column + index) as u16 + period.extra_rows(),
+                ),
                 status,
                 ink(self.palette.notice),
             );
@@ -417,8 +476,11 @@ impl Painter<'_> {
         );
         // Both rows of cards share the viewport. Within each card, the plot
         // grows with the terminal and the list and controls stay below it.
+        let graph_minimum = panel
+            .filter(|_| metric == Metric::Clarify)
+            .map_or(2, |panel| 1 + clarification_legend_rows(inner.width, panel));
         let graph_height = (inner.height / 2)
-            .max(2)
+            .max(graph_minimum)
             .min(inner.height.saturating_sub(3));
         let [graph, header, findings, footer] = Layout::vertical([
             Constraint::Length(graph_height),
@@ -564,20 +626,20 @@ impl Painter<'_> {
                         let plot_row = Rect::new(x, area.y + offset, width, 1);
                         self.text(plot_row, &"█".repeat(usize::from(width)), ink(accent));
                     }
-                    let text = if label.width >= 5 {
-                        format!("W{} {value}", week + 1)
-                    } else {
-                        value.to_string()
-                    };
+                    let mut text = format!("W{} {value}", week + 1);
+                    if text.width() > usize::from(label.width) {
+                        text = value.to_string();
+                    }
                     self.text(*label, &text, self.caption());
                 }
             }
             Metric::Clarify => {
                 let total: usize = panel.series.iter().map(|(_, value)| value).sum();
+                let legend_rows = clarification_legend_rows(area.width, panel);
                 let bar_height = (area.height / 4)
                     .clamp(1, 3)
-                    .min(area.height.saturating_sub(1));
-                let bar_top = (area.height.saturating_sub(bar_height + 1)) / 2;
+                    .min(area.height.saturating_sub(legend_rows));
+                let bar_top = (area.height.saturating_sub(bar_height + legend_rows)) / 2;
                 for offset in bar_top..bar_top + bar_height {
                     self.track(line(area, offset));
                 }
@@ -590,16 +652,15 @@ impl Painter<'_> {
                 let mut previous = 0;
                 let mut cumulative = 0;
                 let mut visible_series = 0;
-                let legend = Layout::horizontal([Constraint::Fill(1); 4])
-                    .split(line(area, bar_top + bar_height));
-                for (index, (&(label, short), rect)) in [
+                let columns = 4 / usize::from(legend_rows);
+                let legend = Layout::horizontal(vec![Constraint::Fill(1); columns]);
+                for (index, (label, short)) in [
                     ("Ready", "S"),
                     ("Outcome", "O"),
                     ("Repro", "R"),
                     ("Both", "B"),
                 ]
-                .iter()
-                .zip(legend.iter())
+                .into_iter()
                 .enumerate()
                 {
                     let count = panel.series.get(index).map_or(0, |(_, count)| *count);
@@ -619,13 +680,18 @@ impl Painter<'_> {
                         self.text(filled, &segment, ink(color));
                     }
                     previous = end;
+                    let rect = legend
+                        .split(line(area, bar_top + bar_height + (index / columns) as u16))
+                        [index % columns];
                     let value = count.to_string();
-                    let name = if usize::from(rect.width) > label.len() + value.len() {
-                        label
+                    let text = if usize::from(rect.width) > label.len() + value.len() {
+                        format!("{label} {value}")
+                    } else if usize::from(rect.width) > short.len() + value.len() {
+                        format!("{short} {value}")
                     } else {
-                        short
+                        format!("{short}{value}")
                     };
-                    self.text(*rect, &format!("{name} {value}"), ink(color));
+                    self.text(rect, &text, ink(color));
                 }
             }
             Metric::Practices | Metric::Regressions => {
@@ -764,9 +830,6 @@ impl Painter<'_> {
         row: Option<&morpheus::github::dashboard::Row>,
         feedback: Option<&str>,
     ) -> usize {
-        if rect.height < 5 {
-            return 0;
-        }
         Clear.render(rect, self.buf);
         let metric = Metric::ALL[overlay.panel];
         let panel = &data.snapshot.panels[overlay.panel];
@@ -784,7 +847,7 @@ impl Painter<'_> {
                 _ => "Draft",
             },
             (DetailPage::Rule(preview), _) if preview.creates_file() => "Create AGENTS.md",
-            (DetailPage::Rule(_), _) => "Append to AGENTS.md",
+            (DetailPage::Rule(_), _) => "AGENTS.md patch",
             (_, None) => return 0,
         };
         let inner = self.section(rect, title, "", self.palette.text, 0);
@@ -794,6 +857,11 @@ impl Painter<'_> {
         let text = ink(self.palette.text);
         let muted = self.caption();
         let mut buttons = vec![("Back", Action::Back)];
+        if inner.height < 2 {
+            self.text(line(rect, 0), "Resize to view", muted);
+            self.buttons_right(line(rect, rect.height.saturating_sub(1)), &buttons);
+            return 0;
+        }
 
         match (&overlay.page, row) {
             (DetailPage::History, _) => self.history_lines(&mut rows, data, width),
@@ -887,10 +955,17 @@ impl Painter<'_> {
                         ink(self.palette.metrics[3]),
                     );
                 }
-                buttons.push((
-                    if compact { "Apply" } else { "Apply rule" },
-                    Action::SaveRule,
-                ));
+                if preview.creates_file() {
+                    buttons.push((
+                        if compact { "Apply" } else { "Apply rule" },
+                        Action::SaveRule,
+                    ));
+                } else {
+                    buttons.push((
+                        if compact { "Copy" } else { "Copy patch" },
+                        Action::CopyRulePatch,
+                    ));
+                }
             }
             (_, None) => {}
         }
@@ -900,9 +975,15 @@ impl Painter<'_> {
         } else {
             1
         };
+        if footer_height >= inner.height {
+            self.text(line(inner, 0), "Resize to view", muted);
+            self.buttons_right(line(inner, inner.height - 1), &buttons[..1]);
+            return 0;
+        }
+        let status_height = u16::from(inner.height > footer_height + 1);
         let [content, status, footer] = Layout::vertical([
             Constraint::Fill(1),
-            Constraint::Length(1),
+            Constraint::Length(status_height),
             Constraint::Length(footer_height),
         ])
         .areas(inner);
@@ -928,22 +1009,89 @@ impl Painter<'_> {
         if scroll < max_scroll {
             nav.push(("↓", Action::ScrollDetails(4)));
         }
-        let status = self.buttons_right(status, &nav);
-        if let Some(feedback) = feedback {
-            self.text(status, feedback, ink(self.palette.notice));
-        }
+        let mut remainder = footer;
         if stack_controls {
             for (index, button) in buttons.iter().enumerate() {
-                self.buttons_right(line(footer, index as u16), std::slice::from_ref(button));
+                let free =
+                    self.buttons_right(line(footer, index as u16), std::slice::from_ref(button));
+                if index == 0 {
+                    remainder = free;
+                }
             }
         } else {
-            self.buttons_right(footer, &buttons);
+            remainder = self.buttons_right(footer, &buttons);
+        }
+        let status = self.buttons_right(
+            if status_height == 0 {
+                remainder
+            } else {
+                status
+            },
+            &nav,
+        );
+        if let Some(feedback) = feedback {
+            self.text(status, feedback, ink(self.palette.notice));
         }
         // Enter initially focuses Back, including on a write preview.
         self.hits
             .sort_by_key(|(_, action)| u8::from(*action != Action::Back));
         max_scroll
     }
+}
+
+struct Period {
+    lines: Vec<String>,
+    full_column: bool,
+}
+
+impl Period {
+    fn new(data: Option<&Loaded>, column_width: u16) -> Self {
+        let Some(data) = data else {
+            return Self {
+                lines: vec!["_".into()],
+                full_column: false,
+            };
+        };
+        let since = data.snapshot.since.format("%d %b");
+        let until = data.snapshot.updated.format("%d %b");
+        let range = format!("{since} – {until} UTC");
+        let value_width =
+            usize::from(column_width.saturating_sub(activity_label_width(column_width) + 1));
+        if range.width() <= value_width {
+            Self {
+                lines: vec![range],
+                full_column: false,
+            }
+        } else {
+            let end = format!("{until} UTC");
+            let full_column = value_width < end.width();
+            Self {
+                lines: vec![format!("{since} –"), end],
+                full_column,
+            }
+        }
+    }
+
+    fn extra_rows(&self) -> u16 {
+        self.lines.len() as u16 - 1 + u16::from(self.full_column)
+    }
+}
+
+fn activity_label_width(column: u16) -> u16 {
+    (column / 2).min(16)
+}
+
+fn clarification_legend_rows(width: u16, panel: &Panel) -> u16 {
+    let shortest_label = panel
+        .series
+        .iter()
+        .map(|(_, count)| count.to_string().len() + 1)
+        .max()
+        .unwrap_or(2);
+    [1, 2, 4]
+        .into_iter()
+        .find(|rows| usize::from(width) / (4 / usize::from(*rows)) >= shortest_label)
+        .unwrap_or(4)
 }
 
 fn result_columns(rect: Rect, action_width: u16) -> (Rect, Rect) {

@@ -1,6 +1,7 @@
 //! Local dashboard derivation. GitHub prose is evidence for a small, explicit
 //! catalog. It cannot supply an instruction to persist or dispatch to an agent.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::LazyLock;
@@ -251,7 +252,10 @@ fn practices(
         for report in &reports {
             let is_issue = report.kind() == ReportKind::Issue;
             let lines = prose(report.body().unwrap_or_default());
-            let candidates = is_issue.then_some(report.title()).into_iter().chain(lines);
+            let candidates = is_issue
+                .then_some(Cow::Borrowed(report.title()))
+                .into_iter()
+                .chain(lines);
             for line in candidates.filter(|line| practice.pattern.is_match(line)) {
                 let normalized: String = line
                     .chars()
@@ -260,24 +264,27 @@ fn practices(
                     .collect();
                 let new_statement = statements.insert((report.number(), normalized.clone()));
                 let distinct = if let Some(site) = report.location() {
-                    let line = site.line.or(site.original_line);
+                    let line = site.original_line.or(site.line);
                     locations.insert((
                         report.number(),
                         &site.path,
                         line,
+                        site.side,
                         line.is_none().then(|| normalized.clone()),
                     ))
                 } else {
                     new_statement
                 };
-                if distinct {
+                if report.location().is_some() || new_statement {
                     observations.push(Observation::practice(
                         practice.rule_id,
                         report,
                         &normalized,
                         observed,
                     ));
-                    evidence.push(source(report, line));
+                }
+                if distinct {
+                    evidence.push(source(report, &line));
                 }
             }
         }
@@ -331,14 +338,14 @@ fn regressions(
 ) -> Panel {
     let mut components: BTreeMap<String, usize> = BTreeMap::new();
     let rows: Vec<_> = issues.iter().filter_map(|report| {
-        let matched = std::iter::once(report.title()).chain(prose(report.body().unwrap_or_default()))
+        let matched = std::iter::once(Cow::Borrowed(report.title())).chain(prose(report.body().unwrap_or_default()))
             .find(|line| REGRESSION.is_match(line))?;
         observations.push(Observation::regression(report, observed));
         let component = report.title().strip_prefix('[').and_then(|title| title.split_once(']'))
             .map(|(name, _)| safe_text(name, 25)).filter(|name| !name.is_empty())
             .unwrap_or_else(|| "Unspecified area".into());
         *components.entry(component.clone()).or_default() += 1;
-        let evidence = source(report, matched);
+        let evidence = source(report, &matched);
         Some(Row {
             title: safe_text(report.title(), 160),
             summary: format!("#{} · coverage to verify", report.number()),
@@ -388,7 +395,7 @@ fn reopened(
         let report = by_number[&number];
         let evidence = source(report, &format!("Reopened on {}. {}", events.iter()
             .map(|time| time.format("%Y-%m-%d").to_string()).collect::<Vec<_>>().join(", "),
-            prose(report.body().unwrap_or_default()).first().copied().unwrap_or("")));
+            prose(report.body().unwrap_or_default()).first().map(Cow::as_ref).unwrap_or("")));
         let row = Row {
             title: safe_text(report.title(), 160),
             summary: format!("#{number} · {}", quantity(events.len(), "reopening", "reopenings")),
@@ -456,7 +463,7 @@ fn clarify(issues: &[&GitHubReport], open_issues: &HashSet<NonZeroU64>) -> Panel
             2 => ("Reproduction", "What is the smallest sequence of steps and environment needed to reproduce the problem?"),
             _ => ("Outcome + reproduction", "What steps reproduce the problem, and what should happen after the final step?"),
         };
-        let evidence = source(report, lines.first().copied().unwrap_or("The report has no description."));
+        let evidence = source(report, lines.first().map(Cow::as_ref).unwrap_or("The report has no description."));
         Some(Row {
             title: safe_text(report.title(), 160), summary: format!("#{} · {status}", report.number()),
             impact: "The visible issue description lacks a recognized detail needed for a reproducible handoff. Verify the full report before asking.",
@@ -474,16 +481,17 @@ fn clarify(issues: &[&GitHubReport], open_issues: &HashSet<NonZeroU64>) -> Panel
     }
 }
 
-fn has_section(lines: &[&str], names: &[&str]) -> bool {
+fn has_section(lines: &[Cow<'_, str>], names: &[&str]) -> bool {
     lines.iter().enumerate().any(|(i, line)| {
         let heading = line.trim_start_matches(['#', '*', ' ']).to_lowercase();
         names.iter().any(|name| {
             heading.split_once(':').is_some_and(|(key, value)| {
-                key.trim_matches('*').trim() == *name && meaningful(value.trim_matches('*').trim())
+                key.trim_matches('*').trim() == *name
+                    && meaningful(value.trim_matches(['*', '_', ' ']))
             }) || (heading.trim_end_matches([':', '*', ' ']) == *name
-                && lines
-                    .get(i + 1)
-                    .is_some_and(|next| !is_field_heading(next) && meaningful(next)))
+                && lines.get(i + 1).is_some_and(|next| {
+                    !is_field_heading(next) && meaningful(next.trim_matches(['*', '_', ' ']))
+                }))
         })
     })
 }
@@ -496,7 +504,6 @@ fn is_field_heading(line: &str) -> bool {
             name.trim_end_matches('*').trim()
         });
     line.starts_with('#')
-        || (line.starts_with("**") && line.ends_with("**"))
         || [REPRODUCTION_FIELDS, EXPECTED_FIELDS, ACTUAL_FIELDS]
             .into_iter()
             .any(|names| names.contains(&key))
@@ -505,33 +512,69 @@ fn is_field_heading(line: &str) -> bool {
 fn meaningful(value: &str) -> bool {
     !matches!(
         value.to_lowercase().as_str(),
-        "" | "n/a" | "none" | "todo" | "_no response_" | "no response"
+        "" | "n/a" | "none" | "todo" | "no response"
     )
 }
 
-fn prose(input: &str) -> Vec<&str> {
-    let mut code = false;
-    let mut comment = false;
-    input
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.starts_with("```") || line.starts_with("~~~") {
-                code = !code;
-                return None;
+fn prose(input: &str) -> Vec<Cow<'_, str>> {
+    let mut fence = None;
+    let mut in_comment = false;
+    let mut lines = Vec::new();
+    for line in input.lines() {
+        let marker = line.trim_start_matches(' ');
+        let candidate = marker
+            .as_bytes()
+            .first()
+            .filter(|ch| line.len() - marker.len() <= 3 && matches!(**ch, b'`' | b'~'))
+            .map(|ch| (*ch, marker.bytes().take_while(|byte| byte == ch).count()));
+        if let Some((opening, length)) = fence {
+            if candidate.is_some_and(|(ch, n)| {
+                ch == opening && n >= length && marker[n..].trim().is_empty()
+            }) {
+                fence = None;
             }
-            if comment {
-                comment = !line.contains("-->");
-                return None;
+            continue;
+        }
+        if !in_comment {
+            if let Some((ch, n)) = candidate
+                && n >= 3
+                && (ch == b'~' || !marker[n..].contains('`'))
+            {
+                fence = Some((ch, n));
+                continue;
             }
-            if let Some((before, after)) = line.split_once("<!--") {
-                comment = !after.contains("-->");
-                return (!code && !before.trim().is_empty() && !before.starts_with('>'))
-                    .then_some(before.trim());
+            if !line.contains("<!--") {
+                let line = line.trim();
+                if !line.is_empty() && !line.starts_with('>') {
+                    lines.push(Cow::Borrowed(line));
+                }
+                continue;
             }
-            (!code && !line.is_empty() && !line.starts_with('>')).then_some(line)
-        })
-        .collect()
+        }
+        let mut remaining = line;
+        let mut visible = String::new();
+        loop {
+            if in_comment {
+                let Some((_, after)) = remaining.split_once("-->") else {
+                    break;
+                };
+                remaining = after;
+                in_comment = false;
+            }
+            let Some((before, after)) = remaining.split_once("<!--") else {
+                visible.push_str(remaining);
+                break;
+            };
+            visible.push_str(before);
+            remaining = after;
+            in_comment = true;
+        }
+        let visible = visible.trim();
+        if !visible.is_empty() && !visible.starts_with('>') {
+            lines.push(Cow::Owned(visible.to_owned()));
+        }
+    }
+    lines
 }
 
 fn source(report: &GitHubReport, line: &str) -> Evidence {
@@ -630,5 +673,40 @@ mod tests {
             &prose("### Resultado esperado\nA sessão deve restaurar as mensagens."),
             EXPECTED_FIELDS
         ));
+    }
+    #[test]
+    fn github_issue_fields_keep_visible_text_around_comments_and_bold_answers() {
+        let lines = prose(
+            "Expected behavior: <!-- form hint --> Keep the session <!-- second hint --> intact.\n\
+                           ### Steps to reproduce\n**Open a saved session.**",
+        );
+        assert!(has_section(&lines, EXPECTED_FIELDS));
+        assert!(has_section(&lines, REPRODUCTION_FIELDS));
+        assert_eq!(lines[0], "Expected behavior:  Keep the session  intact.");
+        let empty =
+            prose("Expected behavior: <!-- hint -->\n**Steps to reproduce**\nOpen an old session.");
+        assert!(!has_section(&empty, EXPECTED_FIELDS));
+        assert!(has_section(&empty, REPRODUCTION_FIELDS));
+        assert!(!has_section(
+            &prose("Expected behavior:\n**_No response_**"),
+            EXPECTED_FIELDS
+        ));
+    }
+
+    #[test]
+    fn github_prose_waits_for_a_valid_matching_fence_before_resuming_classification() {
+        let fence = "~~~~";
+        let code = format!(
+            "Visible before\n{fence}markdown\n~~~\nExpected behavior: hidden\n{fence} trailing text\n<!-- inside code\n{fence}~\nSteps to reproduce: visible"
+        );
+        let lines = prose(&code);
+        assert_eq!(lines, ["Visible before", "Steps to reproduce: visible"]);
+        let backticks = "\u{60}".repeat(3);
+        let mixed = format!("{backticks}\n~~~\nExpected behavior: hidden\n{backticks}\nVisible");
+        assert_eq!(prose(&mixed), ["Visible"]);
+        assert_eq!(
+            prose("prefix <!-- multi\nline --> suffix"),
+            ["prefix", "suffix"]
+        );
     }
 }

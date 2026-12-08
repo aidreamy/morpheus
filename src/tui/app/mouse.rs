@@ -86,6 +86,33 @@ impl App {
             || self.free_gateway_dialog.visible;
 
         if matches!(self.mode(), AppMode::Issues) && !self.dialog.visible() {
+            let terminal = self.terminal_size();
+            if self.permission_dialog.visible {
+                self.issues_view.leave_pointer(event_type);
+                if button == MouseButton::Left {
+                    match event_type {
+                        MouseEventType::Down => {
+                            self.mouse_down_pos = self
+                                .issues_permission_area(terminal)
+                                .filter(|area| area.contains((x, y).into()))
+                                .map(|_| (x, y));
+                        }
+                        MouseEventType::Up => {
+                            let pressed = self.mouse_down_pos.take();
+                            if pressed == Some((x, y))
+                                && let Some(area) = self.issues_permission_area(terminal)
+                                && let Some(action) =
+                                    self.permission_dialog
+                                        .handle_mouse(&mouse, area, &self.theme)
+                            {
+                                self.resolve_permission_dialog(action);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(true);
+            }
             let header = event_type == MouseEventType::Up
                 && button == MouseButton::Left
                 && self
@@ -93,10 +120,29 @@ impl App {
                     .is_some_and(|area| area.contains((x, y).into()));
             if header {
                 self.run_issues_action(crate::routes::issues::Action::Back);
-            } else if let Some(action) = self.issues_view.mouse(&mouse) {
-                self.run_issues_action(action);
+                return Ok(true);
             }
-            return Ok(true);
+            if self.issues_route_area(terminal).contains((x, y).into())
+                || (y == terminal.y && !self.is_over_open_sidebar(x))
+            {
+                if event_type == MouseEventType::Up {
+                    self.mouse_down_pos = None;
+                }
+                if let Some(action) = self.issues_view.mouse(&mouse) {
+                    self.run_issues_action(action);
+                }
+                return Ok(true);
+            }
+            self.issues_view.leave_pointer(event_type);
+            if !dialog_box_open
+                && self.is_over_open_sidebar(x)
+                && matches!(
+                    event_type,
+                    MouseEventType::ScrollUp | MouseEventType::ScrollDown
+                )
+            {
+                self.sidebar_focused = true;
+            }
         }
 
         // The explorer's context menu floats above the panel and the chat:
@@ -2487,6 +2533,9 @@ impl App {
                 }
                 if !self.switch_session_locked(&session_id) {
                     return true;
+                }
+                if self.show_issues {
+                    self.close_issues();
                 }
                 // Returning to a session restores the last model used there.
                 self.restore_current_session_model();

@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
+    ops::RangeInclusive,
     time::Duration,
 };
 
@@ -10,7 +11,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use super::{
-    GitHubActor, GitHubIdentity, GitHubReport, ProvenanceHop, ProvenanceRole, ReportKind,
+    DiffSide, GitHubActor, GitHubIdentity, GitHubReport, ProvenanceHop, ProvenanceRole, ReportKind,
     ReportLocation, Repository,
 };
 
@@ -31,6 +32,8 @@ pub enum GitHubClientError {
     RateLimited,
     #[error("invalid or repeated GitHub pagination link")]
     InvalidPagination,
+    #[error("GitHub response was not bound to the requested repository")]
+    RepositoryUnverified,
     #[error("GitHub request failed: {0}")]
     Request(#[from] reqwest::Error),
 }
@@ -128,53 +131,71 @@ impl GitHubClient {
         let number_segment = number.to_string();
         let url = self.endpoint(repository, &["pulls", &number_segment]);
         let pull: PullRequest = self.get(url).await?.json().await?;
-        self.collect_pull_reports(repository, number, pull, None)
-            .await
+        self.collect_pull_reports(
+            repository,
+            self.endpoint(repository, &[]),
+            number,
+            pull,
+            None,
+        )
+        .await
     }
 
     async fn collect_pull_reports(
         &self,
         repository: &Repository,
+        base: Url,
         number: NonZeroU64,
         pull: PullRequest,
-        since: Option<DateTime<Utc>>,
+        window: Option<RangeInclusive<DateTime<Utc>>>,
     ) -> Result<Vec<GitHubReport>, GitHubClientError> {
         let number_segment = number.to_string();
         let author = pull.user.as_ref().and_then(Account::actor);
-        let endpoints = [
-            ("issues", "comments", ReportKind::PullRequestComment),
-            ("pulls", "reviews", ReportKind::PullRequestReview),
-            ("pulls", "comments", ReportKind::PullRequestReviewComment),
-        ];
+        let url = |resource, collection| {
+            Self::extend_endpoint(base.clone(), &[resource, &number_segment, collection])
+        };
+        let mut discussion_url = url("issues", "comments");
+        if let Some(window) = &window {
+            discussion_url
+                .query_pairs_mut()
+                .append_pair("since", &window.start().to_rfc3339());
+        }
+        // Collect all inline roots, including older parents of recent replies.
+        // Read review states afterwards so drafts created during the read
+        // cannot slip past an earlier list of review states.
+        let discussion = self.pages::<PullRequestPublication>(discussion_url).await?;
+        let mut inline = self
+            .pages::<PullRequestPublication>(url("pulls", "comments"))
+            .await?;
+        let reviews = self
+            .pages::<PullRequestPublication>(url("pulls", "reviews"))
+            .await?;
+        let submitted: HashSet<_> = reviews
+            .iter()
+            .filter(|review| {
+                review
+                    .state
+                    .as_deref()
+                    .is_some_and(|state| state != "PENDING")
+            })
+            .filter(|review| {
+                !window.as_ref().is_some_and(|window| {
+                    review.submitted_at.is_some_and(|time| time > *window.end())
+                })
+            })
+            .map(|review| review.publication.id)
+            .collect();
+        inline.retain(|item| {
+            item.pull_request_review_id
+                .is_none_or(|id| submitted.contains(&id))
+        });
 
         let mut reports = Vec::new();
-        let mut pending_reviews = HashSet::new();
-        // GitHub recommends serial requests to avoid secondary rate limits.
-        for (resource, collection, kind) in endpoints {
-            let mut url = self.endpoint(repository, &[resource, &number_segment, collection]);
-            // Inline roots may predate the window and still anchor a recent reply.
-            if kind == ReportKind::PullRequestComment
-                && let Some(since) = since
-            {
-                url.query_pairs_mut()
-                    .append_pair("since", &since.to_rfc3339());
-            }
-            let mut items = self.pages::<PullRequestPublication>(url).await?;
-            if kind == ReportKind::PullRequestReview {
-                pending_reviews.extend(
-                    items
-                        .iter()
-                        .filter(|item| item.state.as_deref() == Some("PENDING"))
-                        .map(|item| item.publication.id),
-                );
-            }
-            if kind == ReportKind::PullRequestReviewComment {
-                // An authenticated reviewer can see their own draft comments.
-                items.retain(|item| {
-                    item.pull_request_review_id
-                        .is_none_or(|id| !pending_reviews.contains(&id))
-                });
-            }
+        for (kind, items) in [
+            (ReportKind::PullRequestComment, discussion),
+            (ReportKind::PullRequestReview, reviews),
+            (ReportKind::PullRequestReviewComment, inline),
+        ] {
             let thread_authors: HashMap<_, _> = items
                 .iter()
                 .filter(|item| {
@@ -184,11 +205,11 @@ impl GitHubClient {
                 .collect();
             for item in items {
                 if item.state.as_deref() == Some("PENDING")
-                    || since.is_some_and(|cutoff| {
+                    || window.as_ref().is_some_and(|window| {
                         item.updated_at
                             .or(item.submitted_at)
                             .or(item.created_at)
-                            .is_none_or(|time| time < cutoff)
+                            .is_none_or(|time| !window.contains(&time))
                     })
                     || item
                         .publication
@@ -232,6 +253,7 @@ impl GitHubClient {
                         path,
                         line: item.line,
                         original_line: item.original_line,
+                        side: item.side,
                     }),
                     provenance,
                 });
@@ -241,17 +263,35 @@ impl GitHubClient {
     }
 
     fn endpoint(&self, repository: &Repository, suffix: &[&str]) -> Url {
-        let mut url = self.base.clone();
+        Self::extend_endpoint(
+            Self::extend_endpoint(
+                self.base.clone(),
+                &["repos", &repository.owner, &repository.name],
+            ),
+            suffix,
+        )
+    }
+
+    fn repository_endpoint(&self, id: NonZeroU64, suffix: &[&str]) -> Url {
+        Self::extend_endpoint(
+            Self::extend_endpoint(self.base.clone(), &["repositories", &id.to_string()]),
+            suffix,
+        )
+    }
+
+    fn extend_endpoint(mut url: Url, suffix: &[&str]) -> Url {
         url.path_segments_mut()
             .expect("GitHub API URL has path segments")
             .pop_if_empty()
-            .extend(["repos", &repository.owner, &repository.name])
             .extend(suffix.iter().copied());
         url
     }
 
     async fn get(&self, url: Url) -> Result<Response, GitHubClientError> {
-        let response = self.http.get(url).send().await?;
+        let response = self.http.get(url.clone()).send().await?;
+        if self.bound_endpoint(&url) && response.url().path() != url.path() {
+            return Err(GitHubClientError::RepositoryUnverified);
+        }
         if !response.status().is_success() {
             let status = response.status();
             if status == StatusCode::TOO_MANY_REQUESTS
@@ -264,8 +304,15 @@ impl GitHubClient {
         Ok(response)
     }
 
+    fn bound_endpoint(&self, url: &Url) -> bool {
+        url.path()
+            .strip_prefix(self.base.path())
+            .is_some_and(|path| path.starts_with("repositories/"))
+    }
+
     async fn pages<T: DeserializeOwned>(&self, mut url: Url) -> Result<Vec<T>, GitHubClientError> {
         url.query_pairs_mut().append_pair("per_page", "100");
+        let bound_path = self.bound_endpoint(&url).then(|| url.path().to_owned());
         let mut next = Some(url);
         let mut visited = HashSet::new();
         let mut items = Vec::new();
@@ -273,6 +320,9 @@ impl GitHubClient {
         while let Some(url) = next {
             if !same_api(&self.base, &url) || !visited.insert(url.clone()) {
                 return Err(GitHubClientError::InvalidPagination);
+            }
+            if bound_path.as_ref().is_some_and(|path| url.path() != path) {
+                return Err(GitHubClientError::RepositoryUnverified);
             }
             let response = self.get(url).await?;
             next = next_page(&response)?;
@@ -479,6 +529,7 @@ struct PullRequestPublication {
     path: Option<String>,
     line: Option<u64>,
     original_line: Option<u64>,
+    side: Option<DiffSide>,
     in_reply_to_id: Option<NonZeroU64>,
     pull_request_review_id: Option<NonZeroU64>,
     created_at: Option<DateTime<Utc>>,

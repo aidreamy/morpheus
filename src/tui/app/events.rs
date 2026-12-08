@@ -2304,6 +2304,9 @@ impl App {
                             description,
                             args,
                         });
+                    if self.show_issues {
+                        self.mouse_down_pos = None;
+                    }
                     self.permission_dialog.visible = true;
                     // Default to "Allow Once" (index 1)
                     self.permission_dialog.selected = 1;

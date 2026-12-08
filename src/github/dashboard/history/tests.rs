@@ -233,3 +233,71 @@ fn a_collection_retry_at_the_same_timestamp_keeps_chart_and_history_consistent()
     assert_eq!(saved.months[0].partial_reviews, 0);
     assert_eq!(saved.months[0].awaiting_clarification, Some(1));
 }
+
+#[test]
+fn history_keeps_diff_sides_distinct_and_recognizes_an_edited_summary_after_the_anchors_expire() {
+    use crate::github::{DiffSide, ReportLocation};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path());
+    let repository = Repository::from_slug("acme/morpheus").unwrap();
+    let id = NonZeroU64::new(2).unwrap();
+    let mut summary = issue(&repository, 7);
+    summary.kind = ReportKind::PullRequestReview;
+    summary.body = Some("Swallows the error while restoring.".into());
+    let inline = |number, side| {
+        let mut item = summary.clone();
+        item.kind = ReportKind::PullRequestReviewComment;
+        item.id = NonZeroU64::new(number).unwrap();
+        item.location = Some(ReportLocation {
+            path: "src/session.rs".into(),
+            line: Some(4),
+            original_line: Some(4),
+            side: Some(side),
+        });
+        item
+    };
+    let snapshot = |raw, reports| {
+        let now = time(raw);
+        Dashboard::from_reports(
+            repository.clone(),
+            now - chrono::Duration::days(29),
+            now,
+            reports,
+            &HashSet::new(),
+            Vec::new(),
+            SampleCoverage::new(0),
+            SampleCoverage::new(0),
+        )
+    };
+    let first = snapshot(
+        "2026-02-01T00:00:00Z",
+        vec![
+            summary.clone(),
+            inline(8, DiffSide::Left),
+            inline(9, DiffSide::Right),
+            inline(10, DiffSide::Right),
+        ],
+    );
+    assert_eq!(first.panels[0].rows[0].evidence.len(), 2);
+    store.record(id, false, &first).unwrap();
+    summary.body =
+        Some("Review updated.\n**Swallows the error while restoring.**<!-- note -->".into());
+    let second = snapshot("2026-04-02T00:00:00Z", vec![summary]);
+    let months = store.record(id, false, &second).unwrap();
+    assert!(months[0].practices.is_empty());
+    assert_eq!(months[2].practices[0].1, 2);
+
+    let earlier = snapshot(
+        "2026-01-30T00:00:00Z",
+        vec![{
+            let mut report = issue(&repository, 7);
+            report.kind = ReportKind::PullRequestReview;
+            report.body = Some("Swallows the error while restoring.".into());
+            report
+        }],
+    );
+    let months = store.record(id, false, &earlier).unwrap();
+    assert_eq!(months[2].practices[0].1, 1);
+    assert_eq!(months[3].practices[0].1, 1);
+}

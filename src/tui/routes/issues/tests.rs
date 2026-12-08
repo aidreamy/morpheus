@@ -466,6 +466,7 @@ fn refresh_animates_the_shared_spinner_until_the_request_finishes() {
     let pending = |view: &mut IssuesView, spinner| {
         let (tx, result) = oneshot::channel();
         view.job = Some(Job {
+            target: RefreshTarget::default(),
             cache: None,
             result,
             task: runtime.spawn(std::future::pending()),
@@ -535,6 +536,7 @@ fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
     let (publish_cache, cache) = oneshot::channel();
     let (publish_result, result) = oneshot::channel();
     view.job = Some(Job {
+        target: RefreshTarget::default(),
         cache: Some(cache),
         result,
         task: runtime.spawn(std::future::pending()),
@@ -622,7 +624,15 @@ async fn mock_issues_preserves_route_interactions_without_touching_the_checkout(
     }
 
     click(&mut view, Action::History);
-    assert!(draw(&mut view, 128, 40).contains("Issues history"));
+    let history = draw(&mut view, 128, 40);
+    let (_, december) = history.split_once("2026-12").unwrap();
+    let (december, november) = december.split_once("2026-11").unwrap();
+    assert!(december.contains("Collections 4"));
+    assert!(november.contains("Collections 9") && november.contains("To clarify 11"));
+    view.activate(Action::ScrollDetails(i16::MAX));
+    let history = draw(&mut view, 128, 40);
+    let (_, october) = history.split_once("2026-10").unwrap();
+    assert!(october.contains("Practices _") && october.contains("To clarify _"));
     assert!(view.close_overlay());
     draw(&mut view, 128, 40);
     click(&mut view, Action::Detail(0, 0));
@@ -642,6 +652,25 @@ async fn mock_issues_preserves_route_interactions_without_touching_the_checkout(
             .any(|(_, action)| *action == Action::SaveRule)
     );
     assert!(!mock_rules.exists());
+    let save_event = |view: &mut IssuesView, event_type| {
+        let (rect, _) = view
+            .hits
+            .iter()
+            .find(|(_, action)| *action == Action::SaveRule)
+            .unwrap();
+        view.mouse(&MouseEvent::new(
+            event_type,
+            MouseButton::Left,
+            rect.x,
+            rect.y,
+            MouseModifiers::none(),
+        ))
+    };
+    assert_eq!(save_event(&mut view, MouseEventType::Down), None);
+    assert!(view.close_overlay());
+    view.activate(Action::Prepare);
+    draw(&mut view, 128, 40);
+    assert_eq!(save_event(&mut view, MouseEventType::Up), None);
     view.activate(Action::SaveRule);
     assert!(
         std::fs::read_to_string(&mock_rules)
@@ -849,4 +878,112 @@ fn issues_grid_distributes_the_entire_viewport_on_wide_and_stacked_layouts() {
         let total_height = viewport.bottom() - panels[0].y - (4 / columns as u16 - 1);
         assert_eq!(covered, u32::from(total_width) * u32::from(total_height));
     }
+}
+
+#[test]
+fn issues_refresh_coalesces_matches_and_replaces_a_job_for_another_target() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut view = fixture();
+    view.loaded_target = Some(RefreshTarget {
+        cwd: "/first".into(),
+        repository: "owner/first".into(),
+    });
+    view.refresh(
+        runtime.handle(),
+        "/first".into(),
+        "owner/first".into(),
+        RefreshTrigger::Background,
+    );
+    let original = view.job.as_ref().unwrap().task.id();
+    view.refresh(
+        runtime.handle(),
+        "/first".into(),
+        "owner/first".into(),
+        RefreshTrigger::Requested,
+    );
+    assert_eq!(view.job.as_ref().unwrap().task.id(), original);
+    assert!(view.loaded.is_some() && view.job.as_ref().unwrap().spinner.is_some());
+    view.refresh(
+        runtime.handle(),
+        "/second".into(),
+        "owner/first".into(),
+        RefreshTrigger::Background,
+    );
+    assert_ne!(view.job.as_ref().unwrap().task.id(), original);
+    assert!(view.loaded.is_none());
+    let second = view.job.as_ref().unwrap().task.id();
+    view.refresh(
+        runtime.handle(),
+        "/second".into(),
+        "owner/second".into(),
+        RefreshTrigger::Background,
+    );
+    assert_ne!(view.job.as_ref().unwrap().task.id(), second);
+}
+
+#[test]
+fn compact_issues_keep_dates_week_counts_and_all_clarification_counts() {
+    let mut view = fixture();
+    let loaded = view.loaded.as_mut().unwrap();
+    loaded.snapshot.since = "2026-11-08T00:00:00Z".parse().unwrap();
+    loaded.snapshot.updated = "2026-12-07T00:00:00Z".parse().unwrap();
+    loaded.snapshot.panels[3].series = [
+        ("Specified", 3),
+        ("Outcome", 12),
+        ("Reproduction", 0),
+        ("Both", 4),
+    ]
+    .into_iter()
+    .map(|(label, count)| (label.into(), count))
+    .collect();
+    view.panel_start = 3;
+    let narrow = draw(&mut view, 16, 21);
+    for fragment in ["08 Nov", "07 Dec UTC", "S 3", "O 12", "R 0", "B 4"] {
+        assert!(narrow.contains(fragment), "{fragment}: {narrow}");
+    }
+    view.loaded.as_mut().unwrap().cached = true;
+    let cached = draw(&mut view, 16, 24);
+    for fragment in ["Saved", "08 Nov", "07 Dec UTC"] {
+        assert!(cached.contains(fragment), "{fragment}: {cached}");
+    }
+    view.loaded.as_mut().unwrap().cached = false;
+    view.loaded.as_mut().unwrap().snapshot.panels[2].series[0].1 = 123;
+    view.panel_start = 2;
+    let week = draw(&mut view, 35, 21);
+    assert!(week.contains("123") && !week.contains("W1 12"));
+}
+
+#[test]
+fn exact_height_issues_grid_keeps_its_first_band_and_navigation() {
+    let mut view = fixture();
+    draw(&mut view, 80, 13);
+    assert_eq!(view.panel_rects.len(), 2);
+    assert!(
+        view.hits
+            .iter()
+            .any(|(_, hit)| *hit == Action::PanelWindow(2))
+    );
+}
+
+#[test]
+fn issues_overlay_keeps_draft_content_and_clamps_the_scroll_after_a_resize() {
+    let mut view = fixture();
+    view.activate(Action::PrepareRow(1, 0));
+    assert!(draw(&mut view, 16, 7).contains("Verify"));
+    let narrow_limit = view.overlay_scroll_limit;
+    view.activate(Action::ScrollDetails(100));
+    assert_eq!(view.overlay.as_ref().unwrap().scroll, narrow_limit);
+    draw(&mut view, 22, 7);
+    assert!(view.overlay_scroll_limit < narrow_limit);
+    assert_eq!(
+        view.overlay.as_ref().unwrap().scroll,
+        view.overlay_scroll_limit
+    );
+    view.activate(Action::ScrollDetails(-1));
+    assert_eq!(
+        view.overlay.as_ref().unwrap().scroll,
+        view.overlay_scroll_limit.saturating_sub(1)
+    );
 }

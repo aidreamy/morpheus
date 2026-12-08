@@ -154,11 +154,21 @@ pub enum ReportKind {
     PullRequestReviewComment,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DiffSide {
+    Left,
+    Right,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReportLocation {
     pub path: String,
     pub line: Option<u64>,
     pub original_line: Option<u64>,
+    pub side: Option<DiffSide>,
 }
 
 /// A snapshot of one report. Its ID is stable within its kind. The fields

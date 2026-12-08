@@ -1382,6 +1382,9 @@ impl Setup {
         if section_differs(&self.whatsapp, &baseline.whatsapp) {
             merged.whatsapp = self.whatsapp.clone();
         }
+        if section_differs(&self.github, &baseline.github) {
+            merged.github = self.github.clone();
+        }
         if section_differs(&self.voice, &baseline.voice) {
             merged.voice = self.voice.clone();
         }
@@ -2380,6 +2383,11 @@ mod tests {
                  add the field to the merge (a Setup field not handled by \
                  merged_over loses its local changes whenever a concurrent \
                  process saves)"
+            );
+            let retained = baseline.merged_over(&baseline, local);
+            assert_eq!(
+                serde_json::to_value(retained).unwrap().get(field),
+                local_json.get(field)
             );
             checked += 1;
         }

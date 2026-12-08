@@ -13,14 +13,14 @@ mod render;
 mod workspace;
 
 use crate::component::spinner::SpinnerState;
-use workspace::{RulePreview, RuleTarget};
+use workspace::RulePreview;
 
 pub const GITHUB_TOKEN_KEY: &str = "MORPHEUS_GITHUB_TOKEN";
 
 struct Loaded {
     repository_id: NonZeroU64,
     snapshot: Dashboard,
-    rule_root: Option<RuleTarget>,
+    rule_root: Option<PathBuf>,
     history: Vec<Month>,
     cached: bool,
     private: bool,
@@ -34,7 +34,14 @@ enum HistoryProblem {
     PrivateAccessUnverified,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct RefreshTarget {
+    cwd: PathBuf,
+    repository: String,
+}
+
 struct Job {
+    target: RefreshTarget,
     cache: Option<oneshot::Receiver<Loaded>>,
     result: oneshot::Receiver<Result<Loaded, Problem>>,
     task: JoinHandle<()>,
@@ -67,6 +74,7 @@ pub enum Action {
     OpenGitHub(usize),
     Prepare,
     SaveRule,
+    CopyRulePatch,
     CopyDraft,
     ScrollDetails(i16),
 }
@@ -76,6 +84,7 @@ pub struct IssuesView {
     #[cfg(debug_assertions)]
     mock_workspace: Option<tempfile::TempDir>,
     loaded: Option<Loaded>,
+    loaded_target: Option<RefreshTarget>,
     job: Option<Job>,
     error: Option<Problem>,
     feedback: Option<String>,
@@ -190,12 +199,26 @@ impl IssuesView {
         repository: String,
         trigger: RefreshTrigger,
     ) {
-        if let Some(job) = &mut self.job {
+        let target = RefreshTarget { cwd, repository };
+        if let Some(job) = &mut self.job
+            && job.target == target
+        {
             if matches!(trigger, RefreshTrigger::Requested) {
                 job.spinner.get_or_insert_with(SpinnerState::new);
             }
             return;
         }
+        if self
+            .loaded_target
+            .as_ref()
+            .is_some_and(|loaded| loaded != &target)
+        {
+            self.loaded = None;
+            self.loaded_target = None;
+            self.panel_start = 0;
+            self.row_offsets = [0; 4];
+        }
+        let _ = self.job.take();
         let (tx, result) = oneshot::channel();
         let (publish_cache, cache) = oneshot::channel();
         #[cfg(debug_assertions)]
@@ -203,20 +226,24 @@ impl IssuesView {
             .mock_workspace
             .as_ref()
             .map(|workspace| workspace.path().to_owned());
+        let requested = target.clone();
         let task = handle.spawn(async move {
             #[cfg(debug_assertions)]
             if let Some(mock_path) = mock_path {
                 let _ = tx.send(Ok(mock::load(mock_path, trigger).await));
                 return;
             }
-            let _ = tx.send(workspace::load(cwd, repository, publish_cache).await);
+            let _ =
+                tx.send(workspace::load(requested.cwd, requested.repository, publish_cache).await);
         });
         self.error = None;
         self.feedback = None;
         self.overlay = None;
         self.hits.clear();
         self.focus = None;
+        self.pressed = None;
         self.job = Some(Job {
+            target,
             cache: Some(cache),
             result,
             task,
@@ -234,7 +261,10 @@ impl IssuesView {
         if let Some(cache) = job.cache.as_mut() {
             match cache.try_recv() {
                 Ok(loaded) => {
-                    self.loaded.get_or_insert(loaded);
+                    if self.loaded.is_none() {
+                        self.loaded = Some(loaded);
+                        self.loaded_target = Some(job.target.clone());
+                    }
                     job.cache = None;
                 }
                 Err(TryRecvError::Closed) => job.cache = None,
@@ -255,6 +285,7 @@ impl IssuesView {
                 Err(Problem::new("Refresh interrupted", "Try refreshing again."))
             }
         };
+        let target = job.target.clone();
         self.job = None;
         match result {
             Ok(mut loaded) => {
@@ -268,6 +299,7 @@ impl IssuesView {
                     loaded.history = std::mem::take(&mut previous.history);
                 }
                 self.loaded = Some(loaded);
+                self.loaded_target = Some(target);
                 self.panel_start = 0;
                 self.row_offsets = [0; 4];
                 if self
@@ -312,6 +344,7 @@ impl IssuesView {
             }
             self.hits.clear();
             self.focus = None;
+            self.pressed = None;
             true
         } else {
             false
@@ -369,6 +402,16 @@ impl IssuesView {
                 None
             }
             _ => None,
+        }
+    }
+
+    pub fn leave_pointer(&mut self, event: MouseEventType) {
+        self.pointer = None;
+        if matches!(
+            event,
+            MouseEventType::Down | MouseEventType::Up | MouseEventType::Drag
+        ) {
+            self.pressed = None;
         }
     }
 
@@ -497,6 +540,21 @@ impl IssuesView {
                     }
                 }
             }
+            Action::CopyRulePatch => {
+                if let Some(Overlay {
+                    page: DetailPage::Rule(preview),
+                    ..
+                }) = &self.overlay
+                {
+                    self.feedback = Some(match preview.patch() {
+                        Ok(patch) if crate::util::selection::copy_to_clipboard(&patch) => {
+                            "Rule patch copied.".into()
+                        }
+                        Ok(_) => "Clipboard unavailable.".into(),
+                        Err(error) => error.to_string(),
+                    });
+                }
+            }
             Action::CopyDraft => {
                 if let Some(RowAction::Draft { text, .. }) =
                     self.selected_row().map(|row| &row.action)
@@ -529,6 +587,7 @@ impl IssuesView {
 
     fn set_overlay(&mut self, overlay: Overlay) {
         self.overlay = Some(overlay);
+        self.pressed = None;
         self.feedback = None;
         self.hits.clear();
         self.focus = Some(Action::Back);
@@ -538,6 +597,7 @@ impl IssuesView {
         if let Some(overlay) = &mut self.overlay {
             overlay.page = page;
             overlay.scroll = 0;
+            self.pressed = None;
             self.feedback = None;
             self.hits.clear();
             self.focus = Some(Action::Back);

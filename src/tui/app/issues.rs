@@ -1,3 +1,5 @@
+use ratatui::layout::Rect;
+
 use crate::routes::issues::{Action, GITHUB_TOKEN_KEY, RefreshTrigger};
 use crate::ui::{
     dialogs::DialogType,
@@ -16,8 +18,33 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn issues_route_area(&self, terminal: Rect) -> Rect {
+        let main = self.main_content_area(terminal);
+        Rect::new(
+            main.x,
+            main.y.saturating_add(2),
+            main.width,
+            main.height.saturating_sub(3),
+        )
+    }
+
+    pub(super) fn issues_permission_area(&self, terminal: Rect) -> Option<Rect> {
+        let route = self.issues_route_area(terminal);
+        let width = route.width.saturating_sub(4).min(82);
+        let height = self.permission_dialog.required_height(width);
+        (width >= 18 && height > 0 && height <= route.height).then(|| {
+            Rect::new(
+                route.x + (route.width - width) / 2,
+                route.y + (route.height - height) / 2,
+                width,
+                height,
+            )
+        })
+    }
+
     pub(super) fn open_issues(&mut self) {
         self.show_issues = true;
+        self.mouse_down_pos = None;
         self.refresh_issues(RefreshTrigger::Background);
     }
 
@@ -30,14 +57,16 @@ impl App {
         );
     }
 
+    pub(super) fn close_issues(&mut self) {
+        self.show_issues = false;
+        self.issues_view.close();
+        self.prompt_view.focus();
+    }
+
     pub(super) fn run_issues_action(&mut self, action: Action) {
         match action {
             Action::Back if self.issues_view.close_overlay() => {}
-            Action::Back => {
-                self.show_issues = false;
-                self.issues_view.close();
-                self.prompt_view.focus();
-            }
+            Action::Back => self.close_issues(),
             Action::Refresh => self.refresh_issues(RefreshTrigger::Requested),
             action => self.issues_view.activate(action),
         }

@@ -1,14 +1,17 @@
 use std::{
-    fs::{self, OpenOptions, Permissions, TryLockError},
-    io::{self, Write},
+    fs::OpenOptions,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use morpheus::github::{
-    GitHubClient, Repository,
-    dashboard::{Practice, SourceProblem, history::HistoryStore},
+    GitHubClient, GitHubClientError, Repository,
+    dashboard::{Practice, SampleCoverage, SourceProblem, history::HistoryStore},
 };
 use tokio::sync::oneshot;
+
+#[cfg(test)]
+use std::fs;
 
 use super::{HistoryProblem, Loaded, Problem, read_token};
 
@@ -21,7 +24,7 @@ pub(super) async fn load(
         .await
         .map(PathBuf::from);
     let origin = match &root {
-        Some(root) => git_value(root, &["config", "--local", "--get", "remote.origin.url"])
+        Some(root) => git_value(root, &["remote", "get-url", "origin"])
             .await
             .and_then(|remote| parse_remote(&remote)),
         None => None,
@@ -62,32 +65,24 @@ pub(super) async fn load(
         Ok(Err(error)) => log::warn!("Could not read issues history: {error}"),
         Err(error) => log::warn!("Issues history read interrupted: {error}"),
     }
-    let matching_root = root.filter(|_| {
+    let rule_root = root.filter(|_| {
         origin.as_ref().is_some_and(|origin| {
             origin.owner().eq_ignore_ascii_case(repository.owner())
                 && origin.name().eq_ignore_ascii_case(repository.name())
         })
     });
-    let rule_root = match matching_root {
-        Some(root) => git_value(&root, &["rev-parse", "--absolute-git-dir"])
-            .await
-            .map(|git_dir| {
-                RuleTarget::new(
-                    root,
-                    PathBuf::from(git_dir).join("morpheus-issues-agents.lock"),
-                )
-            }),
-        None => None,
-    };
     let token = tokio::task::spawn_blocking(read_token).await.ok().flatten();
-    let problem = |error| Problem::from(SourceProblem::from_request(&error, token.is_some()));
+    let problem = |error| match error {
+        GitHubClientError::RepositoryUnverified => repository_changed(),
+        error => Problem::from(SourceProblem::from_request(&error, token.is_some())),
+    };
     let client = GitHubClient::new(token.as_deref()).map_err(problem)?;
     let metadata = client
         .repository_metadata(&repository)
         .await
         .map_err(problem)?;
     let snapshot = client
-        .dashboard(&repository, chrono::Utc::now())
+        .dashboard(&repository, metadata.id, chrono::Utc::now())
         .await
         .map_err(problem)?;
     let confirmed = match client.repository_metadata(&repository).await {
@@ -109,20 +104,13 @@ pub(super) async fn load(
         }
     };
     if metadata.id != confirmed.id {
-        return Err(Problem {
-            hide_private: true,
-            ..Problem::new(
-                "Repository changed during refresh",
-                "Refresh to read the current repository.",
-            )
-        });
+        return Err(repository_changed());
     }
     let private = metadata.private || confirmed.private;
     // An issues-only token can collect a useful current sample, but private
     // history also contains counts derived from previous PR reviews.
-    let may_read_history = !private
-        || snapshot.reviews.checked > 0
-        || client.check_pull_request_access(&repository).await.is_ok();
+    let may_read_history =
+        !private || can_read_private_history(&client, metadata.id, &snapshot.reviews).await;
     let (snapshot, history, history_problem) = tokio::task::spawn_blocking(move || {
         let store = HistoryStore::new(&data_dir);
         let (history, problem) = match store.record(metadata.id, private, &snapshot) {
@@ -158,6 +146,31 @@ pub(super) async fn load(
     })
 }
 
+fn repository_changed() -> Problem {
+    Problem {
+        hide_private: true,
+        ..Problem::new(
+            "Repository changed during refresh",
+            "Refresh to read the current repository.",
+        )
+    }
+}
+
+async fn can_read_private_history(
+    client: &GitHubClient,
+    repository_id: std::num::NonZeroU64,
+    reviews: &SampleCoverage,
+) -> bool {
+    // The sample and the probe both use the ID-scoped API. A later failure
+    // overrides an earlier success in the same sample.
+    reviews.error.is_none()
+        && (reviews.checked > 0
+            || client
+                .check_pull_request_access(repository_id)
+                .await
+                .is_ok())
+}
+
 async fn git_value(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = tokio::process::Command::new("git")
         .current_dir(cwd)
@@ -187,30 +200,20 @@ fn parse_remote(remote: &str) -> Option<Repository> {
     Repository::from_slug(path.strip_suffix(".git").unwrap_or(path)).ok()
 }
 
-pub(super) struct RuleTarget {
-    root: PathBuf,
-    lock: PathBuf,
-}
-
-impl RuleTarget {
-    pub(super) fn new(root: PathBuf, lock: PathBuf) -> Self {
-        Self { root, lock }
-    }
-}
+const MAX_AGENTS_BYTES: usize = 1024 * 1024;
 
 pub(super) struct RulePreview {
     pub path: PathBuf,
     pub addition: String,
     original: Option<Vec<u8>>,
-    lock: PathBuf,
 }
 
 impl RulePreview {
-    pub fn read(target: &RuleTarget, practice: &Practice) -> io::Result<Option<Self>> {
-        let path = target.root.join("AGENTS.md");
+    pub fn read(root: &Path, practice: &Practice) -> io::Result<Option<Self>> {
+        let path = root.join("AGENTS.md");
         let current = read_agents(&path)?;
         let marker = format!("<!-- morpheus-issue-practice:{} -->", practice.rule_id);
-        let original = current.map(|(bytes, _)| bytes);
+        let original = current;
         if original.as_ref().is_some_and(|bytes| {
             bytes
                 .windows(marker.len())
@@ -242,61 +245,76 @@ impl RulePreview {
             "{prefix}{marker}{newline}## {}{newline}{newline}- When implementing: {}{newline}- Before finishing: {}{newline}",
             practice.title, practice.guidance, practice.review
         );
+        check_rule_size(original.as_deref(), &addition)?;
         Ok(Some(Self {
             path,
             addition,
             original,
-            lock: target.lock.clone(),
         }))
     }
 
     pub fn apply(&self) -> io::Result<()> {
-        // Lock a stable Git metadata path because the settings file is
-        // replaced atomically. Independent Morpheus writers share this lock.
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.lock)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::other(
-                    "Another Morpheus instance is saving AGENTS.md. Try again.",
-                ));
-            }
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
-        let current = read_agents(&self.path)?;
-        if current.as_ref().map(|(bytes, _)| bytes) != self.original.as_ref() {
+        if !self.creates_file() {
             return Err(io::Error::other(
-                "AGENTS.md changed. Reopen the preview before applying.",
+                "Use Copy patch for an existing AGENTS.md.",
             ));
         }
+        check_rule_size(None, &self.addition)?;
         let root = self
             .path
             .parent()
             .ok_or_else(|| io::Error::other("Project directory unavailable"))?;
         let mut update = tempfile::NamedTempFile::new_in(root)?;
-        if let Some((bytes, permissions)) = current {
-            update.write_all(&bytes)?;
-            update.as_file().set_permissions(permissions)?;
-        }
         update.write_all(self.addition.as_bytes())?;
         update.as_file().sync_all()?;
-        if self.original.is_none() {
-            update.persist_noclobber(&self.path)?;
-        } else {
-            let latest = read_agents(&self.path)?;
-            if latest.as_ref().map(|(bytes, _)| bytes) != self.original.as_ref() {
-                return Err(io::Error::other(
-                    "AGENTS.md changed. Reopen the preview before applying.",
-                ));
-            }
-            update.persist(&self.path)?;
-        }
+        update.persist_noclobber(&self.path)?;
         Ok(())
+    }
+
+    pub fn patch(&self) -> io::Result<String> {
+        use std::fmt::Write as _;
+
+        let bytes = self
+            .original
+            .as_ref()
+            .ok_or_else(|| io::Error::other("No existing AGENTS.md"))?;
+        let old = std::str::from_utf8(bytes)
+            .map_err(|_| io::Error::other("AGENTS.md must use UTF-8 to generate a patch."))?;
+        let old_count = old.split_inclusive('\n').count();
+        let context = old.split_inclusive('\n').rev().take(3).collect::<Vec<_>>();
+        let mut patch = String::from("--- a/AGENTS.md\n+++ b/AGENTS.md\n");
+
+        // The hunk preserves CRLF and the last line if it had no newline.
+        let (context, old_tail, new_tail) = if !old.is_empty() && !old.ends_with('\n') {
+            (
+                &context[1..],
+                Some(context[0]),
+                format!("{}{}", context[0], self.addition),
+            )
+        } else {
+            (context.as_slice(), None, self.addition.clone())
+        };
+        let old_lines = context.len() + usize::from(old_tail.is_some());
+        let new_lines = context.len() + new_tail.split_inclusive('\n').count();
+        let start = old_count - old_lines;
+        let _ = writeln!(
+            patch,
+            "@@ -{},{} +{},{} @@",
+            start + usize::from(old_lines > 0),
+            old_lines,
+            start + 1,
+            new_lines
+        );
+        for line in context.iter().rev() {
+            let _ = write!(patch, " {line}");
+        }
+        if let Some(line) = old_tail {
+            let _ = writeln!(patch, "-{line}\n\\ No newline at end of file");
+        }
+        for line in new_tail.split_inclusive('\n') {
+            let _ = write!(patch, "+{line}");
+        }
+        Ok(patch)
     }
 
     pub fn creates_file(&self) -> bool {
@@ -304,17 +322,58 @@ impl RulePreview {
     }
 }
 
-fn read_agents(path: &Path) -> io::Result<Option<(Vec<u8>, Permissions)>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= 1024 * 1024 => {
-            Ok(Some((fs::read(path)?, metadata.permissions())))
-        }
-        Ok(_) => Err(io::Error::other(
-            "AGENTS.md must be a regular file up to 1 MiB.",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+fn check_rule_size(original: Option<&[u8]>, addition: &str) -> io::Result<()> {
+    if original
+        .map_or(0, <[u8]>::len)
+        .saturating_add(addition.len())
+        > MAX_AGENTS_BYTES
+    {
+        return Err(io::Error::other(
+            "The rule would increase AGENTS.md beyond 1 MiB.",
+        ));
     }
+    Ok(())
+}
+
+fn read_agents(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let invalid = || io::Error::other("AGENTS.md must be a regular file up to 1 MiB.");
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid());
+        }
+    }
+    if !metadata.is_file() || metadata.len() > MAX_AGENTS_BYTES as u64 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_AGENTS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_AGENTS_BYTES {
+        return Err(invalid());
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
@@ -336,32 +395,110 @@ mod tests {
         assert!(parse_remote("https://github.com.example.com/owner/repo").is_none());
         assert!(parse_remote("https://github.com/owner/repo/extra").is_none());
     }
+    #[tokio::test]
+    async fn origin_uses_gits_effective_fetch_url() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "config",
+                "--local",
+                "url.https://github.com/.insteadOf",
+                "gh:",
+            ],
+            &["remote", "add", "origin", "gh:owner/repo.git"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(path)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let remote = git_value(path, &["remote", "get-url", "origin"])
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_remote(&remote),
+            Some(Repository::from_slug("owner/repo").unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_denial_overrides_a_partial_success_for_private_history() {
+        let client = GitHubClient::new(None).unwrap();
+        let repository_id = 42.try_into().unwrap();
+        let mut sample = SampleCoverage {
+            checked: 1,
+            candidates: 2,
+            error: None,
+        };
+        assert!(can_read_private_history(&client, repository_id, &sample).await);
+        sample.error = Some(SourceProblem::AccessDenied);
+        assert!(!can_read_private_history(&client, repository_id, &sample).await);
+    }
 }
 
 #[cfg(test)]
 mod rule_write_tests {
     use super::*;
 
+    #[cfg(debug_assertions)]
     #[test]
-    fn apply_preserves_existing_bytes_and_rejects_a_stale_preview() {
+    fn existing_rules_offer_an_applicable_patch_and_never_replace_an_independent_edit() {
+        let (snapshot, _) = morpheus::github::dashboard::mock::sample();
+        let morpheus::github::dashboard::RowAction::Rule(practice) =
+            snapshot.panels[0].rows[0].action
+        else {
+            panic!("expected a fixture rule");
+        };
+        for original in ["# Rules\r\n\r\nKeep this.\r\n", "# Rules\nKeep this.", ""] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("AGENTS.md");
+            fs::write(&path, original).unwrap();
+            let preview = RulePreview::read(directory.path(), practice)
+                .unwrap()
+                .unwrap();
+            let patch = directory.path().join("guidance.patch");
+            fs::write(&patch, preview.patch().unwrap()).unwrap();
+            let output = std::process::Command::new("git")
+                .current_dir(directory.path())
+                .args(["apply", "--whitespace=nowarn"])
+                .arg(patch)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                [original.as_bytes(), preview.addition.as_bytes()].concat()
+            );
+            fs::write(&path, "Independent edit").unwrap();
+            assert!(preview.apply().is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "Independent edit");
+        }
+    }
+
+    #[test]
+    fn read_and_preview_enforce_the_same_one_mib_limit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("AGENTS.md");
-        let original = b"# Project rules\r\n\r\nKeep this exactly.\r\n";
-        fs::write(&path, original).unwrap();
-        let preview = RulePreview {
-            path: path.clone(),
-            addition: "\r\n## Handle errors\r\n\r\n- Verify failure paths.\r\n".into(),
-            original: Some(original.to_vec()),
-            lock: directory.path().join("rules.lock"),
-        };
-        preview.apply().unwrap();
-        let saved = fs::read(&path).unwrap();
-        assert_eq!(
-            saved,
-            [original.as_slice(), preview.addition.as_bytes()].concat()
-        );
-        assert!(preview.apply().is_err());
-        assert_eq!(fs::read(&path).unwrap(), saved);
+        let bytes = vec![b'x'; MAX_AGENTS_BYTES];
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_agents(&path).unwrap().unwrap().len(), MAX_AGENTS_BYTES);
+        assert!(check_rule_size(Some(&bytes[..MAX_AGENTS_BYTES - 1]), "x").is_ok());
+        assert!(check_rule_size(Some(&bytes), "x").is_err());
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"x").unwrap();
+        assert!(read_agents(&path).is_err());
+        assert!(read_agents(directory.path()).is_err());
     }
 
     #[test]
@@ -372,7 +509,6 @@ mod rule_write_tests {
             path: path.clone(),
             addition: "## Rule\n".into(),
             original: None,
-            lock: directory.path().join("rules.lock"),
         };
         fs::write(&path, b"Independent changes\n").unwrap();
         assert!(preview.apply().is_err());
@@ -383,22 +519,29 @@ mod rule_write_tests {
     }
 
     #[test]
-    fn another_morpheus_writer_cannot_apply_while_the_lock_is_held() {
+    fn concurrent_creators_cannot_overwrite_the_winner() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("AGENTS.md");
-        let lock = directory.path().join("rules.lock");
-        let holder = fs::File::create(&lock).unwrap();
-        holder.try_lock().unwrap();
-        let preview = RulePreview {
-            path: path.clone(),
-            addition: "## Rule\n".into(),
-            original: None,
-            lock,
+        let write = |addition: &str| {
+            RulePreview {
+                path: path.clone(),
+                addition: addition.into(),
+                original: None,
+            }
+            .apply()
         };
-        assert!(preview.apply().is_err());
-        assert!(!path.exists());
-        drop(holder);
-        preview.apply().unwrap();
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| write("## First rule\n"));
+            let second = scope.spawn(|| write("## Second rule\n"));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_ne!(first.is_ok(), second.is_ok());
+        let winner = if first.is_ok() {
+            "## First rule\n"
+        } else {
+            "## Second rule\n"
+        };
+        assert_eq!(fs::read_to_string(path).unwrap(), winner);
     }
 
     #[cfg(unix)]

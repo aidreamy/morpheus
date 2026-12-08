@@ -2029,3 +2029,49 @@ async fn esc_while_working_never_offers_to_quit() {
         "no quit may be pending while the loop was merely interrupted"
     );
 }
+
+#[tokio::test]
+async fn issues_routes_keys_only_to_a_permission_request_that_can_be_displayed() {
+    use crate::routes::session::permission::PermissionRequest;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.show_issues = true;
+    app.permission_dialog.visible = true;
+    app.permission_dialog.request = Some(PermissionRequest {
+        tool: "write".into(),
+        description: "Write a file?".into(),
+        args: "example.txt".into(),
+    });
+    app.set_test_size(20, 6);
+    for code in [KeyCode::Up, KeyCode::Down, KeyCode::Enter] {
+        app.process_key_event(mod_key(code, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert!(app.show_issues && app.permission_dialog.visible);
+    assert_eq!(app.permission_dialog.selected, 0);
+    app.process_key_event(mod_key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.show_issues && !app.permission_dialog.visible);
+
+    app.permission_dialog.visible = true;
+    app.set_test_size(100, 30);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("Write a file?") && screen.contains("Allow Once"));
+    app.process_key_event(mod_key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.permission_dialog.selected, 1);
+    app.process_key_event(mod_key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.show_issues && !app.permission_dialog.visible);
+}

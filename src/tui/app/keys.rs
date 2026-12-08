@@ -10,6 +10,7 @@ use crate::left_panel::sessions::SessionsAction;
 use crate::left_panel::{MIN_WIDTH_FOR_LEFT_PANEL, Mode};
 use crate::routes::router::FocusTarget;
 use crate::routes::session::agents_split::AgentsSplitState;
+use crate::routes::session::permission::PermissionAction as DialogPermission;
 use crate::routes::session::queue_choice::QueueTarget;
 use crate::ui::dialogs::{ConfirmAction, DialogType};
 use crate::util::edit_history::{RedoOutcome, UndoOutcome};
@@ -59,6 +60,44 @@ impl App {
         };
         self.setup.set_mode_selection(self.state.mode);
         self.sync_agents_pane_registry();
+    }
+
+    fn handle_permission_key(&mut self, key: KeyCode) -> bool {
+        let action = match key {
+            KeyCode::Up => {
+                self.permission_dialog.selected = (self.permission_dialog.selected + 2) % 3;
+                return true;
+            }
+            KeyCode::Down => {
+                self.permission_dialog.selected = (self.permission_dialog.selected + 1) % 3;
+                return true;
+            }
+            KeyCode::Enter => match self.permission_dialog.selected {
+                0 => DialogPermission::Allow,
+                1 => DialogPermission::AllowOnce,
+                _ => DialogPermission::Deny,
+            },
+            KeyCode::Esc => DialogPermission::Deny,
+            _ => return false,
+        };
+        self.resolve_permission_dialog(action);
+        true
+    }
+
+    pub(super) fn resolve_permission_dialog(&mut self, action: DialogPermission) {
+        self.mouse_down_pos = None;
+        if self.pending_worktree_confirmation.is_some() {
+            self.resolve_pending_worktree_permission(action);
+        } else {
+            use morpheus::harness::PermissionAction;
+            self.permission_dialog.visible = false;
+            let _ = self.perm_tx.send(match action {
+                DialogPermission::Allow => PermissionAction::Allow,
+                DialogPermission::AllowOnce => PermissionAction::AllowOnce,
+                DialogPermission::Deny => PermissionAction::Deny,
+            });
+            self.prompt_view.focus();
+        }
     }
 
     /// Process a single key press (the press-only branch of
@@ -113,11 +152,28 @@ impl App {
                 return Ok(false);
             }
 
+            if matches!(self.mode(), AppMode::Issues)
+                && !self.dialog.visible()
+                && self.permission_dialog.visible
+                && !(key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                // Esc can deny an off-screen request. Approval still needs a visible box.
+                if key.code == KeyCode::Esc
+                    || self.issues_permission_area(self.terminal_size()).is_some()
+                {
+                    self.handle_permission_key(key.code);
+                }
+                return Ok(false);
+            }
+
             // The dashboard owns ordinary navigation while it covers the
             // session. Chat selections and pane focus keep their state.
             if matches!(self.mode(), AppMode::Issues)
                 && !self.dialog.visible()
-                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             {
                 if let Some(action) = self.issues_view.key(key) {
                     self.run_issues_action(action);
@@ -725,75 +781,8 @@ impl App {
                 return Ok(false);
             }
 
-            // Check permission dialog for keyboard navigation
-            if self.permission_dialog.visible {
-                // A pending `agents_worktree` ask RESOLVES FIRST: while it
-                // is parked, this box belongs to it (the ask is the
-                // agent's, the answer is the user's, resolved App-side -
-                // never sent into the main loop's `perm_tx`).
-                if self.pending_worktree_confirmation.is_some() {
-                    match key.code {
-                        KeyCode::Up => {
-                            self.permission_dialog.selected =
-                                (self.permission_dialog.selected + 2) % 3;
-                            return Ok(false);
-                        }
-                        KeyCode::Down => {
-                            self.permission_dialog.selected =
-                                (self.permission_dialog.selected + 1) % 3;
-                            return Ok(false);
-                        }
-                        KeyCode::Enter => {
-                            let action = match self.permission_dialog.selected {
-                                0 => crate::routes::session::permission::PermissionAction::Allow,
-                                1 => {
-                                    crate::routes::session::permission::PermissionAction::AllowOnce
-                                }
-                                _ => crate::routes::session::permission::PermissionAction::Deny,
-                            };
-                            self.resolve_pending_worktree_permission(action);
-                            return Ok(false);
-                        }
-                        KeyCode::Esc => {
-                            self.resolve_pending_worktree_permission(
-                                crate::routes::session::permission::PermissionAction::Deny,
-                            );
-                            return Ok(false);
-                        }
-                        _ => {}
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Up => {
-                            self.permission_dialog.selected =
-                                (self.permission_dialog.selected + 2) % 3;
-                            return Ok(false);
-                        }
-                        KeyCode::Down => {
-                            self.permission_dialog.selected =
-                                (self.permission_dialog.selected + 1) % 3;
-                            return Ok(false);
-                        }
-                        KeyCode::Enter => {
-                            let action = match self.permission_dialog.selected {
-                                0 => morpheus::harness::PermissionAction::Allow,
-                                1 => morpheus::harness::PermissionAction::AllowOnce,
-                                _ => morpheus::harness::PermissionAction::Deny,
-                            };
-                            self.permission_dialog.visible = false;
-                            let _ = self.perm_tx.send(action);
-                            self.prompt_view.focus();
-                            return Ok(false);
-                        }
-                        KeyCode::Esc => {
-                            self.permission_dialog.visible = false;
-                            let _ = self.perm_tx.send(morpheus::harness::PermissionAction::Deny);
-                            self.prompt_view.focus();
-                            return Ok(false);
-                        }
-                        _ => {}
-                    }
-                }
+            if self.permission_dialog.visible && self.handle_permission_key(key.code) {
+                return Ok(false);
             }
 
             // Shift/Ctrl/Alt+Enter inserts a newline instead of sending.

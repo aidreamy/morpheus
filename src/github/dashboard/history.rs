@@ -23,6 +23,17 @@ use super::{Dashboard, Metric, PRACTICES, Panel, ReopenEvent, SampleCoverage};
 use crate::github::{GitHubReport, Repository};
 
 const MIGRATION: &str = include_str!("history.sql");
+const PRACTICE_ALIASES: &str = "
+    CREATE TABLE IF NOT EXISTS practice_aliases (
+        repository_id TEXT NOT NULL,
+        private INTEGER NOT NULL,
+        rule TEXT NOT NULL,
+        statement TEXT NOT NULL,
+        anchor TEXT NOT NULL,
+        PRIMARY KEY (repository_id, private, rule, statement)
+    );
+    PRAGMA user_version = 2;
+";
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -44,6 +55,8 @@ pub struct Observation {
     rule: &'static str,
     key: String,
     source_id: NonZeroU64,
+    statement_alias: Option<String>,
+    legacy_key: Option<String>,
     date: NaiveDate,
 }
 
@@ -58,14 +71,34 @@ impl Observation {
         // shifts. Multiple distinct anchors in the same PR remain distinct.
         let site = report.location();
         let line = site.and_then(|site| site.original_line.or(site.line));
-        let statement = line.is_none().then_some(statement);
-        let identity = (site.map(|site| site.path.as_str()), line, statement);
-        let encoded = serde_json::to_vec(&identity).expect("practice identity is serializable");
+        let path = site.map(|site| site.path.as_str());
+        let side = site.and_then(|site| site.side);
+        let statement_at_site = line.is_none().then_some(statement);
+        let digest = |encoded: Vec<u8>| format!("{}:{:032x}", report.number(), xxh3_128(&encoded));
+        let legacy = digest(
+            serde_json::to_vec(&(path, line, statement_at_site))
+                .expect("practice identity is serializable"),
+        );
+        let key = if let Some(side) = side {
+            digest(
+                serde_json::to_vec(&(path, line, statement_at_site, side))
+                    .expect("practice identity is serializable"),
+            )
+        } else {
+            legacy.clone()
+        };
         Self {
             kind: "practice",
             rule,
-            key: format!("{}:{:032x}", report.number(), xxh3_128(&encoded)),
+            key,
             source_id: report.id(),
+            statement_alias: site.map(|_| {
+                digest(
+                    serde_json::to_vec(&(None::<&str>, None::<u64>, Some(statement)))
+                        .expect("practice identity is serializable"),
+                )
+            }),
+            legacy_key: side.map(|_| legacy),
             date: time.date_naive(),
         }
     }
@@ -76,6 +109,8 @@ impl Observation {
             rule: "",
             key: report.id().to_string(),
             source_id: report.id(),
+            statement_alias: None,
+            legacy_key: None,
             date: time.date_naive(),
         }
     }
@@ -86,6 +121,8 @@ impl Observation {
             rule: "",
             key: event.id.to_string(),
             source_id: event.id,
+            statement_alias: None,
+            legacy_key: None,
             date: event.time.date_naive(),
         }
     }
@@ -314,21 +351,7 @@ impl HistoryStore {
             .execute(connection)?;
 
             for observation in dashboard.observations.iter().filter(|_| inserted != 0) {
-                sql_query(
-                    "INSERT INTO observations
-                       (repository_id, private, kind, rule, occurrence, source_id, date)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)
-                     ON CONFLICT (repository_id, private, kind, rule, occurrence)
-                     DO UPDATE SET date = excluded.date WHERE excluded.date < observations.date",
-                )
-                .bind::<Text, _>(&repository_id)
-                .bind::<Integer, _>(i32::from(private))
-                .bind::<Text, _>(observation.kind)
-                .bind::<Text, _>(observation.rule)
-                .bind::<Text, _>(&observation.key)
-                .bind::<Text, _>(observation.source_id.to_string())
-                .bind::<Text, _>(observation.date.to_string())
-                .execute(connection)?;
+                record_observation(connection, &repository_id, private, observation)?;
             }
             months(connection, &repository_id, private)
         })
@@ -364,13 +387,114 @@ impl HistoryStore {
         let schema =
             sql_query("PRAGMA user_version").get_result::<SchemaVersion>(&mut connection)?;
         match schema.user_version {
-            0 => connection
-                .immediate_transaction(|connection| connection.batch_execute(MIGRATION))?,
-            1 => {}
+            0 => connection.immediate_transaction(|connection| {
+                connection.batch_execute(MIGRATION)?;
+                connection.batch_execute(PRACTICE_ALIASES)
+            })?,
+            1 => connection
+                .immediate_transaction(|connection| connection.batch_execute(PRACTICE_ALIASES))?,
+            2 => {}
             version => return Err(HistoryError::UnsupportedSchema(version)),
         }
         Ok(connection)
     }
+}
+
+fn record_observation(
+    connection: &mut SqliteConnection,
+    repository_id: &str,
+    private: bool,
+    observation: &Observation,
+) -> Result<(), HistoryError> {
+    use diesel::OptionalExtension;
+
+    #[derive(diesel::QueryableByName)]
+    struct StoredDate {
+        #[diesel(sql_type = Text)]
+        date: String,
+    }
+
+    let private = i32::from(private);
+    let delete_practice = |connection: &mut SqliteConnection, key: &str| {
+        sql_query(
+            "DELETE FROM observations WHERE repository_id = ? AND private = ?
+            AND kind = 'practice' AND rule = ? AND occurrence = ? RETURNING date",
+        )
+        .bind::<Text, _>(repository_id)
+        .bind::<Integer, _>(private)
+        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(key)
+        .get_result::<StoredDate>(connection)
+        .optional()
+    };
+    let mut date = observation.date.to_string();
+    if let Some(statement) = &observation.statement_alias {
+        sql_query(
+            "INSERT INTO practice_aliases (repository_id, private, rule, statement, anchor)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind::<Text, _>(repository_id)
+        .bind::<Integer, _>(private)
+        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(statement)
+        .bind::<Text, _>(&observation.key)
+        .execute(connection)?;
+        // If the summary was seen first, move its first date to this anchor.
+        if let Some(previous) = delete_practice(connection, statement)? {
+            date = date.min(previous.date);
+        }
+    } else if observation.kind == "practice" {
+        // An older summary can arrive after another collection records its anchor.
+        // Preserve the earliest observed date regardless of completion order.
+        let updated = sql_query(
+            "UPDATE observations SET date = MIN(date, ?) WHERE repository_id = ?
+             AND private = ? AND kind = 'practice' AND rule = ?
+             AND occurrence = (SELECT anchor FROM practice_aliases WHERE repository_id = ?
+                 AND private = ? AND rule = ? AND statement = ?)",
+        )
+        .bind::<Text, _>(&date)
+        .bind::<Text, _>(repository_id)
+        .bind::<Integer, _>(private)
+        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(repository_id)
+        .bind::<Integer, _>(private)
+        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(&observation.key)
+        .execute(connection)?;
+        if updated > 0 {
+            return Ok(());
+        }
+    }
+    if let Some(legacy) = &observation.legacy_key
+        && let Some(previous) = delete_practice(connection, legacy)?
+    {
+        date = date.min(previous.date);
+        sql_query(
+            "UPDATE practice_aliases SET anchor = ? WHERE repository_id = ?
+            AND private = ? AND rule = ? AND anchor = ?",
+        )
+        .bind::<Text, _>(&observation.key)
+        .bind::<Text, _>(repository_id)
+        .bind::<Integer, _>(private)
+        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(legacy)
+        .execute(connection)?;
+    }
+    sql_query(
+        "INSERT INTO observations (repository_id, private, kind, rule, occurrence, source_id, date)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (repository_id, private, kind, rule, occurrence)
+         DO UPDATE SET date = excluded.date WHERE excluded.date < observations.date",
+    )
+    .bind::<Text, _>(repository_id)
+    .bind::<Integer, _>(private)
+    .bind::<Text, _>(observation.kind)
+    .bind::<Text, _>(observation.rule)
+    .bind::<Text, _>(&observation.key)
+    .bind::<Text, _>(observation.source_id.to_string())
+    .bind::<Text, _>(&date)
+    .execute(connection)?;
+    Ok(())
 }
 
 fn slug(repository: &Repository) -> String {

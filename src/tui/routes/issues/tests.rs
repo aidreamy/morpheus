@@ -4,7 +4,10 @@ use morpheus::github::{
     dashboard::{Evidence, Panel, Row, SampleCoverage, history::Month},
 };
 use morpheus_tui::core::types::MouseModifiers;
-use ratatui::buffer::Buffer;
+use ratatui::{
+    buffer::Buffer,
+    style::{Color, Style},
+};
 
 use super::*;
 
@@ -65,35 +68,59 @@ fn fixture() -> IssuesView {
     }
 }
 
-fn draw(view: &mut IssuesView, width: u16, height: u16) -> String {
-    let theme = crate::theme::ThemeRegistry::new();
-    let area = Rect::new(0, 0, width, height);
+fn draw_buffer(
+    view: &mut IssuesView,
+    area: Rect,
+    theme: &crate::theme::Theme,
+    background: Color,
+) -> Buffer {
     let mut buffer = Buffer::empty(area);
+    buffer.set_style(area, Style::default().bg(background));
     view.render(
         &mut buffer,
-        Rect::new(0, 1, width, height - 1),
-        Rect::new(0, 0, width, 1),
+        Rect::new(0, 1, area.width, area.height - 1),
+        Rect::new(0, 0, area.width, 1),
+        theme,
+    );
+    buffer
+}
+
+fn draw(view: &mut IssuesView, width: u16, height: u16) -> String {
+    let theme = crate::theme::ThemeRegistry::new();
+    let buffer = draw_buffer(
+        view,
+        Rect::new(0, 0, width, height),
         theme.default_theme(),
+        Color::Reset,
     );
     buffer.content.iter().map(|cell| cell.symbol()).collect()
 }
 
-fn click(view: &mut IssuesView, action: Action) {
+fn mouse_action(view: &mut IssuesView, action: Action, event: MouseEventType) -> Option<Action> {
     let (rect, _) = view
         .hits
         .iter()
         .find(|(_, hit)| *hit == action)
         .copied()
         .expect("visible button");
-    let mouse = MouseEvent::new(
-        MouseEventType::Up,
+    view.mouse(&MouseEvent::new(
+        event,
         MouseButton::Left,
         rect.x,
         rect.y,
         MouseModifiers::none(),
-    );
-    assert_eq!(view.mouse(&mouse), Some(action));
+    ))
+}
+
+fn click(view: &mut IssuesView, action: Action) {
+    assert_eq!(mouse_action(view, action, MouseEventType::Up), Some(action));
     view.activate(action);
+}
+
+fn current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
 }
 
 #[test]
@@ -144,7 +171,6 @@ fn issues_dashboard_mouse_drills_down_into_evidence_and_drafts() {
 
 #[test]
 fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
-    use ratatui::style::{Color, Style};
     let mut view = fixture();
     let data = &mut view.loaded.as_mut().unwrap().snapshot;
     for panel in &mut data.panels {
@@ -156,17 +182,10 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
     data.panels[0].series.clear();
     data.panels[1].series.clear();
     let area = Rect::new(0, 0, 120, 40);
-    let mut buffer = Buffer::empty(area);
     let background = Color::Rgb(9, 12, 16);
-    buffer.set_style(area, Style::default().bg(background));
     let registry = crate::theme::ThemeRegistry::new();
     let theme = registry.default_theme();
-    view.render(
-        &mut buffer,
-        Rect::new(0, 1, 120, 39),
-        Rect::new(0, 0, 120, 1),
-        theme,
-    );
+    let buffer = draw_buffer(&mut view, area, theme, background);
 
     let rows: Vec<String> = buffer
         .content
@@ -266,7 +285,6 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
 #[test]
 fn card_surfaces_follow_the_active_theme_even_with_a_transparent_viewport() {
     use morpheus_tui::core::lib::rgba::RGBA;
-    use ratatui::style::{Color, Style};
 
     let registry = crate::theme::ThemeRegistry::new();
     let mut view = fixture();
@@ -284,14 +302,7 @@ fn card_surfaces_follow_the_active_theme_even_with_a_transparent_viewport() {
             theme.background = RGBA::from_ints(r, g, b, 0);
         }
         let background = crate::theme::rgba_color(theme.background);
-        let mut buffer = Buffer::empty(area);
-        buffer.set_style(area, Style::default().bg(background));
-        view.render(
-            &mut buffer,
-            Rect::new(0, 1, area.width, area.height - 1),
-            Rect::new(0, 0, area.width, 1),
-            &theme,
-        );
+        let buffer = draw_buffer(&mut view, area, &theme, background);
 
         assert_eq!(buffer[(3, 2)].bg, background);
         assert_eq!(view.panel_rects.len(), 4);
@@ -310,8 +321,6 @@ fn card_surfaces_follow_the_active_theme_even_with_a_transparent_viewport() {
 
 #[test]
 fn card_text_and_chart_tracks_keep_contrast_in_every_builtin_theme() {
-    use ratatui::style::Color;
-
     fn relative_luminance(color: Color) -> f64 {
         let Color::Rgb(r, g, b) = color else {
             panic!("expected an RGB card color, got {color:?}");
@@ -349,7 +358,7 @@ fn card_text_and_chart_tracks_keep_contrast_in_every_builtin_theme() {
 
 #[test]
 fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
-    use ratatui::style::{Modifier, Style};
+    use ratatui::style::Modifier;
 
     let mut view = fixture();
     view.loaded.as_mut().unwrap().history.push(Month {
@@ -362,14 +371,7 @@ fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
     let cards = super::palette::Palette::for_theme(theme).cards(theme);
     let background = crate::theme::rgba_color(theme.background);
     let area = Rect::new(0, 0, 112, 40);
-    let mut buffer = Buffer::empty(area);
-    buffer.set_style(area, Style::default().bg(background));
-    view.render(
-        &mut buffer,
-        Rect::new(0, 1, 112, 39),
-        Rect::new(0, 0, 112, 1),
-        theme,
-    );
+    let buffer = draw_buffer(&mut view, area, theme, background);
 
     assert_eq!(buffer[(3, 1)].bg, background);
     assert_eq!(buffer[(3, 2)].bg, background);
@@ -404,14 +406,7 @@ fn light_theme_keeps_global_metadata_unfilled_and_finding_titles_unmarked() {
 
     view.focus = Some(Action::History);
     view.pointer = Some(Position::new(draft.x, draft.y));
-    let mut buffer = Buffer::empty(area);
-    buffer.set_style(area, Style::default().bg(background));
-    view.render(
-        &mut buffer,
-        Rect::new(0, 1, 112, 39),
-        Rect::new(0, 0, 112, 1),
-        theme,
-    );
+    let buffer = draw_buffer(&mut view, area, theme, background);
     let history_cell = &buffer[(history.x + 1, history.y)];
     let draft_cell = &buffer[(draft.x + 1, draft.y)];
     assert_eq!(history_cell.bg, background);
@@ -460,9 +455,7 @@ fn refresh_animates_the_shared_spinner_until_the_request_finishes() {
     let mut view = fixture();
     draw(&mut view, 106, 31);
     let panel_rects = view.panel_rects.clone();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let pending = |view: &mut IssuesView, spinner| {
         let (tx, result) = oneshot::channel();
         view.job = Some(Job {
@@ -530,9 +523,7 @@ fn refresh_animates_the_shared_spinner_until_the_request_finishes() {
 #[test]
 fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
     let mut view = IssuesView::default();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let (publish_cache, cache) = oneshot::channel();
     let (publish_result, result) = oneshot::channel();
     view.job = Some(Job {
@@ -652,25 +643,17 @@ async fn mock_issues_preserves_route_interactions_without_touching_the_checkout(
             .any(|(_, action)| *action == Action::SaveRule)
     );
     assert!(!mock_rules.exists());
-    let save_event = |view: &mut IssuesView, event_type| {
-        let (rect, _) = view
-            .hits
-            .iter()
-            .find(|(_, action)| *action == Action::SaveRule)
-            .unwrap();
-        view.mouse(&MouseEvent::new(
-            event_type,
-            MouseButton::Left,
-            rect.x,
-            rect.y,
-            MouseModifiers::none(),
-        ))
-    };
-    assert_eq!(save_event(&mut view, MouseEventType::Down), None);
+    assert_eq!(
+        mouse_action(&mut view, Action::SaveRule, MouseEventType::Down),
+        None
+    );
     assert!(view.close_overlay());
     view.activate(Action::Prepare);
     draw(&mut view, 128, 40);
-    assert_eq!(save_event(&mut view, MouseEventType::Up), None);
+    assert_eq!(
+        mouse_action(&mut view, Action::SaveRule, MouseEventType::Up),
+        None
+    );
     view.activate(Action::SaveRule);
     assert!(
         std::fs::read_to_string(&mock_rules)
@@ -748,13 +731,7 @@ fn clarification_graph_gives_rare_nonzero_values_a_visible_segment() {
     let registry = crate::theme::ThemeRegistry::new();
     let theme = registry.default_theme();
     let area = Rect::new(0, 0, 110, 30);
-    let mut buffer = Buffer::empty(area);
-    view.render(
-        &mut buffer,
-        Rect::new(0, 1, 110, 29),
-        Rect::new(0, 0, 110, 1),
-        theme,
-    );
+    let buffer = draw_buffer(&mut view, area, theme, Color::Reset);
     let (panel, _, _) = view
         .panel_rects
         .iter()
@@ -882,9 +859,7 @@ fn issues_grid_distributes_the_entire_viewport_on_wide_and_stacked_layouts() {
 
 #[test]
 fn issues_refresh_coalesces_matches_and_replaces_a_job_for_another_target() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut view = fixture();
     view.loaded_target = Some(RefreshTarget {
         cwd: "/first".into(),

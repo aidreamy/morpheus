@@ -229,33 +229,7 @@ impl App {
                 if self.is_registration_form_open() {
                     self.paste_registration_form(&text);
                 } else if self.is_text_input_visible() {
-                    if let Some(d) = self.dialog.current_mut()
-                        && let DialogType::ApiKeyInput {
-                            input, cursor_pos, ..
-                        }
-                        | DialogType::LocalUrlInput {
-                            input, cursor_pos, ..
-                        }
-                        | DialogType::CacheTtlInput {
-                            input, cursor_pos, ..
-                        }
-                        | DialogType::GitHubRepositoryInput { input, cursor_pos }
-                        | DialogType::CheckupMinConfidenceInput {
-                            input, cursor_pos, ..
-                        }
-                        | DialogType::VoiceSpeedInput {
-                            input, cursor_pos, ..
-                        }
-                        | DialogType::RenameSession {
-                            input, cursor_pos, ..
-                        } = &mut d.dialog_type
-                    {
-                        let cleaned: String =
-                            text.chars().filter(|&c| c != '\n' && c != '\r').collect();
-                        input.insert_str(*cursor_pos, &cleaned);
-                        *cursor_pos += cleaned.len();
-                        d.cursor.note_activity();
-                    }
+                    self.paste_text_input(&text);
                 } else if self.question_dialog.visible && matches!(self.mode(), AppMode::Session) {
                     // Paste into the inline question dialog's text answer.
                     self.question_dialog.handle_paste(&text);

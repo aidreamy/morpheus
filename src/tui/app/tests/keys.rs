@@ -2075,3 +2075,59 @@ async fn issues_routes_keys_only_to_a_permission_request_that_can_be_displayed()
         .unwrap();
     assert!(app.show_issues && !app.permission_dialog.visible);
 }
+
+#[tokio::test]
+async fn shared_text_input_keeps_unicode_cursor_and_paste_behavior() {
+    use crate::ui::dialogs::DialogType;
+    use crossterm::event::Event;
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.dialog.show(DialogType::GitHubRepositoryInput {
+        input: "acmé/🦀".into(),
+        cursor_pos: "acmé/🦀".len(),
+    });
+    for code in [
+        KeyCode::Left,
+        KeyCode::Delete,
+        KeyCode::Home,
+        KeyCode::Right,
+    ] {
+        app.process_event(Event::Key(mod_key(code, KeyModifiers::NONE)))
+            .unwrap();
+    }
+    app.process_event(Event::Paste("é\r\n".into())).unwrap();
+    app.process_event(Event::Key(mod_key(KeyCode::Backspace, KeyModifiers::NONE)))
+        .unwrap();
+    assert!(matches!(
+        &app.dialog.current().unwrap().dialog_type,
+        DialogType::GitHubRepositoryInput { input, cursor_pos: 1 } if input == "acmé/"
+    ));
+
+    app.dialog.pop();
+    app.dialog.show(DialogType::CheckupMinConfidenceInput {
+        input: "123".into(),
+        cursor_pos: 1,
+    });
+    for code in [KeyCode::Right, KeyCode::Home] {
+        app.process_event(Event::Key(mod_key(code, KeyModifiers::NONE)))
+            .unwrap();
+    }
+    assert!(matches!(
+        app.dialog.current().unwrap().dialog_type,
+        DialogType::CheckupMinConfidenceInput { cursor_pos: 1, .. }
+    ));
+
+    app.dialog.pop();
+    app.dialog.show(DialogType::EditorInput {
+        input: "vim".into(),
+        cursor_pos: 3,
+    });
+    app.process_event(Event::Paste(" should stay unhandled".into()))
+        .unwrap();
+    assert!(matches!(
+        &app.dialog.current().unwrap().dialog_type,
+        DialogType::EditorInput { input, .. } if input == "vim"
+    ));
+}

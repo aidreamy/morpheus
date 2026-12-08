@@ -7,6 +7,34 @@ use crate::ui::dialogs::{DialogType, WhatsAppList};
 use crate::util::field_selection::DragSelection;
 use morpheus::setup::WhatsAppEntry;
 
+fn text_input_parts(dialog: &mut DialogType) -> Option<(&mut String, &mut usize)> {
+    match dialog {
+        DialogType::ApiKeyInput {
+            input, cursor_pos, ..
+        }
+        | DialogType::LocalUrlInput {
+            input, cursor_pos, ..
+        }
+        | DialogType::CacheTtlInput {
+            input, cursor_pos, ..
+        }
+        | DialogType::EditorInput { input, cursor_pos }
+        | DialogType::GitHubRepositoryInput { input, cursor_pos }
+        | DialogType::SkillsInput { input, cursor_pos }
+        | DialogType::VoiceSpeedInput { input, cursor_pos }
+        | DialogType::WhatsAppListInput {
+            input, cursor_pos, ..
+        }
+        | DialogType::CheckupMinConfidenceInput {
+            input, cursor_pos, ..
+        }
+        | DialogType::RenameSession {
+            input, cursor_pos, ..
+        } => Some((input, cursor_pos)),
+        _ => None,
+    }
+}
+
 impl App {
     pub(in crate::app) fn is_text_input_visible(&self) -> bool {
         self.dialog.visible()
@@ -65,223 +93,72 @@ impl App {
                 }
                 false
             }
-            KeyCode::Left => {
-                if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::ApiKeyInput {
-                        input, cursor_pos, ..
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Delete
+            | KeyCode::Backspace
+            | KeyCode::Char(_) => {
+                let Some(dialog) = self.dialog.current_mut() else {
+                    return true;
+                };
+                let is_checkup_threshold = matches!(
+                    dialog.dialog_type,
+                    DialogType::CheckupMinConfidenceInput { .. }
+                );
+                let Some((input, cursor)) = text_input_parts(&mut dialog.dialog_type) else {
+                    return true;
+                };
+                match key {
+                    KeyCode::Left if *cursor > 0 => {
+                        *cursor = input.floor_char_boundary(*cursor - 1)
                     }
-                    | DialogType::LocalUrlInput {
-                        input, cursor_pos, ..
+                    KeyCode::Right if !is_checkup_threshold && *cursor < input.len() => {
+                        *cursor = input.ceil_char_boundary(*cursor + 1);
                     }
-                    | DialogType::CacheTtlInput {
-                        input, cursor_pos, ..
+                    KeyCode::Home if !is_checkup_threshold => *cursor = 0,
+                    KeyCode::End => *cursor = input.len(),
+                    KeyCode::Delete if *cursor < input.len() => {
+                        let next = input.ceil_char_boundary(*cursor + 1);
+                        input.drain(*cursor..next);
                     }
-                    | DialogType::EditorInput {
-                        input, cursor_pos, ..
+                    KeyCode::Backspace if *cursor > 0 => {
+                        *cursor = input.floor_char_boundary(*cursor - 1);
+                        input.remove(*cursor);
                     }
-                    | DialogType::GitHubRepositoryInput {
-                        input, cursor_pos, ..
+                    KeyCode::Char(ch) => {
+                        input.insert(*cursor, ch);
+                        *cursor += ch.len_utf8();
                     }
-                    | DialogType::SkillsInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::VoiceSpeedInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::WhatsAppListInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CheckupMinConfidenceInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::RenameSession {
-                        input, cursor_pos, ..
-                    } = &mut d.dialog_type
-                    && *cursor_pos > 0
-                {
-                    *cursor_pos = input.floor_char_boundary(*cursor_pos - 1);
-                }
-                true
-            }
-            KeyCode::Right => {
-                if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::ApiKeyInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::LocalUrlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CacheTtlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::EditorInput { input, cursor_pos }
-                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
-                    | DialogType::SkillsInput { input, cursor_pos }
-                    | DialogType::VoiceSpeedInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::WhatsAppListInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CheckupMinConfidenceInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::RenameSession {
-                        input, cursor_pos, ..
-                    } = &mut d.dialog_type
-                    && *cursor_pos < input.len()
-                {
-                    *cursor_pos = input.ceil_char_boundary(*cursor_pos + 1);
-                }
-                true
-            }
-            KeyCode::Home => {
-                if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::ApiKeyInput { cursor_pos, .. }
-                    | DialogType::LocalUrlInput { cursor_pos, .. }
-                    | DialogType::CacheTtlInput { cursor_pos, .. }
-                    | DialogType::EditorInput { cursor_pos, .. }
-                    | DialogType::GitHubRepositoryInput { cursor_pos, .. }
-                    | DialogType::SkillsInput { cursor_pos, .. }
-                    | DialogType::VoiceSpeedInput { cursor_pos, .. }
-                    | DialogType::WhatsAppListInput { cursor_pos, .. }
-                    | DialogType::RenameSession { cursor_pos, .. } = &mut d.dialog_type
-                {
-                    *cursor_pos = 0;
-                }
-                true
-            }
-            KeyCode::End => {
-                if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::ApiKeyInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::LocalUrlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CacheTtlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::EditorInput { input, cursor_pos }
-                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
-                    | DialogType::SkillsInput { input, cursor_pos }
-                    | DialogType::VoiceSpeedInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::WhatsAppListInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CheckupMinConfidenceInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::RenameSession {
-                        input, cursor_pos, ..
-                    } = &mut d.dialog_type
-                {
-                    *cursor_pos = input.len();
-                }
-                true
-            }
-            KeyCode::Delete => {
-                if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::ApiKeyInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::LocalUrlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CacheTtlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::EditorInput { input, cursor_pos }
-                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
-                    | DialogType::SkillsInput { input, cursor_pos }
-                    | DialogType::VoiceSpeedInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::WhatsAppListInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CheckupMinConfidenceInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::RenameSession {
-                        input, cursor_pos, ..
-                    } = &mut d.dialog_type
-                    && *cursor_pos < input.len()
-                {
-                    let next = input.ceil_char_boundary(*cursor_pos + 1);
-                    input.drain(*cursor_pos..next);
-                }
-                true
-            }
-            KeyCode::Backspace => {
-                if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::ApiKeyInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::LocalUrlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CacheTtlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::EditorInput { input, cursor_pos }
-                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
-                    | DialogType::SkillsInput { input, cursor_pos }
-                    | DialogType::VoiceSpeedInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::WhatsAppListInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CheckupMinConfidenceInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::RenameSession {
-                        input, cursor_pos, ..
-                    } = &mut d.dialog_type
-                    && *cursor_pos > 0
-                {
-                    let char_start = input.floor_char_boundary(*cursor_pos - 1);
-                    input.remove(char_start);
-                    *cursor_pos = char_start;
-                }
-                true
-            }
-            KeyCode::Char(ch) => {
-                if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::ApiKeyInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::LocalUrlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CacheTtlInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::EditorInput { input, cursor_pos }
-                    | DialogType::GitHubRepositoryInput { input, cursor_pos }
-                    | DialogType::SkillsInput { input, cursor_pos }
-                    | DialogType::VoiceSpeedInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::WhatsAppListInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::CheckupMinConfidenceInput {
-                        input, cursor_pos, ..
-                    }
-                    | DialogType::RenameSession {
-                        input, cursor_pos, ..
-                    } = &mut d.dialog_type
-                {
-                    input.insert(*cursor_pos, ch);
-                    *cursor_pos += ch.len_utf8();
+                    _ => {}
                 }
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(in crate::app) fn paste_text_input(&mut self, text: &str) {
+        let Some(dialog) = self.dialog.current_mut() else {
+            return;
+        };
+        if matches!(
+            dialog.dialog_type,
+            DialogType::EditorInput { .. }
+                | DialogType::SkillsInput { .. }
+                | DialogType::WhatsAppListInput { .. }
+        ) {
+            return;
+        }
+        if let Some((input, cursor)) = text_input_parts(&mut dialog.dialog_type) {
+            let cleaned: String = text
+                .chars()
+                .filter(|&ch| ch != '\n' && ch != '\r')
+                .collect();
+            input.insert_str(*cursor, &cleaned);
+            *cursor += cleaned.len();
+            dialog.cursor.note_activity();
         }
     }
 

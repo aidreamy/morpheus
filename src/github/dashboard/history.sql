@@ -34,9 +34,6 @@ CREATE TABLE IF NOT EXISTS observations (
     kind TEXT NOT NULL,
     rule TEXT NOT NULL,
     occurrence TEXT NOT NULL,
-    source_id TEXT NOT NULL,
     date TEXT NOT NULL,
     PRIMARY KEY (repository_id, private, kind, rule, occurrence)
 );
-
-PRAGMA user_version = 1;

@@ -301,3 +301,51 @@ fn history_keeps_diff_sides_distinct_and_recognizes_an_edited_summary_after_the_
     assert_eq!(months[2].practices[0].1, 1);
     assert_eq!(months[3].practices[0].1, 1);
 }
+
+#[test]
+fn history_migrates_prior_schemas_without_losing_public_or_private_measurements() {
+    for (version, private) in [(1, false), (2, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(dir.path());
+        let id = NonZeroU64::MIN;
+        let saved = snapshot("acme/morpheus", "2026-02-01T00:00:00Z", true, true);
+        store.record(id, private, &saved).unwrap();
+
+        let mut connection = store.connect().unwrap();
+        connection
+            .batch_execute(&format!(
+                "ALTER TABLE observations ADD COLUMN source_id TEXT NOT NULL DEFAULT 'legacy';
+             PRAGMA user_version = {version};"
+            ))
+            .unwrap();
+        if version == 1 {
+            connection
+                .batch_execute("DROP TABLE practice_aliases")
+                .unwrap();
+        }
+        drop(connection);
+
+        let cached = store.cached_public(&saved.repository).unwrap();
+        assert_eq!(
+            cached.map(|data| data.snapshot.updated),
+            (!private).then_some(saved.updated)
+        );
+        assert_eq!(
+            store.measured_history(id, false).unwrap().is_empty(),
+            private
+        );
+        let history = store.measured_history(id, true).unwrap();
+        assert_eq!((history[0].regressions, history[0].partial_reviews), (1, 1));
+
+        let later = snapshot("acme/morpheus", "2026-02-02T00:00:00Z", false, false);
+        let months = store.record(id, private, &later).unwrap();
+        assert_eq!((months[0].collections, months[0].regressions), (2, 1));
+        assert!(
+            store
+                .connect()
+                .unwrap()
+                .batch_execute("SELECT source_id FROM observations")
+                .is_err()
+        );
+    }
+}

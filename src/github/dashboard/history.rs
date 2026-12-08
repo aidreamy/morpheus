@@ -22,7 +22,8 @@ use xxhash_rust::xxh3::xxh3_128;
 use super::{Dashboard, Metric, PRACTICES, Panel, ReopenEvent, SampleCoverage};
 use crate::github::{GitHubReport, Repository};
 
-const MIGRATION: &str = include_str!("history.sql");
+const SCHEMA: &str = include_str!("history.sql");
+const SCHEMA_VERSION: i32 = 3;
 const PRACTICE_ALIASES: &str = "
     CREATE TABLE IF NOT EXISTS practice_aliases (
         repository_id TEXT NOT NULL,
@@ -32,7 +33,6 @@ const PRACTICE_ALIASES: &str = "
         anchor TEXT NOT NULL,
         PRIMARY KEY (repository_id, private, rule, statement)
     );
-    PRAGMA user_version = 2;
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -54,7 +54,6 @@ pub struct Observation {
     kind: &'static str,
     rule: &'static str,
     key: String,
-    source_id: NonZeroU64,
     statement_alias: Option<String>,
     legacy_key: Option<String>,
     date: NaiveDate,
@@ -91,7 +90,6 @@ impl Observation {
             kind: "practice",
             rule,
             key,
-            source_id: report.id(),
             statement_alias: site.map(|_| {
                 digest(
                     serde_json::to_vec(&(None::<&str>, None::<u64>, Some(statement)))
@@ -104,26 +102,21 @@ impl Observation {
     }
 
     pub(super) fn regression(report: &GitHubReport, time: DateTime<Utc>) -> Self {
-        Self {
-            kind: "regression",
-            rule: "",
-            key: report.id().to_string(),
-            source_id: report.id(),
-            statement_alias: None,
-            legacy_key: None,
-            date: time.date_naive(),
-        }
+        Self::event("regression", report.id(), time)
     }
 
     pub(super) fn reopened(event: &ReopenEvent) -> Self {
+        Self::event("reopening", event.id, event.time)
+    }
+
+    fn event(kind: &'static str, id: NonZeroU64, time: DateTime<Utc>) -> Self {
         Self {
-            kind: "reopening",
+            kind,
             rule: "",
-            key: event.id.to_string(),
-            source_id: event.id,
+            key: id.to_string(),
             statement_alias: None,
             legacy_key: None,
-            date: event.time.date_naive(),
+            date: time.date_naive(),
         }
     }
 }
@@ -384,20 +377,30 @@ impl HistoryStore {
         })?;
         let mut connection = SqliteConnection::establish(path)?;
         connection.batch_execute("PRAGMA busy_timeout = 3000;")?;
-        let schema =
-            sql_query("PRAGMA user_version").get_result::<SchemaVersion>(&mut connection)?;
-        match schema.user_version {
-            0 => connection.immediate_transaction(|connection| {
-                connection.batch_execute(MIGRATION)?;
-                connection.batch_execute(PRACTICE_ALIASES)
-            })?,
-            1 => connection
-                .immediate_transaction(|connection| connection.batch_execute(PRACTICE_ALIASES))?,
-            2 => {}
-            version => return Err(HistoryError::UnsupportedSchema(version)),
+        if schema_version(&mut connection)? != SCHEMA_VERSION {
+            connection.immediate_transaction(|connection| {
+                // Another process may have migrated the database while this
+                // connection waited for the write lock.
+                match schema_version(connection)? {
+                    0 => connection.batch_execute(SCHEMA)?,
+                    1 | 2 => connection
+                        .batch_execute("ALTER TABLE observations DROP COLUMN source_id")?,
+                    SCHEMA_VERSION => return Ok(()),
+                    version => return Err(HistoryError::UnsupportedSchema(version)),
+                }
+                connection.batch_execute(PRACTICE_ALIASES)?;
+                connection.batch_execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+                Ok(())
+            })?;
         }
         Ok(connection)
     }
+}
+
+fn schema_version(connection: &mut SqliteConnection) -> Result<i32, HistoryError> {
+    Ok(sql_query("PRAGMA user_version")
+        .get_result::<SchemaVersion>(connection)?
+        .user_version)
 }
 
 fn record_observation(
@@ -481,8 +484,8 @@ fn record_observation(
         .execute(connection)?;
     }
     sql_query(
-        "INSERT INTO observations (repository_id, private, kind, rule, occurrence, source_id, date)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO observations (repository_id, private, kind, rule, occurrence, date)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (repository_id, private, kind, rule, occurrence)
          DO UPDATE SET date = excluded.date WHERE excluded.date < observations.date",
     )
@@ -491,7 +494,6 @@ fn record_observation(
     .bind::<Text, _>(observation.kind)
     .bind::<Text, _>(observation.rule)
     .bind::<Text, _>(&observation.key)
-    .bind::<Text, _>(observation.source_id.to_string())
     .bind::<Text, _>(&date)
     .execute(connection)?;
     Ok(())

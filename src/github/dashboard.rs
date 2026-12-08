@@ -7,6 +7,7 @@ use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
+use pulldown_cmark::{Event, Parser, Tag};
 use regex::Regex;
 
 use super::{GitHubClientError, GitHubReport, ReportKind, Repository};
@@ -194,6 +195,11 @@ static REGRESSION: LazyLock<Regex> = LazyLock::new(|| {
 ).expect("regression pattern")
 });
 
+struct ReportProse<'a> {
+    report: &'a GitHubReport,
+    lines: Vec<Cow<'a, str>>,
+}
+
 impl Dashboard {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_reports(
@@ -210,11 +216,14 @@ impl Dashboard {
         let reports: Vec<_> = reports
             .iter()
             .filter(|report| seen.insert((report.kind(), report.id())))
+            .map(|report| ReportProse {
+                report,
+                lines: prose(report.body().unwrap_or_default()),
+            })
             .collect();
         let issues: Vec<_> = reports
             .iter()
-            .copied()
-            .filter(|report| report.kind() == ReportKind::Issue)
+            .filter(|data| data.report.kind() == ReportKind::Issue)
             .collect();
         let mut observations = Vec::new();
         let panels = [
@@ -236,26 +245,24 @@ impl Dashboard {
 }
 
 fn practices(
-    reports: &[&GitHubReport],
+    reports: &[ReportProse<'_>],
     observed: DateTime<Utc>,
     observations: &mut Vec<Observation>,
 ) -> Panel {
-    let mut reports = reports.to_vec();
+    let mut reports: Vec<_> = reports.iter().collect();
     // Keep a line-specific citation when an app repeats the same text in a
     // general summary. Distinct lines remain distinct occurrences.
-    reports.sort_by_key(|report| report.location().is_none());
+    reports.sort_by_key(|data| data.report.location().is_none());
     let mut rows = Vec::new();
     for practice in PRACTICES.iter() {
         let mut locations = HashSet::new();
         let mut statements = HashSet::new();
         let mut evidence = Vec::new();
-        for report in &reports {
-            let is_issue = report.kind() == ReportKind::Issue;
-            let lines = prose(report.body().unwrap_or_default());
-            let candidates = is_issue
-                .then_some(Cow::Borrowed(report.title()))
+        for ReportProse { report, lines } in &reports {
+            let candidates = (report.kind() == ReportKind::Issue)
+                .then_some(report.title())
                 .into_iter()
-                .chain(lines);
+                .chain(lines.iter().map(Cow::as_ref));
             for line in candidates.filter(|line| practice.pattern.is_match(line)) {
                 let normalized: String = line
                     .chars()
@@ -284,7 +291,7 @@ fn practices(
                     ));
                 }
                 if distinct {
-                    evidence.push(source(report, &line));
+                    evidence.push(source(report, line));
                 }
             }
         }
@@ -332,20 +339,20 @@ fn practices(
 }
 
 fn regressions(
-    issues: &[&GitHubReport],
+    issues: &[&ReportProse<'_>],
     observed: DateTime<Utc>,
     observations: &mut Vec<Observation>,
 ) -> Panel {
     let mut components: BTreeMap<String, usize> = BTreeMap::new();
-    let rows: Vec<_> = issues.iter().filter_map(|report| {
-        let matched = std::iter::once(Cow::Borrowed(report.title())).chain(prose(report.body().unwrap_or_default()))
+    let rows: Vec<_> = issues.iter().filter_map(|ReportProse { report, lines }| {
+        let matched = std::iter::once(report.title()).chain(lines.iter().map(Cow::as_ref))
             .find(|line| REGRESSION.is_match(line))?;
         observations.push(Observation::regression(report, observed));
         let component = report.title().strip_prefix('[').and_then(|title| title.split_once(']'))
             .map(|(name, _)| safe_text(name, 25)).filter(|name| !name.is_empty())
             .unwrap_or_else(|| "Unspecified area".into());
         *components.entry(component.clone()).or_default() += 1;
-        let evidence = source(report, &matched);
+        let evidence = source(report, matched);
         Some(Row {
             title: safe_text(report.title(), 160),
             summary: format!("#{} · coverage to verify", report.number()),
@@ -365,7 +372,7 @@ fn regressions(
 }
 
 fn reopened(
-    issues: &[&GitHubReport],
+    issues: &[&ReportProse<'_>],
     reopens: Vec<ReopenEvent>,
     since: DateTime<Utc>,
     now: DateTime<Utc>,
@@ -373,7 +380,7 @@ fn reopened(
 ) -> Panel {
     let by_number: HashMap<_, _> = issues
         .iter()
-        .map(|report| (report.number(), *report))
+        .map(|data| (data.report.number(), *data))
         .collect();
     let mut by_issue = BTreeMap::<_, Vec<_>>::new();
     let mut by_week = [0; 5];
@@ -392,10 +399,10 @@ fn reopened(
     let total: usize = by_week.iter().sum();
     let mut rows: Vec<_> = by_issue.into_iter().map(|(number, mut events)| {
         events.sort_unstable_by(|a, b| b.cmp(a));
-        let report = by_number[&number];
+        let ReportProse { report, lines } = by_number[&number];
         let evidence = source(report, &format!("Reopened on {}. {}", events.iter()
             .map(|time| time.format("%Y-%m-%d").to_string()).collect::<Vec<_>>().join(", "),
-            prose(report.body().unwrap_or_default()).first().map(Cow::as_ref).unwrap_or("")));
+            lines.first().map(Cow::as_ref).unwrap_or("")));
         let row = Row {
             title: safe_text(report.title(), 160),
             summary: format!("#{number} · {}", quantity(events.len(), "reopening", "reopenings")),
@@ -442,15 +449,14 @@ const ACTUAL_FIELDS: &[&str] = &[
     "comportamento observado",
 ];
 
-fn clarify(issues: &[&GitHubReport], open_issues: &HashSet<NonZeroU64>) -> Panel {
+fn clarify(issues: &[&ReportProse<'_>], open_issues: &HashSet<NonZeroU64>) -> Panel {
     let mut counts = [0; 4];
-    let rows: Vec<_> = issues.iter().filter(|report| open_issues.contains(&report.number())).filter_map(|report| {
-        let lines = prose(report.body().unwrap_or_default());
-        let reproduction = has_section(&lines, REPRODUCTION_FIELDS);
-        let expected = has_section(&lines, EXPECTED_FIELDS);
+    let rows: Vec<_> = issues.iter().filter(|data| open_issues.contains(&data.report.number())).filter_map(|ReportProse { report, lines }| {
+        let reproduction = has_section(lines, REPRODUCTION_FIELDS);
+        let expected = has_section(lines, EXPECTED_FIELDS);
         let bug = reproduction || REGRESSION.is_match(report.title())
             || ["bug:", "[bug]", "regression:", "regressão:"].iter().any(|value| report.title().to_lowercase().starts_with(value))
-            || has_section(&lines, ACTUAL_FIELDS);
+            || has_section(lines, ACTUAL_FIELDS);
         let gap = match (expected, !bug || reproduction) {
             (true, true) => { counts[0] += 1; return None; }
             (false, true) => 1,
@@ -520,7 +526,40 @@ fn prose(input: &str) -> Vec<Cow<'_, str>> {
     let mut fence = None;
     let mut in_comment = false;
     let mut lines = Vec::new();
-    for line in input.lines() {
+    // Preserve GitHub template comments and fences embedded in HTML.
+    // Use CommonMark for indented code, which needs Markdown container context.
+    let mut indented_code = Parser::new(input)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            if !matches!(event, Event::Start(Tag::CodeBlock(_))) {
+                return None;
+            }
+            let prefix = input[..range.start].rsplit('\n').next().unwrap_or_default();
+            (prefix.trim().is_empty() && (prefix.len() > 3 || prefix.contains('\t')))
+                .then_some(range)
+        })
+        .peekable();
+    let mut offset = 0;
+    let mut code_end = 0;
+    for line in input.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        while indented_code
+            .peek()
+            .is_some_and(|range| range.start < start)
+        {
+            indented_code.next();
+        }
+        if start < code_end {
+            continue;
+        }
+        if fence.is_none()
+            && !in_comment
+            && let Some(range) = indented_code.next_if(|range| range.start < offset)
+        {
+            code_end = range.end;
+            continue;
+        }
         let marker = line.trim_start_matches(' ');
         let candidate = marker
             .as_bytes()
@@ -707,6 +746,40 @@ mod tests {
         assert_eq!(
             prose("prefix <!-- multi\nline --> suffix"),
             ["prefix", "suffix"]
+        );
+    }
+
+    #[test]
+    fn github_prose_ignores_code_nested_in_lists_and_preserves_visible_answers() {
+        let body = "1. Reproduction\n\n    ~~~~text\n    This is a regression.\n    ~~~~\n\n\
+                    ### Expected behavior\n<!-- template -->\n**The session is restored.**";
+        let visible = prose(body);
+        assert!(visible.iter().all(|line| !REGRESSION.is_match(line)));
+        assert!(has_section(&visible, EXPECTED_FIELDS));
+        assert_eq!(prose("    unbounded queue\n\nVisible"), ["Visible"]);
+        assert_eq!(prose("<!-- template --> Visible"), ["Visible"]);
+        let fence = "\x60".repeat(3);
+        for example in [
+            "This is a regression.",
+            "First line.\n\nThis is a regression.",
+        ] {
+            let review = format!(
+                "<details>\n<summary>Review</summary>\n{fence}\n{example}\n{fence}\nA regression from v1.\n</details>"
+            );
+            let visible = prose(&review);
+            let regressions: Vec<_> = visible
+                .iter()
+                .filter(|line| REGRESSION.is_match(line))
+                .collect();
+            assert_eq!(regressions, &["A regression from v1."]);
+        }
+        let commented = format!("<!--\n{fence}\nThis is a regression.\n{fence}\n--> Visible");
+        assert_eq!(prose(&commented), ["Visible"]);
+        let inline =
+            format!("Prefix <!-- draft\n{fence}\nHidden.\n--> A regression from v1.\nVisible.");
+        assert_eq!(
+            prose(&inline),
+            ["Prefix", "A regression from v1.", "Visible."]
         );
     }
 }

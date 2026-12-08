@@ -90,8 +90,8 @@ issues and pull requests.
 Morpheus keeps the database at `issues/github.sqlite3` under the data directory
 printed by `morpheus paths`. History grows with local collections, and a
 reopening can appear under its event month even when that month precedes the
-first collection. The database stores chart summaries, counts and source
-identifiers.
+first collection. The database stores chart summaries, counts and keys used
+to deduplicate observations.
 
 ### Development mock
 

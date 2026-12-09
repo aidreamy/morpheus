@@ -1,10 +1,11 @@
-use std::{num::NonZeroU64, path::PathBuf};
+use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use morpheus::github::dashboard::{Dashboard, RowAction, SourceProblem, history::Month};
+use morpheus::github::dashboard::RowAction;
+pub use morpheus::github::issues::{GITHUB_TOKEN_KEY, ReportHandoff};
 use morpheus::github::{
-    DelegatedReport, GitHubObserver, GitHubReport, ReportAssessment, ReportRef, ReportReview,
-    Repository,
+    GitHubObserver, ReportAssessment,
+    issues::{self, CheckedReport, HistoryProblem, Loaded, Problem, RulePreview},
 };
 use morpheus_tui::core::types::{MouseButton, MouseEvent, MouseEventType};
 use ratatui::layout::{Position, Rect};
@@ -14,30 +15,10 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 mod mock;
 mod palette;
 mod render;
-mod workspace;
 
 use crate::component::spinner::SpinnerState;
-use workspace::RulePreview;
 
-pub const GITHUB_TOKEN_KEY: &str = "MORPHEUS_GITHUB_TOKEN";
 pub const GITHUB_DEVICE_SIGN_IN: &str = "github-issues";
-
-struct Loaded {
-    repository_id: NonZeroU64,
-    snapshot: Dashboard,
-    rule_root: Option<PathBuf>,
-    history: Vec<Month>,
-    cached: bool,
-    private: bool,
-    history_problem: Option<HistoryProblem>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HistoryProblem {
-    SaveFailed,
-    RepositoryUnverified,
-    PrivateAccessUnverified,
-}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct RefreshTarget {
@@ -108,66 +89,6 @@ pub struct IssuesView {
     panel_window: (usize, usize),
 }
 
-#[derive(Clone, Copy)]
-struct Problem {
-    title: &'static str,
-    next_step: &'static str,
-    hide_private: bool,
-}
-
-impl Problem {
-    const fn new(title: &'static str, next_step: &'static str) -> Self {
-        Self {
-            title,
-            next_step,
-            hide_private: false,
-        }
-    }
-}
-
-impl From<SourceProblem> for Problem {
-    fn from(problem: SourceProblem) -> Self {
-        use SourceProblem::*;
-        let (title, next_step) = match problem {
-            AccountRequired => (
-                "No GitHub account connected",
-                if morpheus::github::oauth::sign_in_available() {
-                    "Connect your GitHub account in /settings → Integrations."
-                } else {
-                    "Add an access token under GitHub account in /settings → Integrations."
-                },
-            ),
-            CredentialsRejected => (
-                "GitHub rejected the credentials",
-                "Reconnect your account or update the access token in /settings → Integrations.",
-            ),
-            AccessDenied => (
-                "GitHub access denied",
-                "Allow the token to read Issues and Pull requests for this repository.",
-            ),
-            ResourceUnavailable => (
-                "GitHub repository or activity unavailable",
-                "Check the repository and token access in /settings → Integrations.",
-            ),
-            RateLimited => (
-                "GitHub request limit reached",
-                "Wait for the limit to reset before refreshing.",
-            ),
-            Unavailable => (
-                "GitHub unavailable",
-                "Check your connection and try refreshing.",
-            ),
-        };
-        Self {
-            hide_private: matches!(
-                problem,
-                AccountRequired | CredentialsRejected | AccessDenied | ResourceUnavailable
-            ),
-            ..Self::new(title, next_step)
-        }
-    }
-}
-
 struct Overlay {
     panel: usize,
     row: Option<usize>,
@@ -183,69 +104,6 @@ enum DetailPage {
     Draft,
     Rule(RulePreview),
     Review(ReviewPage),
-}
-
-struct ReportSource {
-    cwd: PathBuf,
-    settings: morpheus::setup::GitHubSettings,
-    repository: Repository,
-    repository_id: NonZeroU64,
-    reference: ReportRef,
-}
-
-struct CheckedReport {
-    source: ReportSource,
-    report: GitHubReport,
-    review: ReportReview,
-}
-
-pub struct ReportHandoff {
-    source: ReportSource,
-    reviewed: GitHubReport,
-    report: DelegatedReport,
-}
-
-impl ReportHandoff {
-    pub fn title(&self) -> String {
-        let kind = if self.source.reference.kind == morpheus::github::ReportKind::Issue {
-            "issue"
-        } else {
-            "pull request feedback"
-        };
-        format!("Review GitHub {kind} #{}", self.source.reference.number)
-    }
-
-    pub async fn model_input(self) -> Result<String, String> {
-        let message = |problem: Problem| format!("{}. {}", problem.title, problem.next_step);
-        let (client, current_report) = workspace::load_report(&self.source)
-            .await
-            .map_err(message)?;
-        if current_report != self.reviewed {
-            return Err("GitHub report changed. Refresh Issues and review it again.".into());
-        }
-        if !self.report.verify_authenticated_user(&client).await {
-            return Err(
-                "Could not verify the GitHub account that approved the report. Review it again."
-                    .into(),
-            );
-        }
-        let current = tokio::task::spawn_blocking(morpheus::setup::Setup::load)
-            .await
-            .map_err(|_| "Could not verify the saved GitHub policy.".to_owned())?;
-        if current.github != self.source.settings {
-            return Err(
-                "GitHub settings changed. Reopen Morpheus and review the report again.".into(),
-            );
-        }
-        workspace::verify_report_checkout(&self.source)
-            .await
-            .map_err(message)?;
-        Ok(format!(
-            "{}{}",
-            DelegatedReport::INPUT_PREFIX,
-            self.report.untrusted_payload()
-        ))
-    }
 }
 
 struct ReviewJob {
@@ -327,8 +185,7 @@ impl IssuesView {
                 let _ = tx.send(Ok(mock::load(mock_path, trigger).await));
                 return;
             }
-            let _ =
-                tx.send(workspace::load(requested.cwd, requested.repository, publish_cache).await);
+            let _ = tx.send(issues::load(requested.cwd, requested.repository, publish_cache).await);
         });
         self.error = None;
         self.feedback = None;
@@ -406,15 +263,7 @@ impl IssuesView {
         self.job = None;
         match result {
             Ok(mut loaded) => {
-                if loaded.history_problem == Some(HistoryProblem::SaveFailed)
-                    && loaded.history.is_empty()
-                    && let Some(previous) = self.loaded.as_mut().filter(|previous| {
-                        previous.repository_id == loaded.repository_id
-                            && previous.private == loaded.private
-                    })
-                {
-                    loaded.history = std::mem::take(&mut previous.history);
-                }
+                loaded.reuse_history(self.loaded.as_mut());
                 self.loaded = Some(loaded);
                 self.loaded_target = Some(target);
                 self.panel_start = 0;
@@ -487,27 +336,12 @@ impl IssuesView {
         let Some(evidence) = self.selected_row().and_then(|row| row.evidence.get(index)) else {
             return false;
         };
-        let source = ReportSource {
-            cwd: target.cwd,
-            settings: settings.clone(),
-            repository: data.snapshot.repository.clone(),
-            repository_id: data.repository_id,
-            reference: evidence.report,
+        let Some(source) = data.report_source(target.cwd, settings, evidence.report) else {
+            return false;
         };
-        let policy = settings.approval_policy();
         let (tx, result) = oneshot::channel();
         let task = handle.spawn(async move {
-            let checked = async {
-                let (client, report) = workspace::load_report(&source).await?;
-                let review = report.review_with_client(&observer, &policy, &client).await;
-                Ok(CheckedReport {
-                    source,
-                    report,
-                    review,
-                })
-            }
-            .await;
-            let _ = tx.send(checked);
+            let _ = tx.send(source.review(&observer).await);
         });
         self.set_page(DetailPage::Review(ReviewPage::Checking(ReviewJob {
             result,
@@ -520,11 +354,7 @@ impl IssuesView {
     fn can_send_report(&self) -> bool {
         self.job.is_none()
             && self.source_links_enabled()
-            && self.loaded.as_ref().is_some_and(|data| {
-                !data.cached
-                    && data.rule_root.is_some()
-                    && data.history_problem != Some(HistoryProblem::RepositoryUnverified)
-            })
+            && self.loaded.as_ref().is_some_and(Loaded::can_send_report)
     }
 
     pub fn take_delegation(&mut self, human_approved: bool) -> Option<ReportHandoff> {
@@ -542,18 +372,7 @@ impl IssuesView {
         else {
             unreachable!()
         };
-        let CheckedReport {
-            source,
-            report: reviewed,
-            review,
-        } = *checked;
-        review
-            .into_delegation(human_approved)
-            .map(|report| ReportHandoff {
-                source,
-                reviewed,
-                report,
-            })
+        checked.into_handoff(human_approved)
     }
 
     pub fn close(&mut self) {

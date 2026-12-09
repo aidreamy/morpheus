@@ -197,6 +197,10 @@ impl Prompt {
             .map_or(self.preview_mode, |agent| agent.mode)
     }
 
+    pub(crate) fn main_mode(&self) -> Mode {
+        self.preview_mode
+    }
+
     fn busy(&self) -> bool {
         self.target.as_ref().map_or(self.busy, |agent| agent.busy)
     }

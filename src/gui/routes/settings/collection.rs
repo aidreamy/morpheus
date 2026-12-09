@@ -13,6 +13,7 @@ pub(super) enum Collection {
     Providers,
     Contacts,
     Groups,
+    GitHubAllowlist,
 }
 
 pub(super) struct Entry {
@@ -46,6 +47,7 @@ impl Collection {
             Self::Providers => "provider",
             Self::Contacts => "contact",
             Self::Groups => "group",
+            Self::GitHubAllowlist => "GitHub identity",
         }
     }
 
@@ -58,6 +60,7 @@ impl Collection {
             Self::Providers => Some("No custom providers registered."),
             Self::Contacts => Some("No contacts added."),
             Self::Groups => Some("No groups added."),
+            Self::GitHubAllowlist => Some("No GitHub identities added."),
         }
     }
 
@@ -114,6 +117,12 @@ impl Collection {
                 .iter()
                 .map(|entry| Entry::new(&entry.name, &entry.base_url))
                 .collect(),
+            Self::GitHubAllowlist => setup
+                .github
+                .allowlist
+                .iter()
+                .map(|identity| Entry::new(identity.to_string(), ""))
+                .collect(),
             Self::Contacts | Self::Groups => {
                 let entries = match self {
                     Self::Contacts => &setup.whatsapp.contacts,
@@ -144,6 +153,7 @@ impl Collection {
             Self::Providers => serde_json::to_value(&setup.custom_providers),
             Self::Contacts => serde_json::to_value(&setup.whatsapp.contacts),
             Self::Groups => serde_json::to_value(&setup.whatsapp.groups),
+            Self::GitHubAllowlist => serde_json::to_value(&setup.github.allowlist),
         }
         .expect("settings collections serialize")
     }
@@ -183,6 +193,9 @@ impl Collection {
                 return Cleanup::Agents;
             }
             Self::Providers => return Cleanup::Provider(setup.custom_providers.remove(index).name),
+            Self::GitHubAllowlist => {
+                setup.github.allowlist.remove(index);
+            }
             Self::Contacts | Self::Groups => {
                 self.allowlist_mut(setup).remove(index);
             }

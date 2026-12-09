@@ -1,6 +1,7 @@
 mod agent_loop;
 mod agents_split;
 mod commands;
+mod github;
 mod history;
 mod permission;
 mod question;
@@ -38,6 +39,7 @@ use crate::{
 
 use self::agent_loop::Turn;
 use self::commands::Compaction;
+pub(crate) use github::GitHubTurnTarget;
 pub(crate) use right_panel::View as PanelView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +340,11 @@ impl Chat {
         if !self.is_agent_pane && !self.claim_session(cx) {
             return;
         }
+        self.record_submission(&text);
+        self.run_turn(text, None, cx);
+    }
+
+    fn record_submission(&mut self, text: &str) {
         if self.session.title.is_empty() {
             self.session.title = text
                 .split_whitespace()
@@ -348,10 +355,9 @@ impl Chat {
                 .collect();
         }
         self.notice = None;
-        self.session.input_history.push(text.clone());
-        self.push_text(MessageRole::User, text.clone());
+        self.session.input_history.push(text.to_owned());
+        self.push_text(MessageRole::User, text.to_owned());
         self.transcript_scroll.scroll_to_bottom();
-        self.run_turn(text, cx);
     }
 
     pub(crate) fn attention(&self) -> Option<Attention> {

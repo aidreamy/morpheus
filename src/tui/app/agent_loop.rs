@@ -32,24 +32,8 @@ static COMMAND_CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// spawners.
 pub(super) use morpheus::assembly::AGENT_RUNTIME;
 
-pub(super) fn github_report_harness(
-    mut harness: morpheus::harness::Harness,
-    new_assignment: bool,
-) -> morpheus::harness::Harness {
-    harness = harness.with_system_prompt(
-        "GitHub evidence",
-        morpheus::github::DelegatedReport::guard_instruction(),
-    );
-    if new_assignment {
-        harness = harness.with_system_prompt(
-            "Operator assignment",
-            "Review the selected GitHub report in this checkout. Validate the finding. In Build mode, make and test a scoped local fix if justified. In Ask mode, report your findings.",
-        );
-    }
-    // Assembly cached the header before these prompts were attached.
-    harness.format_header_context();
-    harness
-}
+#[cfg(test)]
+pub(super) use morpheus::github::issues::guard_harness as github_report_harness;
 
 impl App {
     /// True while the loop must not consume the next queued message: either
@@ -242,8 +226,8 @@ impl App {
         context: Option<morpheus::harness::ContextManagerState>,
         report: Option<crate::routes::issues::ReportHandoff>,
     ) {
-        use morpheus::github::DelegatedReport;
-        use morpheus::harness::{Mode, context::ContextItem};
+        use morpheus::github::issues;
+        use morpheus::harness::Mode;
 
         if report.is_some() && !matches!(self.state.mode, Mode::Ask | Mode::Build) {
             return;
@@ -538,13 +522,8 @@ impl App {
                 .as_ref()
                 .and_then(|id| self.session_store.load_context(id))
         });
-        let has_report = dispatching_report
-            || ctx_state.as_ref().is_some_and(|state| {
-                state.items.iter().any(|item| {
-                    matches!(item, ContextItem::User { original, .. }
-                    if original.starts_with(DelegatedReport::INPUT_PREFIX))
-                })
-            });
+        let has_report =
+            dispatching_report || ctx_state.as_ref().is_some_and(issues::has_report_context);
 
         std::thread::spawn(move || {
             use std::panic::AssertUnwindSafe;
@@ -613,7 +592,7 @@ impl App {
                         }
                     };
                     if has_report {
-                        harness = github_report_harness(harness, dispatching_report);
+                        harness = issues::guard_harness(harness, dispatching_report);
                     }
                     let input = if let Some(report) = report {
                         let stopped = || {

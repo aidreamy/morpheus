@@ -1,7 +1,7 @@
 use chrono::Utc;
 use morpheus::github::{
     Repository,
-    dashboard::{Evidence, Panel, Row, SampleCoverage, history::Month},
+    dashboard::{Dashboard, Evidence, Panel, Row, SampleCoverage, SourceProblem, history::Month},
 };
 use morpheus_tui::core::types::MouseModifiers;
 use ratatui::{

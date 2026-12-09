@@ -1,3 +1,4 @@
+pub(crate) mod issues;
 pub(crate) mod preferences;
 pub(crate) mod providers;
 pub(crate) mod router;

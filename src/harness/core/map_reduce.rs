@@ -419,6 +419,7 @@ impl Harness {
         request: MapRequest,
         tx: &tokio::sync::mpsc::UnboundedSender<super::events::HarnessEvent>,
     ) {
+        let system = self.guarded_summary_system(&request.system).into_owned();
         let connector = self.compaction_connector().clone();
         let stop_signal = self.stop_signal.clone();
         let event_tx = tx.clone();
@@ -452,7 +453,7 @@ impl Harness {
             }
             let result = Self::summarize_map_with_connector(
                 connector,
-                request.system,
+                system,
                 request.prompt,
                 stop_signal,
                 event_tx,

@@ -1,5 +1,6 @@
 use morpheus::{
     ModelEntry,
+    github::{issues, oauth},
     mcp::build_mcp_entry,
     providers::provider_env_var_name,
     setup::{
@@ -22,6 +23,8 @@ pub(super) enum Editor {
     OpenAiCache,
     EditorCommand,
     SkillDirs,
+    GitHubRepository,
+    GitHubAccount,
     #[cfg(feature = "onnx")]
     DecisionModel,
     #[cfg(feature = "onnx")]
@@ -113,6 +116,7 @@ pub(super) enum EditBody {
         choices: Vec<Choice>,
     },
     Confirm(String),
+    GitHubAccount,
 }
 
 #[derive(Default)]
@@ -127,12 +131,34 @@ pub(super) struct Effects {
 }
 
 impl Editor {
+    pub(super) fn action_label(self, setup: &Setup, github_account: Option<bool>) -> &'static str {
+        match self {
+            Self::AnthropicCache if setup.cache.anthropic_ttl_min == 0 => "Add",
+            Self::OpenAiCache if setup.cache.openai_retention_min == 0 => "Add",
+            Self::EditorCommand if setup.editor.is_empty() => "Add",
+            Self::GitHubRepository if setup.github.repository.is_empty() => "Add",
+            Self::SkillDirs if setup.skills.dirs.is_empty() => "Add",
+            Self::GitHubAccount => match github_account {
+                Some(true) => "Edit",
+                Some(false) => "Add",
+                None => "Manage",
+            },
+            _ => "Edit",
+        }
+    }
+
     pub(super) fn value(self, setup: &Setup) -> String {
         match self {
             Self::AnthropicCache => format_cache_duration(setup.cache.anthropic_ttl_min),
             Self::OpenAiCache => format_cache_duration(setup.cache.openai_retention_min),
             Self::EditorCommand if setup.editor.is_empty() => "Auto".into(),
             Self::EditorCommand => setup.editor.clone(),
+            Self::GitHubRepository if setup.github.repository.is_empty() => "Project origin".into(),
+            Self::GitHubRepository => setup.github.repository.clone(),
+            Self::GitHubAccount if oauth::sign_in_available() => {
+                "GitHub sign-in or access token".into()
+            }
+            Self::GitHubAccount => "Access token".into(),
             Self::SkillDirs if setup.skills.dirs.is_empty() => SkillsConfig::default_dir(),
             Self::SkillDirs => setup.skills.dirs.join(":"),
             #[cfg(feature = "onnx")]
@@ -155,6 +181,8 @@ impl Editor {
             Self::OpenAiCache => "OpenAI cache retention".into(),
             Self::EditorCommand => "Editor command".into(),
             Self::SkillDirs => "Skill directories".into(),
+            Self::GitHubRepository => "GitHub repository".into(),
+            Self::GitHubAccount => "GitHub account".into(),
             #[cfg(feature = "onnx")]
             Self::DecisionModel => "Decision model".into(),
             #[cfg(feature = "onnx")]
@@ -212,6 +240,12 @@ impl Editor {
                 "Auto (nvim, vim, nano)",
                 &setup.editor,
             )],
+            Self::GitHubRepository => vec![Field::new(
+                "Repository",
+                "owner/repository (blank for origin)",
+                &setup.github.repository,
+            )],
+            Self::GitHubAccount => return EditBody::GitHubAccount,
             Self::SkillDirs => vec![Field::new(
                 "Paths separated by colons",
                 "~/.skills",
@@ -249,6 +283,11 @@ impl Editor {
                 "Pace factor",
                 "Default (1.0)",
                 setup.voice.speed.to_string(),
+            )],
+            Self::Record(Collection::GitHubAllowlist, _) => vec![Field::new(
+                "GitHub identities",
+                "user:123, bot:456, app:789",
+                "",
             )],
             Self::Record(Collection::Models, _) => {
                 return EditBody::Picker {
@@ -366,6 +405,20 @@ impl Editor {
                     parse_cache_duration(value())?.unwrap_or_default()
             }
             Self::EditorCommand => setup.editor = value().into(),
+            Self::GitHubRepository => {
+                if setup.github.repository != previous.github.repository {
+                    return Err("The repository changed in another view. Reopen the editor.".into());
+                }
+                setup.github.repository = issues::repository_override(value())?;
+            }
+            Self::GitHubAccount => unreachable!("the GitHub account editor uses the OS keyring"),
+            Self::Record(Collection::GitHubAllowlist, _) => {
+                let added = issues::parse_allowlist(value())?;
+                if added.is_empty() {
+                    return Err("Enter at least one GitHub identity.".into());
+                }
+                issues::extend_allowlist(&mut setup.github.allowlist, added);
+            }
             Self::SkillDirs => {
                 setup.skills.dirs = value()
                     .split(':')
@@ -450,6 +503,9 @@ fn save_record(
 ) -> Result<Effects, String> {
     let mut effects = Effects::default();
     match collection {
+        Collection::GitHubAllowlist => {
+            unreachable!("GitHub identities are handled by Editor::apply")
+        }
         Collection::Models => {
             let Some(Choice::Model(entry)) = choice else {
                 return Err("Choose a model.".into());
@@ -588,6 +644,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_settings_offer_add_until_configured() {
+        let mut setup = Setup::default();
+        let optional = [
+            Editor::EditorCommand,
+            Editor::SkillDirs,
+            Editor::AnthropicCache,
+            Editor::OpenAiCache,
+            Editor::GitHubRepository,
+        ];
+        for editor in optional {
+            assert_eq!(editor.action_label(&setup, None), "Add");
+        }
+
+        setup.editor = "vim".into();
+        setup.skills.dirs.push("skills".into());
+        setup.cache.anthropic_ttl_min = 5;
+        setup.cache.openai_retention_min = 1440;
+        setup.github.repository = "owner/repo".into();
+        for editor in optional {
+            assert_eq!(editor.action_label(&setup, None), "Edit");
+        }
+        assert_eq!(
+            Editor::GitHubAccount.action_label(&setup, Some(false)),
+            "Add"
+        );
+        assert_eq!(
+            Editor::GitHubAccount.action_label(&setup, Some(true)),
+            "Edit"
+        );
+    }
+
+    #[test]
     fn editing_a_stale_list_does_not_remove_a_different_entry() {
         let mut previous = Setup::default();
         previous.whatsapp.groups.push(WhatsAppEntry::new("first"));
@@ -631,6 +719,64 @@ mod tests {
 
         assert!(matches!(result, Err(message) if message.contains("credential account")));
         assert_eq!(current.custom_providers, previous.custom_providers);
+    }
+
+    #[test]
+    fn github_repository_uses_origin_when_cleared_and_preserves_the_policy() {
+        let mut setup = Setup::default();
+        setup.github.repository = "owner/existing".into();
+        setup.github.allowlist = vec!["app:71".parse().unwrap()];
+        let previous = setup.clone();
+        let editor = Editor::GitHubRepository;
+        assert!(
+            editor
+                .apply(
+                    &previous,
+                    &mut setup,
+                    &["https://github.com/owner/repo".into()],
+                    None
+                )
+                .is_err()
+        );
+        assert_eq!(setup.github, previous.github);
+        assert!(
+            editor
+                .apply(&previous, &mut setup, &[String::new()], None)
+                .is_ok()
+        );
+        assert!(setup.github.repository.is_empty());
+        assert_eq!(setup.github.allowlist, previous.github.allowlist);
+    }
+
+    #[test]
+    fn github_identities_are_added_atomically_and_remove_rejects_a_stale_row() {
+        let mut setup = Setup::default();
+        setup.github.allowlist = vec!["user:42".parse().unwrap()];
+        let previous = setup.clone();
+        let add = Editor::Record(Collection::GitHubAllowlist, None);
+        assert!(
+            add.apply(&previous, &mut setup, &["app:71 nope".into()], None)
+                .is_err()
+        );
+        assert_eq!(setup.github.allowlist, previous.github.allowlist);
+        assert!(
+            add.apply(
+                &previous,
+                &mut setup,
+                &["app:71, bot:53 app:71 user:42".into()],
+                None
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            setup.github.allowlist,
+            ["user:42", "app:71", "bot:53"].map(|value| value.parse().unwrap())
+        );
+        let remove = Editor::Remove(Collection::GitHubAllowlist, 0);
+        assert!(remove.apply(&previous, &mut setup, &[], None).is_err());
+        let previous = setup.clone();
+        assert!(remove.apply(&previous, &mut setup, &[], None).is_ok());
+        assert_eq!(setup.github.allowlist, previous.github.allowlist[1..]);
     }
 
     #[test]

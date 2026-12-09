@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use morpheus::github::{
+use crate::github::{
     GitHubClient, GitHubClientError, GitHubReport, Repository,
     dashboard::{Practice, SampleCoverage, SourceProblem, history::HistoryStore},
 };
@@ -16,11 +16,11 @@ use std::fs;
 use super::{GITHUB_TOKEN_KEY, HistoryProblem, Loaded, Problem, ReportSource};
 
 async fn read_token() -> Result<Option<String>, Problem> {
-    match morpheus::github::oauth::access_token().await {
+    match crate::github::oauth::access_token().await {
         Ok(Some(token)) => return Ok(Some(token)),
         Ok(None) => {}
         Err(error) => {
-            use morpheus::github::oauth::OAuthError;
+            use crate::github::oauth::OAuthError;
             let (title, next_step) = match error {
                 OAuthError::Reconnect => (
                     "GitHub account needs attention",
@@ -45,7 +45,7 @@ async fn read_token() -> Result<Option<String>, Problem> {
         return Ok(Some(token));
     }
     let saved = tokio::task::spawn_blocking(|| {
-        keyring::Entry::new(morpheus::KEYRING_SERVICE, GITHUB_TOKEN_KEY)
+        keyring::Entry::new(crate::KEYRING_SERVICE, GITHUB_TOKEN_KEY)
             .ok()?
             .get_password()
             .ok()
@@ -62,13 +62,30 @@ fn env_token(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
+pub async fn verified_rule_root(cwd: &Path, repository: &Repository) -> Result<PathBuf, Problem> {
+    let root = git_value(cwd, &["rev-parse", "--show-toplevel"])
+        .await
+        .map(PathBuf::from)
+        .ok_or_else(repository_changed)?;
+    check_origin(&root, repository).await?;
+    Ok(root)
+}
+
 pub(super) async fn verify_report_checkout(source: &ReportSource) -> Result<(), Problem> {
-    let origin = git_value(&source.cwd, &["remote", "get-url", "origin"])
+    let root = verified_rule_root(&source.cwd, &source.repository).await?;
+    if root != source.root {
+        return Err(repository_changed());
+    }
+    Ok(())
+}
+
+async fn check_origin(cwd: &Path, repository: &Repository) -> Result<(), Problem> {
+    let origin = git_value(cwd, &["remote", "get-url", "origin"])
         .await
         .and_then(|remote| parse_remote(&remote));
     if origin
         .as_ref()
-        .is_none_or(|origin| !same_repository(origin, &source.repository))
+        .is_none_or(|origin| !same_repository(origin, repository))
     {
         return Err(repository_changed());
     }
@@ -104,7 +121,7 @@ fn same_repository(a: &Repository, b: &Repository) -> bool {
     a.owner().eq_ignore_ascii_case(b.owner()) && a.name().eq_ignore_ascii_case(b.name())
 }
 
-pub(super) async fn load(
+pub async fn load(
     cwd: PathBuf,
     configured: String,
     publish_cache: oneshot::Sender<Loaded>,
@@ -131,7 +148,7 @@ pub(super) async fn load(
             )
         })?
     };
-    let data_dir = morpheus::setup::data_dir_override();
+    let data_dir = crate::setup::data_dir_override();
     let cached_repository = repository.clone();
     let cached_dir = data_dir.clone();
     match tokio::task::spawn_blocking(move || {
@@ -294,7 +311,8 @@ fn parse_remote(remote: &str) -> Option<Repository> {
 
 const MAX_AGENTS_BYTES: usize = 1024 * 1024;
 
-pub(super) struct RulePreview {
+#[derive(Clone)]
+pub struct RulePreview {
     pub path: PathBuf,
     pub addition: String,
     original: Option<Vec<u8>>,
@@ -520,6 +538,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rule_root_rejects_a_changed_origin_in_the_same_checkout() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", "git@github.com:owner/repo.git"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let repository = Repository::from_slug("owner/repo").unwrap();
+        assert_eq!(verified_rule_root(&root, &repository).await.unwrap(), root);
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://github.com/owner/other"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            verified_rule_root(&root, &repository)
+                .await
+                .unwrap_err()
+                .hide_private
+        );
+    }
+
+    #[tokio::test]
     async fn a_later_denial_overrides_a_partial_success_for_private_history() {
         let client = GitHubClient::new(None).unwrap();
         let repository_id = 42.try_into().unwrap();
@@ -541,9 +599,8 @@ mod rule_write_tests {
     #[cfg(debug_assertions)]
     #[test]
     fn existing_rules_offer_an_applicable_patch_and_never_replace_an_independent_edit() {
-        let (snapshot, _) = morpheus::github::dashboard::mock::sample();
-        let morpheus::github::dashboard::RowAction::Rule(practice) =
-            snapshot.panels[0].rows[0].action
+        let (snapshot, _) = crate::github::dashboard::mock::sample();
+        let crate::github::dashboard::RowAction::Rule(practice) = snapshot.panels[0].rows[0].action
         else {
             panic!("expected a fixture rule");
         };

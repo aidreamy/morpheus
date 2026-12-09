@@ -38,6 +38,8 @@ pub(crate) struct Desktop {
     sidebar: LeftPanel,
     session_store: SessionStore,
     route: Option<commands::Route>,
+    #[cfg(debug_assertions)]
+    mock_issues: bool,
     dialog: Option<commands::ActiveDialog>,
     explorer_menu: Option<crate::left_panel::explorer_menu::ExplorerMenu>,
     explorer_menu_focus: FocusHandle,
@@ -84,6 +86,8 @@ impl Desktop {
             sidebar: LeftPanel::new(cx),
             session_store: SessionStore::new(),
             route: None,
+            #[cfg(debug_assertions)]
+            mock_issues: false,
             dialog: None,
             explorer_menu: None,
             explorer_menu_focus: cx.focus_handle(),
@@ -99,6 +103,12 @@ impl Desktop {
         }
         self.branch = branch;
         true
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn open_mock_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mock_issues = true;
+        self.open_issues(window, cx);
     }
 
     fn watch_attention(chat: &Entity<Chat>, cx: &mut Context<Self>) -> Subscription {

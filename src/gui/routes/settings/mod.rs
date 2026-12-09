@@ -2,12 +2,13 @@ mod catalog;
 mod collection;
 mod credential;
 mod editor;
+pub(super) mod github;
 mod render;
 
 use std::time::Duration;
 
 use gpui::{
-    Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Window, point, prelude::*, px,
+    Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Task, Window, point, prelude::*, px,
 };
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
@@ -30,6 +31,9 @@ pub(crate) struct Settings {
     scroll: ScrollHandle,
     dialog: Option<Dialog>,
     feedback: Option<String>,
+    account_sequence: u64,
+    github_account_configured: Option<bool>,
+    github_account_check: Option<Task<()>>,
 }
 
 struct Dialog {
@@ -46,6 +50,7 @@ enum DialogBody {
     Fields(Vec<(&'static str, Entity<Prompt>)>),
     Picker(Picker),
     Confirm(String),
+    GitHubAccount(github::AccountDialog),
 }
 
 struct Picker {
@@ -85,6 +90,16 @@ impl Settings {
             scroll: ScrollHandle::new(),
             dialog: None,
             feedback: None,
+            account_sequence: 0,
+            github_account_configured: None,
+            github_account_check: None,
+        }
+    }
+
+    pub(crate) fn integrations(cx: &mut Context<Self>) -> Self {
+        Self {
+            category: Category::Integrations,
+            ..Self::new(cx)
         }
     }
 
@@ -197,6 +212,10 @@ impl Settings {
                     query: String::new(),
                 })
             }
+            EditBody::GitHubAccount => {
+                focus.focus(window);
+                DialogBody::GitHubAccount(github::AccountDialog::new(window, cx))
+            }
             EditBody::Confirm(message) => {
                 focus.focus(window);
                 DialogBody::Confirm(message)
@@ -213,6 +232,9 @@ impl Settings {
             error: None,
         });
         self.feedback = None;
+        if matches!(editor, Editor::GitHubAccount) {
+            self.start_github_account(github::AccountAction::Status, window, cx);
+        }
         cx.notify();
     }
 
@@ -291,16 +313,20 @@ impl Settings {
     }
 
     fn reveal_focused_field(&self, window: &Window, cx: &Context<Self>) {
-        if let Some(Dialog {
-            body: DialogBody::Fields(fields),
-            scroll,
-            ..
-        }) = &self.dialog
-            && let Some(index) = fields
-                .iter()
-                .position(|(_, field)| field.read(cx).is_focused(window))
-        {
-            scroll.scroll_to_item(index);
+        let Some(dialog) = &self.dialog else { return };
+        match &dialog.body {
+            DialogBody::Fields(fields) => {
+                if let Some(index) = fields
+                    .iter()
+                    .position(|(_, field)| field.read(cx).is_focused(window))
+                {
+                    dialog.scroll.scroll_to_item(index);
+                }
+            }
+            DialogBody::GitHubAccount(account) if account.token.read(cx).is_focused(window) => {
+                dialog.scroll.scroll_to_bottom();
+            }
+            _ => {}
         }
     }
 

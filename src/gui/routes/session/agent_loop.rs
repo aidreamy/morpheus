@@ -5,19 +5,20 @@ use std::sync::{
 
 use gpui::{AppContext as _, Context};
 use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
+use morpheus::github::issues::{self, ReportHandoff};
 use morpheus::harness::{
     ContextManagerState, HarnessEvent, PermissionAction, context::ContextItem,
     events::ToastVariant as HarnessToastVariant,
 };
-use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
+use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::{
-    AttentionChanged, Chat, ToastRequested, UNAVAILABLE_TOOLS, right_panel::todo, tool_render,
-    usage,
+    AttentionChanged, Chat, GitHubTurnTarget, ToastRequested, UNAVAILABLE_TOOLS, right_panel::todo,
+    tool_render, usage,
 };
 use crate::component::toast::{self, Toast};
 
@@ -54,13 +55,25 @@ impl Turn {
 }
 
 impl Chat {
-    pub(super) fn run_turn(&mut self, input: String, cx: &mut Context<Self>) {
+    pub(super) fn run_turn(
+        &mut self,
+        input: String,
+        report: Option<(GitHubTurnTarget, ReportHandoff)>,
+        cx: &mut Context<Self>,
+    ) {
         let config = self.config.clone();
         let context = self.context.clone();
         let session_id = self.session.id.clone();
         let is_agent_pane = self.is_agent_pane;
         let usage_session = session_id.clone();
-        let selected_mode = self.prompt.read(cx).mode();
+        let selected_mode = report
+            .as_ref()
+            .map_or_else(|| self.prompt.read(cx).mode(), |(target, _)| target.mode);
+        let dispatching_report = report.is_some();
+        let has_report =
+            dispatching_report || context.as_ref().is_some_and(issues::has_report_context);
+        let (prepare_report, prepared_report) = oneshot::channel();
+
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (answer, answer_rx) = mpsc::unbounded_channel();
         let (permission, perm_rx) = mpsc::unbounded_channel();
@@ -85,6 +98,9 @@ impl Chat {
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));
+            if has_report && assembly.model.as_deref() != Some("auto") {
+                assembly.summarization_models.clear();
+            }
             if is_agent_pane {
                 assembly.disabled_tools =
                     morpheus::coordinator::policy::pane_disabled_tools(&assembly.disabled_tools);
@@ -110,6 +126,45 @@ impl Chat {
                     return;
                 }
             };
+            if has_report {
+                harness = issues::guard_harness(harness, dispatching_report);
+            }
+            let input = if let Some((target, report)) = report {
+                let verified = tokio::select! {
+                    biased;
+                    _ = cancel_assembly.notified() => return,
+                    verified = report.model_input() => verified,
+                };
+                let evidence = match verified {
+                    Ok(evidence) => evidence,
+                    Err(message) => {
+                        let _ = event_tx.send(HarnessEvent::Error {
+                            message,
+                            context: None,
+                            checkup_verdict: None,
+                        });
+                        return;
+                    }
+                };
+                let (accepted, decision) = oneshot::channel();
+                if prepare_report.send((target, input, accepted)).is_err() {
+                    return;
+                }
+                match decision.await {
+                    Ok(Ok(())) if !stop.load(Ordering::Relaxed) => evidence,
+                    Ok(Err(message)) => {
+                        let _ = event_tx.send(HarnessEvent::Error {
+                            message: String::from(message),
+                            context: None,
+                            checkup_verdict: None,
+                        });
+                        return;
+                    }
+                    _ => return,
+                }
+            } else {
+                input
+            };
             run_assembled_loop(
                 &mut harness,
                 &input,
@@ -121,6 +176,17 @@ impl Chat {
             )
             .await;
         });
+
+        if dispatching_report {
+            cx.spawn(async move |chat, cx| {
+                if let Ok((target, title, accepted)) = prepared_report.await {
+                    let _ = chat.update(cx, |chat, cx| {
+                        let _ = accepted.send(chat.accept_github_report(&target, &title, cx));
+                    });
+                }
+            })
+            .detach();
+        }
 
         cx.spawn(async move |chat, cx| {
             let mut finished = false;
@@ -300,11 +366,7 @@ impl Chat {
                     .reply
                     .message_id()
                     .and_then(|id| self.session.messages.iter().find(|m| m.id == id))
-                    .is_some_and(|m| {
-                        m.parts
-                            .iter()
-                            .any(|part| matches!(part, Part::Text(_)))
-                    });
+                    .is_some_and(|m| m.parts.iter().any(|part| matches!(part, Part::Text(_))));
                 if !streamed_text
                     && let Some(ContextItem::Closure { content, .. }) = context.items.back()
                     && !content.trim().is_empty()
@@ -490,4 +552,3 @@ impl Chat {
         cx.notify();
     }
 }
-

@@ -7,9 +7,10 @@ use morpheus::commands::Command;
 use super::{Desktop, offers_command};
 use crate::{component::tabs, theme::Theme};
 
-const ITEMS: [(Command, &str); 4] = [
+const ITEMS: [(Command, &str); 5] = [
     (Command::Tools, "Tools"),
     (Command::Providers, "Providers"),
+    (Command::Issues, "Issues"),
     (Command::Download, "Download"),
     (Command::Settings, "Settings"),
 ];

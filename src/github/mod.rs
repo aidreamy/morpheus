@@ -63,6 +63,7 @@
 
 mod client;
 pub mod dashboard;
+pub mod issues;
 pub mod oauth;
 mod observer;
 mod policy;

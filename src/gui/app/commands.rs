@@ -11,7 +11,12 @@ use super::Desktop;
 use crate::{
     component::toast::{Toast, ToastVariant},
     routes::{
-        Saved, preferences::Preferences, providers::Providers, router::Router, settings::Settings,
+        Saved,
+        issues::{Issues, Navigate},
+        preferences::Preferences,
+        providers::Providers,
+        router::Router,
+        settings::Settings,
     },
     ui::command_dialog::{CommandDialog, Confirmed},
 };
@@ -19,7 +24,7 @@ use crate::{
 pub(super) struct Route {
     pub(super) title: &'static str,
     pub(super) view: AnyView,
-    _saved: Subscription,
+    _event: Subscription,
 }
 
 pub(super) struct ActiveDialog {
@@ -33,7 +38,6 @@ fn unavailable(command: Command) -> Option<&'static str> {
         Command::Confidence => Some("External agent panes are available in the terminal."),
         Command::Undo => Some("Session revert points are available in the terminal."),
         Command::Download => Some("The local model installer is available in the terminal."),
-        Command::Issues => Some("The issues dashboard is available in the terminal."),
         Command::Voice => Some("Automatic speech is available in voice-enabled terminal builds."),
         Command::Background | Command::Wallpaper | Command::Bell | Command::Spinner => {
             Some("This command controls the terminal interface.")
@@ -47,6 +51,7 @@ fn unavailable(command: Command) -> Option<&'static str> {
         | Command::Router
         | Command::Providers
         | Command::Settings
+        | Command::Issues
         | Command::Tools
         | Command::ToolCall
         | Command::Rename
@@ -119,6 +124,7 @@ impl Desktop {
                 view.read(cx).focus(window, cx);
                 self.show_route("Providers", view, window, cx);
             }
+            (Command::Issues, _) => self.open_issues(window, cx),
             (Command::Settings, _) => {
                 let view = cx.new(Settings::new);
                 view.read(cx).focus(window, cx);
@@ -233,6 +239,57 @@ impl Desktop {
         }
     }
 
+    pub(super) fn open_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        let mock = self.mock_issues;
+        #[cfg(not(debug_assertions))]
+        let mock = false;
+        let chat = self.chats[self.active].clone();
+        let view = cx.new(|cx| Issues::new(&chat, mock, cx));
+        view.read(cx).focus(window);
+        let event = cx.subscribe_in(&view, window, |desktop, view, event, window, cx| {
+            if desktop
+                .route
+                .as_ref()
+                .is_none_or(|route| route.view.entity_id() != view.entity_id())
+            {
+                return;
+            }
+            match event {
+                Navigate::Settings => {
+                    let settings = cx.new(Settings::integrations);
+                    settings.read(cx).focus(window, cx);
+                    desktop.show_route("Settings", settings, window, cx);
+                }
+                Navigate::Send { human_approved } => {
+                    if desktop.dialog.is_some() || desktop.menu.is_open() {
+                        view.update(cx, |issues, cx| {
+                            issues.fail_review(
+                                "Close the open dialog and start report review again.",
+                                cx,
+                            )
+                        });
+                        return;
+                    }
+                    let chat = desktop.chats[desktop.active].clone();
+                    if view.update(cx, |issues, cx| {
+                        issues.dispatch_review(&chat, *human_approved, cx)
+                    }) {
+                        desktop.close_route(window, cx);
+                        chat.update(cx, |chat, cx| chat.focus_agent_slot(0, window, cx));
+                    }
+                }
+            }
+        });
+        self.explorer_menu = None;
+        self.route = Some(Route {
+            title: "Issues",
+            view: view.into(),
+            _event: event,
+        });
+        cx.notify();
+    }
+
     fn show_route<V: Render + EventEmitter<Saved>>(
         &mut self,
         title: &'static str,
@@ -257,7 +314,7 @@ impl Desktop {
         self.route = Some(Route {
             title,
             view: view.into(),
-            _saved: saved,
+            _event: saved,
         });
         cx.notify();
     }

@@ -42,6 +42,7 @@ pub(super) enum Control {
     },
     Edit(Editor),
     List(Collection),
+    GitHubApproval,
     Hooks {
         collection: Collection,
         set: fn(&mut Setup, bool),
@@ -68,7 +69,9 @@ impl Category {
             Self::Automation => "Configure summarization and actions that run around tool calls.",
             Self::Models => "Manage the context window and provider prompt caches.",
             Self::Environment => "Configure the editor, skills and language servers.",
-            Self::Integrations => "Connect tool servers, agent harnesses and model providers.",
+            Self::Integrations => {
+                "Connect GitHub, tool servers, agent harnesses and model providers."
+            }
             Self::WhatsApp => "Control who can reach the agent and how it replies.",
             #[cfg(feature = "speak")]
             Self::Voice => "Choose how Morpheus generates speech.",
@@ -201,6 +204,21 @@ impl Category {
                             "Custom providers",
                             "OpenAI-compatible model endpoints registered by URL.",
                             List(Collection::Providers),
+                        ),
+                        Setting::new(
+                            "GitHub repository",
+                            "Repository for /issues. Leave blank to use the chat’s GitHub origin.",
+                            Edit(Editor::GitHubRepository),
+                        ),
+                        Setting::new(
+                            "GitHub account",
+                            "Connect an account or manage the access token for /issues in the OS keyring.",
+                            Edit(Editor::GitHubAccount),
+                        ),
+                        Setting::new(
+                            "Always ask for GitHub approval",
+                            "Require approval for every GitHub report. Turn off to use the allowlist.",
+                            Control::GitHubApproval,
                         ),
                         Setting::toggle(
                             "OpenCode native transport",

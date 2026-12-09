@@ -32,6 +32,13 @@ impl Render for Settings {
                     .then_some((category, matches))
             })
             .collect();
+        if categories.iter().any(|(_, settings)| {
+            settings
+                .iter()
+                .any(|setting| matches!(setting.control, Control::Edit(Editor::GitHubAccount)))
+        }) {
+            self.check_github_account(cx);
+        }
         let tabbable = self.dialog.is_none();
 
         let nav = div()
@@ -229,12 +236,43 @@ impl Settings {
                     }))
                     .into_any_element()
             }
-            Control::Edit(editor) => action(&theme, "edit", "Edit", tabbable)
-                .on_click(cx.listener(move |this, _, window, cx| this.open(editor, window, cx)))
-                .into_any_element(),
+            Control::Edit(editor) => action(
+                &theme,
+                "edit",
+                editor.action_label(&self.setup, self.github_account_configured),
+                tabbable,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.open(editor, window, cx)))
+            .into_any_element(),
             Control::List(list) => {
                 collection = Some(list);
                 self.add_button(&theme, list, tabbable, cx)
+                    .into_any_element()
+            }
+            Control::GitHubApproval => {
+                use morpheus::setup::GitHubApprovalMode;
+                let mode = self.setup.github.approval_mode;
+                let always_ask = mode == GitHubApprovalMode::AlwaysAsk;
+                if !always_ask {
+                    collection = Some(Collection::GitHubAllowlist);
+                }
+                toggle(&theme, "github-approval", always_ask, tabbable)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save(
+                            |setup| {
+                                if setup.github.approval_mode != mode {
+                                    return Err("The approval policy changed. Try again.".into());
+                                }
+                                setup.github.approval_mode = if always_ask {
+                                    GitHubApprovalMode::AskUnlessAllowlisted
+                                } else {
+                                    GitHubApprovalMode::AlwaysAsk
+                                };
+                                Ok(Effects::default())
+                            },
+                            cx,
+                        );
+                    }))
                     .into_any_element()
             }
             Control::Hooks {
@@ -328,7 +366,7 @@ impl Settings {
         let theme = *theme;
         let entries = list.entries(&self.setup);
         let count = entries.len();
-        let hooks = matches!(control, Control::Hooks { .. });
+        let add_below = matches!(control, Control::Hooks { .. } | Control::GitHubApproval);
         let empty_text = (count == 0).then(|| list.empty_text()).flatten();
         div()
             .children(
@@ -399,7 +437,7 @@ impl Settings {
                             )),
                     )
             }))
-            .when(hooks, |body| {
+            .when(add_below, |body| {
                 body.child(
                     div()
                         .px(px(14.))
@@ -420,6 +458,7 @@ impl Settings {
         let theme = *theme;
         let compact = window.viewport_size().height < px(500.);
         let picker = matches!(dialog.body, DialogBody::Picker(_));
+        let account = matches!(dialog.body, DialogBody::GitHubAccount(_));
         let confirm = matches!(dialog.body, DialogBody::Confirm(_));
         let body: AnyElement = match &dialog.body {
             DialogBody::Fields(fields) => div()
@@ -452,6 +491,9 @@ impl Settings {
                                 .child(field.clone()),
                         )
                 }))
+                .into_any_element(),
+            DialogBody::GitHubAccount(account) => account
+                .render(&theme, &dialog.scroll, cx)
                 .into_any_element(),
             DialogBody::Confirm(message) => detail(&theme, message.clone())
                 .px(px(20.))
@@ -587,7 +629,7 @@ impl Settings {
                                 action(
                                     &theme,
                                     "cancel",
-                                    if picker { "Close" } else { "Cancel" },
+                                    if picker || account { "Close" } else { "Cancel" },
                                     true,
                                 )
                                 .on_click(
@@ -596,7 +638,7 @@ impl Settings {
                                     }),
                                 ),
                             )
-                            .when(!picker, |footer| {
+                            .when(!picker && !account, |footer| {
                                 footer.child(
                                     primary_action(&theme, if confirm { "Remove" } else { "Save" })
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -623,7 +665,7 @@ fn label(text: impl Into<gpui::SharedString>) -> Div {
         .child(text.into())
 }
 
-fn detail(theme: &Theme, text: impl Into<gpui::SharedString>) -> Div {
+pub(super) fn detail(theme: &Theme, text: impl Into<gpui::SharedString>) -> Div {
     div()
         .text_color(theme.muted)
         .text_size(px(13.))

@@ -6,6 +6,7 @@ use std::{
 use gpui::Context;
 use morpheus::{
     assembly::{agent_runtime, build_manual_compaction_harness},
+    github::issues,
     harness::ManualCompactionOutcome,
     session::export::write_transcript,
 };
@@ -47,6 +48,7 @@ impl Chat {
             );
             return;
         };
+        let has_report = issues::has_report_context(&context);
         let config = self.config.clone();
         let cache_key = self.session.id.clone();
         let cancel = Arc::new(Notify::new());
@@ -59,7 +61,9 @@ impl Chat {
         cx.notify();
 
         let worker = agent_runtime().spawn(async move {
-            let summary = if config.summarization_models.is_empty() && config.model.as_deref() == Some("auto") {
+            let summary = if has_report {
+                Vec::new()
+            } else if config.summarization_models.is_empty() && config.model.as_deref() == Some("auto") {
                 config.fallbacks.clone()
             } else {
                 config.summarization_models.clone()
@@ -69,6 +73,9 @@ impl Chat {
                 config.local_base_urls.clone(), config.anthropic_ttl_1h, config.openai_cache_retention.clone(),
                 config.reasoning.clone(), &cache_key, &config.cwd,
             )?;
+            if has_report {
+                harness = issues::guard_harness(harness, false);
+            }
             harness.context_manager.restore_state(&context);
             let (events, mut receiver) = mpsc::unbounded_channel();
             let outcome = tokio::select! {

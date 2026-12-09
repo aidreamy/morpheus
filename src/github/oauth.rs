@@ -21,6 +21,8 @@ static OAUTH_TRANSPORT: OnceLock<Option<Client>> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum OAuthError {
+    #[error("GitHub sign-in was cancelled.")]
+    Cancelled,
     #[error("GitHub sign-in is unavailable in this build.")]
     UnavailableInBuild,
     #[error("GitHub could not be reached. Check your connection and try again.")]
@@ -260,13 +262,25 @@ impl DeviceAuthorization {
     }
 
     pub async fn authorize(self) -> Result<(), OAuthError> {
-        let session = self.poll().await?;
-        let client = GitHubClient::new(Some(&session.access_token))
-            .map_err(|_| OAuthError::UnverifiedAccount)?;
-        if !matches!(client.authenticated_user_id().await, Ok(Some(_))) {
-            return Err(OAuthError::UnverifiedAccount);
-        }
-        let _lock = session_lock().await?;
+        self.authorize_until(std::future::pending()).await
+    }
+
+    pub async fn authorize_until(self, cancel: impl Future<Output = ()>) -> Result<(), OAuthError> {
+        let (session, _lock) = tokio::select! {
+            biased;
+            () = cancel => return Err(OAuthError::Cancelled),
+            prepared = async {
+                let session = self.poll().await?;
+                let client = GitHubClient::new(Some(&session.access_token))
+                    .map_err(|_| OAuthError::UnverifiedAccount)?;
+                if !matches!(client.authenticated_user_id().await, Ok(Some(_))) {
+                    return Err(OAuthError::UnverifiedAccount);
+                }
+                let lock = session_lock().await?;
+                Ok((session, lock))
+            } => prepared?,
+        };
+        // Once the keyring write begins, keep the lock until it finishes.
         save_session(&self.client_id, &session).await
     }
 
@@ -524,6 +538,18 @@ mod tests {
             "Iv1.test".into(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_device_flow_does_not_poll_or_store_credentials() {
+        let (address, server) =
+            serve_with_quiet_period(vec![device_reply(10)], Duration::from_millis(150)).await;
+        let authorization = begin_at(address).await.unwrap();
+        assert!(matches!(
+            authorization.authorize_until(std::future::ready(())).await,
+            Err(OAuthError::Cancelled),
+        ));
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     #[tokio::test]

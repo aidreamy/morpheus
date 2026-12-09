@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use morpheus::github::{
     ProvenanceRole, ReportAssessment, ReviewReason,
     dashboard::{Metric, Panel, RowAction},
+    issues::report_text,
 };
 use ratatui::{
     buffer::Buffer,
@@ -1175,20 +1176,6 @@ impl Painter<'_> {
             .sort_by_key(|(_, action)| u8::from(*action != Action::Back));
         max_scroll
     }
-}
-
-fn report_text(input: &str) -> String {
-    let mut text = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if ch != '\n'
-            && (ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        {
-            text.extend(ch.escape_unicode());
-        } else {
-            text.push(ch);
-        }
-    }
-    text
 }
 
 struct Period {

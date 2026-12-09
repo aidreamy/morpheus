@@ -6,7 +6,7 @@ use crate::ui::{
     dialogs::DialogType,
     toast::{ToastOptions, ToastVariant},
 };
-use morpheus::github::{GitHubIdentity, GitHubObserver, Repository, oauth};
+use morpheus::github::{GitHubObserver, issues, oauth};
 use morpheus::harness::Mode;
 use morpheus::setup::{GitHubApprovalMode, GitHubSettings};
 
@@ -280,19 +280,12 @@ impl App {
     }
 
     pub(super) fn add_github_allowlist_entries(&mut self, input: String) -> bool {
-        let added = input
-            .split(|ch: char| ch.is_whitespace() || ch == ',')
-            .filter(|entry| !entry.is_empty())
-            .map(str::parse::<GitHubIdentity>)
-            .collect::<Result<Vec<_>, _>>();
-        let added = match added {
+        let added = match issues::parse_allowlist(&input) {
             Ok(added) => added,
             Err(error) => return self.github_setting_feedback(Err(error.into())),
         };
         let previous = self.setup.github.clone();
-        let allowlist = &mut self.setup.github.allowlist;
-        let mut seen: std::collections::HashSet<_> = allowlist.iter().copied().collect();
-        allowlist.extend(added.into_iter().filter(|identity| seen.insert(*identity)));
+        issues::extend_allowlist(&mut self.setup.github.allowlist, added);
         self.save_github_settings(previous, "GitHub allowlist saved.")
     }
 
@@ -306,11 +299,10 @@ impl App {
     }
 
     pub(super) fn save_github_repository(&mut self, value: String) -> bool {
-        if !value.is_empty() && Repository::from_slug(&value).is_err() {
-            return self.github_setting_feedback(Err(
-                "Enter owner/repository or leave the field blank.".into(),
-            ));
-        }
+        let value = match issues::repository_override(&value) {
+            Ok(value) => value,
+            Err(error) => return self.github_setting_feedback(Err(error.into())),
+        };
         let previous = std::mem::replace(&mut self.setup.github.repository, value);
         if !self.setup.save() {
             self.setup.github.repository = previous;
@@ -321,25 +313,7 @@ impl App {
     }
 
     pub(super) fn save_github_token(&mut self, token: String) -> bool {
-        if token.bytes().any(|byte| !byte.is_ascii_graphic()) {
-            return self.github_setting_feedback(Err(
-                "Enter a GitHub access token without spaces.".into(),
-            ));
-        }
-        let result =
-            keyring::Entry::new(morpheus::KEYRING_SERVICE, GITHUB_TOKEN_KEY).and_then(|entry| {
-                if token.is_empty() {
-                    match entry.delete_credential() {
-                        Ok(()) | Err(keyring::Error::NoEntry) => Ok("Saved GitHub token cleared."),
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    entry
-                        .set_password(&token)
-                        .map(|()| "GitHub token saved to the OS keyring.")
-                }
-            });
-        self.github_setting_feedback(result.map_err(|error| format!("OS keyring: {error}")))
+        self.github_setting_feedback(issues::save_manual_token(&token))
     }
 
     fn github_setting_feedback(&mut self, result: Result<&str, String>) -> bool {

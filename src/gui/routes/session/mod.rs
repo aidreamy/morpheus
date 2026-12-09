@@ -134,18 +134,27 @@ impl Chat {
                     .persisted_mode()
                     .unwrap_or(config.initial_mode);
                 prompt.set_initial_mode(mode);
-                prompt.with_model_label(move |agent, cx| {
-                    chat.read_with(cx, |chat, cx| chat.prompt_model_label(agent, cx))
-                        .unwrap_or_default()
-                })
+                let history = chat.clone();
+                prompt
+                    .with_model_label(move |agent, cx| {
+                        chat.read_with(cx, |chat, cx| chat.prompt_model_label(agent, cx))
+                            .unwrap_or_default()
+                    })
+                    .with_input_history(move |cx| {
+                        history
+                            .read_with(cx, |chat, _| chat.session.input_history.clone())
+                            .unwrap_or_default()
+                    })
+                    .with_image_attachments()
             }
         });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {
+            let images = chat.prompt.update(cx, |prompt, _| prompt.take_images());
             if let Some(pane) = chat.focused_chat_agent(cx) {
                 let mode = chat.prompt.read(cx).mode();
                 pane.submit(text, mode, cx);
             } else {
-                chat.submit(text.clone(), cx);
+                chat.submit(text.clone(), images, cx);
             }
         });
         Self {
@@ -327,8 +336,8 @@ impl Chat {
         }
     }
 
-    fn submit(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.is_busy() || text.trim().is_empty() {
+    fn submit(&mut self, text: String, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+        if self.is_busy() || (text.trim().is_empty() && images.is_empty()) {
             return;
         }
         if self.is_agent_pane && self.shared_prompt.is_none() {
@@ -348,10 +357,19 @@ impl Chat {
                 .collect();
         }
         self.notice = None;
-        self.session.input_history.push(text.clone());
-        self.push_text(MessageRole::User, text.clone());
+        if !text.trim().is_empty() {
+            self.session.input_history.push(text.clone());
+        }
+        // An image-only turn has no draft text; the transcript still shows the
+        // user spoke, mirroring the harness's `[image]` placeholder.
+        let label = if text.trim().is_empty() {
+            "[image]".to_string()
+        } else {
+            text.clone()
+        };
+        self.push_text(MessageRole::User, label);
         self.transcript_scroll.scroll_to_bottom();
-        self.run_turn(text, cx);
+        self.run_turn(text, images, cx);
     }
 
     pub(crate) fn attention(&self) -> Option<Attention> {

@@ -1,3 +1,4 @@
+mod attachments;
 mod input;
 mod layout;
 mod mode_preview;
@@ -16,8 +17,15 @@ use gpui::{
     Window, div, ease_in_out, prelude::*, px,
 };
 
-use morpheus::harness::Mode;
+use morpheus::{
+    harness::Mode,
+    util::{
+        edit_history::{EditHistory, EditKind, RedoOutcome, UndoOutcome},
+        word_ops::{find_word_end, find_word_start},
+    },
+};
 
+use attachments::Attachment;
 use layout::{Editor, LINE_HEIGHT, Layout};
 use models::Draft;
 
@@ -36,6 +44,7 @@ const TAB_LIFT: Pixels = px(4.);
 const TAB_TRANSITION: Duration = Duration::from_millis(120);
 
 type ModelLabel = dyn Fn(Option<EntityId>, &App) -> String;
+type InputHistory = dyn Fn(&App) -> Vec<String>;
 
 #[derive(Default)]
 struct TabLift {
@@ -74,6 +83,19 @@ pub(crate) struct Prompt {
     agent_modes: Option<&'static [Mode]>,
     target: Option<AgentTarget>,
     model_label: Option<Box<ModelLabel>>,
+    /// Source of the sent-message texts for ↑/↓ history browsing. Only the
+    /// chat prompt gets one; form and dialog fields have no message history.
+    input_history: Option<Rc<InputHistory>>,
+    history_index: Option<usize>,
+    history: EditHistory,
+    /// Images attached to the draft, shown as thumbnails above the editor and
+    /// sent with the turn. Only prompts opted in by
+    /// [`Self::with_image_attachments`] accept them.
+    images: Vec<Attachment>,
+    /// Whether pasted image locations and clipboard pixels become attachments.
+    /// The main chat prompt opts in; form, dialog and agent-pane fields do not,
+    /// so a path typed into those stays text.
+    allow_images: bool,
     tab_lift: TabLift,
 }
 
@@ -117,6 +139,11 @@ impl Prompt {
             agent_modes: None,
             target: None,
             model_label: None,
+            input_history: None,
+            history_index: None,
+            history: EditHistory::new(),
+            images: Vec::new(),
+            allow_images: false,
             tab_lift: TabLift::default(),
         }
     }
@@ -126,6 +153,20 @@ impl Prompt {
         label: impl Fn(Option<EntityId>, &App) -> String + 'static,
     ) -> Self {
         self.model_label = Some(Box::new(label));
+        self
+    }
+
+    pub(crate) fn with_input_history(
+        mut self,
+        source: impl Fn(&App) -> Vec<String> + 'static,
+    ) -> Self {
+        self.input_history = Some(Rc::new(source));
+        self
+    }
+
+    /// Accept pasted image locations and clipboard pixels as attachments.
+    pub(crate) fn with_image_attachments(mut self) -> Self {
+        self.allow_images = true;
         self
     }
 
@@ -144,6 +185,7 @@ impl Prompt {
         input.text = text;
         input.caret = input.text.len();
         input.anchor = input.caret;
+        input.history.seed(input.text.clone(), input.caret);
         input
     }
 
@@ -239,8 +281,117 @@ impl Prompt {
 
     pub(crate) fn clear_field(&mut self, cx: &mut Context<Self>) {
         self.text.clear();
+        self.images.clear();
+        self.history.clear();
+        self.history_index = None;
         self.reset_editing();
         cx.notify();
+    }
+
+    /// Step back one edit-history entry (Ctrl+Z). Consecutive typing coalesces
+    /// into a single step, and a whole draft replacement is one step too.
+    pub(super) fn undo(&mut self) {
+        if self.history.undo() != UndoOutcome::Noop {
+            self.apply_snapshot();
+        }
+    }
+
+    /// Step forward again (Ctrl+Y / Ctrl+Shift+Z), reapplying the last undone
+    /// edit.
+    pub(super) fn redo(&mut self) {
+        if self.history.redo() != RedoOutcome::Noop {
+            self.apply_snapshot();
+        }
+    }
+
+    /// Copy the history's mirrored state back into the live draft.
+    fn apply_snapshot(&mut self) {
+        let (text, caret, _) = self.history.snapshot();
+        self.text = text.to_string();
+        self.caret = caret.min(self.text.len());
+        self.anchor = self.caret;
+        self.marked = None;
+        self.layout = None;
+        self.history_index = None;
+        self.menu.input_changed();
+    }
+
+    /// Record the post-mutation draft state so Ctrl+Z can walk back to it.
+    pub(super) fn record_edit(&mut self, kind: EditKind) {
+        self.history
+            .record_text(self.text.clone(), self.caret, kind);
+    }
+
+    /// Replace the whole draft with a sent-message text (↑/↓ history).
+    /// Recorded as one atomic step, like the TUI's history browsing.
+    fn load_draft(&mut self, text: String) {
+        self.text = text;
+        self.caret = self.text.len();
+        self.anchor = self.caret;
+        self.marked = None;
+        self.layout = None;
+        self.menu.input_changed();
+        self.record_edit(EditKind::Replace);
+    }
+
+    /// ↑ / Ctrl+↑: step back through the sent messages of the current session.
+    pub(super) fn history_up(&mut self, cx: &App) {
+        let Some(source) = self.input_history.as_ref() else {
+            return;
+        };
+        let messages = source(cx);
+        let Some(last) = messages.len().checked_sub(1) else {
+            return;
+        };
+        // A carried index can point past a freshly opened session's history;
+        // clamp it to the newest entry instead of indexing out of bounds.
+        let index = self
+            .history_index
+            .map_or(last, |index| index.saturating_sub(1))
+            .min(last);
+        self.history_index = Some(index);
+        self.load_draft(messages[index].clone());
+    }
+
+    /// ↓ / Ctrl+↓: step forward again, clearing the draft past the newest one.
+    pub(super) fn history_down(&mut self, cx: &App) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        let messages = self
+            .input_history
+            .as_ref()
+            .map_or_else(Vec::new, |source| source(cx));
+        let next = index + 1;
+        if next >= messages.len() {
+            self.history_index = None;
+            self.load_draft(String::new());
+        } else {
+            self.history_index = Some(next);
+            self.load_draft(messages[next].clone());
+        }
+    }
+
+    /// Ctrl+Backspace: delete the word (and any spaces) before the caret.
+    pub(super) fn delete_word_before_cursor(&mut self) {
+        if self.caret == 0 {
+            return;
+        }
+        let start = find_word_start(&self.text, self.caret);
+        if start < self.caret {
+            self.replace(start..self.caret, "");
+        }
+    }
+
+    /// Ctrl+← / Ctrl+→: jump to the neighbouring word boundary.
+    pub(super) fn cursor_word_left(&mut self, extend_selection: bool) {
+        let offset = find_word_start(&self.text, self.caret);
+        self.move_caret(offset, extend_selection);
+    }
+
+    pub(super) fn cursor_word_right(&mut self, extend_selection: bool) {
+        let offset = find_word_end(&self.text, self.caret);
+        self.move_caret(offset, extend_selection);
     }
 
     fn masked(&self) -> bool {
@@ -322,11 +473,15 @@ impl Prompt {
             self.pick(command, args.to_owned(), window, cx);
             return;
         }
-        if self.busy() || self.text.trim().is_empty() {
+        if self.busy() || (self.text.trim().is_empty() && self.images.is_empty()) {
             return;
         }
 
         let text = std::mem::take(&mut self.text);
+        // The draft context ends here: sent text stays reachable through the
+        // ↑/↓ message history, not the edit history.
+        self.history.clear();
+        self.history_index = None;
         self.reset_editing();
         cx.emit(Submitted(text));
         cx.notify();
@@ -341,6 +496,9 @@ impl Prompt {
     ) {
         if self.menu.consumes_draft() {
             self.text.clear();
+            self.images.clear();
+            self.history.clear();
+            self.history_index = None;
             self.reset_editing();
         }
         self.menu.dismiss(&self.text);
@@ -387,6 +545,7 @@ impl Prompt {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll_wheel(cx.listener(Self::scroll))
+            .children(self.render_attachments(cx))
             .child(Editor(cx.entity()))
     }
 
@@ -397,7 +556,7 @@ impl Prompt {
         let can_send = !searching
             && (!self.busy()
                 || (self.agent_modes.is_none() && self.menu.submit(&self.text).is_some()))
-            && !self.text.trim().is_empty();
+            && (!self.text.trim().is_empty() || self.has_images());
         // Apply italics to the resolved family so the system font fallback retains the style.
         let font = window.text_style().font();
         let text_system = cx.text_system();

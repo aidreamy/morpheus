@@ -9,8 +9,8 @@ use morpheus::harness::{
     ContextManagerState, HarnessEvent, PermissionAction, context::ContextItem,
     events::ToastVariant as HarnessToastVariant,
 };
-use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
+use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc};
@@ -54,7 +54,7 @@ impl Turn {
 }
 
 impl Chat {
-    pub(super) fn run_turn(&mut self, input: String, cx: &mut Context<Self>) {
+    pub(super) fn run_turn(&mut self, input: String, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
         let config = self.config.clone();
         let context = self.context.clone();
         let session_id = self.session.id.clone();
@@ -82,6 +82,12 @@ impl Chat {
 
         let worker = agent_runtime().spawn(async move {
             let mut assembly = config.assembly(selected_mode, context, Some(session_id.clone()));
+            // Attached images ride the user turn (transport-only); the harness
+            // moves them onto the context manager at loop start.
+            assembly.user_images = images
+                .iter()
+                .map(|png| aiface::connector::ImageBlock::png(png))
+                .collect();
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));
@@ -300,11 +306,7 @@ impl Chat {
                     .reply
                     .message_id()
                     .and_then(|id| self.session.messages.iter().find(|m| m.id == id))
-                    .is_some_and(|m| {
-                        m.parts
-                            .iter()
-                            .any(|part| matches!(part, Part::Text(_)))
-                    });
+                    .is_some_and(|m| m.parts.iter().any(|part| matches!(part, Part::Text(_))));
                 if !streamed_text
                     && let Some(ContextItem::Closure { content, .. }) = context.items.back()
                     && !content.trim().is_empty()
@@ -490,4 +492,3 @@ impl Chat {
         cx.notify();
     }
 }
-

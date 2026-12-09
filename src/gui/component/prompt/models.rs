@@ -4,7 +4,7 @@ use std::time::Duration;
 use gpui::{
     Context, CursorStyle, Div, MouseButton, Stateful, Window, div, prelude::*, px, relative,
 };
-use morpheus::{ModelEntry, assembly::agent_runtime, models};
+use morpheus::{ModelEntry, assembly::agent_runtime, models, util::edit_history::EditHistory};
 
 use super::{Prompt, layout::LINE_HEIGHT};
 use crate::{keymap::ChooseModel, theme};
@@ -13,6 +13,10 @@ pub(super) struct Draft {
     text: String,
     anchor: usize,
     caret: usize,
+    /// The draft's edit history, parked here while the search field owns the
+    /// prompt: the picker search has no undo history of its own.
+    history: EditHistory,
+    history_index: Option<usize>,
 }
 
 impl Prompt {
@@ -31,6 +35,8 @@ impl Prompt {
             text: std::mem::take(&mut self.text),
             anchor: self.anchor,
             caret: self.caret,
+            history: std::mem::take(&mut self.history),
+            history_index: self.history_index.take(),
         });
         self.reset_editing();
         cx.notify();
@@ -76,6 +82,8 @@ impl Prompt {
         self.text = draft.text;
         self.anchor = draft.anchor;
         self.caret = draft.caret;
+        self.history = draft.history;
+        self.history_index = draft.history_index;
         true
     }
 

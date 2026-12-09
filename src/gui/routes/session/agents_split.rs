@@ -137,7 +137,9 @@ impl AgentPane {
             prompt.set_initial_mode(mode);
         });
         match self {
-            Self::Morpheus(chat) => chat.update(cx, |chat, cx| chat.submit(text.to_owned(), cx)),
+            Self::Morpheus(chat) => {
+                chat.update(cx, |chat, cx| chat.submit(text.to_owned(), Vec::new(), cx))
+            }
             Self::External(pane) => pane.update(cx, |pane, cx| pane.submit(text, cx)),
         }
     }

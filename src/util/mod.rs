@@ -1,5 +1,8 @@
 pub mod const_str;
+pub mod edit_history;
+pub mod image_attach;
 pub mod logger;
+pub mod word_ops;
 
 use tiktoken_rs::CoreBPE;
 use tiktoken_rs::tokenizer::{Tokenizer, get_tokenizer};

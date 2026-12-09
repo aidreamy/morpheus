@@ -173,6 +173,15 @@ impl EditHistory {
         }
     }
 
+    /// Seed the mirror with a surface's starting text (a prefilled form field)
+    /// without creating an undo step: the first edit still undoes back to
+    /// this state instead of to an empty draft.
+    pub fn seed(&mut self, text: String, cursor: usize) {
+        *self = Self::new();
+        self.current.text = text;
+        self.current.cursor = cursor;
+    }
+
     /// Record a draft mutation. `text`/`cursor` are the POST-mutation
     /// state; the pre-edit mirror becomes the undo target.
     ///
@@ -543,6 +552,17 @@ mod tests {
         let mut history = EditHistory::new();
         assert_eq!(history.undo(), UndoOutcome::Noop);
         assert_eq!(history.redo(), RedoOutcome::Noop);
+    }
+
+    #[test]
+    fn seed_is_the_first_undo_target() {
+        let mut history = EditHistory::new();
+        history.seed("nome atual".into(), 10);
+        assert_eq!(history.undo(), UndoOutcome::Noop);
+
+        history.record_text("nome atual!".into(), 11, EditKind::Type);
+        assert_eq!(history.undo(), UndoOutcome::Step);
+        assert_eq!(text_of(&history), "nome atual");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, UTF16Selection,
     Window,
 };
+use morpheus::util::edit_history::EditKind;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{Prompt, layout::LINE_HEIGHT};
@@ -83,81 +84,112 @@ impl Prompt {
 
         let selection = self.selection();
 
-        if modifiers == Modifiers::secondary_key() {
-            match key.key.as_str() {
-                "a" => self.select_all(),
-                "home" | "end" => {
-                    self.move_caret(
-                        if key.key == "home" {
-                            0
+        // The Windows/Linux "secondary" modifier IS Ctrl, so these guards must
+        // share one match: an earlier Ctrl-only match would swallow the
+        // Ctrl+word/history chords before they were reached. On macOS the
+        // secondary modifier is Cmd, which keeps Cmd+C/V/Z as the familiar
+        // shortcuts while Ctrl/Alt variants still work for the TUI chords.
+        let secondary = modifiers.secondary() && !modifiers.alt;
+        let control = modifiers.control && !modifiers.platform && !modifiers.alt;
+        let alt = modifiers.alt && !modifiers.control && !modifiers.platform;
+        match key.key.as_str() {
+            "a" if secondary || control => self.select_all(),
+            "home" | "end" if secondary => self.move_caret(
+                if key.key == "home" {
+                    0
+                } else {
+                    self.text.len()
+                },
+                false,
+            ),
+            "c" | "x" if secondary => {
+                if !selection.is_empty() {
+                    if !self.masked() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            self.text[selection.clone()].into(),
+                        ));
+                    }
+                    if key.key == "x" {
+                        self.replace(selection, "");
+                    }
+                } else if key.key == "c" {
+                    // Readline-style kill: with nothing selected Ctrl+C wipes
+                    // the draft as one atomic, undoable step.
+                    self.replace(0..self.text.len(), "");
+                }
+            }
+            "v" if secondary => self.paste_clipboard(cx),
+            // Cmd+Shift+Z on macOS, Ctrl+Shift+Z on Windows/Linux, Ctrl+Y.
+            "z" if (secondary || control) && modifiers.shift => self.redo(),
+            "z" if secondary || control => self.undo(),
+            "y" if secondary || control => self.redo(),
+            // Ctrl+Backspace, and Option+Backspace on macOS.
+            "backspace" if control || alt => self.delete_word_before_cursor(),
+            "left" if control => self.cursor_word_left(modifiers.shift),
+            "right" if control => self.cursor_word_right(modifiers.shift),
+            "up" if control && !modifiers.shift => self.history_up(cx),
+            "down" if control && !modifiers.shift => self.history_down(cx),
+            // Ctrl+J and Ctrl/Alt+Enter insert a newline (Enter alone sends).
+            "j" | "enter" if control || alt => self.replace(selection, "\n"),
+            "enter" if modifiers.shift && self.marked.is_none() && !self.single_line() => {
+                self.replace(selection, "\n");
+            }
+            "backspace" | "delete"
+                if !modifiers.control && !modifiers.platform && !modifiers.alt =>
+            {
+                let range = if !selection.is_empty() {
+                    selection
+                } else if key.key == "backspace" {
+                    self.previous_boundary()..self.caret
+                } else {
+                    self.caret..self.next_boundary()
+                };
+                self.replace(range, "");
+            }
+            "left" | "right" | "up" | "down" | "home" | "end"
+                if !modifiers.control && !modifiers.platform && !modifiers.alt =>
+            {
+                // Message history takes over only at the matching edge of the
+                // draft (TUI contract): inside the text the arrows keep moving
+                // the caret.
+                if matches!(key.key.as_str(), "up" | "down") && !modifiers.shift {
+                    let down = key.key == "down";
+                    let at_edge = self
+                        .current_layout()
+                        .is_none_or(|layout| layout.move_vertical(self.caret, down) == self.caret);
+                    if at_edge && self.input_history.is_some() {
+                        if down {
+                            self.history_down(cx);
                         } else {
-                            self.text.len()
+                            self.history_up(cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
+                let next = match key.key.as_str() {
+                    "home" | "end" => self.current_layout().map_or_else(
+                        || {
+                            if key.key == "home" {
+                                0
+                            } else {
+                                self.text.len()
+                            }
                         },
-                        false,
-                    );
-                }
-                "c" | "x" => {
-                    if !selection.is_empty() {
-                        if !self.masked() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.text[selection.clone()].into(),
-                            ));
-                        }
-                        if key.key == "x" {
-                            self.replace(selection, "");
-                        }
-                    }
-                }
-                "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.replace(self.replacement_range(None), &text);
-                    }
-                }
-                _ => return,
+                        |layout| layout.line_edge(self.caret, key.key == "end"),
+                    ),
+                    "up" | "down" => self.current_layout().map_or(self.caret, |layout| {
+                        layout.move_vertical(self.caret, key.key == "down")
+                    }),
+                    "left" if modifiers.shift || selection.is_empty() => self.previous_boundary(),
+                    "right" if modifiers.shift || selection.is_empty() => self.next_boundary(),
+                    "left" => selection.start,
+                    _ => selection.end,
+                };
+                self.move_caret(next, modifiers.shift);
             }
-        } else if !modifiers.control && !modifiers.platform && !modifiers.alt {
-            match key.key.as_str() {
-                "enter" if modifiers.shift && self.marked.is_none() && !self.single_line() => {
-                    self.replace(selection, "\n");
-                }
-                "backspace" | "delete" => {
-                    let range = if !selection.is_empty() {
-                        selection
-                    } else if key.key == "backspace" {
-                        self.previous_boundary()..self.caret
-                    } else {
-                        self.caret..self.next_boundary()
-                    };
-                    self.replace(range, "");
-                }
-                "left" | "right" | "up" | "down" | "home" | "end" => {
-                    let next = match key.key.as_str() {
-                        "home" | "end" => self.current_layout().map_or_else(
-                            || {
-                                if key.key == "home" {
-                                    0
-                                } else {
-                                    self.text.len()
-                                }
-                            },
-                            |layout| layout.line_edge(self.caret, key.key == "end"),
-                        ),
-                        "up" | "down" => self.current_layout().map_or(self.caret, |layout| {
-                            layout.move_vertical(self.caret, key.key == "down")
-                        }),
-                        "left" if modifiers.shift || selection.is_empty() => {
-                            self.previous_boundary()
-                        }
-                        "right" if modifiers.shift || selection.is_empty() => self.next_boundary(),
-                        "left" => selection.start,
-                        _ => selection.end,
-                    };
-                    self.move_caret(next, modifiers.shift);
-                }
-                _ => return,
-            }
-        } else {
-            return;
+            _ => return,
         }
 
         cx.stop_propagation();
@@ -215,7 +247,7 @@ impl Prompt {
         }
     }
 
-    fn move_caret(&mut self, offset: usize, extend_selection: bool) {
+    pub(super) fn move_caret(&mut self, offset: usize, extend_selection: bool) {
         self.caret = offset;
         if !extend_selection {
             self.anchor = offset;
@@ -244,7 +276,7 @@ impl Prompt {
             .unwrap_or_else(|| self.selection())
     }
 
-    fn replace(&mut self, range: Range<usize>, text: &str) {
+    pub(super) fn replace(&mut self, range: Range<usize>, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = if self.masked() {
             text.chars()
@@ -263,6 +295,16 @@ impl Prompt {
         }
         self.marked = None;
         self.move_caret(end, false);
+        self.history_index = None;
+        // One visible action is one undo step: a typed character (including a
+        // typed newline) joins the coalesced typing flow, a deletion joins it
+        // too, while a multi-character insert (paste) stays atomic.
+        let kind = match text.chars().count() {
+            0 => EditKind::Delete,
+            1 => EditKind::Type,
+            _ => EditKind::Paste,
+        };
+        self.record_edit(kind);
     }
 }
 
@@ -333,7 +375,10 @@ impl EntityInputHandler for Prompt {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace(self.replacement_range(range), text);
+        // Native paste (and IME commit) lands here. An image location becomes
+        // an attachment instead of text; everything else is a normal insert.
+        let range = self.replacement_range(range);
+        self.paste_text(range, text, cx);
         cx.notify();
     }
 

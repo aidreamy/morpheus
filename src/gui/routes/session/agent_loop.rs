@@ -54,22 +54,23 @@ impl Turn {
     }
 }
 
+pub(super) enum TurnInput {
+    Composer { text: String, images: Vec<Vec<u8>> },
+    GitHub(Box<(GitHubTurnTarget, ReportHandoff)>),
+}
+
 impl Chat {
-    pub(super) fn run_turn(
-        &mut self,
-        input: String,
-        report: Option<(GitHubTurnTarget, ReportHandoff)>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn run_turn(&mut self, input: TurnInput, cx: &mut Context<Self>) {
         let config = self.config.clone();
         let context = self.context.clone();
         let session_id = self.session.id.clone();
         let is_agent_pane = self.is_agent_pane;
         let usage_session = session_id.clone();
-        let selected_mode = report
-            .as_ref()
-            .map_or_else(|| self.prompt.read(cx).mode(), |(target, _)| target.mode);
-        let dispatching_report = report.is_some();
+        let selected_mode = match &input {
+            TurnInput::Composer { .. } => self.prompt.read(cx).mode(),
+            TurnInput::GitHub(report) => report.0.mode,
+        };
+        let dispatching_report = matches!(input, TurnInput::GitHub(_));
         let has_report =
             dispatching_report || context.as_ref().is_some_and(issues::has_report_context);
         let (prepare_report, prepared_report) = oneshot::channel();
@@ -95,6 +96,14 @@ impl Chat {
 
         let worker = agent_runtime().spawn(async move {
             let mut assembly = config.assembly(selected_mode, context, Some(session_id.clone()));
+            // Attached images ride the user turn (transport-only); the harness
+            // moves them onto the context manager at loop start.
+            if let TurnInput::Composer { images, .. } = &input {
+                assembly.user_images = images
+                    .iter()
+                    .map(|png| aiface::connector::ImageBlock::png(png))
+                    .collect();
+            }
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));
@@ -129,41 +138,44 @@ impl Chat {
             if has_report {
                 harness = issues::guard_harness(harness, dispatching_report);
             }
-            let input = if let Some((target, report)) = report {
-                let verified = tokio::select! {
-                    biased;
-                    _ = cancel_assembly.notified() => return,
-                    verified = report.model_input() => verified,
-                };
-                let evidence = match verified {
-                    Ok(evidence) => evidence,
-                    Err(message) => {
-                        let _ = event_tx.send(HarnessEvent::Error {
-                            message,
-                            context: None,
-                            checkup_verdict: None,
-                        });
+            let input = match input {
+                TurnInput::Composer { text, .. } => text,
+                TurnInput::GitHub(report) => {
+                    let (target, report) = *report;
+                    let title = report.title();
+                    let verified = tokio::select! {
+                        biased;
+                        _ = cancel_assembly.notified() => return,
+                        verified = report.model_input() => verified,
+                    };
+                    let evidence = match verified {
+                        Ok(evidence) => evidence,
+                        Err(message) => {
+                            let _ = event_tx.send(HarnessEvent::Error {
+                                message,
+                                context: None,
+                                checkup_verdict: None,
+                            });
+                            return;
+                        }
+                    };
+                    let (accepted, decision) = oneshot::channel();
+                    if prepare_report.send((target, title, accepted)).is_err() {
                         return;
                     }
-                };
-                let (accepted, decision) = oneshot::channel();
-                if prepare_report.send((target, input, accepted)).is_err() {
-                    return;
-                }
-                match decision.await {
-                    Ok(Ok(())) if !stop.load(Ordering::Relaxed) => evidence,
-                    Ok(Err(message)) => {
-                        let _ = event_tx.send(HarnessEvent::Error {
-                            message: String::from(message),
-                            context: None,
-                            checkup_verdict: None,
-                        });
-                        return;
+                    match decision.await {
+                        Ok(Ok(())) if !stop.load(Ordering::Relaxed) => evidence,
+                        Ok(Err(message)) => {
+                            let _ = event_tx.send(HarnessEvent::Error {
+                                message: String::from(message),
+                                context: None,
+                                checkup_verdict: None,
+                            });
+                            return;
+                        }
+                        _ => return,
                     }
-                    _ => return,
                 }
-            } else {
-                input
             };
             run_assembled_loop(
                 &mut harness,

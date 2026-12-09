@@ -6,7 +6,7 @@ use morpheus::{
     harness::Mode,
 };
 
-use super::Chat;
+use super::{Chat, TurnInput};
 use crate::routes::settings::github::credential_revision;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -68,6 +68,9 @@ impl Chat {
         if self.is_busy() || self.attention().is_some() {
             return Err("Use an idle Ask or Build chat and finish any pending requests.");
         }
+        if self.prompt.read(cx).has_images() {
+            return Err("Send or remove the pending image attachments before reviewing a report.");
+        }
         if !matches!(self.prompt.read(cx).main_mode(), Mode::Ask | Mode::Build) {
             return Err("Switch the chat to Ask or Build to send reports.");
         }
@@ -93,7 +96,7 @@ impl Chat {
         }
         let mut target = target;
         target.session.clone_from(&self.session.id);
-        self.run_turn(report.title(), Some((target, report)), cx);
+        self.run_turn(TurnInput::GitHub(Box::new((target, report))), cx);
         Ok(())
     }
 
@@ -106,7 +109,10 @@ impl Chat {
         if self.turn.as_ref().is_none_or(|turn| turn.stopping) {
             return Err("Report sending was cancelled.");
         }
-        if self.attention().is_some() || self.github_destination(cx).as_ref() != Some(target) {
+        if self.attention().is_some()
+            || self.prompt.read(cx).has_images()
+            || self.github_destination(cx).as_ref() != Some(target)
+        {
             return Err("The chat changed before the report could be sent. Review it again.");
         }
         self.record_submission(title);

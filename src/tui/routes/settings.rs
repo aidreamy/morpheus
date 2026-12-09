@@ -115,7 +115,6 @@ enum ChoiceInput {
     Editor,
     GitHubRepository,
     GitHubAccount,
-    GitHubToken,
     /// Skill-directories input (`setup.skills.dirs`).
     Skills,
     /// Comma-separated WhatsApp allowlist (`setup.whatsapp.contacts` /
@@ -287,14 +286,8 @@ const INTEGRATIONS: SettingsSection = SettingsSection {
         SettingsItem {
             id: "github_account",
             label: "GitHub account",
-            description: "Sign in through GitHub to give /issues access to selected repositories",
+            description: "GitHub credentials for /issues. Stored in the OS keyring",
             kind: SettingKind::Choice(ChoiceInput::GitHubAccount),
-        },
-        SettingsItem {
-            id: "github_token",
-            label: "GitHub access token",
-            description: "Read-only Issues and Pull requests access. Stored in the OS keyring",
-            kind: SettingKind::Choice(ChoiceInput::GitHubToken),
         },
         SettingsItem {
             id: "github_approval",
@@ -452,7 +445,11 @@ fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
         } else {
             setup.github.repository.clone()
         }),
-        "github_account" | "github_token" => Some("Configure".into()),
+        "github_account" => Some(if morpheus::github::oauth::sign_in_available() {
+            "Login or token".into()
+        } else {
+            "Access token".into()
+        }),
         "editor" => Some(if setup.editor.trim().is_empty() {
             "auto (nvim › vim › nano)".into()
         } else {
@@ -992,7 +989,6 @@ pub enum SettingsAction {
     OpenEditorInput,
     OpenGitHubRepositoryInput,
     OpenGitHubAccount,
-    OpenGitHubTokenInput,
     ToggleGitHubApproval,
     /// Open the skill-directories input box (Settings → Skill directories;
     /// setup.json `skills.dirs`). Blank = the `~/.skills` default.
@@ -1237,9 +1233,6 @@ impl SettingsView {
                     }
                     SettingKind::Choice(ChoiceInput::GitHubAccount) => {
                         return Some(SettingsAction::OpenGitHubAccount);
-                    }
-                    SettingKind::Choice(ChoiceInput::GitHubToken) => {
-                        return Some(SettingsAction::OpenGitHubTokenInput);
                     }
                     SettingKind::Switch(SwitchAction::GitHubAlwaysAsk) => {
                         return Some(SettingsAction::ToggleGitHubApproval);
@@ -2423,7 +2416,6 @@ mod tests {
                 cat("lsp"),
                 cat("github_repository"),
                 cat("github_account"),
-                cat("github_token"),
                 cat("github_approval"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
@@ -2477,7 +2469,6 @@ mod tests {
                 cat("lsp"),
                 cat("github_repository"),
                 cat("github_account"),
-                cat("github_token"),
                 cat("github_approval"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
@@ -2607,6 +2598,28 @@ mod tests {
         assert!(all.contains("Anthropic cache TTL: 1h30m"));
         assert!(all.contains("OpenAI cache retention: 24h"));
         assert!(!all.contains("✗ Anthropic cache TTL"));
+    }
+
+    #[test]
+    fn github_account_keeps_manual_credentials_available_in_every_build() {
+        let mut setup = Setup::default();
+        let row = SettingsRow::Category(catalog_index("github_account"));
+        let mut view = SettingsView::new();
+        view.selection.selected_index = selectable_rows(&setup)
+            .iter()
+            .position(|candidate| *candidate == row)
+            .unwrap();
+
+        let value = cache_choice_value("github_account", &setup);
+        assert_eq!(
+            view.activate_selected(&mut setup),
+            Some(SettingsAction::OpenGitHubAccount)
+        );
+        if morpheus::github::oauth::sign_in_available() {
+            assert_eq!(value.as_deref(), Some("Login or token"));
+        } else {
+            assert_eq!(value.as_deref(), Some("Access token"));
+        }
     }
 
     #[test]

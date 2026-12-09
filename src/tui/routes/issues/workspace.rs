@@ -22,7 +22,7 @@ async fn read_token() -> Result<Option<String>, Problem> {
         Err(error) => {
             use morpheus::github::oauth::OAuthError;
             let (title, next_step) = match error {
-                OAuthError::Reconnect | OAuthError::InvalidClientId => (
+                OAuthError::Reconnect => (
                     "GitHub account needs attention",
                     "Reconnect your account in /settings → Integrations.",
                 ),

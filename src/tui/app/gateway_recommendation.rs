@@ -250,8 +250,17 @@ impl App {
             });
             return;
         }
+        let check_github_session = provider == GITHUB_DEVICE_SIGN_IN
+            && matches!(
+                self.dialog.current().map(|d| &d.dialog_type),
+                Some(DialogType::ApiKeyInput { .. })
+            );
         self.show_device_login(provider);
-        self.start_provider_device_login(provider);
+        if check_github_session {
+            self.check_github_session();
+        } else {
+            self.start_provider_device_login(provider);
+        }
     }
 
     pub(super) fn show_device_login(&mut self, provider: &str) {
@@ -316,14 +325,16 @@ impl App {
             // to collect, so both have served their purpose. (The box was
             // PUSHED, not swapped in, so the input is still there.)
             self.dialog.pop();
+            if provider == GITHUB_DEVICE_SIGN_IN
+                && matches!(self.dialog.current().map(|d| &d.dialog_type),
+                    Some(DialogType::ProviderKeyChoice { provider: account, .. }) if account == provider)
+            {
+                self.dialog.pop();
+            }
             if matches!(
                 self.dialog.current().map(|d| &d.dialog_type),
                 Some(DialogType::ApiKeyInput { provider: input_provider, .. })
                     if input_provider == provider
-            ) || matches!(
-                self.dialog.current().map(|d| &d.dialog_type),
-                Some(DialogType::ProviderKeyChoice { provider: account, .. })
-                    if provider == GITHUB_DEVICE_SIGN_IN && account == provider
             ) {
                 self.dialog.pop();
             }

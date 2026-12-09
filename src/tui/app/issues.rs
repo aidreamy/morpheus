@@ -190,21 +190,17 @@ impl App {
         });
     }
 
-    pub(super) fn open_github_token_input(&mut self) {
+    pub(super) fn open_github_account(&mut self) {
         self.dialog.show(DialogType::ApiKeyInput {
-            provider: "GitHub Issues".into(),
+            provider: GITHUB_DEVICE_SIGN_IN.into(),
             env_var: GITHUB_TOKEN_KEY.into(),
             input: String::new(),
             cursor_pos: 0,
-            device_login: false,
+            device_login: super::providers::provider_has_device_login(GITHUB_DEVICE_SIGN_IN),
         });
     }
 
-    pub(super) fn open_github_account(&mut self) {
-        if !self.github_account_action_available() {
-            return;
-        }
-        self.show_device_login(GITHUB_DEVICE_SIGN_IN);
+    pub(super) fn check_github_session(&mut self) {
         self.gateway_signing_in = true;
         let tx = self.gateway_event_tx.clone();
         self.tokio_handle.spawn(async move {
@@ -228,13 +224,19 @@ impl App {
                     provider: GITHUB_DEVICE_SIGN_IN.into(),
                     env_var: GITHUB_TOKEN_KEY.into(),
                 });
+                if let Some(dialog) = self.dialog.current_mut() {
+                    dialog.selected = 1;
+                }
             }
             Err(error) => self.provider_login_failed(GITHUB_DEVICE_SIGN_IN, &error.to_string()),
         }
     }
 
     pub(super) fn disconnect_github_account(&mut self) {
-        if !self.github_account_action_available() {
+        if self.gateway_signing_in {
+            self.github_setting_feedback(Err(
+                "A sign-in or disconnect is already in progress.".into()
+            ));
             return;
         }
         self.dialog.pop();
@@ -246,15 +248,6 @@ impl App {
             let _ = tx
                 .send(super::gateway_recommendation::DeviceSignInEvent::GitHubDisconnected(result));
         });
-    }
-
-    fn github_account_action_available(&mut self) -> bool {
-        if self.gateway_signing_in {
-            return self.github_setting_feedback(Err(
-                "A sign-in or disconnect is already in progress.".into(),
-            ));
-        }
-        true
     }
 
     pub(super) fn github_account_disconnected(&mut self, result: Result<(), oauth::OAuthError>) {

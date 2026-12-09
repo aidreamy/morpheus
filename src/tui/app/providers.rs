@@ -87,6 +87,8 @@ impl App {
 /// construction sites (first open, overwrite) agree without state.
 pub(super) fn provider_has_device_login(provider: &str) -> bool {
     matches!(provider, "charm" | "copilot")
+        || (provider == crate::routes::issues::GITHUB_DEVICE_SIGN_IN
+            && morpheus::github::oauth::sign_in_available())
 }
 
 pub(super) use morpheus::providers::save_provider_api_key;

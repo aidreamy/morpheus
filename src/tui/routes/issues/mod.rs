@@ -131,7 +131,11 @@ impl From<SourceProblem> for Problem {
         let (title, next_step) = match problem {
             AccountRequired => (
                 "No GitHub account connected",
-                "Connect your GitHub account in /settings → Integrations.",
+                if morpheus::github::oauth::sign_in_available() {
+                    "Connect your GitHub account in /settings → Integrations."
+                } else {
+                    "Add an access token under GitHub account in /settings → Integrations."
+                },
             ),
             CredentialsRejected => (
                 "GitHub rejected the credentials",

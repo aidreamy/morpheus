@@ -13,21 +13,16 @@ use super::GitHubClient;
 const DEVICE_URL: &str = "https://github.com/login/device/code";
 const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 pub const VERIFICATION_URL: &str = "https://github.com/login/device";
-const CLIENT_ID_ENV: &str = "MORPHEUS_GITHUB_CLIENT_ID";
+const BUILD_CLIENT_ID: Option<&str> = option_env!("MORPHEUS_GITHUB_CLIENT_ID");
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
-static CLIENT_ID: OnceLock<Option<String>> = OnceLock::new();
 static OAUTH_TRANSPORT: OnceLock<Option<Client>> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum OAuthError {
-    #[error(
-        "Set MORPHEUS_GITHUB_CLIENT_ID to the client ID of a GitHub App with Device Flow enabled."
-    )]
-    MissingClientId,
-    #[error("The GitHub App client ID is invalid.")]
-    InvalidClientId,
+    #[error("GitHub sign-in is unavailable in this build.")]
+    UnavailableInBuild,
     #[error("GitHub could not be reached. Check your connection and try again.")]
     Connection,
     #[error("GitHub sign-in is temporarily unavailable. Try again.")]
@@ -128,36 +123,29 @@ fn valid_credential(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn client_id_from_environment() -> Option<String> {
-    std::env::var(CLIENT_ID_ENV).ok().or_else(|| {
-        option_env!("MORPHEUS_GITHUB_CLIENT_ID")
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-    })
-}
-
 /// Initialize GitHub App sign-in before loading any checkout `.env`.
 pub fn capture_launch_configuration() {
-    CLIENT_ID.get_or_init(client_id_from_environment);
-    if configured_client_id().is_ok_and(|id| id.is_some()) {
+    if sign_in_available() {
         // Reqwest reads proxy and certificate configuration when the clients are built.
         let _ = http_client();
         let _ = GitHubClient::live_transport();
     }
 }
 
-fn configured_client_id() -> Result<Option<String>, OAuthError> {
-    CLIENT_ID
-        .get_or_init(client_id_from_environment)
-        .as_ref()
-        .map(|value| {
-            let id = value.trim();
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
-                return Err(OAuthError::InvalidClientId);
-            }
-            Ok(id.to_owned())
-        })
-        .transpose()
+pub fn sign_in_available() -> bool {
+    configured_client_id().is_some()
+}
+
+fn configured_client_id() -> Option<&'static str> {
+    valid_client_id(BUILD_CLIENT_ID?)
+}
+
+fn valid_client_id(value: &str) -> Option<&str> {
+    (value.bytes().any(|b| b.is_ascii_alphabetic())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.'))
+    .then_some(value)
 }
 
 fn http_client() -> Result<Client, OAuthError> {
@@ -226,12 +214,12 @@ async fn exchange<T: DeserializeOwned>(
 
 impl DeviceAuthorization {
     pub async fn begin() -> Result<Self, OAuthError> {
-        let client_id = configured_client_id()?.ok_or(OAuthError::MissingClientId)?;
+        let client_id = configured_client_id().ok_or(OAuthError::UnavailableInBuild)?;
         Self::start(
             http_client()?,
             Url::parse(DEVICE_URL).expect("fixed GitHub device endpoint"),
             Url::parse(TOKEN_URL).expect("fixed GitHub token endpoint"),
-            client_id,
+            client_id.to_owned(),
         )
         .await
     }
@@ -391,9 +379,9 @@ async fn session_lock() -> Result<File, OAuthError> {
 }
 
 pub async fn has_session() -> Result<bool, OAuthError> {
-    let client_id = configured_client_id()?.ok_or(OAuthError::MissingClientId)?;
+    let client_id = configured_client_id().ok_or(OAuthError::UnavailableInBuild)?;
     keyring_task(
-        move || match entry(&client_id).and_then(|entry| entry.get_password()) {
+        move || match entry(client_id).and_then(|entry| entry.get_password()) {
             Ok(_) => Ok(true),
             Err(keyring::Error::NoEntry) => Ok(false),
             Err(_) => Err(OAuthError::Keyring),
@@ -403,10 +391,10 @@ pub async fn has_session() -> Result<bool, OAuthError> {
 }
 
 pub async fn disconnect() -> Result<(), OAuthError> {
-    let client_id = configured_client_id()?.ok_or(OAuthError::MissingClientId)?;
+    let client_id = configured_client_id().ok_or(OAuthError::UnavailableInBuild)?;
     let _lock = session_lock().await?;
     keyring_task(
-        move || match entry(&client_id).and_then(|entry| entry.delete_credential()) {
+        move || match entry(client_id).and_then(|entry| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err(OAuthError::Keyring),
         },
@@ -415,11 +403,10 @@ pub async fn disconnect() -> Result<(), OAuthError> {
 }
 
 pub async fn access_token() -> Result<Option<String>, OAuthError> {
-    let Some(client_id) = configured_client_id()? else {
+    let Some(client_id) = configured_client_id() else {
         return Ok(None);
     };
-    let id = client_id.clone();
-    let Some(session) = keyring_task(move || load_session(&id)).await? else {
+    let Some(session) = keyring_task(move || load_session(client_id)).await? else {
         return Ok(None);
     };
     if session.access_expires_at > Utc::now().timestamp() {
@@ -432,10 +419,9 @@ pub async fn access_token() -> Result<Option<String>, OAuthError> {
         .map_err(|_| OAuthError::Unavailable)?
 }
 
-async fn renew_session(client_id: String) -> Result<Option<String>, OAuthError> {
+async fn renew_session(client_id: &'static str) -> Result<Option<String>, OAuthError> {
     let _lock = session_lock().await?;
-    let id = client_id.clone();
-    let Some(session) = keyring_task(move || load_session(&id)).await? else {
+    let Some(session) = keyring_task(move || load_session(client_id)).await? else {
         return Ok(None);
     };
     if session.access_expires_at > Utc::now().timestamp() {
@@ -443,8 +429,8 @@ async fn renew_session(client_id: String) -> Result<Option<String>, OAuthError> 
     }
     let http = http_client()?;
     let token_url = Url::parse(TOKEN_URL).expect("fixed GitHub token endpoint");
-    rotate_session(session, &http, &token_url, &client_id, |session| {
-        save_session(&client_id, session)
+    rotate_session(session, &http, &token_url, client_id, |session| {
+        save_session(client_id, session)
     })
     .await
     .map(Some)
@@ -498,6 +484,15 @@ mod tests {
 
     use super::*;
     use crate::github::test_support::{Reply, serve, serve_with_quiet_period};
+
+    #[test]
+    fn build_client_id_accepts_github_app_identifiers() {
+        assert_eq!(valid_client_id("Iv1.ab123"), Some("Iv1.ab123"));
+        assert_eq!(valid_client_id("Iv23ab123"), Some("Iv23ab123"));
+        for invalid in ["", " ", "123456", "Iv1.ab 123", "Iv1.ab&scope=repo"] {
+            assert_eq!(valid_client_id(invalid), None);
+        }
+    }
 
     fn device_reply(lifetime: u64) -> Reply {
         Reply::json(json!({

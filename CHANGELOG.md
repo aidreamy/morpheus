@@ -25,8 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Sending a report to the agent](docs/usage/tui.md#sending-a-report-to-the-agent)
 
 - `/issues` can sign in through a GitHub App using Device Flow. Open
-  **GitHub account** in Settings → Integrations to connect or disconnect.
+  **GitHub account** in Settings → Integrations to paste an access token or
+  use the same **Login** button as the providers.
   Morpheus stores and renews the session through the OS keyring.
+  Official releases include the public Client ID for sign-in.
   [GitHub setup](docs/usage/setup.md#github)
 
 - Debug builds accept `--mock-issues` to open the interactive dashboard with

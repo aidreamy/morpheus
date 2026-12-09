@@ -350,24 +350,28 @@ Use `/settings` → **Integrations** → **GitHub repository** to set
 `github.repository` to `owner/repository`. An empty value uses the GitHub
 origin of the main agent's checkout.
 
-Select **GitHub account** under **Integrations** to sign in. Copy the code
-shown in the TUI and enter it on GitHub in your browser. Morpheus saves the
-session in the OS keyring and renews it when needed. Open **GitHub account**
-again to sign in with another account or remove the saved session from
-Morpheus. Revoke the app from GitHub's authorized apps settings to remove
-the authorization on GitHub as well.
+Open **GitHub account** under **Integrations**. Paste an access token with
+read access to Issues and Pull requests and press **Enter**, or select
+**Login** to sign in through the browser. Copy the code shown in the TUI
+and enter it on GitHub. Morpheus saves the session in the OS keyring and
+renews it when needed.
 
-To enable sign-in, register a GitHub App with Device Flow enabled and read
-access to Issues and Pull requests. Install it on the repositories you want
-Morpheus to access. Set `MORPHEUS_GITHUB_CLIENT_ID` to the app's public client
-ID in your terminal before starting Morpheus. Distributors can set the same
-variable at build time, including as a repository variable for GitHub release
-builds. [GitHub App setup](https://docs.github.com/en/apps/creating-github-apps/writing-code-for-a-github-app/building-a-cli-with-a-github-app)
+Select **Login** again to sign in with another account or disconnect.
+Disconnect the browser session to switch to a saved access token. Submit
+an empty token field to clear that token. To revoke the app's authorization
+on GitHub, remove it from GitHub's authorized apps settings.
 
-**GitHub access token** also accepts a token with read access to Issues and
-Pull requests. Submit an empty field to clear the saved token. Morpheus
-tries the connected account, `MORPHEUS_GITHUB_TOKEN`, the saved access token,
-`GH_TOKEN`, and `GITHUB_TOKEN`, in that order. Public repositories can use
+Install the GitHub App on the repositories you want Morpheus to access.
+The official release includes the app's public Client ID, so you can open
+**GitHub account** and sign in directly.
+
+When building your own distribution, register a GitHub App with Device Flow
+enabled and read access to Issues and Pull requests. Set
+`MORPHEUS_GITHUB_CLIENT_ID` to its public Client ID at build time. The release
+workflow reads it from a repository variable. [GitHub App setup](https://docs.github.com/en/apps/creating-github-apps/writing-code-for-a-github-app/building-a-cli-with-a-github-app)
+
+Morpheus tries the connected account, `MORPHEUS_GITHUB_TOKEN`, the saved
+access token, `GH_TOKEN`, and `GITHUB_TOKEN`, in that order. Public repositories can use
 anonymous access when no credential is configured.
 
 In **Integrations**, **Always ask for GitHub approval** is on by default.

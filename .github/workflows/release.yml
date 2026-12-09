@@ -39,6 +39,26 @@ jobs:
             exit 1
           fi
 
+      - name: Verify GitHub sign-in is configured for the official release
+        if: github.repository == 'aidreamy/morpheus'
+        shell: bash
+        env:
+          MORPHEUS_GITHUB_CLIENT_ID: ${{ vars.MORPHEUS_GITHUB_CLIENT_ID }}
+        run: |
+          if [[ ! "$MORPHEUS_GITHUB_CLIENT_ID" =~ ^[A-Za-z0-9.]+$ ]] || [[ ! "$MORPHEUS_GITHUB_CLIENT_ID" =~ [A-Za-z] ]]; then
+            echo '::error::Set the MORPHEUS_GITHUB_CLIENT_ID repository variable to the public Client ID of the official GitHub App.'
+            exit 1
+          fi
+          if ! curl --fail --silent --show-error --max-time 10 --retry 2 \
+            --header 'Accept: application/json' \
+            --data-urlencode "client_id=$MORPHEUS_GITHUB_CLIENT_ID" \
+            --data-urlencode 'scope=offline_access' \
+            https://github.com/login/device/code \
+            | jq -e '.device_code | strings | length > 0' >/dev/null; then
+            echo '::error::GitHub did not start Device Flow. Check the official GitHub App registration and Client ID.'
+            exit 1
+          fi
+
   build:
     name: ${{ matrix.platform }}-${{ matrix.arch }} (${{ matrix.variant }})
     needs: verify

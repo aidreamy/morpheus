@@ -2444,18 +2444,23 @@ impl DialogState {
                 cursor_pos,
                 device_login,
             } => {
+                let github = env_var == crate::routes::issues::GITHUB_TOKEN_KEY;
+                let (title, hint) = if github {
+                    (
+                        "GitHub access token".into(),
+                        "Empty clears the saved token".into(),
+                    )
+                } else {
+                    (format!("API Key for {provider}"), format!("({env_var})"))
+                };
                 render_text_input_dialog(
                     buf,
                     area,
                     theme,
                     now,
                     &instance.cursor,
-                    &format!("API Key for {provider}"),
-                    &if env_var == crate::routes::issues::GITHUB_TOKEN_KEY {
-                        "Empty clears the saved token".to_owned()
-                    } else {
-                        format!("({env_var})")
-                    },
+                    &title,
+                    &hint,
                     true,
                     input,
                     *cursor_pos,
@@ -2463,8 +2468,20 @@ impl DialogState {
                 // The Login button (device-OAuth providers only): rendered
                 // inside the box's bottom row, right-aligned - the same
                 // hover-swap styling the footer's update button uses.
-                if *device_login && let Some(button) = api_key_login_button_area(area, input) {
-                    draw_api_key_login_button(buf, button, theme, instance.login_hover);
+                if *device_login {
+                    if let Some(button) = api_key_login_button_area(area, input) {
+                        draw_api_key_login_button(buf, button, theme, instance.login_hover);
+                    }
+                } else if github {
+                    let rect = text_input_dialog_box(area, input, true);
+                    draw_text_line_compact(
+                        buf,
+                        "Browser login unavailable in this build",
+                        rect.x + 2,
+                        rect.bottom().saturating_sub(2),
+                        rect.width.saturating_sub(4),
+                        Style::default().fg(rgba_color(theme.text)),
+                    );
                 }
             }
             DialogType::DeviceLogin { label, phase, .. } => {

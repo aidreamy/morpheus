@@ -263,12 +263,47 @@ async fn esc_pops_the_box_but_keeps_the_flow_polling() {
 }
 
 #[tokio::test]
-async fn github_account_login_keeps_the_account_picker_until_authorized() {
+async fn github_account_uses_the_provider_input_for_both_credential_methods() {
+    use crate::routes::issues::{GITHUB_DEVICE_SIGN_IN, GITHUB_TOKEN_KEY};
+    use ratatui::{buffer::Buffer, layout::Rect};
+    use std::time::SystemTime;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.open_github_account();
+    assert!(app.handle_text_input_dialog_key(KeyCode::Char('x')));
+    assert!(matches!(
+        app.dialog.current().map(|dialog| &dialog.dialog_type),
+        Some(DialogType::ApiKeyInput { provider, env_var, input, device_login, .. })
+            if provider == GITHUB_DEVICE_SIGN_IN
+                && env_var == GITHUB_TOKEN_KEY
+                && input == "x"
+                && *device_login == morpheus::github::oauth::sign_in_available()
+    ));
+
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buffer = Buffer::empty(area);
+    app.dialog
+        .render(&mut buffer, area, &app.theme, SystemTime::now());
+    let screen: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(screen.contains("Empty clears the saved token"));
+    if morpheus::github::oauth::sign_in_available() {
+        assert!(screen.contains("Login"));
+    } else {
+        assert!(screen.contains("Browser login unavailable in this build"));
+    }
+}
+
+#[tokio::test]
+async fn github_account_login_preserves_the_token_draft_until_authorized() {
     use crate::routes::issues::GITHUB_DEVICE_SIGN_IN;
 
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".into());
+    app.open_github_account();
+    assert!(app.handle_text_input_dialog_key(KeyCode::Char('x')));
     app.show_device_login(GITHUB_DEVICE_SIGN_IN);
     app.gateway_signing_in = true;
     let tx = app.gateway_event_tx.clone();
@@ -277,6 +312,7 @@ async fn github_account_login_keeps_the_account_picker_until_authorized() {
     app.pump_gateway_events();
     assert!(!app.gateway_signing_in);
     assert!(app.is_provider_key_choice_visible());
+    assert_eq!(app.dialog.current().unwrap().selected, 1);
 
     app.show_device_login(GITHUB_DEVICE_SIGN_IN);
     app.gateway_signing_in = true;
@@ -289,6 +325,10 @@ async fn github_account_login_keeps_the_account_picker_until_authorized() {
     app.pump_gateway_events();
     assert!(!app.gateway_signing_in);
     assert!(app.is_provider_key_choice_visible());
+    assert!(matches!(
+        &app.dialog.stack[0].dialog_type,
+        DialogType::ApiKeyInput { input, .. } if input == "x"
+    ));
 
     app.show_device_login(GITHUB_DEVICE_SIGN_IN);
     app.gateway_signing_in = true;

@@ -2186,9 +2186,6 @@ impl App {
                     Some(crate::routes::settings::SettingsAction::OpenGitHubAccount) => {
                         self.open_github_account();
                     }
-                    Some(crate::routes::settings::SettingsAction::OpenGitHubTokenInput) => {
-                        self.open_github_token_input();
-                    }
                     Some(crate::routes::settings::SettingsAction::ToggleGitHubApproval) => {
                         self.toggle_github_approval();
                     }

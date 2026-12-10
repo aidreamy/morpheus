@@ -75,6 +75,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "Stop the turns running in this chat",
         usage: "/stop",
     },
+    CommandSpec {
+        name: "cwd",
+        summary: "Move a selected external agent to another working directory",
+        usage: "/cwd [<agent>|all [<path>|reset]]",
+    },
 ];
 
 /// Commands that exist in the TUI but have no meaning in a remote chat:
@@ -107,8 +112,27 @@ pub enum Action {
     Humanize(Option<bool>),
     /// Cancel the turns currently running in this chat.
     Stop,
+    /// Inspect or move an external agent instance's working directory.
+    Cwd(CwdCommand),
     /// The arguments were missing or malformed: send this usage message
     /// back to the user instead of executing anything.
+    Usage(String),
+}
+
+/// What `/cwd` asks the chat controller to do. Every arm targets ONE selected
+/// external agent instance (or all of them): the main agent is not a pane, so
+/// it has no `/cwd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CwdCommand {
+    /// `/cwd`: one line per selected instance with its directory.
+    List,
+    /// `/cwd <agent>[#n]`: report that instance's directory.
+    Status(String),
+    /// `/cwd <agent>[#n] <path>` (also `all <path>`): move there.
+    Set { target: String, path: String },
+    /// `/cwd <agent>[#n] reset` (also `all reset`): back to the workspace.
+    Reset(String),
+    /// A malformed spelling: answer with this text instead of acting.
     Usage(String),
 }
 
@@ -213,6 +237,43 @@ impl IncomingCommand {
         }
     }
 
+    /// Resolve `/cwd`'s arguments.
+    ///
+    /// The grammar needs a TARGET:
+    ///
+    /// - no arguments - list the selected instances and their directories;
+    /// - `<agent>[#n]` - report that instance;
+    /// - `<agent>[#n] <path>` - move that instance;
+    /// - `<agent>[#n] reset|off|exit` - drop its override.
+    ///
+    /// `all` stands in for the target on the mutating forms. Names are not
+    /// validated here (that needs the live roster); the handler refuses
+    /// unknown and unselected ones. `morpheus` is rejected at once: the main
+    /// agent is not a pane and never moves.
+    fn cwd_command(&self) -> CwdCommand {
+        let mut words = self.args.split_whitespace();
+        let Some(first) = words.next() else {
+            return CwdCommand::List;
+        };
+        let rest: Vec<&str> = words.collect();
+        let target = first.to_ascii_lowercase();
+        if target == "morpheus" || target.starts_with("morpheus#") {
+            return CwdCommand::Usage(
+                "`morpheus` is the main agent: it has no pane working directory. Pick a selected \
+                 external agent (send `/cwd` to list them)."
+                    .to_string(),
+            );
+        }
+        let path = rest.join(" ");
+        if path.is_empty() {
+            return CwdCommand::Status(target);
+        }
+        if matches!(path.to_ascii_lowercase().as_str(), "reset" | "off" | "exit") {
+            return CwdCommand::Reset(target);
+        }
+        CwdCommand::Set { target, path }
+    }
+
     /// Validate the arguments and resolve what to run.
     #[must_use]
     pub fn action(&self) -> Action {
@@ -252,6 +313,7 @@ impl IncomingCommand {
                     Action::Usage("`/stop` takes no arguments.".to_string())
                 }
             }
+            "cwd" => Action::Cwd(self.cwd_command()),
             "mode" => {
                 let mut words = self.args.split_whitespace();
                 match (words.next(), words.next()) {
@@ -288,7 +350,15 @@ pub fn help_text() -> String {
     for command in COMMANDS {
         text.push_str(&format!("• {} - {}\n", command.usage, command.summary));
     }
-    text.push_str("\nModes:\n");
+    text.push_str("\nWorking directories:\n");
+    if let Some(cwd) = lookup("cwd") {
+        text.push_str(&format!("• {} - {}\n", cwd.usage, cwd.summary));
+    }
+    text.push_str(
+        "• External agents start in this chat's workspace. `/cwd <agent> <path>` moves one \
+         (or `/cwd all <path>`); `/cwd` lists them and `/cwd <agent> reset` returns it.\n\n\
+         Modes:\n",
+    );
     for (name, description) in mode::ALL {
         text.push_str(&format!("• {name} - {description}\n"));
     }
@@ -528,6 +598,34 @@ mod tests {
             assert_eq!(parse(&format!("/{name}")), None);
             assert!(!help_text().contains(&format!("/{name}")));
         }
+    }
+
+    #[test]
+    fn cwd_needs_an_agent_target_and_never_reaches_the_main_agent() {
+        assert_eq!(cmd("cwd", "").action(), Action::Cwd(CwdCommand::List));
+        assert_eq!(
+            cmd("cwd", "claude").action(),
+            Action::Cwd(CwdCommand::Status("claude".into()))
+        );
+        assert_eq!(
+            cmd("cwd", "claude#2 /tmp/other project").action(),
+            Action::Cwd(CwdCommand::Set {
+                target: "claude#2".into(),
+                path: "/tmp/other project".into(),
+            }),
+            "a path with spaces is one argument"
+        );
+        assert_eq!(
+            cmd("cwd", "all reset").action(),
+            Action::Cwd(CwdCommand::Reset("all".into()))
+        );
+        match cmd("cwd", "morpheus /tmp").action() {
+            Action::Cwd(CwdCommand::Usage(message)) => {
+                assert!(message.contains("main agent"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(parse("/CWD claude"), Some(cmd("cwd", "claude")));
     }
 
     #[test]

@@ -3749,6 +3749,72 @@ fn worktree_split_app(repo: &std::path::Path) -> App {
     app
 }
 
+/// `/cwd <path>` moves ONLY the focused pane's working directory: no git
+/// checkout is created, the cwd resolution and the session metadata follow,
+/// and `/cwd reset` returns the pane to the session cwd.
+#[tokio::test]
+async fn slash_cwd_moves_the_focused_pane_and_persists_the_override() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let (_dir, repo) = worktree_test_repo();
+    let other = repo.join("other-tree");
+    std::fs::create_dir(&other).expect("temp dir");
+    let canonical = std::fs::canonicalize(&other).expect("canonical dir");
+    let mut app = worktree_split_app(&repo);
+
+    app.prompt_view.input = format!("/cwd {}", other.display());
+    app.run_slash_command(&slash_cmd("cwd"));
+
+    let pane = &app.agents_split.as_ref().unwrap().panes[0];
+    assert_eq!(
+        pane.cwd.as_deref(),
+        Some(canonical.as_path()),
+        "the focused pane holds the override"
+    );
+    assert!(
+        pane.worktree.is_none(),
+        "`/cwd` is not a worktree: nothing is created"
+    );
+    assert!(
+        pane.worktree_handoff_pending,
+        "the cwd moved: the next turn carries the handoff"
+    );
+    assert_eq!(
+        super::super::agents_dispatch::pane_effective_cwd(pane, &app.state.working_directory),
+        canonical,
+        "every consumer resolves the pane through the override"
+    );
+
+    // The override persists, so a restart rebuilds the pane in place.
+    let panes = app
+        .state
+        .current_session()
+        .and_then(|session| session.agents_panes.clone())
+        .expect("the split stays open");
+    assert_eq!(
+        panes[0],
+        crate::types::AgentPaneRef::WithCwd {
+            agent: "claude".into(),
+            cwd: canonical.clone(),
+            session_id: None,
+            worktree: None,
+            mode: None,
+        }
+    );
+
+    // `/cwd reset` drops it and the pane resolves from the session cwd again.
+    app.prompt_view.input = "/cwd reset".into();
+    app.run_slash_command(&slash_cmd("cwd"));
+    let pane = &app.agents_split.as_ref().unwrap().panes[0];
+    assert!(pane.cwd.is_none(), "the override is gone");
+    let panes = app
+        .state
+        .current_session()
+        .and_then(|session| session.agents_panes.clone())
+        .expect("the split stays open");
+    assert_eq!(panes[0], crate::types::AgentPaneRef::Name("claude".into()));
+}
+
 /// `/worktree add <path> <branch>` on the focused pane: the worktree is
 /// created at the EXPLICIT path, the pane pin persists to the session
 /// metadata (assigned_by: User), and the harness registry reports the
@@ -4825,14 +4891,16 @@ async fn manager_pane_slash_source_lists_worktree_exactly_once() {
         entries.iter().map(|e| &e.name).collect::<Vec<_>>()
     );
     // A morpheus pane is a pane, not the main agent: it serves
-    // `/confidence` exactly once (the base list omits it).
-    let confidence_count = entries.iter().filter(|e| e.name == "confidence").count();
-    assert_eq!(
-        confidence_count,
-        1,
-        "the pane lists /confidence exactly once: {:?}",
-        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
-    );
+    // `/confidence` and `/cwd` exactly once (the base list omits both).
+    for pane_only in ["confidence", "cwd"] {
+        let count = entries.iter().filter(|e| e.name == pane_only).count();
+        assert_eq!(
+            count,
+            1,
+            "the pane lists /{pane_only} exactly once: {:?}",
+            entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+    }
 
     // The menu the user actually sees (post-sync) agrees.
     let menu_count = app
@@ -4844,8 +4912,8 @@ async fn manager_pane_slash_source_lists_worktree_exactly_once() {
     assert_eq!(menu_count, 1, "the synced menu carries one /worktree row");
     assert_eq!(
         app.slash_menu.commands.len(),
-        crate::ui::slash_menu::SlashMenu::morpheus_commands().len() + 1,
-        "the pane's list is the base morpheus list plus /confidence"
+        crate::ui::slash_menu::SlashMenu::morpheus_commands().len() + 2,
+        "the pane's list is the base morpheus list plus /cwd and /confidence"
     );
 }
 

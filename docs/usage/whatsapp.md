@@ -64,6 +64,7 @@ command, so a path such as `/usr/bin` stays normal text.
 | `/agent [ls \| ls all \| off \| reset <name> \| model <name> [<model>] \| <name>[,<name>…]]` | Select external ACP agents, reset one session, read or set a model. |
 | `/human [on \| off]` | Turn simulated typing on or off for this chat (off by default; not used in the self-chat). |
 | `/stop` | Stop the turns running in this chat. |
+| `/cwd [<agent>\|all [<path>\|reset]]` | Move one selected external agent (or every selected one) to another working directory; bare `/cwd` lists them and `reset` returns one to the workspace. |
 
 Modes mean the same as in the TUI (see [Terminal UI](tui.md#modes)). There is no
 approval dialog on WhatsApp, so in `build` and `ask` mode a tool that needs
@@ -82,9 +83,15 @@ kept as ordinary text.
 will start a new one (`new session`). `/agent model <name>` reports the same
 pick without changing it.
 
-Mode, selected agents, their ACP sessions, the `/human` setting and the main
-agent's context are persisted per chat: reconnecting to WhatsApp resumes each
-conversation where it stopped.
+`/cwd` is the pane-style directory move for this surface: an external agent
+starts in the chat's workspace, and `/cwd claude /some/project` points it at
+any existing directory. The main agent never moves - `/cwd morpheus` is
+refused. A move closes that instance's live session; its next message opens a
+new one in the new directory, resuming the same conversation.
+
+Mode, selected agents, their ACP sessions and working directories, the
+`/human` setting and the main agent's context are persisted per chat:
+reconnecting to WhatsApp resumes each conversation where it stopped.
 
 ## Humanized replies
 

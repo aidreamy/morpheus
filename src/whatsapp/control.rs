@@ -22,7 +22,8 @@ use morpheus_agents::model_picks::ModelPicks;
 use crate::harness::{ContextManagerState, Mode};
 use crate::setup::{Setup, data_dir_override};
 
-use super::commands::{self, Action, AgentCommand, IncomingCommand};
+use super::commands::{self, Action, AgentCommand, CwdCommand, IncomingCommand};
+use super::executor;
 use super::mode;
 use super::selection;
 use super::state::{ChatStore, STATE_VERSION, StoredChat};
@@ -39,6 +40,9 @@ pub struct ChatControl {
     installed: Vec<String>,
     registered: Vec<String>,
     sessions: BTreeMap<String, String>,
+    /// Per-instance `/cwd` overrides (`claude#2` → directory). The main
+    /// agent's workspace is never stored here: `/cwd` is pane-only.
+    cwds: BTreeMap<String, PathBuf>,
     context: Option<ContextManagerState>,
     confidence: ConfidencePreferences,
     observations: HashMap<String, AgentObservation>,
@@ -106,6 +110,7 @@ impl ChatControl {
             installed,
             registered,
             sessions: state.sessions,
+            cwds: state.cwds,
             context: state.context,
             confidence: state.confidence,
             observations: HashMap::new(),
@@ -153,6 +158,16 @@ impl ChatControl {
     #[must_use]
     pub fn session_id(&self, key: &str) -> Option<String> {
         self.sessions.get(key).cloned()
+    }
+
+    /// The directory one instance runs in: its `/cwd` override, else
+    /// `workspace`.
+    #[must_use]
+    pub fn pane_cwd_or(&self, key: &str, workspace: &str) -> PathBuf {
+        self.cwds
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| executor::session_cwd(workspace))
     }
 
     /// The cancellation flag the next turn must share.
@@ -218,6 +233,7 @@ impl ChatControl {
             Action::Confidence(command) => self.confidence_command(command).await,
             Action::Humanize(enabled) => self.human_command(enabled).await,
             Action::Stop => self.stop_running(),
+            Action::Cwd(command) => self.cwd_command(command).await,
             Action::Usage(message) => message,
         }
     }
@@ -328,7 +344,7 @@ impl ChatControl {
                     provider: observed.and_then(|info| info.provider.clone()),
                     reasoning: observed.and_then(|info| info.reasoning.clone()),
                     mode: format!("{:?}", self.mode),
-                    cwd: cwd.to_path_buf(),
+                    cwd: self.cwds.get(&key).cloned().unwrap_or_else(|| cwd.to_path_buf()),
                     bound: self.sessions.contains_key(&key),
                     commands: observed
                         .and_then(|info| info.commands.clone())
@@ -407,6 +423,7 @@ impl ChatControl {
                 self.observations.clear();
                 self.roster.clear();
                 self.sessions.clear();
+                self.cwds.clear();
                 match self.persist().await {
                     Ok(()) => "External agents are off. The main agent is still available without \
                                a prefix."
@@ -447,6 +464,185 @@ impl ChatControl {
         }
     }
 
+    /// `/cwd`: the per-instance working-directory control. Only SELECTED
+    /// external agents are addressable - the main agent has no pane and no
+    /// override, which is why `/cwd morpheus` is refused at parse time.
+    async fn cwd_command(&mut self, command: CwdCommand) -> String {
+        use crate::agent_cwd::{display, resolve};
+
+        let entries = selection::entries(&self.roster);
+        if entries.is_empty() {
+            return "No external agents are selected. Send `/agent <name>` first, then \
+                    `/cwd <agent> <path>`."
+                .to_string();
+        }
+        if let CwdCommand::Usage(message) = command {
+            return message;
+        }
+        if let CwdCommand::List = command {
+            let mut text = String::from("*Working directories*\n");
+            for entry in &entries {
+                let key = selection::instance_key(&entry.agent, entry.index);
+                let cwd = self.cwds.get(&key).map_or_else(
+                    || "workspace".to_string(),
+                    |path| display(path),
+                );
+                text.push_str(&format!(
+                    "• *{}* - {cwd}\n",
+                    selection::instance_label(&entry.agent, entry.index, entry.total)
+                ));
+            }
+            text.push_str("\nMove one: `/cwd <agent> <path>`; return it: `/cwd <agent> reset`.");
+            return text.trim_end().to_string();
+        }
+
+        // Every remaining arm names a target: one instance, or `all`.
+        let target = match &command {
+            CwdCommand::Status(target)
+            | CwdCommand::Reset(target)
+            | CwdCommand::Set { target, .. } => target.clone(),
+            CwdCommand::List | CwdCommand::Usage(_) => unreachable!("handled above"),
+        };
+        let keys = match self.resolve_cwd_targets(&target, &entries) {
+            Ok(keys) => keys,
+            Err(message) => return message,
+        };
+
+        match command {
+            CwdCommand::Status(_) => {
+                let key = &keys[0];
+                let cwd = self.cwds.get(key).map_or_else(
+                    || "the workspace".to_string(),
+                    |path| format!("`{}`", display(path)),
+                );
+                format!("*{key}* works in {cwd}.")
+            }
+            CwdCommand::Reset(_) => {
+                let removed: Vec<(String, PathBuf)> = keys
+                    .iter()
+                    .filter_map(|key| self.cwds.remove(key).map(|path| (key.clone(), path)))
+                    .collect();
+                if removed.is_empty() {
+                    return format!("{target} is already in the workspace - nothing to reset.");
+                }
+                for (key, _) in &removed {
+                    if let Some(handle) = self.handles.remove(key) {
+                        handle.shutdown();
+                    }
+                }
+                match self.persist().await {
+                    Ok(()) => format!(
+                        "{} returned to the workspace. The next message starts a session there.",
+                        if removed.len() == 1 {
+                            format!("`{}`", removed[0].0)
+                        } else {
+                            format!("{} agents", removed.len())
+                        }
+                    ),
+                    Err(error) => {
+                        // Keep the in-memory state consistent with the file:
+                        // a failed write must not look applied.
+                        for (key, path) in removed {
+                            self.cwds.insert(key, path);
+                        }
+                        format!("Could not save the working directory: {error}")
+                    }
+                }
+            }
+            CwdCommand::Set { path, .. } => {
+                let first = &keys[0];
+                let base = self
+                    .cwds
+                    .get(first)
+                    .cloned()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+                let resolved = match resolve(&path, &base) {
+                    Ok(path) => path,
+                    Err(message) => return message,
+                };
+                let previous: Vec<(String, Option<PathBuf>)> = keys
+                    .iter()
+                    .map(|key| (key.clone(), self.cwds.insert(key.clone(), resolved.clone())))
+                    .collect();
+                for key in &keys {
+                    if let Some(handle) = self.handles.remove(key) {
+                        handle.shutdown();
+                    }
+                }
+                match self.persist().await {
+                    Ok(()) => format!(
+                        "{} now works in `{}`. The next message starts a session there.",
+                        if keys.len() == 1 {
+                            format!("`{}`", keys[0])
+                        } else {
+                            format!("{} agents", keys.len())
+                        },
+                        display(&resolved)
+                    ),
+                    Err(error) => {
+                        for (key, old) in previous {
+                            match old {
+                                Some(path) => self.cwds.insert(key, path),
+                                None => self.cwds.remove(&key),
+                            };
+                        }
+                        format!("Could not save the working directory: {error}")
+                    }
+                }
+            }
+            CwdCommand::List | CwdCommand::Usage(_) => unreachable!("handled above"),
+        }
+    }
+
+    /// Resolve `/cwd`'s target into instance keys: `all` expands to every
+    /// selected instance, a name to its (only) instance, `name#n` to that
+    /// one. Unknown or unselected names are refused with the roster.
+    fn resolve_cwd_targets(
+        &self,
+        target: &str,
+        entries: &[selection::RosterEntry],
+    ) -> Result<Vec<String>, String> {
+        if target.eq_ignore_ascii_case("all") {
+            return Ok(entries
+                .iter()
+                .map(|entry| selection::instance_key(&entry.agent, entry.index))
+                .collect());
+        }
+        let (agent, requested) = match target.split_once('#') {
+            Some((agent, index)) => match index.parse::<usize>() {
+                Ok(index) if index > 0 => (agent, Some(index)),
+                _ => {
+                    return Err(format!(
+                        "`{target}` is not a valid instance (use `claude` or `claude#2`)."
+                    ));
+                }
+            },
+            None => (target, None),
+        };
+        let matching: Vec<&selection::RosterEntry> = entries
+            .iter()
+            .filter(|entry| entry.agent.eq_ignore_ascii_case(agent))
+            .collect();
+        if matching.is_empty() {
+            return Err(format!(
+                "`{agent}` is not selected. Selected: {}. Send `/cwd` to see them.",
+                selection::render_roster(&self.roster)
+            ));
+        }
+        match requested {
+            Some(index) if matching.iter().any(|entry| entry.index == index) => Ok(vec![
+                selection::instance_key(agent, index),
+            ]),
+            Some(index) => Err(format!("`{agent}` has no instance {index}.")),
+            None if matching.len() > 1 => Err(format!(
+                "`{agent}` has {} instances. Address one: `{agent}#1` … `{agent}#{}`.",
+                matching.len(),
+                matching.len()
+            )),
+            None => Ok(vec![selection::instance_key(agent, matching[0].index)]),
+        }
+    }
+
     /// Close and forget handles/sessions for instances no longer selected.
     /// Called after a successful roster write, so a failed write keeps the
     /// old roster AND its live sessions.
@@ -465,6 +661,7 @@ impl ChatControl {
         });
         self.sessions.retain(|key, _| keys.contains(key));
         self.observations.retain(|key, _| keys.contains(key));
+        self.cwds.retain(|key, _| keys.contains(key));
     }
 
     /// Drop one instance's session (or every instance of an agent) while
@@ -550,6 +747,7 @@ impl ChatControl {
                     version: STATE_VERSION,
                     roster: self.roster.clone(),
                     sessions: self.sessions.clone(),
+                    cwds: self.cwds.clone(),
                     context: self.context.clone(),
                     humanize: self.humanize_choice,
                     confidence: self.confidence.clone(),
@@ -938,6 +1136,59 @@ mod tests {
         let reply = command(&mut chat, "/agent ls extra").await;
         assert!(reply.contains("`/agent ls all`"), "{reply}");
         assert!(chat.roster().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cwd_moves_one_instance_and_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = control(dir.path()).await;
+        command(&mut chat, "/agent claude,claude").await;
+        let other = dir.path().join("other-project");
+        std::fs::create_dir(&other).unwrap();
+        let other = std::fs::canonicalize(&other).unwrap();
+
+        let reply = command(&mut chat, &format!("/cwd claude#2 {}", other.display())).await;
+        assert!(reply.contains("now works in"), "{reply}");
+        assert!(reply.contains("claude#2"), "{reply}");
+
+        // Only the addressed instance moved; the workspace is the fallback.
+        let workspace = "/tmp/morpheus-workspace";
+        let mut reloaded = control(dir.path()).await;
+        assert_eq!(reloaded.pane_cwd_or("claude#2", workspace), other);
+        assert_eq!(
+            reloaded.pane_cwd_or("claude#1", workspace),
+            PathBuf::from(workspace)
+        );
+
+        let list = command(&mut reloaded, "/cwd").await;
+        assert!(list.contains("claude #2"), "{list}");
+        assert!(list.contains(&other.display().to_string()), "{list}");
+    }
+
+    #[tokio::test]
+    async fn cwd_reset_and_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = control(dir.path()).await;
+        command(&mut chat, "/agent claude").await;
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let workspace = "/tmp/morpheus-workspace";
+
+        command(&mut chat, &format!("/cwd claude {}", other.display())).await;
+        let reset = command(&mut chat, "/cwd claude reset").await;
+        assert!(reset.contains("returned to the workspace"), "{reset}");
+        assert_eq!(chat.pane_cwd_or("claude#1", workspace), PathBuf::from(workspace));
+
+        // The main agent is never addressable; an unselected agent is not
+        // either, and a bad path changes nothing.
+        assert!(command(&mut chat, "/cwd morpheus /tmp").await.contains("main agent"));
+        assert!(command(&mut chat, "/cwd codex /tmp").await.contains("not selected"));
+        assert!(
+            command(&mut chat, "/cwd claude /definitely/not/here")
+                .await
+                .contains("not reachable")
+        );
+        assert_eq!(chat.pane_cwd_or("claude#1", workspace), PathBuf::from(workspace));
     }
 
     #[test]

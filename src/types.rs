@@ -9,6 +9,30 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AgentPaneRef {
+    /// A pane carrying its own working-directory override (`/cwd`): the
+    /// arbitrary directory the pane was pointed at, plus whatever the rest of
+    /// its identity carries (a bound session, a worktree pin, its own mode).
+    ///
+    /// Declared FIRST because `cwd` is REQUIRED here: no pre-existing shape
+    /// carries that key, so every legacy `${agent, session_id, worktree}`
+    /// object fails this variant and still lands in its own, while a
+    /// `/cwd`-carrying pane can never be swallowed by a variant that would
+    /// drop the override on the next restart.
+    WithCwd {
+        agent: String,
+        /// The pane's effective working-directory override (canonicalized
+        /// when the command ran). Outranks the worktree pin.
+        cwd: std::path::PathBuf,
+        /// The bound ACP session, when the pane already ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        /// The worktree pin, when the pane is also isolated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<crate::git::worktree::PaneWorktree>,
+        /// The pane's OWN harness mode, when the user gave it one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<crate::harness::Mode>,
+    },
     /// A freshly picked pane that never ran yet: just the agent name. The
     /// next turn creates a new session and the pane promotes to `Bound`.
     Name(String),
@@ -83,6 +107,7 @@ impl AgentPaneRef {
             Self::Name(agent) => agent,
             Self::Bound { agent, .. }
             | Self::Unbound { agent, .. }
+            | Self::WithCwd { agent, .. }
             | Self::WithMode { agent, .. } => agent,
         }
     }
@@ -93,7 +118,9 @@ impl AgentPaneRef {
         match self {
             Self::Name(_) | Self::Unbound { .. } => None,
             Self::Bound { session_id, .. } => Some(session_id),
-            Self::WithMode { session_id, .. } => session_id.as_deref(),
+            Self::WithMode { session_id, .. } | Self::WithCwd { session_id, .. } => {
+                session_id.as_deref()
+            }
         }
     }
 
@@ -104,6 +131,7 @@ impl AgentPaneRef {
         match self {
             Self::Name(_) | Self::Bound { .. } | Self::Unbound { .. } => None,
             Self::WithMode { mode, .. } => Some(*mode),
+            Self::WithCwd { mode, .. } => *mode,
         }
     }
 
@@ -117,7 +145,19 @@ impl AgentPaneRef {
             Self::Name(_) => None,
             Self::Bound { worktree, .. } => worktree.as_ref(),
             Self::Unbound { worktree, .. } => Some(worktree),
-            Self::WithMode { worktree, .. } => worktree.as_ref(),
+            Self::WithMode { worktree, .. } | Self::WithCwd { worktree, .. } => worktree.as_ref(),
+        }
+    }
+
+    /// The pane's own working-directory override (`/cwd`), when set. It wins
+    /// over the worktree pin in the pane's effective cwd.
+    #[must_use]
+    pub fn cwd(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::WithCwd { cwd, .. } => Some(cwd),
+            Self::Name(_) | Self::Bound { .. } | Self::Unbound { .. } | Self::WithMode { .. } => {
+                None
+            }
         }
     }
 
@@ -131,6 +171,15 @@ impl AgentPaneRef {
         session_id: String,
         worktree: Option<crate::git::worktree::PaneWorktree>,
     ) -> Self {
+        if let Some(cwd) = self.cwd() {
+            return Self::WithCwd {
+                agent: self.agent().to_string(),
+                cwd: cwd.to_path_buf(),
+                session_id: Some(session_id),
+                worktree,
+                mode: self.mode(),
+            };
+        }
         match self.mode() {
             Some(mode) => Self::WithMode {
                 agent: self.agent().to_string(),
@@ -143,6 +192,45 @@ impl AgentPaneRef {
                 session_id,
                 worktree,
             },
+        }
+    }
+    /// This pane with `cwd` as its `/cwd` override (or without one when
+    /// `None`), preserving every other part of its identity: the bound
+    /// session, the worktree pin and the pane's own mode. Used by the TUI's
+    /// metadata write-back after a `/cwd` change.
+    #[must_use]
+    pub fn with_cwd(&self, cwd: Option<std::path::PathBuf>) -> Self {
+        let agent = self.agent().to_string();
+        if let Some(cwd) = cwd {
+            return Self::WithCwd {
+                agent,
+                cwd,
+                session_id: self.session_id().map(str::to_string),
+                worktree: self.worktree().cloned(),
+                mode: self.mode(),
+            };
+        }
+        if let Some(mode) = self.mode() {
+            return Self::WithMode {
+                agent,
+                session_id: self.session_id().map(str::to_string),
+                worktree: self.worktree().cloned(),
+                mode,
+            };
+        }
+        if let Some(session_id) = self.session_id() {
+            return Self::Bound {
+                agent,
+                session_id: session_id.to_string(),
+                worktree: self.worktree().cloned(),
+            };
+        }
+        match self.worktree() {
+            Some(worktree) => Self::Unbound {
+                agent,
+                worktree: worktree.clone(),
+            },
+            None => Self::Name(agent),
         }
     }
 }
@@ -874,5 +962,38 @@ mod tests {
         // An object without the pin is still data corruption, never an
         // unbound pane: the required field keeps the untagged repr strict.
         assert!(serde_json::from_str::<AgentPaneRef>(r#"{"agent":"claude"}"#).is_err());
+    }
+
+    /// A `/cwd` override survives the round trip with the rest of the pane
+    /// identity, and a plain bound pane is never mistaken for one: `cwd` is
+    /// the required discriminator of the new shape.
+    #[test]
+    fn cwd_override_round_trips_and_preserves_the_rest_of_the_identity() {
+        let pinned = AgentPaneRef::WithCwd {
+            agent: "claude".to_string(),
+            cwd: "/tmp/other-project".into(),
+            session_id: Some("sess-7".to_string()),
+            worktree: None,
+            mode: Some(crate::harness::Mode::Ask),
+        };
+        let json = serde_json::to_string(&pinned).expect("serialize");
+        assert!(json.contains("\"cwd\""), "{json:?}");
+        let back: AgentPaneRef = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back, pinned);
+        assert_eq!(back.cwd(), Some(std::path::Path::new("/tmp/other-project")));
+        assert_eq!(back.session_id(), Some("sess-7"));
+        assert_eq!(back.mode(), Some(crate::harness::Mode::Ask));
+
+        // Applying/clearing the override preserves every other field.
+        let cleared = pinned.with_cwd(None);
+        assert_eq!(cleared.cwd(), None);
+        assert_eq!(cleared.session_id(), Some("sess-7"));
+        assert_eq!(cleared.mode(), Some(crate::harness::Mode::Ask));
+
+        // Legacy bound bytes still land in `Bound` (no cwd key).
+        let legacy = serde_json::from_str::<AgentPaneRef>(r#"{"agent":"claude","session_id":"s"}"#)
+            .expect("legacy bound");
+        assert!(matches!(legacy, AgentPaneRef::Bound { .. }));
+        assert_eq!(legacy.cwd(), None);
     }
 }

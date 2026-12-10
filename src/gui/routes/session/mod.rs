@@ -17,7 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use aiface::connector::ToolCallMode;
 use gpui::{
-    App, Div, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window, div,
+    App, Div, Entity, EntityId, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window, div,
     prelude::*, px, relative,
 };
 use morpheus::harness::Mode;
@@ -29,7 +29,7 @@ use morpheus::{
 
 use crate::{
     component::prompt::{Prompt, Submitted},
-    component::toast::Toast,
+    component::toast::{Toast, ToastVariant},
     keymap::{
         Cancel, CycleSubagentQueue, ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom,
     },
@@ -102,6 +102,12 @@ pub(crate) struct Chat {
     subagents: right_panel::Subagents,
     agents: agents_split::AgentsSplit,
     is_agent_pane: bool,
+    /// The chat's workspace directory, from which panes start. A pane's own
+    /// `/cwd` override is applied on top of it, never written back here.
+    workspace_cwd: std::path::PathBuf,
+    /// This chat's `/cwd` override when it runs as an agent PANE. `None` for
+    /// the main chat and for a pane still in the workspace directory.
+    cwd_override: Option<std::path::PathBuf>,
     turn: Option<Turn>,
     compaction: Option<Compaction>,
     next_approval: u64,
@@ -163,6 +169,8 @@ impl Chat {
             prompt,
             _prompt_submission: prompt_submission,
             shared_prompt: None,
+            workspace_cwd: std::path::PathBuf::from(&config.cwd),
+            cwd_override: None,
             config,
             changing_worktree: false,
             session: history::empty_session(cx.entity_id()),
@@ -339,6 +347,22 @@ impl Chat {
     }
 
     fn submit(&mut self, text: String, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+        // A morpheus PANE's `/cwd` moves THAT pane's working directory; the
+        // main chat never sees it (its prompt routes the command through the
+        // menu to the focused pane instead). ACP panes apply it themselves.
+        if self.is_agent_pane
+            && let Some(args) = agents_split::cwd_args(&text)
+        {
+            if self.shared_prompt.is_none() {
+                self.prompt.update(cx, Prompt::clear_field);
+            }
+            let message = match self.apply_cwd_command(args, cx) {
+                Ok(message) | Err(message) => message,
+            };
+            self.notice = Some(message);
+            cx.notify();
+            return;
+        }
         if self.is_busy() || (text.trim().is_empty() && images.is_empty()) {
             return;
         }
@@ -488,10 +512,17 @@ impl Chat {
         shared: &AgentConfig,
         cx: &mut Context<Self>,
     ) {
-        let next = self.session.main_agent_worktree.as_ref().map_or_else(
+        let mut next = self.session.main_agent_worktree.as_ref().map_or_else(
             || shared.clone(),
             |worktree| AgentConfig::from_setup(setup, &worktree.path.to_string_lossy()),
         );
+        // A pane's own `/cwd` override survives a settings reload: the
+        // workspace is recorded, then the override is re-applied on top.
+        self.workspace_cwd = std::path::PathBuf::from(&next.cwd);
+        if let Some(cwd) = &self.cwd_override {
+            next.cwd = cwd.to_string_lossy().into_owned();
+        }
+        let next = next;
         let config = &self.config;
         self.config = Arc::new(AgentConfig {
             provider: config.provider.clone(),
@@ -587,6 +618,131 @@ impl Chat {
         self.session.main_agent_worktree = worktree;
         self.refresh_config(setup, shared, cx);
         self.persist(None);
+    }
+
+    /// Adopt a new shared workspace config without dropping this pane's own
+    /// `/cwd` override (used when the desktop rebuilds every pane's config).
+    pub(crate) fn apply_workspace(&mut self, config: &Arc<AgentConfig>) {
+        self.workspace_cwd = std::path::PathBuf::from(&config.cwd);
+        self.config = if let Some(cwd) = &self.cwd_override {
+            let mut next = (**config).clone();
+            next.cwd = cwd.to_string_lossy().into_owned();
+            Arc::new(next)
+        } else {
+            config.clone()
+        };
+    }
+
+    /// `/cwd` on the agent pane that currently owns the shared prompt. The
+    /// main agent is not a pane: with no target this explains instead of
+    /// moving the chat's own directory (which only `/worktree` can do).
+    pub(crate) fn set_focused_pane_cwd(&mut self, args: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.prompt.read(cx).target() else {
+            self.toast(
+                Toast::new(
+                    "Only agent panes have their own working directory - focus a pane first. \
+                     Use /worktree for the main agent.",
+                    ToastVariant::Warning,
+                )
+                .title("Working directory")
+                .duration(std::time::Duration::from_secs(5)),
+                cx,
+            );
+            return;
+        };
+        self.set_pane_cwd(id, args, cx);
+    }
+
+    /// Apply a `/cwd` tail to one pane (by entity id). The pane's own base
+    /// directory resolves a relative path, so `/cwd ../other` is relative to
+    /// where the pane is now, not to the workspace.
+    pub(crate) fn set_pane_cwd(&mut self, id: EntityId, args: &str, cx: &mut Context<Self>) {
+        use morpheus::agent_cwd::{CwdCommand, display, parse_command, resolve};
+
+        let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) else {
+            return;
+        };
+        let base = std::path::PathBuf::from(pane.cwd(cx));
+        let outcome = match parse_command(Some(args)) {
+            CwdCommand::Show => Ok(format!("cwd: {}", display(&base))),
+            CwdCommand::Reset => {
+                if pane.has_cwd_override(cx) {
+                    pane.set_cwd(None, cx)
+                } else {
+                    Ok(format!("cwd: {} (no override)", display(&base)))
+                }
+            }
+            CwdCommand::Set(raw) => match resolve(&raw, &base) {
+                Ok(path) => pane.set_cwd(Some(path), cx),
+                Err(message) => Err(message),
+            },
+        };
+
+        let (message, variant) = match outcome {
+            Ok(message) => (message, ToastVariant::Info),
+            Err(message) => (message, ToastVariant::Error),
+        };
+        self.toast(
+            Toast::new(message, variant)
+                .title("Working directory")
+                .duration(std::time::Duration::from_secs(6)),
+            cx,
+        );
+    }
+
+    /// Apply one `/cwd` tail to THIS chat when it runs as an agent pane,
+    /// returning the outcome line. Relative paths resolve against the pane's
+    /// current directory, like the TUI's command.
+    fn apply_cwd_command(
+        &mut self,
+        args: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        use morpheus::agent_cwd::{CwdCommand, display, parse_command, resolve};
+
+        let base = std::path::PathBuf::from(self.cwd());
+        match parse_command(Some(args)) {
+            CwdCommand::Show => Ok(format!("cwd: {}", display(&base))),
+            CwdCommand::Reset => {
+                if self.cwd_override.is_none() {
+                    return Ok(format!("cwd: {} (no override)", display(&base)));
+                }
+                self.set_cwd_override(None, cx)?;
+                Ok(format!(
+                    "cwd: {}",
+                    display(std::path::Path::new(self.cwd()))
+                ))
+            }
+            CwdCommand::Set(raw) => {
+                let path = resolve(&raw, &base)?;
+                self.set_cwd_override(Some(path), cx)?;
+                Ok(format!(
+                    "cwd: {}",
+                    display(std::path::Path::new(self.cwd()))
+                ))
+            }
+        }
+    }
+
+    /// Bind (or clear) this chat's pane-level `/cwd` override. Refused while
+    /// the pane is working: changing the workspace under a live turn would
+    /// leave the stream reporting a directory it no longer runs in.
+    pub(crate) fn set_cwd_override(
+        &mut self,
+        cwd: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("The pane is working - run /cwd between messages.".to_string());
+        }
+        self.cwd_override = cwd;
+        let next = self
+            .cwd_override
+            .clone()
+            .unwrap_or_else(|| self.workspace_cwd.clone());
+        Arc::make_mut(&mut self.config).cwd = next.to_string_lossy().into_owned();
+        cx.notify();
+        Ok(())
     }
 
     fn push_text(&mut self, role: MessageRole, text: String) {
@@ -720,12 +876,30 @@ impl Render for Chat {
                         .child(status)
                 }))
         };
+        // The `/cwd` button lives in the PANE's footer: clicking it starts
+        // the command in whichever prompt serves this pane (the shared one in
+        // a split, its own field otherwise), so the user only completes the
+        // path. The main chat gets none - `/cwd` is pane-only.
+        let cwd_prompt = self.shared_prompt.clone().unwrap_or_else(|| self.prompt.clone());
+        let cwd_button = |label: &str| {
+            let target = cwd_prompt.clone();
+            button(&theme, "morpheus-pane-cwd", label.to_owned()).on_click(cx.listener(
+                move |_, _, window, cx| {
+                    target.update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
+                    target.read(cx).focus(window);
+                },
+            ))
+        };
         let prompt = if compact {
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .child(div().min_w_0().flex_1().child(self.prompt.clone()))
+                .child(cwd_button(&format!(
+                    "cwd · {}",
+                    morpheus::agent_cwd::label(std::path::Path::new(&self.config.cwd))
+                )))
                 .child(if self.turn.is_some() {
                     button(&theme, "stop-morpheus-pane", "Stop")
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
@@ -740,6 +914,14 @@ impl Render for Chat {
         } else {
             div()
                 .relative()
+                .children((self.is_agent_pane && self.shared_prompt.is_none()).then(|| {
+                    div().flex().items_center().gap(px(6.)).mb(px(6.)).child(cwd_button(
+                        &format!(
+                            "cwd · {}",
+                            morpheus::agent_cwd::label(std::path::Path::new(&self.config.cwd))
+                        ),
+                    ))
+                }))
                 .child(self.prompt.clone())
                 .when(!self.is_agent_pane, |editor| {
                     editor.child(self.render_reasoning(&theme, cx))

@@ -257,6 +257,9 @@ impl Prompt {
 
     pub(crate) fn set_target(&mut self, target: Option<AgentTarget>, cx: &mut Context<Self>) {
         self.close_models();
+        // `/cwd` moves an agent PANE: only offer it while a pane owns the
+        // prompt. The main agent has no such command.
+        self.menu.set_cwd_allowed(target.is_some());
         self.target = target;
         cx.notify();
     }
@@ -284,11 +287,22 @@ impl Prompt {
     }
 
     pub(crate) fn clear_field(&mut self, cx: &mut Context<Self>) {
-        self.text.clear();
-        if self.target.is_none() {
+        self.set_text(String::new(), cx);
+    }
+
+    /// Replace the draft with `text` and put the caret at its end. Used by
+    /// the pane footer's `/cwd` button to start the edit with the command
+    /// already typed. Keeps the image attachments (only `clear_field` drops
+    /// them) so prefilling never loses a draft's pictures.
+    pub(crate) fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.text = text.into();
+        self.caret = self.text.len();
+        self.anchor = self.caret;
+        if self.text.is_empty() && self.target.is_none() {
             self.images.clear();
         }
         self.history.clear();
+        self.history.seed(self.text.clone(), self.caret);
         self.history_index = None;
         self.reset_editing();
         cx.notify();

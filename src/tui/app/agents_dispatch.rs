@@ -153,6 +153,17 @@ pub(super) fn route_agent_slash_command(
         apply_worktree_command(app, tail.as_deref());
         return true;
     }
+    if cmd.name == "cwd" {
+        // `/cwd` is the pane's own working-directory override - a morpheus-side
+        // binding like `/worktree`, listed in EVERY pane's menu (the main
+        // agent's list omits it), consumed here so it never reaches an agent
+        // as prose. The manager pane is a pane like any other: its turns
+        // resolve their cwd through the same `pane_effective_cwd`.
+        let tail =
+            crate::ui::slash_menu::SlashMenu::command_arg_tail(&app.prompt_view.input, &cmd.name);
+        apply_cwd_command(app, tail.as_deref());
+        return true;
+    }
     // 2b. The manager pane's /models: the pane's OWN model picker. The
     // manager's agent is this app's own loop, so the fall-through below
     // would open the GLOBAL picker and move every agent's model with it -
@@ -320,6 +331,143 @@ fn show_worktree_list(app: &mut App, bound: Option<&std::path::Path>) {
     }
 }
 
+/// Apply `/cwd` on the focused pane: move that pane's turns to an arbitrary
+/// working directory, or drop the override.
+///
+/// - `/cwd` - report where the pane works right now;
+/// - `/cwd <path>` - resolve the path (quotes and `~` supported, relative
+///   paths against the pane's CURRENT cwd) and bind the pane to it;
+/// - `/cwd reset` (`off`/`exit`) - drop the override; the pane falls back to
+///   its worktree pin, then the session cwd.
+///
+/// The binding is pane-side only: the cwd move is flagged as a handoff so the
+/// next turn carries the pane's context across it (a harness that keys
+/// sessions by cwd starts a fresh one), the registry is re-synced and the
+/// session metadata persists the override (`AgentPaneRef::WithCwd`), so a
+/// restart reattaches the pane in the same directory. Refusals toast; a
+/// success is announced once, because the footer badge alone does not say the
+/// change applied.
+pub(super) fn apply_cwd_command(app: &mut App, tail: Option<&str>) {
+    use morpheus::agent_cwd::{CwdCommand, display, parse_command, resolve};
+
+    // Snapshot what the reply and the resolution need, then drop the borrow:
+    // the apply below mutates the split and re-syncs the registry.
+    let Some((pane_index, pane_id, base, agent, had_override)) =
+        app.agents_split.as_ref().and_then(|split| {
+            let index = split.focused?;
+            let pane = split.panes.get(index)?;
+            Some((
+                index,
+                pane.id,
+                pane_effective_cwd(pane, &app.state.working_directory),
+                pane.agent.clone(),
+                pane.cwd.is_some(),
+            ))
+        })
+    else {
+        return;
+    };
+    let label = format!("Pane {} ({agent})", pane_index + 1);
+
+    let (message, variant, changed, is_error) = match parse_command(tail) {
+        CwdCommand::Show => (
+            format!("{label} works in {}.", display(&base)),
+            ToastVariant::Info,
+            false,
+            false,
+        ),
+        CwdCommand::Reset => {
+            if !had_override {
+                (
+                    format!("{label} has no /cwd override."),
+                    ToastVariant::Warning,
+                    false,
+                    false,
+                )
+            } else {
+                let Some(pane) = app
+                    .agents_split
+                    .as_mut()
+                    .and_then(|split| split.panes.get_mut(pane_index))
+                else {
+                    return;
+                };
+                pane.cwd = None;
+                pane.observed_tools.clear();
+                pane.worktree_handoff_pending = true;
+                let restored = pane_effective_cwd(pane, &app.state.working_directory);
+                (
+                    format!("{label} returned to {}.", display(&restored)),
+                    ToastVariant::Info,
+                    true,
+                    false,
+                )
+            }
+        }
+        CwdCommand::Set(raw) => match resolve(&raw, &base) {
+            Ok(path) => {
+                // Two agents in one directory edit each other's files: the
+                // same refusal `/worktree` makes applies to an arbitrary
+                // `/cwd` target (the main agent counts as a holder too).
+                if let Some(holder) = worktree_holder(app, &path, Some(pane_id), false) {
+                    (
+                        format!(
+                            "{holder} already works in {} - pick another directory",
+                            path.display()
+                        ),
+                        ToastVariant::Error,
+                        false,
+                        true,
+                    )
+                } else if app
+                    .agents_split
+                    .as_ref()
+                    .and_then(|split| split.panes.get(pane_index))
+                    .is_some_and(|pane| pane.cwd.as_deref() == Some(path.as_path()))
+                {
+                    (
+                        format!("{label} already works in {}.", display(&path)),
+                        ToastVariant::Info,
+                        false,
+                        false,
+                    )
+                } else {
+                    let Some(pane) = app
+                        .agents_split
+                        .as_mut()
+                        .and_then(|split| split.panes.get_mut(pane_index))
+                    else {
+                        return;
+                    };
+                    pane.cwd = Some(path.clone());
+                    pane.observed_tools.clear();
+                    pane.worktree_handoff_pending = true;
+                    (
+                        format!("{label} now works in {}.", display(&path)),
+                        ToastVariant::Info,
+                        true,
+                        false,
+                    )
+                }
+            }
+            Err(message) => (message, ToastVariant::Error, false, true),
+        },
+    };
+    if changed {
+        // The registry reports the pane's new cwd facts to the main agent, and
+        // `to_ref` persists the override (its own `WithCwd` shape).
+        app.sync_agents_pane_registry();
+        persist_pane_refs(app);
+    }
+    app.toast_state.show(ToastOptions {
+        title: Some("Working directory".into()),
+        message,
+        variant,
+        // Refusals can be read at leisure; a success is confirmation only.
+        duration_ms: if is_error { 8000 } else { 6000 },
+    });
+}
+
 /// The `/worktree` usage toast - the command takes arguments, so an empty
 /// or malformed tail is a refusal, not a silent no-op.
 fn worktree_usage_toast(app: &mut App) {
@@ -388,6 +536,10 @@ fn assign_focused_pane_worktree(app: &mut App, path: Option<&str>, branch: &str)
                 return;
             };
             pane.worktree = Some(worktree);
+            // A `/cwd` override outranks the worktree pin, so binding a
+            // worktree is an explicit request for that checkout: the
+            // override would silently defeat it.
+            pane.cwd = None;
             pane.observed_tools.clear();
             pane.worktree_handoff_pending = true;
             app.sync_agents_pane_registry();
@@ -484,10 +636,13 @@ fn worktree_holder(
             if except_pane_id == Some(pane.id) {
                 continue;
             }
-            let bound = pane
-                .worktree
-                .as_ref()
-                .is_some_and(|worktree| same_path(&worktree.path, path));
+            // A pane works in its `/cwd` override when one is set (it
+            // outranks the worktree pin), else in its worktree.
+            let bound = match (&pane.cwd, &pane.worktree) {
+                (Some(cwd), _) => same_path(cwd, path),
+                (None, Some(worktree)) => same_path(&worktree.path, path),
+                (None, None) => false,
+            };
             if bound {
                 return Some(format!("Pane {} ({})", index + 1, pane.agent));
             }
@@ -753,6 +908,9 @@ impl App {
             pane.worktree_handoff_pending = true;
         }
         pane.worktree = Some(worktree);
+        // The worktree is the binding the caller asked for; a `/cwd`
+        // override would outrank it, so it leaves with this assignment.
+        pane.cwd = None;
         self.sync_agents_pane_registry();
         persist_pane_refs(self);
         Ok(message)
@@ -3364,6 +3522,12 @@ pub(in crate::app) fn pane_handoff_summary(timeline: &[SubagentTimelineEntry]) -
 /// by none - the manager pane included (a morpheus pane is a pane like any
 /// other here; only the `agents_worktree` TOOL refuses to target one).
 pub(super) fn pane_effective_cwd(pane: &AgentPane, session_cwd: &str) -> PathBuf {
+    // A `/cwd` override is the most specific binding a pane can carry, so it
+    // outranks the worktree pin; without one the worktree (then the session's
+    // startup cwd) resolves exactly as before.
+    if let Some(cwd) = &pane.cwd {
+        return cwd.clone();
+    }
     morpheus::coordinator::turn::effective_cwd(
         pane.worktree.as_ref().map(|w| w.path.as_path()),
         session_cwd,

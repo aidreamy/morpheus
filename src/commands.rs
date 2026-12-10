@@ -29,6 +29,7 @@ pub enum Command {
     Rename,
     Undo,
     Worktree,
+    Cwd,
     Confidence,
 }
 
@@ -55,6 +56,7 @@ impl Command {
         Self::Rename,
         Self::Undo,
         Self::Worktree,
+        Self::Cwd,
         Self::Confidence,
     ];
 
@@ -95,6 +97,11 @@ impl Command {
             Self::Worktree => (
                 "worktree",
                 "Isolate this agent in a git worktree (add <branch>|<path> <branch>, list, exit)",
+                Agent,
+            ),
+            Self::Cwd => (
+                "cwd",
+                "Move this agent pane to another working directory (panes only)",
                 Agent,
             ),
             Self::Confidence => (

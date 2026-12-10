@@ -39,6 +39,19 @@ use crate::{
 pub(super) const MORPHEUS: &str = "morpheus";
 pub(super) const MAX_PANES: usize = 9;
 
+/// The argument tail when `text` is a `/cwd` invocation, `None` otherwise.
+/// Only a bare name followed by whitespace (or nothing) is the command: a
+/// path like `/cwd/x` is ordinary prose, which the grammar keeps from being
+/// hijacked.
+pub(super) fn cwd_args(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/cwd")?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AgentsSplit {
     pub(super) panes: Vec<AgentPane>,
@@ -67,11 +80,17 @@ impl AgentsSplit {
         for pane in &self.panes {
             match pane {
                 AgentPane::Morpheus(chat) => {
-                    chat.update(cx, |chat, _| chat.config = config.clone())
+                    chat.update(cx, |chat, _| chat.apply_workspace(config))
                 }
-                AgentPane::External(pane) => {
-                    pane.update(cx, |pane, _| pane.cwd = PathBuf::from(&config.cwd))
-                }
+                AgentPane::External(pane) => pane.update(cx, |pane, _| {
+                    // A `/cwd` override outranks the workspace: a settings
+                    // reload must not silently move the pane back.
+                    pane.workspace = PathBuf::from(&config.cwd);
+                    pane.cwd = pane
+                        .cwd_override
+                        .clone()
+                        .unwrap_or_else(|| pane.workspace.clone());
+                }),
             }
         }
     }
@@ -103,6 +122,42 @@ impl AgentPane {
         match self {
             Self::Morpheus(chat) => chat.read(cx).is_busy(),
             Self::External(pane) => pane.read(cx).turn.is_some(),
+        }
+    }
+
+    /// Whether this pane carries a `/cwd` override right now.
+    pub(super) fn has_cwd_override(&self, cx: &App) -> bool {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).cwd_override.is_some(),
+            Self::External(pane) => pane.read(cx).cwd_override.is_some(),
+        }
+    }
+
+    /// The directory this pane works in right now.
+    pub(super) fn cwd(&self, cx: &App) -> String {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).cwd().to_string(),
+            Self::External(pane) => pane.read(cx).cwd.display().to_string(),
+        }
+    }
+
+    /// Bind (or clear) this pane's `/cwd` override, returning the short
+    /// outcome line. ACP panes close their live session (the workspace's
+    /// identity changed); morpheus panes rebuild their config.
+    pub(super) fn set_cwd(
+        &self,
+        cwd: Option<PathBuf>,
+        cx: &mut App,
+    ) -> Result<String, String> {
+        match self {
+            Self::Morpheus(chat) => chat.update(cx, |chat, cx| {
+                chat.set_cwd_override(cwd, cx)?;
+                Ok(format!("cwd: {}", morpheus::agent_cwd::display(std::path::Path::new(chat.cwd()))))
+            }),
+            Self::External(pane) => pane.update(cx, |pane, cx| {
+                pane.set_cwd_override(cwd, cx)?;
+                Ok(format!("cwd: {}", morpheus::agent_cwd::display(&pane.cwd)))
+            }),
         }
     }
 
@@ -249,7 +304,14 @@ impl ExternalTurn {
 
 pub(super) struct ExternalPane {
     agent: String,
+    /// The directory the pane ACTUALLY runs in (`workspace` unless a `/cwd`
+    /// override is set). Every session open/prompt uses this field.
     cwd: PathBuf,
+    /// The owning chat's workspace directory: what `cwd` returns to when the
+    /// `/cwd` override is reset.
+    workspace: PathBuf,
+    /// The pane's own `/cwd` override, when set.
+    cwd_override: Option<PathBuf>,
     prompt: Entity<Prompt>,
     _submitted: Subscription,
     shared_prompt: Option<Entity<Prompt>>,
@@ -276,6 +338,7 @@ impl ExternalPane {
     }
 
     pub(super) fn new(agent: String, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+        let workspace = cwd.clone();
         let prompt = cx.new(|cx| Prompt::agent(&[Mode::Build, Mode::Ask], Mode::Build, cx));
         let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text), cx| {
             pane.submit(text, cx)
@@ -283,6 +346,8 @@ impl ExternalPane {
         Self {
             agent,
             cwd,
+            workspace,
+            cwd_override: None,
             prompt,
             _submitted: submitted,
             shared_prompt: None,
@@ -309,7 +374,62 @@ impl ExternalPane {
         }
     }
 
+    /// Apply a parsed `/cwd` tail, returning the one-line outcome shown in
+    /// the pane's status area.
+    fn apply_cwd_command(&mut self, args: &str, cx: &mut Context<Self>) -> Result<String, String> {
+        use morpheus::agent_cwd::{CwdCommand, display, parse_command, resolve};
+        match parse_command(Some(args)) {
+            CwdCommand::Show => Ok(format!("cwd: {}", display(&self.cwd))),
+            CwdCommand::Reset => {
+                if self.cwd_override.is_none() {
+                    return Ok(format!("cwd: {} (no override)", display(&self.cwd)));
+                }
+                self.set_cwd_override(None, cx)?;
+                Ok(format!("cwd: {}", display(&self.cwd)))
+            }
+            CwdCommand::Set(raw) => {
+                let path = resolve(&raw, &self.cwd)?;
+                self.set_cwd_override(Some(path), cx)?;
+                Ok(format!("cwd: {}", display(&self.cwd)))
+            }
+        }
+    }
+
+    /// Bind (or clear) the pane's working directory. A live session is
+    /// closed: the harness keys a workspace per cwd, so the next turn opens
+    /// one in the new directory while the session id is kept for a resume.
+    fn set_cwd_override(
+        &mut self,
+        cwd: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.turn.is_some() {
+            return Err("The pane is working - run /cwd between messages.".to_string());
+        }
+        self.cwd = cwd.clone().unwrap_or_else(|| self.workspace.clone());
+        self.cwd_override = cwd;
+        // Drop the old workspace's live session (its Drop shuts it down);
+        // `session_id` survives so the next turn resumes the conversation.
+        self.session = None;
+        self.result = None;
+        cx.notify();
+        Ok(())
+    }
+
     fn submit(&mut self, text: &str, cx: &mut Context<Self>) {
+        // `/cwd` is the pane's own directory move, never the agent's prompt:
+        // intercept it before any turn is dispatched (a harness has no such
+        // command, and sending it would just confuse the agent).
+        if let Some(args) = cwd_args(text) {
+            if self.shared_prompt.is_none() {
+                self.prompt.update(cx, Prompt::clear_field);
+            }
+            self.result = Some(match self.apply_cwd_command(args, cx) {
+                Ok(message) | Err(message) => message,
+            });
+            cx.notify();
+            return;
+        }
         if self.turn.is_some() || text.trim().is_empty() {
             return;
         }
@@ -682,6 +802,19 @@ impl Render for ExternalPane {
                 .result
                 .as_deref()
                 .or_else(|| self.turn.as_ref().map(|_| self.status()));
+            // The `/cwd` button is the pane's own directory control: clicking
+            // it starts the edit in whichever prompt serves this pane (the
+            // shared one in a split, its own otherwise).
+            let cwd_button = button(
+                theme,
+                "external-cwd",
+                format!("cwd · {}", morpheus::agent_cwd::label(&self.cwd)),
+            )
+            .on_click(cx.listener(|pane, _, window, cx| {
+                let prompt = pane.shared_prompt.clone().unwrap_or_else(|| pane.prompt.clone());
+                prompt.update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
+                prompt.read(cx).focus(window);
+            }));
             return body
                 .child(transcript::frame(
                     theme,
@@ -706,6 +839,14 @@ impl Render for ExternalPane {
                                             .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
                                     )
                                 })
+                        }))
+                        .children((!split).then(|| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .mb(px(6.))
+                                .child(cwd_button)
                         }))
                         .children((!split).then(|| self.prompt.clone()))
                 }));
@@ -737,6 +878,17 @@ impl Render for ExternalPane {
                     .items_center()
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(self.prompt.clone()))
+                    .children((!split).then(|| {
+                        button(
+                            theme,
+                            "external-cwd",
+                            format!("cwd · {}", morpheus::agent_cwd::label(&self.cwd)),
+                        )
+                        .on_click(cx.listener(|pane, _, window, cx| {
+                            pane.prompt.update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
+                            pane.prompt.read(cx).focus(window);
+                        }))
+                    }))
                     .child(if self.turn.is_some() {
                         button(theme, "stop-external-agent", "Stop")
                             .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx)))

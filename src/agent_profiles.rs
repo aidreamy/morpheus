@@ -611,9 +611,12 @@ pub fn render_cards(profiles: &[AgentProfile]) -> Option<String> {
                     .worktree
                     .as_deref()
                     .filter(|name| inventory::identifier(name));
+                let cwd = crate::agent_cwd::display(&instance.cwd);
                 match tree {
-                    Some(tree) => format!("{} ({status}, worktree {tree})", instance.id),
-                    None => format!("{} ({status})", instance.id),
+                    Some(tree) => {
+                        format!("{} ({status}, worktree {tree}, cwd {cwd})", instance.id)
+                    }
+                    None => format!("{} ({status}, cwd {cwd})", instance.id),
                 }
             })
             .collect::<Vec<_>>()

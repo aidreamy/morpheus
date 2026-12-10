@@ -3,7 +3,7 @@ use morpheus_tui::core::lib::rgba::RGBA;
 use std::sync::atomic::Ordering;
 
 use super::App;
-use super::agents_dispatch::either_split;
+use super::agents_dispatch::{either_split, pane_effective_cwd};
 use crate::session::store::format_session_timestamp;
 use crate::ui::agents_picker::AgentPick;
 use crate::ui::dialogs::DialogType;
@@ -271,6 +271,13 @@ impl App {
                                     // same listing. `/worktree` keeps this in
                                     // sync right after each binding change.
                                     worktree: p.worktree.as_ref().map(|w| w.name.clone()),
+                                    // The directory the pane actually edits in
+                                    // today (`/cwd` override, worktree path, or
+                                    // the session cwd) - the context block
+                                    // renders it next to the worktree so the
+                                    // coordinator never assumes two panes share
+                                    // a checkout.
+                                    cwd: pane_effective_cwd(p, &self.state.working_directory),
                                     // The model the pane's session runs with -
                                     // what the ACP harness reported last
                                     // (`session_info`), falling back to the

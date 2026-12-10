@@ -37,6 +37,7 @@ Type `/` to open the command menu and keep typing to filter it.
 | `/toolcall` | How tool calls are sent: native structured calls, or inline JSON text. |
 | `/agents` | Split the chat into agent panes. |
 | `/worktree` | Bind the current agent to a git worktree: `add <branch>`, `add <path> <branch>`, `list`, `exit`. |
+| `/cwd` | Panes only: move the focused agent pane to any directory: `/cwd <path>`, `/cwd reset`, or bare `/cwd` to report. Relative paths resolve from the pane's current directory and it outranks the worktree pin. |
 | `/compact` | Compact the context now instead of waiting for the automatic threshold. |
 | `/export` | Export the transcript to Markdown. |
 | `/undo` | Undo the last revert: reapply the change the rollback removed. |
@@ -207,7 +208,11 @@ tool and delegates the file work to the panes.
 Register a custom harness in `/settings` → Integrations → ACP agents as
 `name` + `command args`; it then appears in the picker. `/worktree` isolates one
 agent in its own checkout when two of them would otherwise fight over the same
-files.
+files; `/cwd` moves one pane to any existing directory, including one outside
+the repository, without creating a checkout. The pane footer shows both pins
+(`⌂` for the `/cwd` override, `⎇` for the worktree), and the main agent's
+coworker listing reports every pane's current directory next to its worktree,
+model and session state.
 
 ## Context
 

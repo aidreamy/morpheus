@@ -24,9 +24,17 @@ pub(crate) struct Menu {
     dismissed: bool,
     selected: usize,
     scroll: ScrollHandle,
+    /// Whether the prompt is currently owned by an AGENT PANE. `/cwd` moves a
+    /// pane's working directory, so it is listed only then - the main agent
+    /// never offers it.
+    cwd_allowed: bool,
 }
 
 impl Menu {
+    pub(crate) fn set_cwd_allowed(&mut self, allowed: bool) {
+        self.cwd_allowed = allowed;
+    }
+
     pub(crate) fn input_changed(&mut self) {
         self.forced = false;
         self.dismissed = false;
@@ -71,7 +79,9 @@ impl Menu {
             .iter()
             .copied()
             .filter(|command| {
-                crate::app::offers_command(*command) && command.metadata().0.contains(&query)
+                crate::app::offers_command(*command)
+                    && (*command != Command::Cwd || self.cwd_allowed)
+                    && command.metadata().0.contains(&query)
             })
             .collect()
     }

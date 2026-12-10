@@ -55,7 +55,8 @@ fn unavailable(command: Command) -> Option<&'static str> {
         | Command::Tools
         | Command::ToolCall
         | Command::Rename
-        | Command::Worktree => None,
+        | Command::Worktree
+        | Command::Cwd => None,
     }
 }
 
@@ -88,6 +89,14 @@ impl Desktop {
             (Command::Models, "") => chat.update(cx, |chat, cx| chat.open_models(window, cx)),
             (Command::Models, args) => self.select_model(args, cx),
             (Command::Worktree, args) => self.run_worktree(args, window, cx),
+            // `/cwd` is the focused agent PANE's own working-directory move.
+            // The menu only lists it while a pane owns the prompt
+            // (`Menu::set_cwd_allowed`); reaching here without one is
+            // refused with an explanation instead of silently moving the
+            // main agent (which has no such command).
+            (Command::Cwd, args) => chat.update(cx, |chat, cx| {
+                chat.set_focused_pane_cwd(args, cx)
+            }),
             (Command::Agents, args) => {
                 chat.update(cx, |chat, cx| chat.open_agents(args, window, cx))
             }

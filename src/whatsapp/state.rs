@@ -40,6 +40,13 @@ pub struct StoredChat {
     /// re-adding an agent resumes the same conversation.
     #[serde(default)]
     pub sessions: BTreeMap<String, String>,
+    /// Per-instance working-directory overrides (`/cwd`) set with
+    /// `/cwd <agent>[#n] <path>`: an arbitrary directory the external agent
+    /// works in instead of the chat's workspace. Absent (the default) means
+    /// every instance still works in the workspace, and the field is skipped
+    /// while empty so existing files stay byte-identical.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cwds: BTreeMap<String, PathBuf>,
     /// The main agent's model-facing context, so a restart keeps the
     /// conversation instead of starting from nothing.
     #[serde(default)]
@@ -63,6 +70,7 @@ impl Default for StoredChat {
             version: STATE_VERSION,
             roster: Vec::new(),
             sessions: BTreeMap::new(),
+            cwds: BTreeMap::new(),
             context: None,
             humanize: None,
             confidence: Default::default(),

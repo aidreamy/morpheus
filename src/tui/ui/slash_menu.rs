@@ -58,6 +58,13 @@ pub fn worktree_command_entry() -> SlashCommand {
     SlashCommand::from(Command::Worktree)
 }
 
+/// The `/cwd` slash entry for a PANE's menu. The command is Agent-scoped and
+/// lives in the shared inventory, but it is deliberately absent from the
+/// main agent's list: only panes run in a directory of their own.
+pub fn cwd_command_entry() -> SlashCommand {
+    SlashCommand::from(Command::Cwd)
+}
+
 impl From<Command> for SlashCommand {
     fn from(command: Command) -> Self {
         let (name, desc, _) = command.metadata();
@@ -155,7 +162,9 @@ impl SlashMenu {
         Command::ALL
             .iter()
             .copied()
-            .filter(|command| *command != Command::Confidence)
+            // `/confidence` and `/cwd` belong to the PANES' menus: they rate
+            // and move an agent pane, and the main agent is not a pane.
+            .filter(|command| !matches!(command, Command::Confidence | Command::Cwd))
             .map(SlashCommand::from)
             .collect()
     }
@@ -191,7 +200,7 @@ impl SlashMenu {
     /// the raw input submits as a plain prompt, exactly as before.
     #[must_use]
     pub fn takes_args(name: &str) -> bool {
-        matches!(name, "worktree" | "wallpaper" | "confidence")
+        matches!(name, "worktree" | "wallpaper" | "confidence" | "cwd")
     }
 
     pub fn check_state(input: &str) -> (bool, String) {
@@ -548,15 +557,18 @@ mod tests {
             .iter()
             .map(|command| command.metadata().0)
             .collect();
-        // `/confidence` belongs to the panes' menus, not the main agent's.
-        assert!(
-            !menu_names.iter().any(|name| name == "confidence"),
-            "`/confidence` must not be served by the main agent's menu"
-        );
+        // `/confidence` and `/cwd` belong to the panes' menus, not the main
+        // agent's.
+        for pane_only in ["confidence", "cwd"] {
+            assert!(
+                !menu_names.iter().any(|name| name == pane_only),
+                "`/{pane_only}` must not be served by the main agent's menu"
+            );
+        }
         let expected: Vec<&str> = inventory_names
             .iter()
             .copied()
-            .filter(|name| *name != "confidence")
+            .filter(|name| !matches!(*name, "confidence" | "cwd"))
             .collect();
         for name in &menu_names {
             assert!(
@@ -616,7 +628,7 @@ mod tests {
             );
         }
         for agent in [
-            "models", "compact", "toolcall", "tools", "export", "worktree",
+            "models", "compact", "toolcall", "tools", "export", "worktree", "cwd",
         ] {
             assert_eq!(
                 command_scope(agent),
@@ -636,6 +648,19 @@ mod tests {
             y,
             morpheus_tui::core::types::MouseModifiers::none(),
         )
+    }
+
+    #[test]
+    fn cwd_is_a_pane_only_argument_command() {
+        assert!(
+            !SlashMenu::morpheus_commands()
+                .iter()
+                .any(|command| command.name == "cwd"),
+            "the main agent never offers /cwd"
+        );
+        assert_eq!(cwd_command_entry().name, "cwd");
+        assert!(SlashMenu::takes_args("cwd"));
+        assert_eq!(command_scope("cwd"), CommandScope::Agent);
     }
 
     #[test]

@@ -88,6 +88,11 @@ pub struct AgentCoworkerDescriptor {
     /// agent's coworker listing renders it next to the id so it always knows
     /// where each coworker works.
     pub worktree: Option<String>,
+    /// The directory the coworker works in RIGHT NOW: its `/cwd` override,
+    /// its worktree path, or the session's startup cwd. Rendered in the main
+    /// agent's listing (and in the panes' sibling awareness) so coordination
+    /// decisions account for where each pane actually edits files.
+    pub cwd: std::path::PathBuf,
     /// The model the coworker's agent session currently runs with, as the
     /// pane reports it (`AgentSessionInfo::model`, falling back to the
     /// pane's committed `PaneModelSelection`) - `None` until the first
@@ -2002,6 +2007,7 @@ pub fn context_block() -> Option<String> {
             .as_deref()
             .map(|name| format!(", worktree {name}"))
             .unwrap_or_default();
+        let cwd = format!(", cwd {}", crate::agent_cwd::display(&coworker.cwd));
         let model = coworker
             .model
             .as_deref()
@@ -2009,7 +2015,7 @@ pub fn context_block() -> Option<String> {
             .unwrap_or_default();
         let _ = writeln!(
             block,
-            "- {} - {} ({session}{worktree}{model})",
+            "- {} - {} ({session}{worktree}{cwd}{model})",
             coworker.id, coworker.agent
         );
     }
@@ -2079,6 +2085,7 @@ pub fn peer_block(own_id: &str) -> Option<String> {
             .as_deref()
             .map(|name| format!(", worktree {name}"))
             .unwrap_or_default();
+        let cwd = format!(", cwd {}", crate::agent_cwd::display(&coworker.cwd));
         let model = coworker
             .model
             .as_deref()
@@ -2086,8 +2093,8 @@ pub fn peer_block(own_id: &str) -> Option<String> {
             .unwrap_or_default();
         let _ = writeln!(
             block,
-            "- {} - {}{}{model}",
-            coworker.agent, coworker.id, worktree
+            "- {} - {}{worktree}{cwd}{model}",
+            coworker.agent, coworker.id
         );
     }
     let tasks = task_list();
@@ -2150,12 +2157,13 @@ pub fn take_preamble(coworker_id: u64) -> Option<String> {
                     .as_deref()
                     .map(|name| format!(", worktree {name}"))
                     .unwrap_or_default();
+                let cwd = format!(", cwd {}", crate::agent_cwd::display(&p.cwd));
                 let model = p
                     .model
                     .as_deref()
                     .map(|name| format!(", model {name}"))
                     .unwrap_or_default();
-                format!("- {} - {}{}{}", p.agent, p.id, worktree, model)
+                format!("- {} - {}{worktree}{cwd}{model}", p.agent, p.id)
             })
             .collect();
         if siblings.is_empty() {
@@ -2449,6 +2457,7 @@ mod tests {
             is_manager: agent == "morpheus",
             bound,
             worktree: None,
+            cwd: std::path::PathBuf::from("/workspace"),
             model: None,
             profile: None,
         }
@@ -2464,6 +2473,7 @@ mod tests {
             is_manager: agent == "morpheus",
             bound: false,
             worktree: None,
+            cwd: std::path::PathBuf::from("/workspace"),
             model: None,
             profile: None,
         }
@@ -3134,10 +3144,14 @@ mod tests {
         let block = context_block().expect("block");
         assert!(block.starts_with("## Agents Panes"), "{block}");
         assert!(
-            block.contains("- claude - claude (agent session bound)"),
+            block.contains("- claude - claude (agent session bound, cwd /workspace)"),
             "{block}"
         );
-        assert!(block.contains("- kilo - kilo (no session yet"), "{block}");
+        assert!(
+            block.contains("- kilo - kilo (no session yet"),
+            "{block}"
+        );
+        assert!(block.contains("cwd /workspace"), "every pane reports its cwd: {block}");
     }
 
     /// Both context blocks carry the ambient-context suffix: the listing is
@@ -3417,13 +3431,16 @@ mod tests {
         let block = context_block().expect("block");
         assert!(
             block.contains(
-                "- claude - claude (agent session bound, worktree wt-feat, model claude-opus-4-6)"
+                "- claude - claude (agent session bound, worktree wt-feat, cwd /workspace, model \
+                 claude-opus-4-6)"
             ),
             "{block}"
         );
         assert!(
-            block.contains("- kilo - kilo (no session yet (the first agents_call wakes it))"),
-            "no-worktree pane renders unchanged: {block}"
+            block.contains(
+                "- kilo - kilo (no session yet (the first agents_call wakes it), cwd /workspace)"
+            ),
+            "a worktree-less pane still reports its cwd: {block}"
         );
     }
 
@@ -3438,7 +3455,9 @@ mod tests {
         set_coworkers(vec![reported, coworker("kilo", "kilo", true)]);
         let block = context_block().expect("block");
         assert!(
-            block.contains("- goose - goose (agent session bound, model goose-3-pro)"),
+            block.contains(
+                "- goose - goose (agent session bound, cwd /workspace, model goose-3-pro)"
+            ),
             "{block}"
         );
         assert!(
@@ -3463,7 +3482,10 @@ mod tests {
         set_coworkers(vec![coworker("claude", "claude", false), pinned]);
         let block = peer_block("claude").expect("siblings exist");
         assert!(block.starts_with("## Agents Panes"), "{block}");
-        assert!(block.contains("- kilo - kilo, worktree wt-fix"), "{block}");
+        assert!(
+            block.contains("- kilo - kilo, worktree wt-fix, cwd /workspace"),
+            "{block}"
+        );
         assert!(
             !block.contains("claude"),
             "the pane never sees itself: {block}"
@@ -3550,9 +3572,13 @@ mod tests {
             !preamble.contains("model"),
             "no-model sibling renders nothing: {preamble}"
         );
+        assert!(
+            preamble.contains("- kilo - kilo, cwd /workspace"),
+            "the sibling's cwd is announced too: {preamble}"
+        );
         let preamble = take_preamble(label_identity("kilo")).expect("announces siblings");
         assert!(
-            preamble.contains("- goose - goose, model goose-3-pro"),
+            preamble.contains("- goose - goose, cwd /workspace, model goose-3-pro"),
             "model-bearing sibling announced: {preamble}"
         );
     }

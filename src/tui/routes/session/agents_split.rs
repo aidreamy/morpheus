@@ -218,8 +218,14 @@ pub struct AgentPane {
     /// `path` instead of the session's working directory. In-memory twin
     /// of the persisted `AgentPaneRef::Bound` field.
     pub worktree: Option<morpheus::git::worktree::PaneWorktree>,
-    /// The pane's cwd MOVED since its last turn (a `/worktree add`/`exit`
-    /// changed the binding): the next dispatch prepends a handoff block
+    /// The pane's own working-directory override (`/cwd`): an arbitrary
+    /// directory outside the session's cwd (and outside git), honored in
+    /// preference to the worktree pin by `pane_effective_cwd`. `None` = the
+    /// pane resolves from its worktree, then the session's cwd. In-memory
+    /// twin of the persisted `AgentPaneRef::WithCwd` field.
+    pub cwd: Option<std::path::PathBuf>,
+    /// The pane's cwd MOVED since its last turn (a `/worktree add`/`exit` or
+    /// a `/cwd` change moved the binding): the next dispatch prepends a handoff block
     /// summarized from the pane's local timeline, so the agent keeps its
     /// working context across the move (resume-with-new-cwd is
     /// best-effort - a harness that keys sessions by cwd falls back to a
@@ -400,6 +406,7 @@ impl AgentPane {
             picked_config_ids: Vec::new(),
             agent_modes: None,
             worktree: None,
+            cwd: None,
             worktree_handoff_pending: false,
             rewind_context: None,
             rewound: false,
@@ -456,6 +463,7 @@ impl AgentPane {
         let mut pane = Self::new(pane_ref.agent().to_string());
         pane.session_id = pane_ref.session_id().map(str::to_string);
         pane.worktree = pane_ref.worktree().cloned();
+        pane.cwd = pane_ref.cwd().map(std::path::Path::to_path_buf);
         // A persisted mode that cannot reach an agent turn (a legacy ref)
         // restores as Yolo, never as a workspace mode.
         pane.harness_mode =
@@ -475,33 +483,38 @@ impl AgentPane {
         // A pane with a mode of its OWN carries it in the ref: the mode is
         // per-pane state, so it persists with the rest of the pane identity
         // instead of living only in this process.
-        if let Some(mode) = self.harness_mode {
-            return crate::types::AgentPaneRef::WithMode {
+        let base = if let Some(mode) = self.harness_mode {
+            crate::types::AgentPaneRef::WithMode {
                 agent: self.agent.clone(),
                 session_id: self.session_id.clone(),
                 worktree: self.worktree.clone(),
                 mode,
-            };
-        }
-        match &self.session_id {
-            Some(session_id) => crate::types::AgentPaneRef::Bound {
-                agent: self.agent.clone(),
-                session_id: session_id.clone(),
-                worktree: self.worktree.clone(),
-            },
-            // A sessionless pane still has to carry its pin through the
-            // round trip (a pane isolated before its first turn, and a pane
-            // whose rewind abandoned the session): a bare `Name` would drop
-            // it and move the pane back to the session cwd on the next
-            // restart.
-            None => match &self.worktree {
-                Some(worktree) => crate::types::AgentPaneRef::Unbound {
+            }
+        } else {
+            match &self.session_id {
+                Some(session_id) => crate::types::AgentPaneRef::Bound {
                     agent: self.agent.clone(),
-                    worktree: worktree.clone(),
+                    session_id: session_id.clone(),
+                    worktree: self.worktree.clone(),
                 },
-                None => crate::types::AgentPaneRef::Name(self.agent.clone()),
-            },
-        }
+                // A sessionless pane still has to carry its pin through the
+                // round trip (a pane isolated before its first turn, and a
+                // pane whose rewind abandoned the session): a bare `Name`
+                // would drop it and move the pane back to the session cwd on
+                // the next restart.
+                None => match &self.worktree {
+                    Some(worktree) => crate::types::AgentPaneRef::Unbound {
+                        agent: self.agent.clone(),
+                        worktree: worktree.clone(),
+                    },
+                    None => crate::types::AgentPaneRef::Name(self.agent.clone()),
+                },
+            }
+        };
+        // The `/cwd` override rides the ref whatever the rest of the shape
+        // is: without it a restart would silently move the pane back to the
+        // session cwd.
+        base.with_cwd(self.cwd.clone())
     }
 
     /// Scroll the pane by `rows` (negative = up) against the LAST measured
@@ -1388,6 +1401,7 @@ impl AgentsSplitState {
             // with `/worktree`; only `/confidence` is appended, since the base
             // list is the main agent's and deliberately omits it.
             let mut entries = crate::ui::slash_menu::SlashMenu::morpheus_commands();
+            entries.push(crate::ui::slash_menu::cwd_command_entry());
             entries.push(crate::ui::slash_menu::confidence_command_entry());
             return Some((entries, false));
         }
@@ -1399,6 +1413,7 @@ impl AgentsSplitState {
         // (`/worktree add …`, `/worktree exit`).
         let mut entries: Vec<crate::ui::slash_menu::SlashCommand> = vec![
             worktree_command_entry(),
+            crate::ui::slash_menu::cwd_command_entry(),
             crate::ui::slash_menu::undo_command_entry(),
             crate::ui::slash_menu::confidence_command_entry(),
             morpheus::commands::Command::Issues.into(),
@@ -2073,8 +2088,18 @@ fn render_pane(
     // before the scroll pill): an empty pane keeps its badge on the
     // reserved row too, and a visible scroll pill may cover it -
     // navigation feedback wins over the static pin label.
-    if let Some(worktree) = &pane.worktree {
-        let badge = format!("⎇ {}", worktree.name);
+    // The `/cwd` override outranks the worktree pin in the pane's cwd
+    // resolution, so it is the badge that tells where the pane really works;
+    // a worktree badge follows it when both are set.
+    let badges: Vec<String> = pane
+        .cwd
+        .as_ref()
+        .map(|cwd| format!("⌂ {}", morpheus::agent_cwd::display(cwd)))
+        .into_iter()
+        .chain(pane.worktree.as_ref().map(|w| format!("⎇ {}", w.name)))
+        .collect();
+    if !badges.is_empty() {
+        let badge = badges.join("  ");
         let badge_style = Style::default().fg(rgba_color(theme.text_muted));
         for (i, ch) in badge.chars().enumerate() {
             let Ok(i) = u16::try_from(i) else { break };

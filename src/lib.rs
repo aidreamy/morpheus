@@ -1,5 +1,6 @@
 pub const KEYRING_SERVICE: &str = "morpheus";
 
+pub mod agent_cwd;
 pub mod agent_profiles;
 pub mod assembly;
 pub mod commands;

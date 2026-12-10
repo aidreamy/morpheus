@@ -304,7 +304,13 @@ impl ChatSession {
         yolo: bool,
     ) -> Result<String, String> {
         let key = selection::instance_key(agent, index);
-        let cwd = executor::session_cwd(&self.config.agent.cwd);
+        // `/cwd` moves THIS instance only; without an override the chat's
+        // workspace is the directory (the main agent never has an override).
+        let cwd = self
+            .control
+            .lock()
+            .await
+            .pane_cwd_or(&key, &self.config.agent.cwd);
         self.ensure_session(agent, &key, &cwd).await?;
 
         let model = ModelPicks::new(&data_dir_override().join("agents"))
@@ -378,13 +384,16 @@ impl ChatSession {
             let mode = control.mode();
             (mode, control.stop_signal(), mode == Mode::Yolo)
         };
-        let cwd = executor::session_cwd(&self.config.agent.cwd);
-
         // Open the sessions first (sequential, cheap) so the turns can then
         // run concurrently without borrowing `self`.
         let mut prepared = Vec::new();
         for entry in &targets {
             let key = selection::instance_key(&entry.agent, entry.index);
+            let cwd = self
+                .control
+                .lock()
+                .await
+                .pane_cwd_or(&key, &self.config.agent.cwd);
             if let Err(error) = self.ensure_session(&entry.agent, &key, &cwd).await {
                 prepared.push(Err((entry.clone(), error)));
                 continue;

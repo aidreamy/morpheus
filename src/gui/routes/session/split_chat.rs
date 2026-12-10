@@ -84,6 +84,9 @@ pub(super) struct SplitChat {
     panes: Vec<ChatPane>,
     scroll: ScrollHandle,
     drag: Weak<DragSource>,
+    /// The delegated pane taking the whole split, restored by a second
+    /// double-click (or when another pane joins or leaves the split).
+    expanded: Option<EntityId>,
 }
 
 struct ChatPane {
@@ -126,7 +129,15 @@ impl SplitChat {
         self.panes.iter().any(|pane| pane.agent == Some(id))
     }
 
+    /// The pane currently taking the whole split, if it still belongs to it.
+    pub(super) fn expanded(&self) -> Option<EntityId> {
+        self.expanded.filter(|id| self.contains(*id))
+    }
+
     pub(super) fn remove(&mut self, id: EntityId) {
+        if self.expanded == Some(id) {
+            self.expanded = None;
+        }
         self.panes.retain(|pane| pane.agent != Some(id));
         if self.panes.len() == 1 {
             self.panes.clear();
@@ -278,6 +289,26 @@ impl Chat {
         cx.notify();
     }
 
+    /// Double-click toggles a delegated pane between its split share and the
+    /// whole chat area. The main agent (and main slot) keeps its layout.
+    pub(super) fn toggle_chat_pane_expansion(
+        &mut self,
+        agent: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delegated = self
+            .agents
+            .panes
+            .iter()
+            .any(|pane| matches!(pane, AgentPane::External(_)) && pane.id() == agent);
+        if !delegated || !self.agents.chat.contains(agent) {
+            return;
+        }
+        self.agents.chat.expanded = (self.agents.chat.expanded != Some(agent)).then_some(agent);
+        self.focus_chat_pane(Some(agent), window, cx);
+    }
+
     fn receive_agent_drop(
         &mut self,
         drag: &AgentDrag,
@@ -302,6 +333,7 @@ impl Chat {
             let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) else {
                 return;
             };
+            self.agents.chat.expanded = None;
             pane.set_shared_prompt(Some(self.prompt.clone()), cx);
             self.agents.set_zoomed(false, cx);
             if self.agents.selected == Some(id) {
@@ -429,6 +461,7 @@ impl Chat {
                 .into_any_element(),
         );
         let panes = &self.agents.chat.panes;
+        let expanded = self.agents.chat.expanded();
         div()
             .id("chat-split")
             .flex()
@@ -438,6 +471,9 @@ impl Chat {
             .overflow_x_scroll()
             .track_scroll(&self.agents.chat.scroll)
             .children(panes.iter().enumerate().filter_map(|(index, slot)| {
+                if expanded.is_some_and(|id| slot.agent != Some(id)) {
+                    return None;
+                }
                 let body = match slot.agent {
                     None => main.take()?,
                     Some(id) => self
@@ -458,17 +494,22 @@ impl Chat {
                     .min_h_0()
                     .child(self.render_chat_pane(theme, slot, owner, body, cx));
                 pane.style().flex_grow = Some(slot.weight);
-                Some(pane.children(panes.get(index + 1).map(|right| {
-                    self.pane_divider(
-                        theme,
-                        PaneDivider {
-                            chat: cx.entity_id(),
-                            left: slot.agent,
-                            right: right.agent,
-                        },
-                        cx,
-                    )
-                })))
+                let divider = if expanded.is_none() {
+                    panes.get(index + 1).map(|right| {
+                        self.pane_divider(
+                            theme,
+                            PaneDivider {
+                                chat: cx.entity_id(),
+                                left: slot.agent,
+                                right: right.agent,
+                            },
+                            cx,
+                        )
+                    })
+                } else {
+                    None
+                };
+                Some(pane.children(divider))
             }))
     }
 
@@ -524,6 +565,7 @@ impl Chat {
         let agent = slot.agent;
         let focused = owner == agent;
         let pane = agent.and_then(|id| self.agents.panes.iter().find(|pane| pane.id() == id));
+        let expandable = matches!(pane, Some(AgentPane::External(_)));
         let name = pane.map_or("Morpheus", |pane| pane.name(cx));
         let logo = pane.map_or_else(
             || div().child(name.to_owned()),
@@ -570,11 +612,18 @@ impl Chat {
                     }
                 },
             ))
-            .on_click(cx.listener(move |chat, _, window, cx| {
-                if focus.is_focused(window) {
-                    chat.focus_chat_pane(agent, window, cx);
-                }
-            }))
+            .on_click(
+                cx.listener(move |chat, event: &gpui::ClickEvent, window, cx| {
+                    if expandable
+                        && event.click_count() == 2
+                        && let Some(id) = agent
+                    {
+                        chat.toggle_chat_pane_expansion(id, window, cx);
+                    } else if focus.is_focused(window) {
+                        chat.focus_chat_pane(agent, window, cx);
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .flex_1()

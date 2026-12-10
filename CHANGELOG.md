@@ -539,7 +539,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     copy, focused dispatch, the chat's message actions, a mirrored
     sent-prompt box and the shared scroll-to-bottom pill - and the mode
     adds its own controls: a pane maximizes to take the whole area while
-    the others keep running, hides with Backspace and restores with
+    the others keep running, hides with Ctrl+D and restores with
     Ctrl+Z, and focusing a pane probes the agent's harness live to bring
     its own slash commands and session configuration boxes (model,
     provider, reasoning, mode) into the pane. The main agent mirrors

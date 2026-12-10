@@ -700,7 +700,7 @@ impl AgentsSplitState {
         self.panes.len()
     }
 
-    /// Remove and return the pane at `index` - the HIDE primitive (Backspace
+    /// Remove and return the pane at `index` - the HIDE primitive (Ctrl+D
     /// on the focused pane). The pane's running turn is signal-stopped here
     /// (its stream ends with its slot; a discarded stop signal is one nobody
     /// will ever set again) and its late events are dropped by the id router,

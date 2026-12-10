@@ -5557,7 +5557,7 @@ async fn variant_a_a_hidden_panes_first_turn_binding_lands_in_the_hidden_stack()
 
     let pane_id = app.agents_split.as_ref().unwrap().panes[0].id;
     app.agents_split.as_mut().unwrap().set_running(0, true);
-    // Hide the RUNNING pane (Backspace): the pane object leaves the
+    // Hide the RUNNING pane (Ctrl+D): the pane object leaves the
     // split with its turn signal-stopped; the ref moves to the hidden
     // stack still unbound, but carrying the pane object's identity.
     app.hide_focused_agents_pane();

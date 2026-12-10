@@ -171,7 +171,7 @@ pub(crate) enum MetadataDelta {
         panes: Option<Vec<crate::types::AgentPaneRef>>,
         #[serde(default)]
         mode_open: bool,
-        /// The LIFO stack of panes the user HID (Backspace) but did not
+        /// The LIFO stack of panes the user HID (Ctrl+D) but did not
         /// delete - carried alongside the visible `panes` so a Ctrl+Z
         /// restores the most recently hidden pane. Older payloads default
         /// to empty (nothing was ever hidden). UI-only bookkeeping - never

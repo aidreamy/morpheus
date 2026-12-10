@@ -602,7 +602,7 @@ impl App {
         self.session_store.save_session(&session);
     }
 
-    /// Hide the FOCUSED `/agents` pane (Backspace on the focused pane): move
+    /// Hide the FOCUSED `/agents` pane (Ctrl+D on the focused pane): move
     /// it out of the visible split into the session's LIFO hidden stack
     /// WITHOUT deleting anything. Its running turn is stopped (its stream
     /// ends with its slot) and its bound agent session stays on disk - the

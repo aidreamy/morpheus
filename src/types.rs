@@ -263,7 +263,7 @@ impl From<&str> for AgentPaneRef {
     }
 }
 
-/// One `/agents` pane the user HID (Backspace on the focused pane) but did
+/// One `/agents` pane the user HID (Ctrl+D on the focused pane) but did
 /// NOT delete: the pane's durable identity plus the position it occupied in
 /// the visible pane list when it was hidden, so a later restore (Ctrl+Z)
 /// puts it back where it was. Hiding only moves a pane ref out of
@@ -323,7 +323,7 @@ pub struct Session {
     /// with the session's regular saves.
     #[serde(default)]
     pub agents_mode_open: bool,
-    /// The `/agents` panes the user HID (Backspace on the focused pane) but
+    /// The `/agents` panes the user HID (Ctrl+D on the focused pane) but
     /// did NOT delete: a LIFO stack, last entry = most recently hidden.
     /// Nothing is removed from the session history - hiding only moves a
     /// pane ref out of `agents_panes` into this stack; Ctrl+Z pops the last

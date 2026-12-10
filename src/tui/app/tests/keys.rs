@@ -1653,12 +1653,12 @@ async fn a_stopped_turns_late_done_never_closes_the_pane_s_new_turn() {
     );
 }
 
-/// Backspace on a focused pane (prompt blurred, the click contract) HIDES
-/// it - the pane leaves the visible set but is NOT deleted; Ctrl+Z restores
-/// the most recently hidden pane at its old slot and takes the focus. The
-/// prompt keeps its Backspace/Ctrl+Z whenever it holds the focus.
+/// Ctrl+D on a focused pane (prompt blurred, the click contract) HIDES it -
+/// the pane leaves the visible set but is NOT deleted; Ctrl+Z restores the
+/// most recently hidden pane at its old slot and takes the focus. Backspace
+/// no longer touches panes: it stays a prompt-editing key everywhere.
 #[tokio::test]
-async fn backspace_hides_the_focused_pane_and_ctrl_z_restores_it() {
+async fn ctrl_d_hides_the_focused_pane_and_ctrl_z_restores_it() {
     use crate::ui::agents_picker::AgentPick;
 
     let _home = HOME_LOCK.lock();
@@ -1686,8 +1686,20 @@ async fn backspace_hides_the_focused_pane_and_ctrl_z_restores_it() {
         .unwrap();
     assert_eq!(app.agents_split.as_ref().and_then(|s| s.focused), Some(1));
 
-    // Backspace hides the focused pane.
+    // Backspace is inert on a focused pane: no accidental deletes.
     app.process_key_event(mod_key(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.state
+            .current_session()
+            .unwrap()
+            .agents_hidden
+            .is_empty(),
+        "Backspace must not hide panes anymore"
+    );
+
+    // Ctrl+D hides the focused pane.
+    app.process_key_event(mod_key(KeyCode::Char('d'), KeyModifiers::CONTROL))
         .unwrap();
     {
         let session = app.state.current_session().unwrap();
@@ -1714,7 +1726,8 @@ async fn backspace_hides_the_focused_pane_and_ctrl_z_restores_it() {
 }
 
 /// The prompt keeps its own Backspace/Ctrl+Z: with the prompt FOCUSED the
-/// keys edit the draft and never hide/restore panes.
+/// keys edit the draft and never hide/restore panes, and Ctrl+D keeps its
+/// main-chat meaning (toggle tool details) instead of hiding a pane.
 #[tokio::test]
 async fn backspace_and_ctrl_z_edit_the_prompt_when_it_is_focused() {
     use crate::ui::agents_picker::AgentPick;
@@ -1750,6 +1763,20 @@ async fn backspace_and_ctrl_z_edit_the_prompt_when_it_is_focused() {
             .agents_hidden
             .is_empty()
     );
+
+    // Ctrl+D with the prompt focused is the main-chat toggle, not a hide.
+    let details_before = app.config.show_tool_details;
+    app.process_key_event(mod_key(KeyCode::Char('d'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.config.show_tool_details, !details_before);
+    assert!(
+        app.state
+            .current_session()
+            .unwrap()
+            .agents_hidden
+            .is_empty()
+    );
+    assert_eq!(app.agents_split.as_ref().unwrap().panes.len(), 2);
 
     // Ctrl+Z is the prompt undo (restores the deleted char), not a pane
     // restore: the visible set is unchanged.

@@ -150,7 +150,7 @@ workflow. Run `morpheus` normally to return to live GitHub data.
 | `Ctrl+K` | Help. |
 | `Ctrl+R` | Cycle the model's reasoning effort. |
 | `Ctrl+T` | Toggle thinking blocks. |
-| `Ctrl+D` | Toggle tool-call details. |
+| `Ctrl+D` | Toggle tool-call details in the main chat; hides the focused `/agents` pane. |
 | `Ctrl+E` | Toggle diagnostics blocks. |
 | `Ctrl+G` | Toggle raw output of generic tools. |
 | `Ctrl+C` | Conceal mode: masks answer text with blocks and dims the transcript, for screen sharing. |
@@ -199,6 +199,8 @@ shared prompt.
 | `Alt+1` … `Alt+9` | Focus pane 1–9 (picker order). |
 | `Alt+0` | Unfocus every pane: the shared prompt goes to the main agent. |
 | `Ctrl+O` | Zoom the focused pane to the whole session area, and back. |
+| `Ctrl+D` | Hide the focused pane (it is not deleted; `Ctrl+Z` restores it). |
+| `Ctrl+Z` | Restore the most recently hidden pane. |
 | `Esc` | Park the split. Turns keep running in the background; re-entering `/agents` brings the same panes back. |
 
 A message typed while a pane is focused goes to that pane. With no pane focused

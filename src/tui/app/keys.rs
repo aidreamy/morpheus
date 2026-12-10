@@ -1974,6 +1974,22 @@ impl App {
                     self.config.diagnostics_mode = !self.config.diagnostics_mode;
                 }
                 Some(crate::keymap::Action::ToggleToolDetails) => {
+                    // Context split for Ctrl+D: with an `/agents` pane
+                    // focused (the prompt is blurred by the pane click) it
+                    // HIDES that pane - the same contract Backspace used to
+                    // carry, moved here so the prompt keeps its own editing
+                    // keys without the risk of deleting a pane by accident.
+                    // Everywhere else (the main chat, the prompt focused)
+                    // it toggles tool details.
+                    if self
+                        .agents_split
+                        .as_ref()
+                        .is_some_and(|split| split.focused.is_some())
+                        && !self.prompt_view.is_focused
+                    {
+                        self.hide_focused_agents_pane();
+                        return Ok(false);
+                    }
                     self.config.show_tool_details = !self.config.show_tool_details;
                 }
                 Some(crate::keymap::Action::ToggleGenericToolOutput) => {
@@ -2192,19 +2208,6 @@ impl App {
                                 // Ctrl+Backspace = delete word before cursor
                                 if key.modifiers.contains(KeyModifiers::CONTROL) {
                                     self.prompt_view.delete_word_before_cursor();
-                                } else if self
-                                    .agents_split
-                                    .as_ref()
-                                    .is_some_and(|split| split.focused.is_some())
-                                    && !self.prompt_view.is_focused
-                                {
-                                    // /agents split, prompt blurred (a pane
-                                    // click blurred it): Backspace HIDES the
-                                    // focused pane - it leaves the visible
-                                    // set but is NOT deleted (Ctrl+Z
-                                    // restores it). The prompt keeps its
-                                    // Backspace whenever it holds the focus.
-                                    self.hide_focused_agents_pane();
                                 } else {
                                     self.prompt_view.backspace();
                                 }

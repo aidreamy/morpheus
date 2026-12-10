@@ -1276,7 +1276,7 @@ impl SessionStore {
                         linked.insert(session_id.to_string());
                     }
                 }
-                // HIDDEN panes are still linked: hiding (Backspace) never
+                // HIDDEN panes are still linked: hiding (Ctrl+D) never
                 // deletes the pane, only moves it out of the visible set - a
                 // restore (Ctrl+Z) must still find its bound agent session on
                 // disk. Deleting the parent is what frees every pane,
@@ -4144,7 +4144,7 @@ mod tests {
 
     /// The hidden-pane stack round-trips through the metadata delta pipeline,
     /// and a HIDDEN bound pane still guards its agent session from deletion -
-    /// hiding (Backspace) never deletes the pane, only moves it out of the
+    /// hiding (Ctrl+D) never deletes the pane, only moves it out of the
     /// visible set, so Ctrl+Z must still find its session on disk.
     #[test]
     fn hidden_panes_round_trip_and_stay_linked() {

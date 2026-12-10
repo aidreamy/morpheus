@@ -123,7 +123,10 @@ const SHORTCUTS: &[ShortcutLine] = &[
         "Copy selection / clear prompt (focused) / Quit morpheus?",
     ),
     ShortcutLine::Key("Ctrl+T", "Toggle thinking (show/hide reasoning)"),
-    ShortcutLine::Key("Ctrl+D", "Toggle tool details (show/hide completed)"),
+    ShortcutLine::Key(
+        "Ctrl+D",
+        "Toggle tool details (main chat) / hide focused pane (/agents)",
+    ),
     ShortcutLine::Key("Ctrl+E", "Toggle diagnostics (show/hide LSP findings)"),
     ShortcutLine::Key("Ctrl+G", "Toggle generic tool output"),
     ShortcutLine::Key("Ctrl+R", "Cycle reasoning effort (low/medium/high)"),

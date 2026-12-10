@@ -268,6 +268,7 @@ impl Chat {
                     &request.text,
                     mode,
                     Vec::new(),
+                    crate::component::prompt::Delivery::Turn,
                     Some(DelegatedTurn {
                         registry: self.coworkers.clone(),
                         pane: id,

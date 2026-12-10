@@ -34,11 +34,14 @@ use morpheus_agents::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    Attention, AttentionChanged, Chat, ToastRequested, composer_frame, right_panel::Activity,
-    split_chat::SplitChat, transcript,
+    Attention, AttentionChanged, Chat, ToastRequested, composer_frame,
+    queue::{Entry, Queue, QueueOwner},
+    right_panel::Activity,
+    split_chat::SplitChat,
+    transcript,
 };
 use crate::{
-    component::prompt::{ModeChanged, Prompt, Submitted},
+    component::prompt::{Delivery, ModeChanged, Prompt, Submitted},
     component::toast::{Toast, ToastVariant},
     theme,
     ui::button,
@@ -120,6 +123,20 @@ impl AgentPane {
         }
     }
 
+    pub(super) fn can_queue(&self, cx: &App) -> bool {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).can_queue(),
+            Self::External(pane) => pane.read(cx).can_queue(),
+        }
+    }
+
+    pub(super) fn request_mode(&self, cx: &App) -> Option<Mode> {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).request_mode(),
+            Self::External(pane) => pane.read(cx).request_mode(),
+        }
+    }
+
     pub(super) fn apply_cwd_command(&self, args: &str, cx: &mut App) -> Result<String, String> {
         match self {
             Self::Morpheus(chat) => chat.update(cx, |chat, cx| chat.apply_cwd_command(args, cx)),
@@ -178,7 +195,10 @@ impl AgentPane {
             Self::Morpheus(chat) => {
                 let chat = chat.read(cx);
                 (
-                    chat.session_store.as_ref().map(|_| chat.session.id.clone()),
+                    chat.session_store
+                        .as_ref()
+                        .map(|_| chat.session.id.clone())
+                        .or_else(|| chat.pending_pane_session.clone()),
                     chat.worktree().cloned(),
                     chat.cwd_override.clone(),
                     None,
@@ -240,6 +260,7 @@ impl AgentPane {
         text: &str,
         mode: Mode,
         images: Vec<Vec<u8>>,
+        delivery: Delivery,
         coworker: Option<super::coworkers::DelegatedTurn>,
         cx: &mut App,
     ) {
@@ -248,10 +269,10 @@ impl AgentPane {
         });
         match self {
             Self::Morpheus(chat) => chat.update(cx, |chat, cx| {
-                chat.submit_turn(text.to_owned(), images, coworker, cx)
+                chat.submit_turn(text.to_owned(), images, mode, delivery, coworker, cx)
             }),
             Self::External(pane) => {
-                pane.update(cx, |pane, cx| pane.submit(text, images, coworker, cx))
+                pane.update(cx, |pane, cx| pane.submit(text, images, delivery, coworker, cx))
             }
         }
     }
@@ -351,6 +372,7 @@ struct Permission {
 
 struct ExternalTurn {
     generation: usize,
+    mode: Mode,
     stop: Arc<AtomicBool>,
     answer: mpsc::UnboundedSender<PanePermissionAnswer>,
     permission: Option<Permission>,
@@ -402,6 +424,7 @@ pub(super) struct ExternalPane {
     activity: Activity,
     scroll: ScrollHandle,
     turn: Option<ExternalTurn>,
+    queue: Queue,
     generation: usize,
     permission_focus: FocusHandle,
     result: Option<String>,
@@ -435,13 +458,13 @@ impl ExternalPane {
     pub(super) fn new(agent: String, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
         let workspace = cwd.clone();
         let prompt = cx.new(|cx| Prompt::agent(Mode::Build, true, cx));
-        let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text), cx| {
+        let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text, delivery), cx| {
             let images = if pane.prompt.read(cx).mode() == Mode::Command {
                 Vec::new()
             } else {
                 pane.prompt.update(cx, |prompt, _| prompt.take_images())
             };
-            pane.submit(text, images, None, cx)
+            pane.submit(text, images, *delivery, None, cx)
         });
         Self {
             agent,
@@ -465,6 +488,7 @@ impl ExternalPane {
             activity: Activity::default(),
             scroll: ScrollHandle::new(),
             turn: None,
+            queue: Queue::default(),
             generation: 0,
             permission_focus: cx.focus_handle().tab_stop(true),
             result: None,
@@ -696,10 +720,24 @@ impl ExternalPane {
         Ok(())
     }
 
+    fn can_queue(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| !turn.stop.load(Ordering::Relaxed))
+    }
+
+    fn request_mode(&self) -> Option<Mode> {
+        self.turn
+            .as_ref()
+            .filter(|_| self.can_queue())
+            .map(|turn| turn.mode)
+    }
+
     fn submit(
         &mut self,
         text: &str,
         images: Vec<Vec<u8>>,
+        delivery: Delivery,
         coworker: Option<super::coworkers::DelegatedTurn>,
         cx: &mut Context<Self>,
     ) {
@@ -721,6 +759,21 @@ impl ExternalPane {
             cx.notify();
             return;
         }
+        let mode = self.prompt.read(cx).mode();
+        if coworker.is_none() && (self.can_queue() || self.queue.deferred()) {
+            let delivery = if self.request_mode() == Some(mode) {
+                delivery
+            } else {
+                Delivery::Turn
+            };
+            self.queue
+                .enqueue(text.to_owned(), images, mode, delivery);
+            cx.notify();
+            return;
+        }
+        if self.queue_busy() {
+            return;
+        }
         let input = coworker
             .as_ref()
             .map_or_else(|| text.to_owned(), |turn| turn.peer_context(text));
@@ -728,12 +781,13 @@ impl ExternalPane {
         let cwd = self.cwd.clone();
         let resume = self.session_id.clone();
         let existing = self.session.clone();
-        let mode = self.prompt.read(cx).mode();
         let modes = self.modes.clone();
         let config_options = self.config_options.clone();
         let picked_config_ids = self.picked_config_ids.clone();
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_busy(true, cx));
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.set_busy(true, cx);
+            prompt.set_queueable(true, Some(mode), cx);
+        });
         self.activity.apply(SubagentEvent::UserMessage {
             text: if text.trim().is_empty() {
                 // Match the main chat's placeholder for an image-only turn.
@@ -752,6 +806,7 @@ impl ExternalPane {
         let (events, mut updates) = mpsc::unbounded_channel();
         self.turn = Some(ExternalTurn {
             generation,
+            mode,
             stop: stop.clone(),
             answer,
             permission: None,
@@ -948,8 +1003,11 @@ impl ExternalPane {
         if had_permission {
             cx.emit(AttentionChanged);
         }
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_busy(false, cx));
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.set_busy(false, cx);
+            prompt.set_queueable(false, None, cx);
+        });
+        let resume_queue = !stopping && outcome.as_ref().is_ok_and(|outcome| !outcome.failed);
         match outcome {
             Ok(outcome) => {
                 if let Some(session_id) = outcome.session_id {
@@ -976,6 +1034,8 @@ impl ExternalPane {
         if stopping && self.result.is_none() {
             self.result = Some("Turn stopped.".into());
         }
+        self.queue.end_turn(resume_queue, !resume_queue);
+        self.pump(cx);
         cx.notify();
     }
 
@@ -998,14 +1058,53 @@ impl ExternalPane {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.queue.clear();
         let had_permission = self.needs_permission();
         if let Some(turn) = &mut self.turn {
             turn.request_stop();
+            self.prompt
+                .update(cx, |prompt, cx| prompt.set_queueable(false, None, cx));
             if had_permission {
                 cx.emit(AttentionChanged);
             }
             cx.notify();
         }
+    }
+}
+
+impl QueueOwner for ExternalPane {
+    fn pending(&self) -> &Queue {
+        &self.queue
+    }
+
+    fn pending_mut(&mut self) -> &mut Queue {
+        &mut self.queue
+    }
+
+    fn pump(&mut self, cx: &mut Context<Self>) {
+        if !self.queue_busy()
+            && let Some(entry) = self.queue.pop_deferred()
+        {
+            self.prompt
+                .update(cx, |prompt, _| prompt.set_initial_mode(entry.mode));
+            self.submit(&entry.text, entry.images.clone(), Delivery::Turn, None, cx);
+        }
+    }
+
+    fn focus_composer(&self, window: &mut Window, cx: &App) {
+        self.shared_prompt
+            .as_ref()
+            .unwrap_or(&self.prompt)
+            .read(cx)
+            .focus(window);
+    }
+
+    fn queue_busy(&self) -> bool {
+        self.turn.is_some() || self.restoring || self.changing_worktree
+    }
+
+    fn accepts_request(&self, _: &Entry) -> bool {
+        self.can_queue()
     }
 }
 
@@ -1022,7 +1121,8 @@ impl Drop for ExternalPane {
 
 impl Render for ExternalPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = theme::current(cx);
+        let theme = *theme::current(cx);
+        let theme = &theme;
         let split = self.shared_prompt.is_some();
         let expanded = split || self.prompt.read(cx).agent_expanded();
         let body = div()
@@ -1124,6 +1224,7 @@ impl Render for ExternalPane {
                 .child(composer_frame(false, |footer| {
                     footer
                         .children(permission)
+                        .children(self.render_queue(theme, cx))
                         .children(status.map(|status| {
                             div()
                                 .flex()
@@ -1144,6 +1245,7 @@ impl Render for ExternalPane {
                 }));
         }
         body.children(permission)
+            .children(self.render_queue(theme, cx))
             .child(
                 div()
                     .id("agent-activity")
@@ -1170,16 +1272,24 @@ impl Render for ExternalPane {
                     .items_center()
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(self.prompt.clone()))
-                    .child(if self.turn.is_some() {
-                        button(theme, "stop-external-agent", "Stop")
-                            .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx)))
-                    } else {
-                        button(theme, "send-external-agent", "Send").on_click(cx.listener(
-                            |pane, _, window, cx| {
+                    .when(!self.queue_busy() || self.can_queue(), |row| {
+                        let label = if self.can_queue() {
+                            "Next turn"
+                        } else {
+                            "Send"
+                        };
+                        row.child(button(theme, "send-external-agent", label).on_click(
+                            cx.listener(|pane, _, window, cx| {
                                 pane.prompt
-                                    .update(cx, |prompt, cx| prompt.submit(window, cx))
-                            },
+                                    .update(cx, |prompt, cx| prompt.submit(window, cx));
+                            }),
                         ))
+                    })
+                    .when(self.turn.is_some(), |row| {
+                        row.child(
+                            button(theme, "stop-external-agent", "Stop")
+                                .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
+                        )
                     }),
             )
     }
@@ -1287,6 +1397,8 @@ impl Chat {
             }
         };
         let mut status = pane.status(cx);
+        let mut queueable = pane.can_queue(cx);
+        let mut request_mode = pane.request_mode(cx);
         let mut model = None::<String>;
         let mut reasoning = None::<String>;
         let mut refresh = move |owner: &mut Chat, cx: &mut Context<Chat>| {
@@ -1294,13 +1406,19 @@ impl Chat {
                 return;
             };
             let next_status = pane.status(cx);
+            let next_queueable = pane.can_queue(cx);
+            let next_request_mode = pane.request_mode(cx);
             let (next_model, next_reasoning) = pane.model_details(cx);
             // Streaming transcript updates only need to redraw their own pane.
             if status != next_status
+                || queueable != next_queueable
+                || request_mode != next_request_mode
                 || model.as_deref() != next_model
                 || reasoning.as_deref() != next_reasoning
             {
                 status = next_status;
+                queueable = next_queueable;
+                request_mode = next_request_mode;
                 model = next_model.map(str::to_owned);
                 reasoning = next_reasoning.map(str::to_owned);
                 owner.persist_panes(cx);
@@ -1513,6 +1631,7 @@ mod tests {
         let (answer, mut rx) = mpsc::unbounded_channel();
         let mut turn = ExternalTurn {
             generation: 2,
+            mode: Mode::Build,
             stop: Arc::new(AtomicBool::new(false)),
             answer,
             coworker: None,

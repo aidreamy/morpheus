@@ -74,6 +74,8 @@ pub(crate) struct Prompt {
     layout: Option<Layout>,
     selecting: bool,
     busy: bool,
+    queueable: bool,
+    request_mode: Option<Mode>,
     menu: Menu,
     model_picker: ModelPicker,
     model_draft: Option<Draft>,
@@ -108,6 +110,8 @@ pub(crate) struct AgentTarget {
     pub(crate) modes: &'static [Mode],
     pub(crate) mode: Mode,
     pub(crate) busy: bool,
+    pub(crate) queueable: bool,
+    pub(crate) request_mode: Option<Mode>,
 }
 
 struct Field {
@@ -116,7 +120,13 @@ struct Field {
     multiline: bool,
 }
 
-pub(crate) struct Submitted(pub(crate) String);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Turn,
+    Request,
+}
+
+pub(crate) struct Submitted(pub(crate) String, pub(crate) Delivery);
 pub(crate) struct ModeChanged;
 
 impl EventEmitter<Submitted> for Prompt {}
@@ -135,6 +145,8 @@ impl Prompt {
             layout: None,
             selecting: false,
             busy: false,
+            queueable: false,
+            request_mode: None,
             menu: Menu::default(),
             model_picker: ModelPicker::default(),
             model_draft: None,
@@ -261,6 +273,35 @@ impl Prompt {
         self.target.as_ref().map_or(self.busy, |agent| agent.busy)
     }
 
+    fn queueable(&self) -> bool {
+        self.target
+            .as_ref()
+            .map_or(self.queueable, |agent| agent.queueable)
+    }
+
+    pub(crate) fn set_queueable(
+        &mut self,
+        queueable: bool,
+        request_mode: Option<Mode>,
+        cx: &mut Context<Self>,
+    ) {
+        self.queueable = queueable;
+        self.request_mode = request_mode;
+        cx.notify();
+    }
+
+    pub(crate) fn can_queue_request(&self) -> bool {
+        let mode = self
+            .target
+            .as_ref()
+            .map_or(self.request_mode, |agent| agent.request_mode);
+        self.busy()
+            && mode == Some(self.mode())
+            && !self.text.trim().is_empty()
+            && !self.has_composer_images()
+            && self.menu.submit(&self.text).is_none()
+    }
+
     pub(crate) fn target(&self) -> Option<EntityId> {
         self.target.as_ref().map(|agent| agent.id)
     }
@@ -289,11 +330,21 @@ impl Prompt {
         cx.notify();
     }
 
-    pub(crate) fn set_target_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_target_busy(
+        &mut self,
+        busy: bool,
+        queueable: bool,
+        request_mode: Option<Mode>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(agent) = &mut self.target
-            && agent.busy != busy
+            && (agent.busy != busy
+                || agent.queueable != queueable
+                || agent.request_mode != request_mode)
         {
             agent.busy = busy;
+            agent.queueable = queueable;
+            agent.request_mode = request_mode;
             cx.notify();
         }
     }
@@ -507,12 +558,21 @@ impl Prompt {
     }
 
     pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() {
+        self.submit_with(Delivery::Turn, window, cx);
+    }
+
+    pub(crate) fn submit_with(
+        &mut self,
+        delivery: Delivery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.marked.is_some() || (delivery == Delivery::Request && !self.can_queue_request()) {
             return;
         }
 
         if self.field.is_some() && self.agent_modes.is_none() {
-            cx.emit(Submitted(self.text.clone()));
+            cx.emit(Submitted(self.text.clone(), Delivery::Turn));
             return;
         }
 
@@ -529,7 +589,9 @@ impl Prompt {
             self.pick_entry(command, args.to_owned(), window, cx);
             return;
         }
-        if self.busy() || (self.text.trim().is_empty() && !self.has_composer_images()) {
+        if (self.busy() && !self.queueable())
+            || (self.text.trim().is_empty() && !self.has_composer_images())
+        {
             return;
         }
 
@@ -539,7 +601,7 @@ impl Prompt {
         self.history.clear();
         self.history_index = None;
         self.reset_editing();
-        cx.emit(Submitted(text));
+        cx.emit(Submitted(text, delivery));
         cx.notify();
     }
 
@@ -568,7 +630,7 @@ impl Prompt {
                     self.clear_field(cx);
                 }
                 self.menu.dismiss(&self.text);
-                cx.emit(Submitted(text));
+                cx.emit(Submitted(text, Delivery::Turn));
                 cx.notify();
             }
             Entry::Native(_) => {}
@@ -681,7 +743,7 @@ impl Prompt {
         let searching = self.model_draft.is_some();
         let focused = !searching && self.focus.is_focused(window);
         let can_send = !searching
-            && (!self.busy() || self.menu.submit(&self.text).is_some())
+            && (!self.busy() || self.queueable() || self.menu.submit(&self.text).is_some())
             && (!self.text.trim().is_empty() || self.has_composer_images());
         // Apply italics to the resolved family so the system font fallback retains the style.
         let font = window.text_style().font();
@@ -721,11 +783,28 @@ impl Prompt {
                                 .truncate(),
                         )
                     }))
+                    .when(can_send && self.can_queue_request(), |actions| {
+                        actions.child(
+                            crate::ui::button(&theme, "queue-request", "Next request").on_click(
+                                cx.listener(|prompt, _, window, cx| {
+                                    prompt.submit_with(Delivery::Request, window, cx);
+                                }),
+                            ),
+                        )
+                    })
                     .when(can_send, |actions| {
-                        actions.child(send_button::render(
-                            &theme,
-                            cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
-                        ))
+                        if self.busy() && self.queueable() {
+                            actions.child(
+                                crate::ui::button(&theme, "queue-prompt", "Next turn").on_click(
+                                    cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
+                                ),
+                            )
+                        } else {
+                            actions.child(send_button::render(
+                                &theme,
+                                cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
+                            ))
+                        }
                     }),
             );
 
@@ -881,7 +960,15 @@ impl Render for Prompt {
                                     prompt.focus(window);
                                 },
                             )),
-                        ),
+                        )
+                        .when(self.can_queue_request(), |editor| {
+                            editor.child(
+                                crate::ui::button(&theme, "queue-pane-request", "Next request")
+                                    .on_click(cx.listener(|prompt, _, window, cx| {
+                                        prompt.submit_with(Delivery::Request, window, cx);
+                                    })),
+                            )
+                        }),
                 )
                 .into_any_element();
         }

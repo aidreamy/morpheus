@@ -19,7 +19,7 @@ use morpheus::{
 use crate::{
     component::toast::{self, Toast, ToastId},
     left_panel::LeftPanel,
-    routes::session::{AttentionChanged, Chat, ToastRequested},
+    routes::session::{AttentionChanged, Chat, TitleChanged, ToastRequested},
 };
 
 pub(crate) use commands::offers_command;
@@ -27,8 +27,7 @@ pub(crate) use commands::offers_command;
 pub(crate) struct Desktop {
     config: Arc<AgentConfig>,
     chats: Vec<Entity<Chat>>,
-    attention_subscriptions: Vec<Subscription>,
-    toast_subscriptions: Vec<Subscription>,
+    chat_subscriptions: Vec<[Subscription; 3]>,
     active: usize,
     tab_scroll: ScrollHandle,
     menu: menu::ApplicationMenu,
@@ -54,8 +53,7 @@ impl Desktop {
         let config = Arc::new(AgentConfig::initialize(&setup, &cwd.to_string_lossy()));
         let chat = cx.new(|cx| Chat::new(config.clone(), cx));
         chat.read(cx).focus_prompt(window, cx);
-        let attention = Self::watch_attention(&chat, cx);
-        let toasts = Self::watch_toasts(&chat, cx);
+        let subscriptions = Self::watch_chat(&chat, cx);
         let branch_refresh = cx.spawn(async |desktop, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -75,8 +73,7 @@ impl Desktop {
         Self {
             config,
             chats: vec![chat],
-            attention_subscriptions: vec![attention],
-            toast_subscriptions: vec![toasts],
+            chat_subscriptions: vec![subscriptions],
             active: 0,
             tab_scroll: ScrollHandle::new(),
             menu: menu::ApplicationMenu::new(cx),
@@ -154,10 +151,16 @@ impl Desktop {
         self.chats[self.active].update(cx, |chat, cx| chat.toast(toast, cx));
     }
 
+    fn watch_chat(chat: &Entity<Chat>, cx: &mut Context<Self>) -> [Subscription; 3] {
+        [
+            Self::watch_attention(chat, cx),
+            Self::watch_toasts(chat, cx),
+            cx.subscribe(chat, |_, _, _: &TitleChanged, cx| cx.notify()),
+        ]
+    }
+
     fn add_chat(&mut self, chat: Entity<Chat>, cx: &mut Context<Self>) {
-        self.attention_subscriptions
-            .push(Self::watch_attention(&chat, cx));
-        self.toast_subscriptions.push(Self::watch_toasts(&chat, cx));
+        self.chat_subscriptions.push(Self::watch_chat(&chat, cx));
         self.chats.push(chat);
     }
 
@@ -168,6 +171,12 @@ impl Desktop {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "speak")]
+        if self.active != index
+            && let Some(chat) = self.chats.get(self.active)
+        {
+            chat.update(cx, Chat::leave_speech);
+        }
         self.active = index;
         self.route = None;
         self.dialog = None;
@@ -184,8 +193,7 @@ impl Desktop {
 
     fn close_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chats.remove(index);
-        drop(self.attention_subscriptions.remove(index));
-        drop(self.toast_subscriptions.remove(index));
+        drop(self.chat_subscriptions.remove(index));
         if self.chats.is_empty() {
             self.open_chat(window, cx);
         } else if index == self.active {

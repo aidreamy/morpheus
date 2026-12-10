@@ -17,6 +17,7 @@ use crate::component::toast::{Toast, ToastVariant};
 
 pub(super) struct Compaction {
     pub(super) cancel: Arc<Notify>,
+    pub(super) stopping: bool,
 }
 
 impl Drop for Compaction {
@@ -54,13 +55,18 @@ impl Chat {
         let cancel = Arc::new(Notify::new());
         self.compaction = Some(Compaction {
             cancel: cancel.clone(),
+            stopping: false,
         });
+        let session_lease = self.session_store.clone();
         self.notice = None;
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_busy(true, cx));
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.set_busy(true, cx);
+            prompt.set_queueable(true, None, cx);
+        });
         cx.notify();
 
         let worker = agent_runtime().spawn(async move {
+            let _session_lease = session_lease;
             let summary = if has_report {
                 Vec::new()
             } else if config.summarization_models.is_empty() && config.model.as_deref() == Some("auto") {
@@ -94,11 +100,12 @@ impl Chat {
             let result = worker.await;
             let _ = chat.update(cx, |chat, cx| {
                 chat.compaction = None;
-                chat.prompt
-                    .update(cx, |prompt, cx| prompt.set_busy(false, cx));
+                chat.prompt.update(cx, |prompt, cx| {
+                    prompt.set_busy(false, cx);
+                    prompt.set_queueable(false, None, cx);
+                });
                 let toast = match result {
                     Ok(Ok(Some((ManualCompactionOutcome::Compacted, state)))) => {
-                        chat.context = Some(state.clone());
                         chat.persist(Some(state));
                         Toast::new("Session context summarized.", ToastVariant::Success)
                             .title("Compacted")
@@ -126,6 +133,7 @@ impl Chat {
                     .duration(std::time::Duration::from_secs(8)),
                 };
                 chat.toast(toast, cx);
+                chat.pump_queue(cx);
                 cx.notify();
             });
         })

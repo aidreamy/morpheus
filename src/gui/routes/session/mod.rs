@@ -6,6 +6,7 @@ mod github;
 mod history;
 mod permission;
 mod question;
+mod queue;
 mod right_panel;
 #[cfg(feature = "speak")]
 mod speech;
@@ -23,13 +24,17 @@ use gpui::{
 };
 use morpheus::types::{Message, MessageRole, Part, Session, TextPart, now_ms};
 use morpheus::{
-    ModelEntry, assembly::config::AgentConfig, git::worktree::PaneWorktree,
-    harness::ContextManagerState, session::store::SessionStore, setup::Setup,
+    ModelEntry,
+    assembly::config::AgentConfig,
+    git::worktree::PaneWorktree,
+    harness::{ContextManagerState, Mode},
+    session::store::SessionStore,
+    setup::Setup,
 };
 
 use crate::{
     component::mini_explorer::{ExplorerEvent, MiniExplorer},
-    component::prompt::{ModeChanged, Prompt, Submitted},
+    component::prompt::{Delivery, ModeChanged, Prompt, Submitted},
     component::toast::{Toast, ToastVariant},
     keymap::{
         Cancel, CycleSubagentQueue, ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom,
@@ -40,6 +45,7 @@ use crate::{
 
 use self::agent_loop::{Turn, TurnInput};
 use self::commands::Compaction;
+use self::queue::QueueOwner;
 pub(crate) use coworkers::ConfidenceTarget;
 pub(crate) use github::GitHubTurnTarget;
 pub(crate) use right_panel::View as PanelView;
@@ -64,6 +70,9 @@ fn resolve_attention(
         None
     }
 }
+
+pub(crate) struct TitleChanged;
+impl EventEmitter<TitleChanged> for Chat {}
 
 pub(crate) struct AttentionChanged;
 impl EventEmitter<AttentionChanged> for Chat {}
@@ -95,6 +104,8 @@ pub(crate) struct Chat {
     changing_worktree: bool,
     session: Session,
     session_store: Option<SessionStore>,
+    pending_pane_session: Option<String>,
+    title_task: Option<gpui::Task<()>>,
     context: Option<ContextManagerState>,
     transcript_scroll: ScrollHandle,
     tool_cache: tool_render::Cache,
@@ -110,6 +121,7 @@ pub(crate) struct Chat {
     /// the main chat and for a pane still in the workspace directory.
     cwd_override: Option<std::path::PathBuf>,
     turn: Option<Turn>,
+    queue: queue::Queue,
     compaction: Option<Compaction>,
     next_approval: u64,
     pane_attention: HashMap<gpui::EntityId, Attention>,
@@ -129,6 +141,12 @@ impl Chat {
     }
 
     fn with_prompt(config: Arc<AgentConfig>, is_agent_pane: bool, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|chat, _| {
+            if chat.turn.is_some() {
+                chat.persist(None);
+            }
+        })
+        .detach();
         let chat = cx.weak_entity();
         let prompt = cx.new(|cx| {
             if is_agent_pane {
@@ -153,7 +171,7 @@ impl Chat {
                     .with_image_attachments()
             }
         });
-        let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {
+        let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text, delivery), cx| {
             if let Some(pane) = chat.focused_chat_agent(cx) {
                 let mode = chat.prompt.read(cx).mode();
                 // A pane accepts the same attachments the main agent does; a
@@ -163,7 +181,7 @@ impl Chat {
                 } else {
                     chat.prompt.update(cx, |prompt, _| prompt.take_images())
                 };
-                pane.submit(text, mode, images, None, cx);
+                pane.submit(text, mode, images, *delivery, None, cx);
             } else {
                 let images = if chat.prompt.read(cx).main_mode() == morpheus::harness::Mode::Command
                 {
@@ -171,7 +189,7 @@ impl Chat {
                 } else {
                     chat.prompt.update(cx, |prompt, _| prompt.take_images())
                 };
-                chat.submit(text.clone(), images, cx);
+                chat.submit(text.clone(), images, *delivery, cx);
             }
         });
         let prompt_mode = cx.subscribe(&prompt, |chat, _, _: &ModeChanged, cx| {
@@ -189,6 +207,8 @@ impl Chat {
             changing_worktree: false,
             session: history::empty_session(cx.entity_id()),
             session_store: None,
+            pending_pane_session: None,
+            title_task: None,
             context: None,
             transcript_scroll: ScrollHandle::new(),
             tool_cache: tool_render::Cache::new(),
@@ -198,6 +218,7 @@ impl Chat {
             coworkers: Default::default(),
             is_agent_pane,
             turn: None,
+            queue: queue::Queue::default(),
             compaction: None,
             next_approval: 0,
             pane_attention: HashMap::new(),
@@ -296,6 +317,22 @@ impl Chat {
     }
 
     fn panel_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(pane) = self.focused_chat_agent(cx) {
+            let dismissed = match pane {
+                agents_split::AgentPane::Morpheus(pane) => pane
+                    .clone()
+                    .update(cx, |pane, cx| pane.dismiss_queue(window, cx)),
+                agents_split::AgentPane::External(pane) => pane
+                    .clone()
+                    .update(cx, |pane, cx| pane.dismiss_queue(window, cx)),
+            };
+            if dismissed {
+                return true;
+            }
+        }
+        if self.dismiss_queue(window, cx) {
+            return true;
+        }
         if let Some(prompt) = self
             .agents
             .panes
@@ -389,36 +426,75 @@ impl Chat {
         }
     }
 
-    fn submit(&mut self, text: String, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
-        self.submit_turn(text, images, None, cx);
+    fn submit(
+        &mut self,
+        text: String,
+        images: Vec<Vec<u8>>,
+        delivery: Delivery,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = self.prompt.read(cx).main_mode();
+        self.submit_turn(text, images, mode, delivery, None, cx);
     }
 
     fn submit_turn(
         &mut self,
         text: String,
         images: Vec<Vec<u8>>,
+        mode: Mode,
+        delivery: Delivery,
         coworker: Option<coworkers::DelegatedTurn>,
         cx: &mut Context<Self>,
     ) {
-        if self.is_busy() || (text.trim().is_empty() && images.is_empty()) {
+        if text.trim().is_empty() && images.is_empty() {
             return;
         }
+        if coworker.is_none() && (self.can_queue() || self.queue.deferred()) {
+            self.enqueue(text, images, mode, delivery, cx);
+        } else if !self.is_busy() {
+            self.start_submission(text, images, mode, coworker, cx);
+        }
+    }
+
+    fn start_submission(
+        &mut self,
+        text: String,
+        images: Vec<Vec<u8>>,
+        mode: Mode,
+        coworker: Option<coworkers::DelegatedTurn>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.claim_session(cx) {
+            if let Some(coworker) = coworker {
+                coworker.complete(coworkers::morpheus_report(
+                    None,
+                    Some("Could not open the pane session."),
+                    false,
+                ));
+            } else {
+                self.shared_prompt
+                    .as_ref()
+                    .unwrap_or(&self.prompt)
+                    .update(cx, |prompt, cx| {
+                        prompt.restore_submission(text, images, cx);
+                    });
+            }
             return;
         }
-        self.record_submission(&text);
+        self.record_submission(&text, cx);
         self.run_turn(
             TurnInput::Composer {
                 text,
                 images,
+                mode,
                 coworker,
             },
             cx,
         );
     }
 
-    fn record_submission(&mut self, text: &str) {
-        if self.session.title.is_empty() {
+    fn record_submission(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.session.title.is_empty() && !self.session.title_generated {
             self.session.title = text
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -426,6 +502,9 @@ impl Chat {
                 .chars()
                 .take(72)
                 .collect();
+            if !self.session.title.is_empty() {
+                cx.emit(TitleChanged);
+            }
         }
         self.notice = None;
         let label = if text.trim().is_empty() {
@@ -527,11 +606,13 @@ impl Chat {
     }
 
     pub(crate) fn rename(&mut self, title: String, cx: &mut Context<Self>) {
+        self.title_task = None;
         self.session.title = title;
         self.session.title_generated = true;
         if let Some(store) = &self.session_store {
             store.update_title(&self.session.id, &self.session.title);
         }
+        cx.emit(TitleChanged);
         cx.notify();
     }
 
@@ -611,6 +692,9 @@ impl Chat {
         reasoning: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_agent_pane && !self.is_busy() && !self.claim_session(cx) {
+            return;
+        }
         let config = Arc::make_mut(&mut self.config);
         config.model = Some(model.model.clone());
         config.reasoning = reasoning;
@@ -625,7 +709,7 @@ impl Chat {
             ));
         }
         if !self.is_busy() {
-            if self.is_agent_pane && self.claim_session(cx) {
+            if self.is_agent_pane {
                 self.session.provider = Some(self.config.provider.clone());
                 self.session.model.clone_from(&self.config.model);
                 self.session.reasoning.clone_from(&self.config.reasoning);
@@ -658,6 +742,9 @@ impl Chat {
         }
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(busy, cx));
+        if !busy {
+            self.pump_queue(cx);
+        }
         cx.notify();
     }
 
@@ -995,12 +1082,14 @@ impl Render for Chat {
             &self.transcript_scroll,
             &mut self.tool_cache,
             #[cfg(feature = "speak")]
-            &self.speech.audio,
+            &self.speech,
             &cx.entity().downgrade(),
             history_actions,
         );
+        let queue = self.render_queue(&theme, cx);
         let feedback = |footer: Div| {
             footer
+                .children(queue)
                 .children(question)
                 .children(approval.map(|approval| {
                     let id = approval.id;
@@ -1027,31 +1116,40 @@ impl Render for Chat {
                         .child(status)
                 }))
         };
-        let prompt = if compact {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(div().min_w_0().flex_1().child(self.prompt.clone()))
-                .child(if self.turn.is_some() {
-                    button(&theme, "stop-morpheus-pane", "Stop")
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                } else {
-                    button(&theme, "send-morpheus-pane", "Send").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.prompt
-                                .update(cx, |prompt, cx| prompt.submit(window, cx));
-                        },
-                    ))
-                })
-        } else {
-            div()
-                .relative()
-                .child(self.prompt.clone())
-                .when(!self.is_agent_pane, |editor| {
-                    editor.child(self.render_reasoning(&theme, cx))
-                })
-        };
+        let prompt =
+            if compact {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().min_w_0().flex_1().child(self.prompt.clone()))
+                    .when(self.turn.is_none() || self.can_queue(), |row| {
+                        let label = if self.can_queue() {
+                            "Next turn"
+                        } else {
+                            "Send"
+                        };
+                        row.child(button(&theme, "send-morpheus-pane", label).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.prompt
+                                    .update(cx, |prompt, cx| prompt.submit(window, cx));
+                            }),
+                        ))
+                    })
+                    .when(self.turn.is_some(), |row| {
+                        row.child(
+                            button(&theme, "stop-morpheus-pane", "Stop")
+                                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                        )
+                    })
+            } else {
+                div()
+                    .relative()
+                    .child(self.prompt.clone())
+                    .when(!self.is_agent_pane, |editor| {
+                        editor.child(self.render_reasoning(&theme, cx))
+                    })
+            };
         let column = div().flex().flex_col().flex_1().min_w_0().min_h_0();
         let column = if self.agents.chat.is_empty() {
             column
@@ -1175,6 +1273,20 @@ impl Render for Chat {
                             cx.propagate();
                         }
                     }))
+            })
+            .when(!self.is_agent_pane && cfg!(feature = "speak"), |chat| {
+                #[cfg(feature = "speak")]
+                let chat =
+                    chat.on_action(cx.listener(|this, _: &crate::keymap::SpeakLatest, _, cx| {
+                        if let Some(agents_split::AgentPane::Morpheus(pane)) =
+                            this.focused_chat_agent(cx)
+                        {
+                            pane.clone().update(cx, |pane, cx| pane.speak_latest(cx));
+                        } else {
+                            this.speak_latest(cx);
+                        }
+                    }));
+                chat
             })
             .when(zoomed.is_none(), |chat| chat.child(column))
             .children(zoomed.map(|view| {

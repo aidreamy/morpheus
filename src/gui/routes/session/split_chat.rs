@@ -225,8 +225,11 @@ impl Chat {
     pub(super) fn agent_pane_changed(&self, id: EntityId, cx: &mut Context<Self>) {
         if let Some(pane) = self.focused_chat_agent(cx).filter(|pane| pane.id() == id) {
             let busy = pane.is_busy(cx);
-            self.prompt
-                .update(cx, |prompt, cx| prompt.set_target_busy(busy, cx));
+            let queueable = pane.can_queue(cx);
+            let request_mode = pane.request_mode(cx);
+            self.prompt.update(cx, |prompt, cx| {
+                prompt.set_target_busy(busy, queueable, request_mode, cx)
+            });
         }
         cx.notify();
     }
@@ -253,6 +256,8 @@ impl Chat {
                     modes: prompt.agent_modes(),
                     mode: prompt.mode(),
                     busy: pane.is_busy(cx),
+                    queueable: pane.can_queue(cx),
+                    request_mode: pane.request_mode(cx),
                 }
             });
         self.prompt

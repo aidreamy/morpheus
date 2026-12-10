@@ -236,7 +236,7 @@ impl Desktop {
         let worker = cx.background_spawn(async move {
             let store = SessionStore::new();
             if !store.try_lock_session(&id) {
-                return Err("This session is in use by another Morpheus window.");
+                return Err("This session is open elsewhere.");
             }
             let (session, context) = store
                 .load_session_with_context(&id)

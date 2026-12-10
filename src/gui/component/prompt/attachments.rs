@@ -99,6 +99,18 @@ impl Prompt {
             .collect()
     }
 
+    pub(crate) fn restore_submission(
+        &mut self,
+        text: String,
+        images: Vec<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text(text, cx);
+        for png in images {
+            self.attach_png(png, cx);
+        }
+    }
+
     /// The prompt opted in and is not searching a model. A prompt addressed to
     /// a delegated pane accepts them too: the pane turns them into its own
     /// image content blocks.

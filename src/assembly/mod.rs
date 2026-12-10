@@ -228,6 +228,15 @@ fn build_connector(a: &HarnessAssembly) -> Result<(Connector, Vec<(String, Strin
     Ok((apply_cache(with_model), Vec::new()))
 }
 
+/// Generate a session title using the same provider selection and affinity as its turn.
+pub async fn generate_session_title(assembly: &HarnessAssembly, prompt: &str) -> Option<String> {
+    let (connector, _) = build_connector(assembly).ok()?;
+    let connector = connector
+        .with_tool_call_mode(aiface::connector::ToolCallMode::Native)
+        .with_retry(false);
+    crate::harness::generate_title(&connector, prompt).await
+}
+
 /// Assemble the loop's harness through the ONE assembly: connector →
 /// harness → (audit) → MCP boot → context restore → RAG → header. Every
 /// failure here is RETURNED (the caller decides how its surface reports

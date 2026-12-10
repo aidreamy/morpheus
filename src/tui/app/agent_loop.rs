@@ -1,7 +1,7 @@
 use std::io;
 use std::io::Write as _;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::sync::mpsc;
 
@@ -15,7 +15,7 @@ use morpheus::harness::HarnessEvent;
 /// during the next 5 seconds the TUI may not hand the next queued message
 /// to the running loop nor auto-start a new one, giving the user time to
 /// edit or delete a message that sits ahead of the effective send order.
-pub(super) const QUEUE_ACTIONS_GRACE: Duration = Duration::from_secs(5);
+pub(super) use morpheus::harness::queued_input::QUEUED_ACTIONS_GRACE as QUEUE_ACTIONS_GRACE;
 
 /// Unique `call_id` suffix for Command-mode executions: one per dispatch, so
 /// the hidden call/result pairs never collide in `update_ctx_ids` grouping or

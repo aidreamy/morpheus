@@ -267,6 +267,7 @@ impl Chat {
                 pane.submit(
                     &request.text,
                     mode,
+                    crate::component::prompt::Delivery::Turn,
                     Some(DelegatedTurn {
                         registry: self.coworkers.clone(),
                         pane: id,

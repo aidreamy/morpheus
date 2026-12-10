@@ -39,7 +39,8 @@ pub(super) struct ActiveDialog {
 
 fn unavailable(command: Command) -> Option<&'static str> {
     match command {
-        Command::Download => Some("The local model installer is available in the terminal."),
+        Command::Download => (!cfg!(feature = "speak"))
+            .then_some("Voice model downloads require a build with voice support."),
         Command::Voice => {
             if cfg!(feature = "speak") {
                 None
@@ -209,6 +210,10 @@ impl Desktop {
             (Command::ToolCall, _) => {
                 let mode = chat.read(cx).tool_call_mode();
                 self.show_dialog(window, cx, |cx| CommandDialog::tool_call(mode, cx));
+            }
+            #[cfg(feature = "speak")]
+            (Command::Download, _) => {
+                self.show_dialog(window, cx, CommandDialog::voice_download);
             }
             (Command::Voice, _) => {
                 let mut setup = Setup::load();
@@ -608,6 +613,8 @@ impl Desktop {
                 cx.set_global(theme);
                 cx.refresh_windows();
             }
+            #[cfg(feature = "speak")]
+            Confirmed::DownloadVoice(bundle) => self.download_voice(bundle, cx),
             Confirmed::Rename(title) => chat.update(cx, |chat, cx| chat.rename(title.clone(), cx)),
             Confirmed::Model(pane, model, effort) => {
                 if let Some(chat) = self.morpheus_target(*pane, cx) {
@@ -694,6 +701,44 @@ impl Desktop {
             Confirmed::Close => {}
         }
         self.close_dialog(window, cx);
+    }
+
+    #[cfg(feature = "speak")]
+    fn download_voice(
+        &mut self,
+        bundle: &'static morpheus::speak::install::Bundle,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast(
+            Toast::new(format!("Downloading {}…", bundle.label), ToastVariant::Info).title("Voice"),
+            cx,
+        );
+        let worker = morpheus::assembly::agent_runtime().spawn_blocking(move || {
+            if bundle.is_installed_anywhere() {
+                return Ok(());
+            }
+            let models = morpheus::speak::models_dir();
+            morpheus::speak::install::download(bundle, &models, |_, _| {})?;
+            let _ = morpheus::daemon::tts::TtsClient::new().shutdown();
+            Ok::<_, String>(())
+        });
+        cx.spawn(async move |desktop, cx| {
+            let result = worker
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = desktop.update(cx, |desktop, cx| {
+                let toast = match result {
+                    Ok(()) => Toast::new(
+                        format!("{} is available.", bundle.label),
+                        ToastVariant::Success,
+                    ),
+                    Err(error) => Toast::new(error, ToastVariant::Error),
+                };
+                desktop.show_toast(toast.title("Voice"), cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

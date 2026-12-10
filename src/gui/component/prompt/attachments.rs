@@ -97,6 +97,18 @@ impl Prompt {
             .collect()
     }
 
+    pub(crate) fn restore_submission(
+        &mut self,
+        text: String,
+        images: Vec<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text(text, cx);
+        for png in images {
+            self.attach_png(png, cx);
+        }
+    }
+
     fn accepts_images(&self) -> bool {
         self.allow_images && self.model_draft.is_none() && self.target.is_none()
     }

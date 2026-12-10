@@ -12,7 +12,7 @@ pub(super) fn render(
     messages: &[Message],
     scroll: &ScrollHandle,
     cache: &mut tool_render::Cache,
-    #[cfg(feature = "speak")] audio: &std::collections::HashMap<String, super::speech::Audio>,
+    #[cfg(feature = "speak")] speech: &super::speech::Speech,
     chat: &gpui::WeakEntity<super::Chat>,
     history_actions: bool,
 ) -> Stateful<Div> {
@@ -28,13 +28,7 @@ pub(super) fn render(
         messages.iter().filter_map(|entry| {
             let body = message(theme, entry, chat, cache, history_actions)?;
             #[cfg(feature = "speak")]
-            let body = body.children(audio.get(&entry.id).map(|audio| {
-                let chat = chat.clone();
-                let id = entry.id.clone();
-                super::speech::control(theme, audio, move |_, _, cx| {
-                    let _ = chat.update(cx, |chat, cx| chat.use_audio(&id, cx));
-                })
-            }));
+            let body = body.children(super::speech::control(theme, speech, &entry.id, chat));
             Some(body)
         }),
     )

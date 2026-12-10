@@ -179,7 +179,7 @@ impl Settings {
                 cx.subscribe_in(
                     &filter,
                     window,
-                    |settings, _, Submitted(query), window, cx| {
+                    |settings, _, Submitted(query, _), window, cx| {
                         let choice = match settings.dialog.as_ref().map(|dialog| &dialog.body) {
                             Some(DialogBody::Picker(picker)) => {
                                 let query = query.trim().to_lowercase();

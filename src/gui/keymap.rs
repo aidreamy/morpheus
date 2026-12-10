@@ -23,6 +23,9 @@ actions!(
     ]
 );
 
+#[cfg(feature = "speak")]
+actions!(desktop, [SpeakLatest]);
+
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = desktop, no_json)]
 pub(crate) struct ShowSidebar(pub(crate) left_panel::Mode);
@@ -99,7 +102,9 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
             ("Ctrl+O", "Expand or restore the agent in the sidebar"),
             ("Ctrl+Shift+A", "Jump to a pending question or approval"),
             ("Tab", "Cycle the composer mode"),
-            ("Enter", "Send the prompt"),
+            ("Enter", "Send or queue the prompt"),
+            #[cfg(feature = "speak")]
+            ("Ctrl+Shift+Y", "Speak the latest answer"),
             ("Shift+Enter / Ctrl+J", "Insert a new line"),
             ("Ctrl+Z", "Undo the prompt edit"),
             ("Ctrl+Y / Ctrl+Shift+Z", "Redo the prompt edit"),
@@ -138,6 +143,12 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
 ];
 
 pub(crate) fn bind(cx: &mut App) {
+    #[cfg(feature = "speak")]
+    cx.bind_keys([KeyBinding::new(
+        "ctrl-shift-y",
+        SpeakLatest,
+        Some("Session"),
+    )]);
     cx.bind_keys([
         KeyBinding::new("secondary-t", NewTab, Some("Desktop")),
         KeyBinding::new("secondary-w", CloseTab, Some("Desktop")),

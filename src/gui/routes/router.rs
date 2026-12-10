@@ -57,7 +57,7 @@ impl Router {
         let base_urls = AgentConfig::from_setup(&setup, "").local_base_urls;
         let filter = cx.new(|cx| Prompt::field("Filter models", String::new(), false, cx));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&filter, |router, _, Submitted(query), cx| {
+        cx.subscribe(&filter, |router, _, Submitted(query, _), cx| {
             // Enter must target the same list the view shows: models already
             // in the active chain are excluded from it, so they can never be
             // "the only visible candidate".

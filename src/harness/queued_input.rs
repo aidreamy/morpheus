@@ -20,6 +20,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::Duration;
+
+/// Time to edit or remove a queued message after opening its actions.
+pub const QUEUED_ACTIONS_GRACE: Duration = Duration::from_secs(5);
 
 /// Internal state: the pending messages plus the TUI-side hold flag.
 #[derive(Debug, Default)]

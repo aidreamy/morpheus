@@ -77,15 +77,19 @@ impl Providers {
         names.dedup();
         let filter = cx.new(|cx| Prompt::field("Filter providers", String::new(), false, cx));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        cx.subscribe_in(&filter, window, |view, _, Submitted(query), window, cx| {
-            let name = {
-                let mut names = view.matching_names(query);
-                names.next().filter(|_| names.next().is_none())
-            };
-            if let Some(name) = name {
-                view.edit(name, window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &filter,
+            window,
+            |view, _, Submitted(query, _), window, cx| {
+                let name = {
+                    let mut names = view.matching_names(query);
+                    names.next().filter(|_| names.next().is_none())
+                };
+                if let Some(name) = name {
+                    view.edit(name, window, cx);
+                }
+            },
+        )
         .detach();
         Self {
             filter,
@@ -131,7 +135,7 @@ impl Providers {
                 cx,
             )
         });
-        cx.subscribe(&field, |view, emitter, Submitted(value), cx| {
+        cx.subscribe(&field, |view, emitter, Submitted(value, _), cx| {
             if view
                 .editing
                 .as_ref()

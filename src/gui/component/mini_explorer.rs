@@ -55,7 +55,7 @@ impl MiniExplorer {
         let current = std::fs::canonicalize(&start).unwrap_or(start);
         let query =
             cx.new(|cx| Prompt::field("Type a path or search a folder", String::new(), false, cx));
-        let submitted = cx.subscribe(&query, |explorer, _, Submitted(text), cx| {
+        let submitted = cx.subscribe(&query, |explorer, _, Submitted(text, _), cx| {
             explorer.submit(&text, cx);
         });
         let changed = cx.observe(&query, |explorer, _, cx| explorer.refilter(cx));

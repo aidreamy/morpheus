@@ -7,8 +7,8 @@ use gpui::{AppContext as _, Context};
 use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
 use morpheus::github::issues::{self, ReportHandoff};
 use morpheus::harness::{
-    ContextManagerState, HarnessEvent, PermissionAction, context::ContextItem,
-    events::ToastVariant as HarnessToastVariant,
+    ContextManagerState, HarnessEvent, Mode, PermissionAction, context::ContextItem,
+    events::ToastVariant as HarnessToastVariant, queued_input::QueuedInput,
 };
 use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
@@ -31,6 +31,9 @@ pub(super) struct Turn {
     pub(super) question: Option<super::question::Form>,
     pub(super) tool: Option<String>,
     pub(super) stopping: bool,
+    pub(super) mode: Mode,
+    pub(super) queued_input: Option<QueuedInput>,
+    config: Arc<morpheus::assembly::config::AgentConfig>,
     reply: ReplyAttempt,
     coworker: Option<super::coworkers::DelegatedTurn>,
     _serve_coworkers: Option<gpui::Task<()>>,
@@ -60,6 +63,7 @@ pub(super) enum TurnInput {
     Composer {
         text: String,
         images: Vec<Vec<u8>>,
+        mode: Mode,
         coworker: Option<super::coworkers::DelegatedTurn>,
     },
     GitHub(Box<(GitHubTurnTarget, ReportHandoff)>),
@@ -73,7 +77,7 @@ impl Chat {
         let is_agent_pane = self.is_agent_pane;
         let usage_session = session_id.clone();
         let selected_mode = match &input {
-            TurnInput::Composer { .. } => self.prompt.read(cx).mode(),
+            TurnInput::Composer { mode, .. } => *mode,
             TurnInput::GitHub(report) => report.0.mode,
         };
         let coworker = match &mut input {
@@ -96,6 +100,9 @@ impl Chat {
         let has_report =
             dispatching_report || context.as_ref().is_some_and(issues::has_report_context);
         let (prepare_report, prepared_report) = oneshot::channel();
+        let queued_input = (!has_report && selected_mode != Mode::Command && coworker.is_none())
+            .then(QueuedInput::default);
+        let session_lease = self.session_store.clone();
 
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (answer, answer_rx) = mpsc::unbounded_channel();
@@ -111,12 +118,18 @@ impl Chat {
             question: None,
             tool: None,
             stopping: false,
+            mode: selected_mode,
+            queued_input: queued_input.clone(),
+            config: config.clone(),
             reply: ReplyAttempt::new(),
             coworker,
             _serve_coworkers: serve_coworkers,
         });
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_busy(true, cx));
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.set_busy(true, cx);
+            prompt.set_queueable(true, queued_input.as_ref().map(|_| selected_mode), cx);
+        });
+        self.pump_queue(cx);
 
         let worker = async move {
             if selected_mode == morpheus::harness::Mode::Command
@@ -216,11 +229,12 @@ impl Chat {
                 answer_rx,
                 perm_rx,
                 stop,
-                None,
+                queued_input,
             )
             .await;
         };
         let worker = agent_runtime().spawn(async move {
+            let _session_lease = session_lease;
             match coworker_id {
                 Some(id) => registry.run_pane(id, worker).await,
                 None => registry.run(worker).await,
@@ -275,17 +289,21 @@ impl Chat {
                 }
             };
             let _ = chat.update(cx, |chat, cx| {
-                chat.finish_turn(None, Some(error.to_owned()), cx);
+                chat.finish_turn(None, Some(error.to_owned()), false, cx);
             });
         })
         .detach();
     }
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(compaction) = &self.compaction {
+        if let Some(compaction) = &mut self.compaction {
+            compaction.stopping = true;
             compaction.cancel.notify_one();
         }
+        self.prompt
+            .update(cx, |prompt, cx| prompt.set_queueable(false, None, cx));
         let had_attention = self.attention().is_some();
+        self.clear_queue();
         if let Some(turn) = &mut self.turn {
             turn.stopping = true;
             turn.approval = None;
@@ -294,8 +312,8 @@ impl Chat {
             if had_attention {
                 cx.emit(AttentionChanged);
             }
-            cx.notify();
         }
+        cx.notify();
     }
 
     pub(super) fn approve(&mut self, id: u64, action: PermissionAction, cx: &mut Context<Self>) {
@@ -398,6 +416,55 @@ impl Chat {
                 self.handle_tool_stream(event, true, cx);
                 return false;
             }
+            HarnessEvent::UserMessageInjected { text } => {
+                turn.reply.finish(&mut self.session);
+                turn.reply.reset();
+                self.acknowledge_request(&text, cx);
+            }
+            HarnessEvent::ContextItemRecorded {
+                item_id,
+                user,
+                call_item_id,
+                tool_name,
+                compaction,
+            } => {
+                if !compaction {
+                    let message = if let Some(call_id) = call_item_id {
+                        self.session
+                            .ctx_ids
+                            .iter()
+                            .find(|(_, ids)| ids.contains(&call_id))
+                            .map(|(id, _)| id.clone())
+                    } else if let Some(tool) = tool_name {
+                        self.session
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|message| {
+                                message.parts.iter().any(|part| {
+                                    matches!(part, Part::Tool(part)
+                                if part.tool == tool && part.status == ToolStatus::Running)
+                                })
+                            })
+                            .map(|message| message.id.clone())
+                    } else if user {
+                        self.session
+                            .messages
+                            .last()
+                            .filter(|message| message.role == MessageRole::User)
+                            .map(|message| message.id.clone())
+                    } else {
+                        turn.reply.streaming_message_id().cloned()
+                    };
+                    if let Some(message) = message {
+                        let items = self.session.ctx_ids.entry(message).or_default();
+                        if !items.contains(&item_id) {
+                            items.push(item_id);
+                        }
+                    }
+                }
+                return false;
+            }
             HarnessEvent::ContextSnapshot { context } => {
                 self.persist(Some(context));
                 return false;
@@ -417,7 +484,10 @@ impl Chat {
                     .message_id()
                     .and_then(|id| self.session.messages.iter().find(|m| m.id == id))
                     .is_some_and(|m| m.parts.iter().any(|part| matches!(part, Part::Text(_))));
-                if !streamed_text
+                let mode = turn.mode;
+                let config = turn.config.clone();
+                let stopping = turn.stopping;
+                if mode != Mode::Command && !streamed_text
                     && let Some(ContextItem::Closure { content, .. }) = context.items.back()
                     && !content.trim().is_empty()
                     && !self.session.messages.last().is_some_and(|message| message.role == MessageRole::Assistant
@@ -425,13 +495,12 @@ impl Chat {
                 {
                     self.push_text(MessageRole::Assistant, content.clone());
                 }
-                #[cfg(feature = "speak")]
-                if self.turn.as_ref().is_some_and(|turn| !turn.stopping)
-                    && let Some(ContextItem::Closure { content, .. }) = context.items.back()
-                {
-                    self.prepare_audio(content, cx);
+                if !stopping && mode != Mode::Command {
+                    self.generate_title(&context, config, mode, cx);
+                    #[cfg(feature = "speak")]
+                    self.prepare_audio(&context, cx);
                 }
-                self.finish_turn(Some(context), None, cx);
+                self.finish_turn(Some(context), None, true, cx);
                 return true;
             }
             HarnessEvent::Stopped { context } => {
@@ -442,7 +511,7 @@ impl Chat {
                             .duration(std::time::Duration::from_secs(3)),
                     ));
                 }
-                self.finish_turn(Some(context), None, cx);
+                self.finish_turn(Some(context), None, true, cx);
                 return true;
             }
             HarnessEvent::Error {
@@ -455,7 +524,7 @@ impl Chat {
                         Toast::new(verdict, toast::ToastVariant::Info).title("Termination checkup"),
                     ));
                 }
-                self.finish_turn(context, Some(message), cx);
+                self.finish_turn(context, Some(message), false, cx);
                 return true;
             }
             _ => return false,
@@ -566,6 +635,7 @@ impl Chat {
         &mut self,
         context: Option<ContextManagerState>,
         error: Option<String>,
+        resume_queue: bool,
         cx: &mut Context<Self>,
     ) {
         let had_attention = self.attention().is_some();
@@ -606,12 +676,12 @@ impl Chat {
         if let Some(error) = error.filter(|_| !stopping) {
             self.error(error);
         }
-        if let Some(state) = &context {
-            self.context = Some(state.clone());
-        }
         self.persist(context);
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_busy(false, cx));
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.set_busy(false, cx);
+            prompt.set_queueable(false, None, cx);
+        });
+        self.end_queue_turn(resume_queue && !stopping, cx);
         cx.notify();
     }
 }

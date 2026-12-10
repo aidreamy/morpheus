@@ -2,8 +2,11 @@ use std::sync::Arc;
 
 use gpui::{Context, EntityId};
 use morpheus::{
-    assembly::config::AgentConfig,
-    harness::ContextManagerState,
+    assembly::{agent_runtime, config::AgentConfig, generate_session_title},
+    harness::{
+        ContextManagerState, HarnessEvent, Mode, context::ContextItem,
+        events::ToastVariant as HarnessToastVariant,
+    },
     session::store::{SessionStore, is_valid_session},
     setup::Setup,
     types::{AgentPaneRef, Part, Session, ToolStatus, now_ms},
@@ -41,7 +44,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut chat = Self::new(config, cx);
-        chat.restore_session(store, session, context);
+        chat.restore_session(store, session, context, cx);
         chat.restore_panes(cx);
         chat
     }
@@ -51,6 +54,7 @@ impl Chat {
         store: SessionStore,
         mut session: Session,
         context: Option<ContextManagerState>,
+        cx: &mut Context<Self>,
     ) {
         session.ensure_tool_call_ids();
         for part in session
@@ -65,8 +69,11 @@ impl Chat {
             }
         }
         self.session = session;
-        self.session_store = Some(store);
+        self.session_store = Some(Self::watch_store(store, cx));
+        self.pending_pane_session = None;
         self.context = context;
+        #[cfg(feature = "speak")]
+        self.restore_audio();
         if let Some(worktree) = &self.session.main_agent_worktree {
             self.config = Arc::new(AgentConfig::from_setup(
                 &Setup::load(),
@@ -86,20 +93,26 @@ impl Chat {
     }
 
     pub(super) fn restore_pane(&mut self, reference: &AgentPaneRef, cx: &mut Context<Self>) {
-        if let Some(id) = reference.session_id() {
-            let store = SessionStore::new();
-            if store.try_lock_session(id) {
-                if let Some((session, context)) = store.load_session_with_context(id) {
-                    self.restore_session(store, session, context);
-                } else {
-                    self.notice = Some("Could not restore the pane's session.".into());
-                }
-            } else {
-                self.notice = Some("The pane's session is open elsewhere.".into());
-            }
+        if let Some(id) = reference.session_id()
+            && let Err(message) = self.open_bound_pane(id, cx)
+        {
+            self.pending_pane_session = Some(id.to_owned());
+            self.notice = Some(message.into());
         }
         self.session.main_agent_worktree = reference.worktree().cloned();
         let _ = self.set_cwd_override(reference.cwd().map(std::path::PathBuf::from), cx);
+    }
+
+    fn open_bound_pane(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let store = SessionStore::new();
+        if !store.try_lock_session(id) {
+            return Err("The pane's session is open elsewhere.");
+        }
+        let (session, context) = store
+            .load_session_with_context(id)
+            .ok_or("Could not restore the pane's session.")?;
+        self.restore_session(store, session, context, cx);
+        Ok(())
     }
 
     pub(crate) fn session_id(&self) -> &str {
@@ -109,6 +122,20 @@ impl Chat {
     pub(super) fn claim_session(&mut self, cx: &mut Context<Self>) -> bool {
         if self.session_store.is_some() {
             return true;
+        }
+        if let Some(id) = self.pending_pane_session.clone() {
+            let worktree = self.session.main_agent_worktree.clone();
+            return match self.open_bound_pane(&id, cx) {
+                Ok(()) => {
+                    self.session.main_agent_worktree = worktree;
+                    self.refresh_pane_cwd();
+                    true
+                }
+                Err(message) => {
+                    self.toast(Toast::new(message, ToastVariant::Warning), cx);
+                    false
+                }
+            };
         }
         // Keep the lease in a store owned by this chat. Queued saves also
         // clone the store, so closing a tab keeps its lock until they land.
@@ -125,11 +152,78 @@ impl Chat {
         };
         self.session.id = id;
         self.session.created_at = created_at;
-        self.session_store = Some(store);
+        self.session_store = Some(Self::watch_store(store, cx));
         true
     }
 
+    fn watch_store(store: SessionStore, cx: &mut Context<Self>) -> SessionStore {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        cx.spawn(async move |chat, cx| {
+            while let Some(event) = events.recv().await {
+                if let HarnessEvent::Toast { message, variant } = event {
+                    let variant = match variant {
+                        HarnessToastVariant::Info => ToastVariant::Info,
+                        HarnessToastVariant::Success => ToastVariant::Success,
+                        HarnessToastVariant::Warning => ToastVariant::Warning,
+                        HarnessToastVariant::Error => ToastVariant::Error,
+                    };
+                    if chat
+                        .update(cx, |chat, cx| chat.toast(Toast::new(message, variant), cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+        store.with_notify(sender)
+    }
+
+    pub(super) fn generate_title(
+        &mut self,
+        context: &ContextManagerState,
+        config: Arc<AgentConfig>,
+        mode: Mode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.title_generated
+            || self.title_task.is_some()
+            || !is_valid_session(&self.session)
+        {
+            return;
+        }
+        let Some(prompt) = context.items.iter().find_map(|item| match item {
+            ContextItem::User {
+                original,
+                synthetic: false,
+                ..
+            } if !original.trim().is_empty() && original != "[image]" => Some(original.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let assembly = config.assembly(mode, None, Some(self.session.id.clone()));
+        let worker =
+            agent_runtime().spawn(async move { generate_session_title(&assembly, &prompt).await });
+        self.title_task = Some(cx.spawn(async move |chat, cx| {
+            let title = worker.await.ok().flatten();
+            let _ = chat.update(cx, |chat, cx| {
+                chat.title_task = None;
+                if let Some(title) = title {
+                    chat.rename(title, cx);
+                }
+            });
+        }));
+    }
+
     pub(super) fn persist(&mut self, context: Option<ContextManagerState>) {
+        let context = context.map(|state| {
+            #[cfg(feature = "speak")]
+            let state = self.speech.with_audio_links(state);
+            self.context = Some(state.clone());
+            state
+        });
         let Some(store) = &self.session_store else {
             return;
         };
@@ -228,14 +322,18 @@ impl Chat {
         session
             .main_agent_worktree
             .clone_from(&self.session.main_agent_worktree);
+        self.title_task = None;
         self.session = session;
         self.context = context;
+        cx.emit(super::TitleChanged);
         self.tool_cache = super::tool_render::Cache::new();
         self.subagents = super::right_panel::Subagents::default();
         #[cfg(feature = "speak")]
-        self.speech.audio.clear();
+        self.restore_audio();
         self.transcript_scroll.scroll_to_bottom();
-        store.save_session_async(&self.session);
+        if let Some(store) = &self.session_store {
+            store.save_session_async(&self.session);
+        }
         cx.notify();
         Ok(())
     }

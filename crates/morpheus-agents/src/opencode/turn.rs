@@ -116,6 +116,7 @@ pub(super) async fn run(
     server: &Server,
     session: &str,
     input: &str,
+    images: &[Vec<u8>],
     model: Option<api::ModelRef>,
     agent: Option<&str>,
     permission_rx: Option<UnboundedReceiver<PanePermissionAnswer>>,
@@ -141,7 +142,7 @@ pub(super) async fn run(
         biased;
         () = &mut stopped => None,
         result = finish_turn(
-            dispatch(http, session, input, model, agent),
+            dispatch(http, session, input, images, model, agent),
             consume_events(http, &mut events, permission_rx),
             &mut acknowledged,
         ) => Some(result),
@@ -361,11 +362,31 @@ enum Dispatch {
     Command,
 }
 
+/// The prompt's parts: the text (when there is any) followed by one file part
+/// per attached image, carried as a data URL. A pane turn can arrive with
+/// images only, so an empty text part is left out.
+fn prompt_parts<'a>(input: &'a str, images: &[Vec<u8>]) -> Vec<PromptPart<'a>> {
+    use base64::Engine as _;
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    if !input.is_empty() {
+        parts.push(PromptPart::Text { text: input });
+    }
+    parts.extend(images.iter().map(|png| PromptPart::File {
+        mime: "image/png",
+        url: format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        ),
+    }));
+    parts
+}
+
 /// Known slash commands use the command endpoint. Other input is sent as text.
 async fn dispatch(
     http: &Http,
     session: &str,
     input: &str,
+    images: &[Vec<u8>],
     model: Option<api::ModelRef>,
     agent: Option<&str>,
 ) -> Result<Dispatch, String> {
@@ -386,7 +407,7 @@ async fn dispatch(
             .map_err(|error| format!("opencode: command /{command} failed: {error}"));
     }
     let body = PromptBody {
-        parts: vec![PromptPart::Text { text: input }],
+        parts: prompt_parts(input, images),
         model,
         agent,
     };
@@ -531,7 +552,7 @@ mod tests {
         let mut events = TurnEvents::new("ses_1", stream, &tx);
         let mut acknowledged = false;
         let turn = finish_turn(
-            dispatch(&http, "ses_1", "/review changes", None, None),
+            dispatch(&http, "ses_1", "/review changes", &[], None, None),
             consume_events(&http, &mut events, None),
             &mut acknowledged,
         );
@@ -727,6 +748,29 @@ mod tests {
         assert_eq!(split_command("hello /world"), None);
         assert_eq!(split_command("/"), None);
         assert_eq!(split_command("/ spaced"), None);
+    }
+
+    #[test]
+    fn images_ride_as_file_parts_behind_the_text() {
+        let parts = prompt_parts("look at this", &[vec![1, 2, 3]]);
+        let body = serde_json::to_value(PromptBody {
+            parts,
+            model: None,
+            agent: None,
+        })
+        .expect("serialize");
+        let parts = body["parts"].as_array().expect("parts");
+        assert_eq!(parts[0], json!({ "type": "text", "text": "look at this" }));
+        assert_eq!(parts[1]["type"], "file");
+        assert_eq!(parts[1]["mime"], "image/png");
+        assert_eq!(parts[1]["url"], "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn an_image_only_prompt_has_no_empty_text_part() {
+        let parts = prompt_parts("", &[vec![0x89]]);
+        assert_eq!(parts.len(), 1);
+        assert!(matches!(parts[0], PromptPart::File { .. }));
     }
 
     #[test]

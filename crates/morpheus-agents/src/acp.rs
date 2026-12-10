@@ -71,7 +71,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1 as schema;
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthMethod, AuthenticateRequest, CancelNotification, ClientCapabilities,
-    ContentBlock, FileSystemCapabilities, InitializeRequest, LoadSessionRequest,
+    ContentBlock, FileSystemCapabilities, ImageContent, InitializeRequest, LoadSessionRequest,
     LoadSessionResponse, NewSessionRequest, PermissionOptionKind, PromptRequest,
     ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, ResumeSessionRequest, ResumeSessionResponse,
@@ -1378,6 +1378,9 @@ impl TurnOutcome {
 /// One turn requested on a live session.
 struct TurnRequest {
     input: String,
+    /// Encoded PNGs attached to the prompt. They travel as ACP
+    /// `image` content blocks next to the text.
+    images: Vec<Vec<u8>>,
     picks: Vec<(String, String)>,
     mode: Option<String>,
     permission_rx:
@@ -1385,6 +1388,59 @@ struct TurnRequest {
     stop_signal: Arc<AtomicBool>,
     chunk_tx: tokio::sync::mpsc::UnboundedSender<SubagentEvent>,
     reply: tokio::sync::oneshot::Sender<TurnOutcome>,
+}
+
+/// The content blocks for one prompt: the user's text (when there is any)
+/// followed by one base64 `image` block per attached picture. A pane turn can
+/// arrive with images only, so an empty text block is left out instead of
+/// sending a blank text part.
+fn prompt_blocks(input: &str, images: &[Vec<u8>]) -> Vec<ContentBlock> {
+    use base64::Engine as _;
+    let mut blocks = Vec::with_capacity(images.len() + 1);
+    if !input.is_empty() {
+        blocks.push(ContentBlock::Text(TextContent::new(input)));
+    }
+    blocks.extend(images.iter().map(|png| {
+        ContentBlock::Image(ImageContent::new(
+            base64::engine::general_purpose::STANDARD.encode(png),
+            "image/png",
+        ))
+    }));
+    blocks
+}
+
+#[cfg(test)]
+mod prompt_block_tests {
+    use base64::Engine as _;
+
+    use super::prompt_blocks;
+    use agent_client_protocol::schema::v1::ContentBlock;
+
+    #[test]
+    fn images_follow_the_text_as_base64_png_blocks() {
+        let blocks = prompt_blocks("what is this?", &[vec![1, 2, 3]]);
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0], ContentBlock::Text(text) if text.text == "what is this?"));
+        let ContentBlock::Image(image) = &blocks[1] else {
+            panic!("the attachment must be an image block: {blocks:?}");
+        };
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(
+            image.data,
+            base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3])
+        );
+    }
+
+    #[test]
+    fn an_image_only_prompt_carries_no_blank_text_block() {
+        let blocks = prompt_blocks("", &[vec![0x89], vec![0x42]]);
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            blocks
+                .iter()
+                .all(|block| matches!(block, ContentBlock::Image(_)))
+        );
+    }
 }
 
 /// Commands the supervisor thread accepts.
@@ -1610,6 +1666,7 @@ impl SessionHandle {
     pub async fn run_turn(
         &self,
         input: String,
+        images: Vec<Vec<u8>>,
         picks: &[(String, String)],
         mode: Option<&str>,
         permission_rx: Option<
@@ -1621,6 +1678,7 @@ impl SessionHandle {
         let (reply, answer) = tokio::sync::oneshot::channel();
         let request = TurnRequest {
             input,
+            images,
             picks: picks.to_vec(),
             mode: mode.map(str::to_string),
             permission_rx,
@@ -1641,6 +1699,7 @@ impl SessionHandle {
                 // directly with its inputs.
                 let TurnRequest {
                     input,
+                    images,
                     picks,
                     mode,
                     permission_rx,
@@ -1652,6 +1711,7 @@ impl SessionHandle {
                 session
                     .run_turn(
                         input,
+                        images,
                         &picks,
                         mode.as_deref(),
                         permission_rx,
@@ -2152,6 +2212,7 @@ async fn run_host_session<T>(
                 }
                 let TurnRequest {
                     input,
+                    images,
                     picks,
                     mode,
                     permission_rx,
@@ -2323,11 +2384,9 @@ async fn run_host_session<T>(
                     });
                 }
 
+                let blocks = prompt_blocks(&input, &images);
                 let prompt_request = connection
-                    .send_request(PromptRequest::new(
-                        session_id.clone(),
-                        vec![ContentBlock::Text(TextContent::new(input.clone()))],
-                    ))
+                    .send_request(PromptRequest::new(session_id.clone(), blocks))
                     .block_task();
                 tokio::pin!(prompt_request);
                 let cancel_stop = stop_signal.clone();
@@ -2395,7 +2454,7 @@ async fn run_host_session<T>(
                         connection
                             .send_request(PromptRequest::new(
                                 session_id.clone(),
-                                vec![ContentBlock::Text(TextContent::new(input))],
+                                prompt_blocks(&input, &images),
                             ))
                             .block_task()
                             .await
@@ -3940,12 +3999,12 @@ where
             });
 
             *permission_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(PromptPermissionWindow { session_id: session_id.clone(), identity: Arc::new(()), published: false });
-            let prompt_request = connection
-                .send_request(PromptRequest::new(
-                    session_id.clone(),
-                    vec![ContentBlock::Text(TextContent::new(&input))],
-                ))
-                .block_task();
+                            let prompt_request = connection
+                    .send_request(PromptRequest::new(
+                        session_id.clone(),
+                        vec![ContentBlock::Text(TextContent::new(&input))],
+                    ))
+                    .block_task();
 
             // Cancellation (Phase 5): the shared stop flag is raced against
             // the prompt await. On trigger, `session/cancel` is sent as a

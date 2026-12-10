@@ -1683,7 +1683,7 @@ impl App {
                         if msg.trim().is_empty() {
                             return Ok(false);
                         }
-                        self.dispatch_to_agents_split(msg);
+                        self.dispatch_to_agents_split(msg, Vec::new());
                         return Ok(false);
                     }
                     // The loop is still `Working`, but it is parked on
@@ -1747,6 +1747,11 @@ impl App {
                     // Capture any images attached to the draft BEFORE send_message
                     // clears them, so they ride along with this turn.
                     let attached = self.prompt_view.take_images();
+                    // The pane turn needs the encoded bytes: an ACP agent gets
+                    // them as image content blocks, a morpheus pane as the
+                    // harness's user images.
+                    let pane_images: Vec<Vec<u8>> =
+                        attached.iter().map(|img| img.bytes.clone()).collect();
                     let sources: Vec<String> =
                         attached.iter().map(|img| img.source.clone()).collect();
                     let image_blocks: Vec<aiface::connector::ImageBlock> = attached
@@ -1776,7 +1781,7 @@ impl App {
                     // No pane focused: the MAIN agent itself (the
                     // normal-mode loop as manager).
                     if self.agents_split.is_some() {
-                        self.dispatch_to_agents_split(msg);
+                        self.dispatch_to_agents_split(msg, pane_images);
                         return Ok(false);
                     }
                     // An edited queued message outstanding? It goes back to

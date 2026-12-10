@@ -188,7 +188,7 @@ pub(super) fn route_agent_slash_command(
         return true;
     }
     // Direct passthrough: the command goes to the pane as its prompt.
-    app.dispatch_to_agents_split(format!("/{}", cmd.name));
+    app.dispatch_to_agents_split(format!("/{}", cmd.name), Vec::new());
     true
 }
 
@@ -1546,19 +1546,20 @@ impl App {
     /// own turn on its live session (ACP panes reuse it across turns;
     /// morpheus panes are rebuilt per turn); the shared prompt is cleared by
     /// the caller.
-    pub(super) fn dispatch_to_agents_split(&mut self, msg: String) {
+    pub(super) fn dispatch_to_agents_split(&mut self, msg: String, images: Vec<Vec<u8>>) {
         let Some(split) = self.agents_split.as_ref() else {
             return;
         };
         let Some(focused) = split.focused else {
             // Unfocused (`Alt+0`): the message goes to the MAIN agent -
             // the plain normal-mode loop on the current session (unchanged
-            // by the split; no manager prompt or tool set).
+            // by the split; no manager prompt or tool set). The main loop
+            // reads, and clears, the pending images itself.
             self.submit_prompt_message(msg);
             return;
         };
-        // A focused pane turn carries text only (no images); drop any
-        // pending images up front so a refused submission cannot leak them.
+        // The pictures ride THIS pane's turn; drop the main loop's copy up
+        // front so a refused submission cannot leak them onto a later turn.
         self.pending_user_images.clear();
         // A compaction in flight has the SAME exclusivity as a running
         // turn - worse: its persist would race the turn's persist over the
@@ -1605,8 +1606,14 @@ impl App {
             });
             return;
         }
-        self.record_user_input(&msg);
-        self.dispatch_to_pane(focused, msg, false);
+        // An image-only turn still belongs in the ↑ history; record the same
+        // placeholder the main loop uses.
+        if msg.trim().is_empty() && !images.is_empty() {
+            self.record_user_input("[image]");
+        } else {
+            self.record_user_input(&msg);
+        }
+        self.dispatch_to_pane(focused, msg, false, images);
     }
 
     /// The focused pane's stable id - plus whether it has a LIVE loop - WHEN
@@ -1660,7 +1667,13 @@ impl App {
     /// another agent's input with the distinct rail - so the pane shows WHO
     /// is speaking even while the turn's stream has yet to produce its
     /// first chunk.
-    fn dispatch_to_pane(&mut self, pane: usize, msg: String, from_agent: bool) {
+    fn dispatch_to_pane(
+        &mut self,
+        pane: usize,
+        msg: String,
+        from_agent: bool,
+        images: Vec<Vec<u8>>,
+    ) {
         // Snapshot everything the spawned turn needs BEFORE any effect
         // below: the agent name, resume id and the manager pane's connector
         // config (only when the focused pane IS the manager pane - the connector
@@ -2089,7 +2102,10 @@ impl App {
                     ctx_state: context,
                     as_manager: true,
                     own_coworker_id: own_registry_id,
-                    user_images: Vec::new(),
+                    user_images: images
+                        .iter()
+                        .map(|png| aiface::connector::ImageBlock::png(png))
+                        .collect(),
                 };
                 run_manager_turn(
                     index,
@@ -2239,6 +2255,7 @@ impl App {
                     tokio::sync::mpsc::unbounded_channel::<SubagentEvent>();
                 let turn_future = live.run_turn(
                     input,
+                    images,
                     &picks,
                     mapped_mode.as_deref(),
                     permission_rx,
@@ -2647,7 +2664,7 @@ impl App {
             else {
                 continue;
             };
-            self.dispatch_to_pane(pane, text.clone(), false);
+            self.dispatch_to_pane(pane, text.clone(), false, Vec::new());
             // The dispatch can bail after the guards (a pane session that
             // failed to mint, a pane that vanished): a message the user
             // queued must not vanish with it - put it back at the head.
@@ -2708,7 +2725,7 @@ impl App {
             let Some(request) = morpheus::harness::agent_coworkers::pop_next_request(&id) else {
                 continue;
             };
-            self.dispatch_to_pane(pane, request.text, true);
+            self.dispatch_to_pane(pane, request.text, true, Vec::new());
         }
     }
 

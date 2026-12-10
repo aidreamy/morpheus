@@ -166,17 +166,24 @@ impl ChatSession {
     ///
     /// `humanize` was captured when the message was admitted, so a `/human`
     /// change never affects a message already in the queue.
-    pub async fn handle_route(&mut self, route: Route, humanize: bool) -> ReplyBatch {
+    pub async fn handle_route(
+        &mut self,
+        route: Route,
+        humanize: bool,
+        images: Vec<Vec<u8>>,
+    ) -> ReplyBatch {
         // Command mode never consults routing: every message is a shell
-        // command. The router queues Main for it (see `agent.rs`).
-        if self.control.lock().await.mode() == Mode::Command
+        // command. The router queues Main for it (see `agent.rs`). A picture
+        // is prompt traffic, never a shell command.
+        if images.is_empty()
+            && self.control.lock().await.mode() == Mode::Command
             && let Route::Main { body } | Route::Passthrough(body) = route
         {
             return ReplyBatch::new(vec![self.run_shell(&body).await], humanize);
         }
         match route {
             Route::Main { body } | Route::Passthrough(body) => {
-                ReplyBatch::new(vec![self.run_turn(&body).await], humanize)
+                ReplyBatch::new(vec![self.run_turn(&body, images).await], humanize)
             }
             Route::Agent {
                 agent,
@@ -184,10 +191,10 @@ impl ChatSession {
                 total,
                 body,
             } => ReplyBatch::new(
-                vec![self.agent_turn(&agent, index, total, &body).await],
+                vec![self.agent_turn(&agent, index, total, &body, images).await],
                 humanize,
             ),
-            Route::Fanout { body } => ReplyBatch::new(self.fanout(&body).await, humanize),
+            Route::Fanout { body } => ReplyBatch::new(self.fanout(&body, images).await, humanize),
             // Routing hints are control-plane answers, like commands.
             Route::Hint(text) => ReplyBatch::plain(vec![text]),
         }
@@ -195,7 +202,7 @@ impl ChatSession {
 
     /// Assemble the harness for this turn and run the agent loop, answering
     /// the loop's UI requests and waiting for it to finish.
-    async fn run_turn(&mut self, input: &str) -> String {
+    async fn run_turn(&mut self, input: &str, images: Vec<Vec<u8>>) -> String {
         let (mode, context, stop_signal, profiles) = {
             let mut control = self.control.lock().await;
             control.begin_turn();
@@ -213,7 +220,7 @@ impl ChatSession {
             cards.push_str("These are this chat's selected agents. Recommend a suitable agent if useful. The user can send @agent or @agent#number to address it.\n");
             cards
         });
-        let assembly = self.config.assembly(
+        let mut assembly = self.config.assembly(
             mode,
             context,
             Some(crate::assembly::session_affinity_id(&format!(
@@ -221,6 +228,12 @@ impl ChatSession {
                 self.chat_key
             ))),
         );
+        // Attached pictures ride the user turn, exactly like the TUI and GUI
+        // main loop: the harness moves them onto the context at loop start.
+        assembly.user_images = images
+            .iter()
+            .map(|png| aiface::connector::ImageBlock::png(png))
+            .collect();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let mut harness = match crate::assembly::assemble(assembly, &event_tx).await {
             Ok(harness) => harness.with_external_agent_cards(cards),
@@ -274,7 +287,14 @@ impl ChatSession {
     }
 
     /// Run one ACP instance and format its labeled reply.
-    async fn agent_turn(&mut self, agent: &str, index: usize, total: usize, input: &str) -> String {
+    async fn agent_turn(
+        &mut self,
+        agent: &str,
+        index: usize,
+        total: usize,
+        input: &str,
+        images: Vec<Vec<u8>>,
+    ) -> String {
         let (mode, stop_signal, yolo) = {
             let mut control = self.control.lock().await;
             control.begin_turn();
@@ -282,7 +302,7 @@ impl ChatSession {
             (mode, control.stop_signal(), mode == Mode::Yolo)
         };
         let reply = match self
-            .acp_turn(agent, index, total, input, mode, stop_signal, yolo)
+            .acp_turn(agent, index, total, input, images, mode, stop_signal, yolo)
             .await
         {
             Ok(text) => text,
@@ -299,6 +319,7 @@ impl ChatSession {
         index: usize,
         total: usize,
         input: &str,
+        images: Vec<Vec<u8>>,
         mode: Mode,
         stop_signal: Arc<AtomicBool>,
         yolo: bool,
@@ -328,6 +349,7 @@ impl ChatSession {
         let result = executor::run(
             handle,
             input.to_string(),
+            images,
             modes,
             options,
             mode,
@@ -369,7 +391,7 @@ impl ChatSession {
     }
 
     /// One concurrent turn per selected instance; replies in completion order.
-    async fn fanout(&mut self, input: &str) -> Vec<String> {
+    async fn fanout(&mut self, input: &str, images: Vec<Vec<u8>>) -> Vec<String> {
         let roster = self.control.lock().await.roster().to_vec();
         let targets = selection::entries(&roster);
         if targets.is_empty() {
@@ -425,9 +447,18 @@ impl ChatSession {
                         .map(str::to_string);
                     let stop = Arc::clone(&stop_signal);
                     let turn_input = input.clone();
+                    let turn_images = images.clone();
                     turns.spawn(async move {
                         let result = executor::run(
-                            handle, turn_input, modes, options, mode, model, yolo, stop,
+                            handle,
+                            turn_input,
+                            turn_images,
+                            modes,
+                            options,
+                            mode,
+                            model,
+                            yolo,
+                            stop,
                         )
                         .await;
                         (entry, key, result)

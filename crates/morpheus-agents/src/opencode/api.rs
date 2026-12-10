@@ -445,7 +445,15 @@ pub struct PromptBody<'a> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum PromptPart<'a> {
-    Text { text: &'a str },
+    Text {
+        text: &'a str,
+    },
+    /// An image attached to the prompt, as a file part the server decodes from
+    /// a data URL.
+    File {
+        mime: &'a str,
+        url: String,
+    },
 }
 
 #[derive(Debug, Serialize)]

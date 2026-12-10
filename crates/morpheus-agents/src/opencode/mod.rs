@@ -239,6 +239,7 @@ pub async fn call(
             &server,
             &session,
             input,
+            &[],
             turn::model_from_picks(picks),
             mode,
             permission_rx,

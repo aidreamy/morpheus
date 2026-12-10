@@ -8,7 +8,9 @@
 //!   file manager) are read from the GPUI clipboard and attached as PNG.
 //!
 //! Both end up as [`Attachment`]s rendered as thumbnails above the editor and
-//! consumed on submit as base64 PNG blocks for the agent turn.
+//! consumed on submit as base64 PNG blocks for the agent turn - the main
+//! agent's own turn or, when a delegated pane owns the prompt, that pane's
+//! ACP/native turn.
 
 use std::{ops::Range, sync::Arc};
 
@@ -97,8 +99,11 @@ impl Prompt {
             .collect()
     }
 
+    /// The prompt opted in and is not searching a model. A prompt addressed to
+    /// a delegated pane accepts them too: the pane turns them into its own
+    /// image content blocks.
     fn accepts_images(&self) -> bool {
-        self.allow_images && self.model_draft.is_none() && self.target.is_none()
+        self.allow_images && self.model_draft.is_none()
     }
 
     pub(crate) fn has_images(&self) -> bool {

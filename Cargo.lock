@@ -7213,6 +7213,7 @@ name = "morpheus-agents"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "base64 0.22.1",
  "log",
  "morpheus-sdk",
  "reqwest 0.13.5",

@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::proto_helpers::MessageExt as _;
 use whatsapp_rust::send::SendOptions;
 use whatsapp_rust::store::SqliteStore;
 use whatsapp_rust::store::traits::Backend;
@@ -177,10 +178,12 @@ impl WhatsApp {
             .with_transport_factory(TokioWebSocketTransportFactory::new())
             .with_http_client(ReqwestHttpClient::new().map_err(Error::session)?)
             .with_runtime(TokioRuntime)
-            .on_event(move |engine_event: std::sync::Arc<_>, _client| {
+            .on_event(move |engine_event: std::sync::Arc<_>, client| {
                 let sink = sink.clone();
                 async move {
-                    for event in Event::from_engine(&engine_event) {
+                    let mut events = Event::from_engine(&engine_event);
+                    attach_image_media(&engine_event, &client, &mut events).await;
+                    for event in events {
                         sink.send(event).await;
                     }
                 }
@@ -342,6 +345,43 @@ impl WhatsApp {
     pub async fn close(&self) {
         self.inner.client.disconnect().await;
         self.inner.stop();
+    }
+}
+
+/// Download the pixels of the image messages in `events`, so a consumer gets
+/// the picture with its metadata instead of the caption alone.
+///
+/// A failed download is logged and leaves [`IncomingMessage::media`](crate::IncomingMessage::media)
+/// empty: the message still reaches the agent, which can read the caption and
+/// ask the sender to resend. WhatsApp media references expire, so a failure is
+/// expected - never fatal.
+async fn attach_image_media(
+    engine_event: &whatsapp_rust::types::events::Event,
+    client: &Client,
+    events: &mut [Event],
+) {
+    use whatsapp_rust::types::events::Event as Engine;
+
+    let Engine::Messages(batch) = engine_event else {
+        return;
+    };
+    for (raw, event) in batch.messages.iter().zip(events.iter_mut()) {
+        let Event::Message(message) = event else {
+            continue;
+        };
+        if !matches!(message.content, MessageContent::Image { .. }) {
+            continue;
+        }
+        let Some(image) = raw.message.get_base_message().image_message.as_option() else {
+            continue;
+        };
+        match client.download(image).await {
+            Ok(bytes) => message.media = Some(bytes),
+            Err(error) => log::warn!(
+                "morpheus-whatsapp: could not download the image of message {}: {error}",
+                message.id
+            ),
+        }
     }
 }
 
@@ -526,6 +566,7 @@ mod tests {
             from_me: false,
             timestamp: Utc::now(),
             content,
+            media: None,
         }
     }
 

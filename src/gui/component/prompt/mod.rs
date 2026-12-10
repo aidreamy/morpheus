@@ -90,7 +90,8 @@ pub(crate) struct Prompt {
     history_index: Option<usize>,
     history: EditHistory,
     /// Images attached to the draft, shown as thumbnails above the editor and
-    /// sent with the turn. Only prompts opted in by
+    /// sent with the turn (the main agent's, or the delegated pane's when one
+    /// owns the prompt). Only prompts opted in by
     /// [`Self::with_image_attachments`] accept them.
     images: Vec<Attachment>,
     /// Whether pasted image locations and clipboard pixels become attachments.
@@ -169,7 +170,8 @@ impl Prompt {
         self
     }
 
-    /// Accept pasted image locations and clipboard pixels as attachments.
+    /// Accept pasted image locations and clipboard pixels as attachments,
+    /// whether the draft goes to the main agent or to a delegated pane.
     pub(crate) fn with_image_attachments(mut self) -> Self {
         self.allow_images = true;
         self
@@ -226,6 +228,7 @@ impl Prompt {
         prompt.set_initial_mode(initial);
         prompt.menu.set_local_pane();
         prompt.menu.set_target(true, external);
+        prompt.allow_images = true;
         prompt.field = Some(Field {
             placeholder: "Message the agent",
             masked: false,
@@ -603,7 +606,7 @@ impl Prompt {
     }
 
     fn has_composer_images(&self) -> bool {
-        self.target.is_none() && self.mode() != Mode::Command && self.has_images()
+        self.mode() != Mode::Command && self.has_images()
     }
 
     fn selection(&self) -> Range<usize> {

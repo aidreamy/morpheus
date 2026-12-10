@@ -100,6 +100,7 @@ impl Session {
     pub async fn run_turn(
         &self,
         input: String,
+        images: Vec<Vec<u8>>,
         picks: &[(String, String)],
         mode: Option<&str>,
         permission_rx: Option<UnboundedReceiver<PanePermissionAnswer>>,
@@ -131,6 +132,7 @@ impl Session {
             &self.server,
             &session,
             &input,
+            &images,
             model,
             mode,
             permission_rx,

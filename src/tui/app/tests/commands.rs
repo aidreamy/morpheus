@@ -2215,7 +2215,7 @@ async fn a_prompt_to_a_rehydrating_pane_is_refused_with_a_toast() {
     app.trigger_agents_pane_replays();
 
     // Focus pane 0 (rehydrating): the dispatch is refused.
-    app.dispatch_to_agents_split("hello?".to_string());
+    app.dispatch_to_agents_split("hello?".to_string(), Vec::new());
     assert!(
         app.toast_state
             .current
@@ -2233,7 +2233,7 @@ async fn a_prompt_to_a_rehydrating_pane_is_refused_with_a_toast() {
         split.focused = Some(1);
     }
     app.toast_state.current = None;
-    app.dispatch_to_agents_split("go".to_string());
+    app.dispatch_to_agents_split("go".to_string(), Vec::new());
     assert!(
         app.agents_split.as_ref().unwrap().panes[1].running,
         "an idle pane dispatches normally while a sibling rehydrates"
@@ -2270,7 +2270,7 @@ async fn a_user_prompt_echoes_into_the_pane_timeline() {
         panes,
     ));
 
-    app.dispatch_to_agents_split("first question".to_string());
+    app.dispatch_to_agents_split("first question".to_string(), Vec::new());
     let pane = &app.agents_split.as_ref().unwrap().panes[0];
     assert!(pane.running, "the turn started");
     assert!(
@@ -2303,7 +2303,7 @@ async fn a_user_prompt_echoes_into_the_pane_timeline() {
         })
         .ok();
     app.poll_events();
-    app.dispatch_to_agents_split("second question".to_string());
+    app.dispatch_to_agents_split("second question".to_string(), Vec::new());
     let user_inputs: Vec<String> = app.agents_split.as_ref().unwrap().panes[0]
         .activity
         .timeline

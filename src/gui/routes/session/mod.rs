@@ -156,7 +156,14 @@ impl Chat {
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {
             if let Some(pane) = chat.focused_chat_agent(cx) {
                 let mode = chat.prompt.read(cx).mode();
-                pane.submit(text, mode, None, cx);
+                // A pane accepts the same attachments the main agent does; a
+                // command turn is text-only either way.
+                let images = if mode == morpheus::harness::Mode::Command {
+                    Vec::new()
+                } else {
+                    chat.prompt.update(cx, |prompt, _| prompt.take_images())
+                };
+                pane.submit(text, mode, images, None, cx);
             } else {
                 let images = if chat.prompt.read(cx).main_mode() == morpheus::harness::Mode::Command
                 {

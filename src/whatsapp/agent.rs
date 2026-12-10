@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-use morpheus_whatsapp::IncomingMessage;
+use morpheus_whatsapp::{IncomingMessage, MessageContent};
 
 use super::commands;
 use super::config::RuntimeConfig;
@@ -36,6 +36,9 @@ use super::state::ChatStore;
 /// One routed message waiting for the chat's worker.
 struct TurnRequest {
     route: Route,
+    /// Pictures attached to the message, decrypted PNG/JPEG bytes. Empty for
+    /// a text-only message.
+    images: Vec<Vec<u8>>,
     /// `/human` at the moment the message was admitted, so a queued message
     /// keeps the setting it arrived with.
     humanize: bool,
@@ -71,15 +74,20 @@ impl WhatsAppAgent {
 
     /// Handle one inbound message and return every reply to send, in order.
     pub async fn handle(&self, message: &IncomingMessage) -> ReplyBatch {
-        let Some(text) = reply_text(message) else {
+        // A picture counts as a message on its own: the caption is optional.
+        let images: Vec<Vec<u8>> = match (&message.content, &message.media) {
+            (MessageContent::Image { .. }, Some(bytes)) => vec![bytes.clone()],
+            _ => Vec::new(),
+        };
+        let Some(text) = reply_text(message).or((!images.is_empty()).then_some("")) else {
             return ReplyBatch::plain(vec![
-                "I can only handle text messages on WhatsApp right now. \
-                 Send the request as text."
+                "I can only handle text and image messages on WhatsApp right now. \
+                 Send the request as text or a picture."
                     .to_string(),
             ]);
         };
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && images.is_empty() {
             return ReplyBatch::plain(vec![
                 "Send a message or `/help` to see the commands.".to_string(),
             ]);
@@ -122,7 +130,7 @@ impl WhatsAppAgent {
             (route, control.humanize() && !own_chat)
         };
 
-        match self.enqueue(key, route, humanize).await {
+        match self.enqueue(key, route, humanize, images).await {
             Some(batch) => batch,
             None => ReplyBatch::plain(vec![
                 "The agent session for this chat ended; send the message again.".into(),
@@ -132,12 +140,19 @@ impl WhatsAppAgent {
 
     /// Send one route to the chat's worker; retry once against a fresh worker
     /// if the previous one died (most likely a panic).
-    async fn enqueue(&self, key: String, route: Route, humanize: bool) -> Option<ReplyBatch> {
+    async fn enqueue(
+        &self,
+        key: String,
+        route: Route,
+        humanize: bool,
+        images: Vec<Vec<u8>>,
+    ) -> Option<ReplyBatch> {
         let tx = self.channel_for(key.clone()).await;
         let (reply_tx, reply_rx) = oneshot::channel();
         if tx
             .send(TurnRequest {
                 route: route.clone(),
+                images: images.clone(),
                 humanize,
                 reply: reply_tx,
             })
@@ -151,6 +166,7 @@ impl WhatsAppAgent {
             if tx
                 .send(TurnRequest {
                     route,
+                    images,
                     humanize,
                     reply: reply_tx,
                 })
@@ -231,7 +247,9 @@ impl WhatsAppAgent {
 /// Serialize one chat's prompts through its session.
 async fn run_worker(session: &mut ChatSession, mut rx: mpsc::UnboundedReceiver<TurnRequest>) {
     while let Some(request) = rx.recv().await {
-        let batch = session.handle_route(request.route, request.humanize).await;
+        let batch = session
+            .handle_route(request.route, request.humanize, request.images)
+            .await;
         // The requester may have gone away (link closed); the turn's result
         // still belongs to the session context, which was already updated.
         let _ = request.reply.send(batch);
@@ -241,8 +259,8 @@ async fn run_worker(session: &mut ChatSession, mut rx: mpsc::UnboundedReceiver<T
 /// The text an inbound message contributes, if any.
 ///
 /// Media captions are treated as text: they are the user's words about the
-/// attachment. The attachment bytes themselves are out of scope (the crate
-/// models metadata only).
+/// attachment. An image's pixels ride `IncomingMessage::media` separately, so a
+/// captioned picture reaches the agent as the caption followed by the picture.
 fn reply_text(message: &IncomingMessage) -> Option<&str> {
     message.text().or_else(|| message.caption())
 }
@@ -269,6 +287,7 @@ mod tests {
             from_me: false,
             timestamp: Utc::now(),
             content,
+            media: None,
         }
     }
 
@@ -438,6 +457,43 @@ mod tests {
             None,
             "a setting that cannot apply is not stored"
         );
+    }
+
+    #[tokio::test]
+    async fn an_image_message_reaches_the_worker_with_its_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
+        let agent = Arc::new(WhatsAppAgent::with_store(config, ChatStore::at(dir.path())));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let key = message(DIRECT, MessageContent::Text(String::new()))
+            .chat
+            .storage_key();
+        agent.sessions.lock().expect("sessions").insert(key, tx);
+
+        let mut image = message(
+            DIRECT,
+            MessageContent::Image {
+                caption: None,
+                mime_type: Some("image/png".into()),
+            },
+        );
+        image.media = Some(vec![0x89, b'P', b'N', b'G']);
+        let turn = {
+            let agent = Arc::clone(&agent);
+            tokio::spawn(async move { agent.handle(&image).await })
+        };
+
+        let request = rx.recv().await.expect("the message reached the worker");
+        assert_eq!(request.images, [vec![0x89, b'P', b'N', b'G']]);
+        assert!(
+            matches!(request.route, Route::Main { .. }),
+            "an uncaptioned picture is a main-agent prompt"
+        );
+        request
+            .reply
+            .send(ReplyBatch::plain(vec!["ok".into()]))
+            .expect("reply");
+        assert_eq!(turn.await.expect("join").replies, ["ok"]);
     }
 
     #[test]

@@ -92,10 +92,11 @@
 //! # Scope
 //!
 //! Text conversations, groups, reactions and the common media *metadata*
-//! (captions, file names, durations) are modeled. Downloading media bytes,
-//! calling, status posts and newsletters are intentionally out of scope for
-//! this first cut; the underlying engine supports them, so widening the
-//! surface later is additive.
+//! (captions, file names, durations) are modeled. Image messages also carry
+//! their decrypted pixels in [`IncomingMessage::media`](message::IncomingMessage::media),
+//! downloaded when the message arrives. Other media bytes, calls, status posts
+//! and newsletters are intentionally out of scope; the underlying engine
+//! supports them, so widening the surface later is additive.
 //!
 //! [whatsapp-rust]: https://github.com/oxidezap/whatsapp-rust
 

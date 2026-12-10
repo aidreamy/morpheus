@@ -112,6 +112,7 @@ impl AcpSession {
 pub async fn run(
     handle: SessionHandle,
     input: String,
+    images: Vec<Vec<u8>>,
     modes: Vec<AgentSessionMode>,
     config_options: Vec<AgentConfigOption>,
     mode: Mode,
@@ -150,6 +151,7 @@ pub async fn run(
     let (permission_tx, permission_rx) = mpsc::unbounded_channel();
     let turn = handle.run_turn(
         input,
+        images,
         &picks,
         mapped_mode.as_deref(),
         Some(permission_rx),

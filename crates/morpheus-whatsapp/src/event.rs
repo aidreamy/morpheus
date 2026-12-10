@@ -509,6 +509,7 @@ mod tests {
             from_me: false,
             timestamp: chrono::Utc::now(),
             content: MessageContent::Text("hi".to_string()),
+            media: None,
         })
     }
 

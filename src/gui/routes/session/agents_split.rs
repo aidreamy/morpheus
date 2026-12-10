@@ -239,6 +239,7 @@ impl AgentPane {
         &self,
         text: &str,
         mode: Mode,
+        images: Vec<Vec<u8>>,
         coworker: Option<super::coworkers::DelegatedTurn>,
         cx: &mut App,
     ) {
@@ -247,9 +248,11 @@ impl AgentPane {
         });
         match self {
             Self::Morpheus(chat) => chat.update(cx, |chat, cx| {
-                chat.submit_turn(text.to_owned(), Vec::new(), coworker, cx)
+                chat.submit_turn(text.to_owned(), images, coworker, cx)
             }),
-            Self::External(pane) => pane.update(cx, |pane, cx| pane.submit(text, coworker, cx)),
+            Self::External(pane) => {
+                pane.update(cx, |pane, cx| pane.submit(text, images, coworker, cx))
+            }
         }
     }
 
@@ -433,7 +436,12 @@ impl ExternalPane {
         let workspace = cwd.clone();
         let prompt = cx.new(|cx| Prompt::agent(Mode::Build, true, cx));
         let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text), cx| {
-            pane.submit(text, None, cx)
+            let images = if pane.prompt.read(cx).mode() == Mode::Command {
+                Vec::new()
+            } else {
+                pane.prompt.update(cx, |prompt, _| prompt.take_images())
+            };
+            pane.submit(text, images, None, cx)
         });
         Self {
             agent,
@@ -691,10 +699,14 @@ impl ExternalPane {
     fn submit(
         &mut self,
         text: &str,
+        images: Vec<Vec<u8>>,
         coworker: Option<super::coworkers::DelegatedTurn>,
         cx: &mut Context<Self>,
     ) {
-        if self.turn.is_some() || self.restoring || self.changing_worktree || text.trim().is_empty()
+        if self.turn.is_some()
+            || self.restoring
+            || self.changing_worktree
+            || (text.trim().is_empty() && images.is_empty())
         {
             return;
         }
@@ -723,7 +735,12 @@ impl ExternalPane {
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
         self.activity.apply(SubagentEvent::UserMessage {
-            text: text.to_owned(),
+            text: if text.trim().is_empty() {
+                // Match the main chat's placeholder for an image-only turn.
+                "[image]".to_owned()
+            } else {
+                text.to_owned()
+            },
         });
         self.result = None;
         self.scroll.scroll_to_bottom();
@@ -802,6 +819,7 @@ impl ExternalPane {
                 .0
                 .run_turn(
                     input,
+                    images,
                     &picks,
                     mapped.as_deref(),
                     (mode != Mode::Yolo).then_some(permission_rx),

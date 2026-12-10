@@ -267,6 +267,7 @@ impl Chat {
                 pane.submit(
                     &request.text,
                     mode,
+                    Vec::new(),
                     Some(DelegatedTurn {
                         registry: self.coworkers.clone(),
                         pane: id,

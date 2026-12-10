@@ -101,6 +101,7 @@ mod tests {
             from_me,
             timestamp: Utc::now(),
             content: MessageContent::Text("hello".into()),
+            media: None,
         }
     }
 

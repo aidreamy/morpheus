@@ -304,6 +304,11 @@ pub struct IncomingMessage {
     pub timestamp: DateTime<Utc>,
     /// What it contains.
     pub content: MessageContent,
+    /// The decrypted pixels of an image message, downloaded when the message
+    /// was received. `None` for every other kind, and for an image whose
+    /// download failed (the caption/metadata still arrive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<u8>>,
 }
 
 impl IncomingMessage {
@@ -339,6 +344,7 @@ impl IncomingMessage {
             from_me: info.source.is_from_me,
             timestamp: info.timestamp,
             content: content_of(message),
+            media: None,
         }
     }
 }

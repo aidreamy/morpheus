@@ -3803,6 +3803,7 @@ async fn persistent_session_reuses_one_session_across_turns() {
         let outcome = handle
             .run_turn(
                 input.to_string(),
+                Vec::new(),
                 &[],
                 None,
                 None,
@@ -3970,6 +3971,7 @@ async fn persistent_session_applies_picks_and_mode_only_on_change() {
         let outcome = handle
             .run_turn(
                 "hi".to_string(),
+                Vec::new(),
                 &picks,
                 Some("code"),
                 None,
@@ -3999,6 +4001,7 @@ async fn persistent_session_applies_picks_and_mode_only_on_change() {
     let outcome = handle
         .run_turn(
             "hi2".to_string(),
+            Vec::new(),
             &picks2,
             Some("code"),
             None,
@@ -4111,6 +4114,7 @@ async fn persistent_session_cancel_yields_cancelled_and_reuses_session() {
     };
     let turn_fut = handle.run_turn(
         "long task".to_string(),
+        Vec::new(),
         &[],
         None,
         None,
@@ -4184,6 +4188,7 @@ async fn persistent_session_protocol_failure_fails_and_drops_handle() {
     let outcome = handle
         .run_turn(
             "hi".to_string(),
+            Vec::new(),
             &[],
             None,
             None,
@@ -4216,6 +4221,7 @@ async fn persistent_session_protocol_failure_fails_and_drops_handle() {
     let after = handle
         .run_turn(
             "again".to_string(),
+            Vec::new(),
             &[],
             None,
             None,
@@ -4317,6 +4323,7 @@ async fn persistent_session_caches_chrome_and_drops_stray_content() {
     let outcome = handle
         .run_turn(
             "hi".to_string(),
+            Vec::new(),
             &[],
             None,
             None,
@@ -4360,6 +4367,7 @@ async fn persistent_session_caches_chrome_and_drops_stray_content() {
     let outcome = handle
         .run_turn(
             "hi2".to_string(),
+            Vec::new(),
             &[],
             None,
             None,
@@ -4439,6 +4447,7 @@ async fn persistent_session_shutdown_closes_handle() {
     let outcome = handle
         .run_turn(
             "hi".to_string(),
+            Vec::new(),
             &[],
             None,
             None,
@@ -4599,6 +4608,7 @@ async fn persistent_session_answers_a_late_permission_as_cancelled() {
     let outcome = handle
         .run_turn(
             "hi".to_string(),
+            Vec::new(),
             &[],
             None,
             Some(permission_rx),
@@ -4655,6 +4665,7 @@ async fn persistent_session_handshake_failure_reports_the_real_error() {
     let outcome = handle
         .run_turn(
             "hi".to_string(),
+            Vec::new(),
             &[],
             None,
             None,
@@ -4703,6 +4714,7 @@ async fn persistent_session_unpinnable_workspace_reports_the_real_error() {
     let outcome = handle
         .run_turn(
             "hi".to_string(),
+            Vec::new(),
             &[],
             None,
             None,
@@ -4842,6 +4854,7 @@ async fn persistent_session_revalidates_picks_against_the_latest_options() {
         let outcome = handle
             .run_turn(
                 "hi".to_string(),
+                Vec::new(),
                 &[("model".to_string(), value.to_string())],
                 None,
                 None,
@@ -5004,7 +5017,15 @@ async fn concurrent_interactive_permissions_are_cancelled_in_both_acp_paths() {
                 std::env::temp_dir(),
             );
             let (outcome, ()) = tokio::join!(
-                handle.run_turn("hi".into(), &[], None, Some(permission_rx), stop, chunk_tx),
+                handle.run_turn(
+                    "hi".into(),
+                    Vec::new(),
+                    &[],
+                    None,
+                    Some(permission_rx),
+                    stop,
+                    chunk_tx
+                ),
                 driver
             );
             assert!(!outcome.failed, "{outcome:?}");
@@ -5152,7 +5173,7 @@ async fn headless_permissions_respect_stop_in_both_acp_paths() {
                 std::env::temp_dir(),
             );
             let (outcome, ()) = tokio::join!(
-                handle.run_turn("hi".into(), &[], None, None, stop, chunk_tx),
+                handle.run_turn("hi".into(), Vec::new(), &[], None, None, stop, chunk_tx),
                 driver
             );
             assert!(!outcome.failed, "{outcome:?}");
@@ -5296,6 +5317,7 @@ async fn permissions_require_the_active_prompt_and_session() {
                 Duration::from_secs(10),
                 handle.run_turn(
                     "hi".into(),
+                    Vec::new(),
                     &[],
                     None,
                     None,
@@ -5443,6 +5465,7 @@ async fn permission_wait_ends_when_prompt_finishes() {
                 tokio::join!(
                     handle.run_turn(
                         "hi".into(),
+                        Vec::new(),
                         &[],
                         None,
                         Some(answer_rx),
@@ -5651,6 +5674,7 @@ async fn auth_required_after_permission_does_not_retry_with_stale_answers() {
                 tokio::join!(
                     handle.run_turn(
                         "hi".into(),
+                        Vec::new(),
                         &[],
                         None,
                         Some(answer_rx),

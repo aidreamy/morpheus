@@ -14,6 +14,8 @@ edition = "2024"
 # initialize → session/new → session/prompt turn and streams
 # `session/update` notifications.
 agent-client-protocol = "2.2"
+# Base64 for the image blocks a pane prompt carries to an ACP harness.
+base64 = "0.22"
 # Structured patch summaries for the tool-diff event (`events`), the same
 # patch engine the harness applies.
 morpheus-sdk = { path = "../morpheus-sdk", version = "0.1.6" }

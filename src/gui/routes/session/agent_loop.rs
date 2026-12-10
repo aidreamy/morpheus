@@ -32,6 +32,8 @@ pub(super) struct Turn {
     pub(super) tool: Option<String>,
     pub(super) stopping: bool,
     reply: ReplyAttempt,
+    coworker: Option<super::coworkers::DelegatedTurn>,
+    _serve_coworkers: Option<gpui::Task<()>>,
 }
 
 pub(super) struct Approval {
@@ -55,12 +57,16 @@ impl Turn {
 }
 
 pub(super) enum TurnInput {
-    Composer { text: String, images: Vec<Vec<u8>> },
+    Composer {
+        text: String,
+        images: Vec<Vec<u8>>,
+        coworker: Option<super::coworkers::DelegatedTurn>,
+    },
     GitHub(Box<(GitHubTurnTarget, ReportHandoff)>),
 }
 
 impl Chat {
-    pub(super) fn run_turn(&mut self, input: TurnInput, cx: &mut Context<Self>) {
+    pub(super) fn run_turn(&mut self, mut input: TurnInput, cx: &mut Context<Self>) {
         let config = self.config.clone();
         let context = self.context.clone();
         let session_id = self.session.id.clone();
@@ -69,6 +75,22 @@ impl Chat {
         let selected_mode = match &input {
             TurnInput::Composer { .. } => self.prompt.read(cx).mode(),
             TurnInput::GitHub(report) => report.0.mode,
+        };
+        let coworker = match &mut input {
+            TurnInput::Composer { coworker, .. } => coworker.take(),
+            TurnInput::GitHub(_) => None,
+        };
+        let (registry, coworker_id, coworker_label) = if let Some(coworker) = &coworker {
+            let (registry, id, label) = coworker.workspace();
+            (registry, Some(id), Some(label))
+        } else {
+            (self.coworkers.clone(), None, None)
+        };
+        let serve_coworkers = if is_agent_pane {
+            None
+        } else {
+            self.sync_coworkers(cx);
+            Some(self.watch_coworkers(cx))
         };
         let dispatching_report = matches!(input, TurnInput::GitHub(_));
         let has_report =
@@ -90,11 +112,20 @@ impl Chat {
             tool: None,
             stopping: false,
             reply: ReplyAttempt::new(),
+            coworker,
+            _serve_coworkers: serve_coworkers,
         });
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
 
-        let worker = agent_runtime().spawn(async move {
+        let worker = async move {
+            if selected_mode == morpheus::harness::Mode::Command
+                && let TurnInput::Composer { text, .. } = input
+            {
+                morpheus::harness::command::run(text, config.cwd.clone(), context, event_tx, stop)
+                    .await;
+                return;
+            }
             let mut assembly = config.assembly(selected_mode, context, Some(session_id.clone()));
             // Attached images ride the user turn (transport-only); the harness
             // moves them onto the context manager at loop start.
@@ -111,6 +142,7 @@ impl Chat {
                 assembly.summarization_models.clear();
             }
             if is_agent_pane {
+                assembly.own_coworker_id = coworker_label;
                 assembly.disabled_tools =
                     morpheus::coordinator::policy::pane_disabled_tools(&assembly.disabled_tools);
             }
@@ -187,6 +219,12 @@ impl Chat {
                 None,
             )
             .await;
+        };
+        let worker = agent_runtime().spawn(async move {
+            match coworker_id {
+                Some(id) => registry.run_pane(id, worker).await,
+                None => registry.run(worker).await,
+            }
         });
 
         if dispatching_report {
@@ -533,8 +571,21 @@ impl Chat {
         let had_attention = self.attention().is_some();
         let stopping = self.turn.take().is_some_and(|mut turn| {
             turn.reply.finish(&mut self.session);
+            if let Some(coworker) = turn.coworker.take() {
+                coworker.complete(super::coworkers::morpheus_report(
+                    context.as_ref(),
+                    error.as_deref(),
+                    turn.stopping,
+                ));
+            }
             turn.stopping
         });
+        if !self.is_agent_pane && (stopping || error.is_some()) {
+            self.coworkers.scope(|| {
+                use morpheus::harness::agent_coworkers::{MAIN, cancel_requester};
+                cancel_requester(MAIN);
+            });
+        }
         if had_attention {
             cx.emit(AttentionChanged);
         }

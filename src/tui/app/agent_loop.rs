@@ -20,7 +20,6 @@ pub(super) const QUEUE_ACTIONS_GRACE: Duration = Duration::from_secs(5);
 /// Unique `call_id` suffix for Command-mode executions: one per dispatch, so
 /// the hidden call/result pairs never collide in `update_ctx_ids` grouping or
 /// any future call-id-uniqueness assumption (masking, chain-hiding).
-static COMMAND_CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One tokio runtime for the whole process, shared by the agent loop, the
 /// Command-mode executor and background device sign-ins (gateway
@@ -671,8 +670,6 @@ impl App {
     /// to the model), and the TUI renders the run through the existing
     /// bash_run event flow (ToolCall → ToolOutput stream → ToolResult).
     pub(super) fn start_command_execution(&mut self, cmd: String) {
-        use morpheus::harness::Tools;
-
         // Session bootstrap identical to the agent-loop path: the first
         // command still needs a session to live in.
         if self.state.current_session_id.is_none() {
@@ -749,88 +746,18 @@ impl App {
             .into_owned();
         let session_id = self.state.current_session_id.clone();
         let command = cmd;
-        // Unique per-execution call_id: the hidden pairs must never collide
-        // (grouping, masking and any call-id-uniqueness assumption).
-        let call_id = format!(
-            "cmd-user-{}",
-            COMMAND_CALL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-
-        // The authoritative context state is loaded on the UI thread (the
-        // session store is not shared with the worker task); the hidden
-        // recording happens inside the task, on top of the restored state.
         let ctx_state = session_id
             .as_ref()
             .and_then(|id| self.session_store.load_context(id));
-
         let rt = AGENT_RUNTIME
             .get_or_init(|| tokio::runtime::Runtime::new().expect("shared agent runtime"));
-        rt.spawn(async move {
-            // Command-mode context: the restored session history plus the
-            // hidden command item. The model never sees any of it.
-            let mut context = morpheus::harness::ContextManager::new(
-                morpheus::harness::context::MAX_CONTEXT_TOKENS,
-            );
-            if let Some(state) = ctx_state {
-                context.restore_state(&state);
-            }
-            context.add_hidden_user_command(&command);
-
-            // Emit the ToolCall event so the TUI attaches the running tool
-            // part exactly like an agent-loop bash_run dispatch.
-            let _ = event_tx.send(HarnessEvent::ToolCall {
-                tool: "bash_run".to_string(),
-                input: serde_json::json!({ "command": command }),
-                // Command mode runs OUTSIDE the agent loop's dispatch:
-                // no per-call routing identity exists (no parallel
-                // sub-agents here) - the TUI keeps its default pairing.
-                call_ref: None,
-            });
-
-            let mut tools = morpheus::harness::MorpheusTools::new(&cwd);
-            tools.set_event_tx(event_tx.clone());
-            tools.set_stop_signal(stop_signal.clone());
-
-            // ESC/Interrupt sets the stop signal; racing it against the
-            // dispatch makes the command cancellable (the losing branch is
-            // dropped, which tears down the PTY stream).
-            let stop_wait = async {
-                while !stop_signal.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            };
-            let result = tokio::select! {
-                r = tools.dispatch("bash_run", serde_json::json!({ "command": command })) => r,
-                _ = stop_wait => Err("interrupted".to_string()),
-            };
-
-            // Record the execution (call + result) as HIDDEN items in both
-            // paths: persisted to the session JSONL, never model-visible.
-            match result {
-                Ok(output) => {
-                    let _ = event_tx.send(HarnessEvent::ToolResult {
-                        call_ref: None,
-                        output: output.clone(),
-                    });
-                    context.add_hidden_command_execution(&call_id, &command, &output);
-                }
-                Err(err) => {
-                    let _ = event_tx.send(HarnessEvent::ToolError {
-                        error: err.clone(),
-                        call_ref: None,
-                    });
-                    context.add_hidden_command_execution(&call_id, &command, &err);
-                }
-            }
-
-            // Finish through the standard Done path: the TUI persists the
-            // session WITH this context snapshot (hidden items included) and
-            // resets the status - no LLM was ever involved.
-            let _ = event_tx.send(HarnessEvent::Done {
-                context: context.save_state(),
-                checkup_verdict: None,
-            });
-        });
+        rt.spawn(morpheus::harness::command::run(
+            command,
+            cwd,
+            ctx_state,
+            event_tx,
+            stop_signal,
+        ));
     }
 
     /// Called when an agent loop terminates. Leftover "next request"

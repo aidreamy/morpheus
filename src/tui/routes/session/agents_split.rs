@@ -145,6 +145,7 @@ pub struct AgentPane {
     /// whatever no pane answers to - a stream can never land in a
     /// replacement pane that merely shares the index.
     pub id: u64,
+    pub instance_id: Option<String>,
     /// Structured live transcript, REUSED from the right panel's
     /// `SubagentActivity` so Message/Thought chunks coalesce and tool-call
     /// patches apply exactly like the existing sub-agent box.
@@ -393,6 +394,7 @@ impl AgentPane {
         Self {
             agent,
             id: next_pane_id(),
+            instance_id: None,
             activity: SubagentActivity::default(),
             running: false,
             stop_signal: None,
@@ -462,6 +464,7 @@ impl AgentPane {
     pub fn from_ref(pane_ref: &crate::types::AgentPaneRef) -> Self {
         let mut pane = Self::new(pane_ref.agent().to_string());
         pane.session_id = pane_ref.session_id().map(str::to_string);
+        pane.instance_id = pane_ref.instance_id().map(str::to_owned);
         pane.worktree = pane_ref.worktree().cloned();
         pane.cwd = pane_ref.cwd().map(std::path::Path::to_path_buf);
         // A persisted mode that cannot reach an agent turn (a legacy ref)
@@ -489,6 +492,7 @@ impl AgentPane {
                 session_id: self.session_id.clone(),
                 worktree: self.worktree.clone(),
                 mode,
+                instance_id: self.instance_id.clone(),
             }
         } else {
             match &self.session_id {
@@ -5182,6 +5186,7 @@ mod hide_tests {
             session_id: None,
             worktree: None,
             mode: Mode::Manager,
+            instance_id: None,
         };
         assert_eq!(
             AgentPane::from_ref(&reference).harness_mode,

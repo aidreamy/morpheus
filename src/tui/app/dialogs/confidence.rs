@@ -102,6 +102,7 @@ impl App {
             tools: pane.observed_tools.clone(),
         });
         let mut profile = profile;
+        profile.instance_id.clone_from(&pane.instance_id);
         profile.model_shared = model_shared;
         profile.confidence = self.setup.agent_confidence.get(&profile);
         Some(profile)

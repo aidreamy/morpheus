@@ -35,7 +35,7 @@ use crate::{
     theme,
     ui::{
         model_picker::ModelPicker,
-        slash_menu::{Command, Menu},
+        slash_menu::{Command, Entry, Menu},
     },
 };
 
@@ -78,6 +78,7 @@ pub(crate) struct Prompt {
     model_picker: ModelPicker,
     model_draft: Option<Draft>,
     preview_mode: Mode,
+    has_panes: bool,
     eye_preview: Rc<RefCell<mode_preview::PreviewState>>,
     field: Option<Field>,
     agent_modes: Option<&'static [Mode]>,
@@ -102,6 +103,7 @@ pub(crate) struct Prompt {
 pub(crate) struct AgentTarget {
     pub(crate) id: EntityId,
     pub(crate) name: String,
+    pub(crate) external: bool,
     pub(crate) modes: &'static [Mode],
     pub(crate) mode: Mode,
     pub(crate) busy: bool,
@@ -114,8 +116,10 @@ struct Field {
 }
 
 pub(crate) struct Submitted(pub(crate) String);
+pub(crate) struct ModeChanged;
 
 impl EventEmitter<Submitted> for Prompt {}
+impl EventEmitter<ModeChanged> for Prompt {}
 
 impl Prompt {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
@@ -134,6 +138,7 @@ impl Prompt {
             model_picker: ModelPicker::default(),
             model_draft: None,
             preview_mode: Mode::Build,
+            has_panes: false,
             eye_preview: Rc::default(),
             field: None,
             agent_modes: None,
@@ -196,25 +201,31 @@ impl Prompt {
     }
 
     pub(crate) fn set_initial_mode(&mut self, mode: Mode) {
-        self.preview_mode = if mode == Mode::Command {
-            Mode::Build
+        self.preview_mode = if self.agent_modes.is_some() {
+            mode_preview::pane_mode(mode)
         } else {
             mode
         };
+    }
+
+    pub(crate) fn set_has_panes(&mut self, has_panes: bool, cx: &mut Context<Self>) {
+        self.has_panes = has_panes;
+        if has_panes && self.preview_mode == Mode::Command {
+            self.preview_mode = Mode::Manager;
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_tab_focus(&mut self, enabled: bool) {
         self.focus = self.focus.clone().tab_stop(enabled);
     }
 
-    pub(crate) fn agent(modes: &'static [Mode], initial: Mode, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn agent(initial: Mode, external: bool, cx: &mut Context<Self>) -> Self {
         let mut prompt = Self::new(cx);
-        prompt.agent_modes = Some(modes);
-        prompt.preview_mode = if modes.contains(&initial) {
-            initial
-        } else {
-            modes[0]
-        };
+        prompt.agent_modes = Some(mode_preview::PANE_MODES);
+        prompt.set_initial_mode(initial);
+        prompt.menu.set_local_pane();
+        prompt.menu.set_target(true, external);
         prompt.field = Some(Field {
             placeholder: "Message the agent",
             masked: false,
@@ -257,10 +268,21 @@ impl Prompt {
 
     pub(crate) fn set_target(&mut self, target: Option<AgentTarget>, cx: &mut Context<Self>) {
         self.close_models();
-        // `/cwd` moves an agent PANE: only offer it while a pane owns the
-        // prompt. The main agent has no such command.
-        self.menu.set_cwd_allowed(target.is_some());
+        self.menu.set_target(
+            target.is_some(),
+            target.as_ref().is_some_and(|agent| agent.external),
+        );
         self.target = target;
+        cx.notify();
+    }
+
+    pub(crate) fn set_native_commands(
+        &mut self,
+        commands: Vec<morpheus_agents::events::AgentCommand>,
+        models: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu.set_native(commands, models);
         cx.notify();
     }
 
@@ -448,22 +470,33 @@ impl Prompt {
         } else if let Some(modes) = self.agent_modes {
             self.preview_mode = next_agent_mode(modes, self.preview_mode);
         } else {
-            self.preview_mode = mode_preview::next(self.preview_mode);
+            self.preview_mode = mode_preview::next(self.preview_mode, self.has_panes);
             morpheus::setup::Setup::load().set_mode_selection(self.preview_mode);
         }
+        cx.emit(ModeChanged);
         cx.notify();
     }
 
     pub(crate) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus(window);
         if !self.close_models() {
-            self.menu.toggle(&self.text);
+            let text = if self.mode() == Mode::Command {
+                ""
+            } else {
+                &self.text
+            };
+            self.menu.toggle(text);
         }
         cx.notify();
     }
 
     pub(crate) fn dismiss_commands(&mut self, cx: &mut Context<Self>) -> bool {
-        let dismissed = self.close_models() || self.menu.dismiss(&self.text);
+        let dismissed = self.close_models()
+            || if self.mode() == Mode::Command {
+                self.menu.is_forced() && self.menu.dismiss("")
+            } else {
+                self.menu.dismiss(&self.text)
+            };
         if dismissed {
             cx.notify();
         }
@@ -475,7 +508,7 @@ impl Prompt {
             return;
         }
 
-        if self.field.is_some() {
+        if self.field.is_some() && self.agent_modes.is_none() {
             cx.emit(Submitted(self.text.clone()));
             return;
         }
@@ -487,10 +520,10 @@ impl Prompt {
             return;
         }
 
-        if self.agent_modes.is_none()
+        if (self.mode() != Mode::Command || self.menu.is_forced())
             && let Some((command, args)) = self.menu.submit(&self.text)
         {
-            self.pick(command, args.to_owned(), window, cx);
+            self.pick_entry(command, args.to_owned(), window, cx);
             return;
         }
         if self.busy() || (self.text.trim().is_empty() && !self.has_composer_images()) {
@@ -505,6 +538,38 @@ impl Prompt {
         self.reset_editing();
         cx.emit(Submitted(text));
         cx.notify();
+    }
+
+    fn pick_entry(
+        &mut self,
+        entry: Entry,
+        args: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            Entry::Builtin(command) => self.pick(command, args, window, cx),
+            Entry::Native(command) if !self.busy() => {
+                let text = if args.is_empty() {
+                    format!("/{}", command.name)
+                } else {
+                    format!("/{} {args}", command.name)
+                };
+                if args.is_empty() && command.input_hint.is_some() {
+                    self.set_text(format!("{text} "), cx);
+                    self.menu.dismiss(&self.text);
+                    self.focus(window);
+                    return;
+                }
+                if self.menu.consumes_draft() {
+                    self.clear_field(cx);
+                }
+                self.menu.dismiss(&self.text);
+                cx.emit(Submitted(text));
+                cx.notify();
+            }
+            Entry::Native(_) => {}
+        }
     }
 
     fn pick(
@@ -524,7 +589,7 @@ impl Prompt {
             self.reset_editing();
         }
         self.menu.dismiss(&self.text);
-        window.dispatch_action(Box::new(RunCommand(command, args)), cx);
+        window.dispatch_action(Box::new(RunCommand(command, args, cx.entity_id())), cx);
         cx.notify();
     }
 
@@ -538,7 +603,7 @@ impl Prompt {
     }
 
     fn has_composer_images(&self) -> bool {
-        self.target.is_none() && self.has_images()
+        self.target.is_none() && self.mode() != Mode::Command && self.has_images()
     }
 
     fn selection(&self) -> Range<usize> {
@@ -575,13 +640,45 @@ impl Prompt {
             .child(Editor(cx.entity()))
     }
 
+    fn render_commands(
+        &self,
+        theme: crate::theme::Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if self.mode() == Mode::Command && !self.menu.is_forced() {
+            return None;
+        }
+        let view = cx.entity().downgrade();
+        self.menu.render(
+            theme,
+            &self.text,
+            (window.viewport_size().height - px(218.)).min(px(294.)),
+            move |command, _, window, cx| {
+                let _ = view.update(cx, |prompt, cx| {
+                    // A click during IME composition must not pick a
+                    // command, matching the `submit` guard.
+                    if prompt.marked.is_some() {
+                        return;
+                    }
+                    let args = prompt
+                        .menu
+                        .submit(&prompt.text)
+                        .filter(|(typed, _)| *typed == command)
+                        .map_or("", |(_, args)| args)
+                        .to_owned();
+                    prompt.pick_entry(command, args, window, cx);
+                });
+            },
+        )
+    }
+
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
         let searching = self.model_draft.is_some();
         let focused = !searching && self.focus.is_focused(window);
         let can_send = !searching
-            && (!self.busy()
-                || (self.agent_modes.is_none() && self.menu.submit(&self.text).is_some()))
+            && (!self.busy() || self.menu.submit(&self.text).is_some())
             && (!self.text.trim().is_empty() || self.has_composer_images());
         // Apply italics to the resolved family so the system font fallback retains the style.
         let font = window.text_style().font();
@@ -729,8 +826,10 @@ fn next_agent_mode(modes: &[Mode], current: Mode) -> Mode {
 impl Render for Prompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
-        if let Some(field) = &self.field {
-            return self
+        if let Some(field) = &self.field
+            && self.model_draft.is_none()
+        {
+            let input = self
                 .render_input("route-input", cx)
                 .min_w_0()
                 .relative()
@@ -753,6 +852,35 @@ impl Render for Prompt {
                     )
                 })
                 .into_any_element();
+            if self.agent_modes.is_none() {
+                return input;
+            }
+            return div()
+                .flex()
+                .flex_col()
+                .children(self.render_commands(theme, window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().flex_1().min_w_0().child(input))
+                        .child(
+                            crate::ui::button(
+                                &theme,
+                                "pane-mode",
+                                mode_preview::label(self.mode()),
+                            )
+                            .text_color(theme::mode_label(self.mode(), &theme))
+                            .on_click(cx.listener(
+                                |prompt, _, window, cx| {
+                                    prompt.cycle_mode_preview(cx);
+                                    prompt.focus(window);
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element();
         }
         let searching = self.model_draft.is_some();
         let composer = div()
@@ -762,29 +890,8 @@ impl Render for Prompt {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .when(!searching && self.agent_modes.is_none(), |prompt| {
-                let view = cx.entity().downgrade();
-                prompt.children(self.menu.render(
-                    theme,
-                    &self.text,
-                    (window.viewport_size().height - px(218.)).min(px(294.)),
-                    move |command, _, window, cx| {
-                        let _ = view.update(cx, |prompt, cx| {
-                            // A click during IME composition must not pick a
-                            // command, matching the `submit` guard.
-                            if prompt.marked.is_some() {
-                                return;
-                            }
-                            let args = prompt
-                                .menu
-                                .submit(&prompt.text)
-                                .filter(|(typed, _)| *typed == command)
-                                .map_or("", |(_, args)| args)
-                                .to_owned();
-                            prompt.pick(command, args, window, cx);
-                        });
-                    },
-                ))
+            .when(!searching, |prompt| {
+                prompt.children(self.render_commands(theme, window, cx))
             })
             .child(self.render_composer(window, cx))
             .when(searching, |prompt| {

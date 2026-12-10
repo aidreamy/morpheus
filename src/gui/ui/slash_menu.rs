@@ -1,10 +1,11 @@
 use gpui::{App, ClickEvent, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px};
 
 pub(crate) use morpheus::commands::Command;
+use morpheus_agents::events::AgentCommand;
 
 use crate::theme::Theme;
 
-pub(crate) fn invocation(text: &str) -> Option<(Command, &str)> {
+fn parsed(text: &str) -> Option<(&str, &str)> {
     let command = text.trim().strip_prefix('/')?;
     if command.contains(['\n', '\r']) {
         return None;
@@ -12,10 +13,25 @@ pub(crate) fn invocation(text: &str) -> Option<(Command, &str)> {
     let (name, args) = command
         .split_once(char::is_whitespace)
         .unwrap_or((command, ""));
-    Some((
-        Command::from_name(&name.to_ascii_lowercase())?,
-        args.trim_start(),
-    ))
+    Some((name, args.trim_start()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Builtin(Command),
+    Native(AgentCommand),
+}
+
+impl Entry {
+    fn label(&self) -> (&str, &str) {
+        match self {
+            Self::Builtin(command) => {
+                let (name, description, _) = command.metadata();
+                (name, description)
+            }
+            Self::Native(command) => (&command.name, &command.description),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -24,15 +40,47 @@ pub(crate) struct Menu {
     dismissed: bool,
     selected: usize,
     scroll: ScrollHandle,
-    /// Whether the prompt is currently owned by an AGENT PANE. `/cwd` moves a
-    /// pane's working directory, so it is listed only then - the main agent
-    /// never offers it.
-    cwd_allowed: bool,
+    pane: bool,
+    confidence: bool,
+    local_pane: bool,
+    native: Vec<AgentCommand>,
+    native_models: bool,
 }
 
 impl Menu {
-    pub(crate) fn set_cwd_allowed(&mut self, allowed: bool) {
-        self.cwd_allowed = allowed;
+    pub(crate) fn set_local_pane(&mut self) {
+        self.local_pane = true;
+    }
+
+    pub(crate) fn set_native(&mut self, commands: Vec<AgentCommand>, models: bool) {
+        if self.native != commands || self.native_models != models {
+            self.native = commands;
+            self.native_models = models;
+            self.input_changed();
+        }
+    }
+
+    pub(crate) fn set_target(&mut self, pane: bool, confidence: bool) {
+        if (self.pane, self.confidence) != (pane, confidence) {
+            self.pane = pane;
+            self.confidence = confidence;
+            self.input_changed();
+        }
+    }
+
+    fn offers(&self, command: Command) -> bool {
+        match command {
+            Command::Cwd => self.pane,
+            Command::Worktree => true,
+            Command::Confidence => self.confidence,
+            Command::Models => !self.confidence || self.native_models,
+            Command::Compact | Command::Export => !self.confidence,
+            _ => {
+                !self.local_pane
+                    && (!self.pane || command.metadata().2 == morpheus::commands::Scope::Global)
+                    && crate::app::offers_command(command)
+            }
+        }
     }
 
     pub(crate) fn input_changed(&mut self) {
@@ -40,6 +88,10 @@ impl Menu {
         self.dismissed = false;
         self.selected = 0;
         self.scroll.scroll_to_item(0);
+    }
+
+    pub(crate) fn is_forced(&self) -> bool {
+        self.forced
     }
 
     pub(crate) fn toggle(&mut self, text: &str) {
@@ -58,19 +110,17 @@ impl Menu {
         open
     }
 
-    pub(crate) fn options(&self, text: &str) -> Vec<Command> {
+    pub(crate) fn options(&self, text: &str) -> Vec<Entry> {
         if self.dismissed {
             return Vec::new();
         }
         let query = if self.forced {
             ""
-        } else if let Some(query) = text.trim().strip_prefix('/') {
-            if let Some((command @ (Command::Models | Command::Worktree), args)) = invocation(text)
-                && !args.is_empty()
-            {
-                return vec![command];
+        } else if let Some((name, args)) = parsed(text) {
+            if !args.is_empty() {
+                return self.exact(name).into_iter().collect();
             }
-            query
+            name
         } else {
             return Vec::new();
         };
@@ -78,23 +128,57 @@ impl Menu {
         Command::ALL
             .iter()
             .copied()
-            .filter(|command| {
-                crate::app::offers_command(*command)
-                    && (*command != Command::Cwd || self.cwd_allowed)
-                    && command.metadata().0.contains(&query)
-            })
+            .filter(|command| self.offers(*command) && command.metadata().0.contains(&query))
+            .map(Entry::Builtin)
+            .chain(
+                self.native
+                    .iter()
+                    .filter(|command| {
+                        command.name.to_ascii_lowercase().contains(&query)
+                            && !Command::from_name(&command.name.to_ascii_lowercase())
+                                .is_some_and(|builtin| self.offers(builtin))
+                    })
+                    .cloned()
+                    .map(Entry::Native),
+            )
             .collect()
     }
 
-    fn selected(&self, text: &str) -> Option<Command> {
-        self.options(text).get(self.selected).copied()
+    fn exact(&self, name: &str) -> Option<Entry> {
+        Command::from_name(&name.to_ascii_lowercase())
+            .filter(|command| self.offers(*command))
+            .map(Entry::Builtin)
+            .or_else(|| {
+                self.native
+                    .iter()
+                    .find(|command| command.name.eq_ignore_ascii_case(name))
+                    .cloned()
+                    .map(Entry::Native)
+            })
     }
 
-    pub(crate) fn submit<'a>(&self, text: &'a str) -> Option<(Command, &'a str)> {
+    pub(crate) fn submit<'a>(&self, text: &'a str) -> Option<(Entry, &'a str)> {
+        let selected = || {
+            self.options(text)
+                .into_iter()
+                .nth(self.selected)
+                .map(|entry| (entry, ""))
+        };
         if self.forced {
-            self.selected(text).map(|command| (command, ""))
+            selected()
         } else {
-            invocation(text).or_else(|| self.selected(text).map(|command| (command, "")))
+            parsed(text)
+                .and_then(|(name, args)| {
+                    self.exact(name)
+                        .or_else(|| {
+                            if self.pane {
+                                return None;
+                            }
+                            Command::from_name(&name.to_ascii_lowercase()).map(Entry::Builtin)
+                        })
+                        .map(|entry| (entry, args))
+                })
+                .or_else(selected)
         }
     }
 
@@ -120,7 +204,7 @@ impl Menu {
         on_pick: F,
     ) -> Option<impl IntoElement>
     where
-        F: Fn(Command, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
+        F: Fn(Entry, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
     {
         let options = self.options(text);
         if options.is_empty() {
@@ -150,13 +234,14 @@ impl Menu {
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
                         .children(options.into_iter().enumerate().map(|(index, command)| {
-                            let (name, description, _) = command.metadata();
-                            let shortcut =
-                                (command == Command::New).then_some(if cfg!(target_os = "macos") {
+                            let (name, description) = command.label();
+                            let shortcut = (command == Entry::Builtin(Command::New)).then_some(
+                                if cfg!(target_os = "macos") {
                                     "⌘T"
                                 } else {
                                     "Ctrl+T"
-                                });
+                                },
+                            );
                             let on_pick = on_pick.clone();
                             div()
                                 .id(("slash-command", index))
@@ -186,7 +271,7 @@ impl Menu {
                                                 .text_size(px(12.))
                                                 .line_height(px(16.))
                                                 .text_color(theme.muted)
-                                                .child(description),
+                                                .child(description.to_owned()),
                                         ),
                                 )
                                 .children(shortcut.map(|shortcut| {
@@ -202,7 +287,7 @@ impl Menu {
                                         .child(shortcut)
                                 }))
                                 .on_click(move |event, window, cx| {
-                                    on_pick(command, event, window, cx)
+                                    on_pick(command.clone(), event, window, cx)
                                 })
                         })),
                 ),
@@ -215,15 +300,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pane_menu_uses_native_commands_and_reserves_local_commands() {
+        let native = AgentCommand {
+            name: "models".into(),
+            description: "Select an ACP model".into(),
+            input_hint: Some("model".into()),
+        };
+        let mut menu = Menu::default();
+        assert!(menu.options("/confidence").is_empty());
+        menu.set_target(true, true);
+        menu.set_native(
+            vec![
+                native.clone(),
+                AgentCommand {
+                    name: "confidence".into(),
+                    description: String::new(),
+                    input_hint: None,
+                },
+            ],
+            false,
+        );
+        assert_eq!(
+            menu.options("/confidence"),
+            [Entry::Builtin(Command::Confidence)]
+        );
+        assert_eq!(
+            menu.submit("/confidence claude#2 high"),
+            Some((Entry::Builtin(Command::Confidence), "claude#2 high")),
+        );
+        assert_eq!(
+            menu.submit("/MODELS claude"),
+            Some((Entry::Native(native), "claude"))
+        );
+        menu.set_target(false, false);
+        menu.set_native(Vec::new(), false);
+        assert_eq!(menu.options("/models"), [Entry::Builtin(Command::Models)]);
+    }
+
+    #[test]
     fn desktop_menu_offers_terminal_commands_with_desktop_handlers() {
         let menu = Menu::default();
-        assert_eq!(menu.options("/themes"), [Command::Themes]);
-        assert_eq!(menu.options("/rename"), [Command::Rename]);
-        assert_eq!(menu.options("/toolcall"), [Command::ToolCall]);
-        assert_eq!(menu.options("/CALL"), [Command::ToolCall]);
-        assert_eq!(menu.options("/worktree"), [Command::Worktree]);
-        assert_eq!(menu.options("/worktree list"), [Command::Worktree]);
-        assert_eq!(menu.options("/agents"), [Command::Agents]);
+        assert_eq!(menu.options("/themes"), [Entry::Builtin(Command::Themes)]);
+        assert_eq!(menu.options("/rename"), [Entry::Builtin(Command::Rename)]);
+        assert_eq!(
+            menu.options("/toolcall"),
+            [Entry::Builtin(Command::ToolCall)]
+        );
+        assert_eq!(menu.options("/CALL"), [Entry::Builtin(Command::ToolCall)]);
+        assert_eq!(
+            menu.options("/worktree"),
+            [Entry::Builtin(Command::Worktree)]
+        );
+        assert_eq!(
+            menu.options("/worktree list"),
+            [Entry::Builtin(Command::Worktree)]
+        );
+        assert_eq!(menu.options("/agents"), [Entry::Builtin(Command::Agents)]);
         for text in ["/close", "/stop", "/sidebar", "/right-panel", "/wallpaper"] {
             assert!(menu.options(text).is_empty());
         }
@@ -233,18 +365,24 @@ mod tests {
     fn complete_commands_and_arguments_resolve_after_dismissing_the_menu() {
         let mut menu = Menu::default();
         assert!(menu.dismiss("/models"));
-        assert_eq!(menu.submit("/models "), Some((Command::Models, "")));
+        assert_eq!(
+            menu.submit("/models "),
+            Some((Entry::Builtin(Command::Models), ""))
+        );
         assert_eq!(
             menu.submit(" /models  auto "),
-            Some((Command::Models, "auto"))
+            Some((Entry::Builtin(Command::Models), "auto"))
         );
         assert_eq!(
             menu.submit(r#"/worktree add "/tmp/my tree" branch"#),
-            Some((Command::Worktree, r#"add "/tmp/my tree" branch"#)),
+            Some((
+                Entry::Builtin(Command::Worktree),
+                r#"add "/tmp/my tree" branch"#
+            )),
         );
         assert_eq!(
             menu.submit("/wallpaper off"),
-            Some((Command::Wallpaper, "off"))
+            Some((Entry::Builtin(Command::Wallpaper), "off"))
         );
         assert_eq!(menu.submit("/tmp/my-tree"), None);
         assert_eq!(menu.submit("/models\nDocument these commands."), None);
@@ -254,7 +392,10 @@ mod tests {
     fn command_palette_preserves_the_current_draft() {
         let mut menu = Menu::default();
         menu.toggle("/tmp/path");
-        assert_eq!(menu.submit("/tmp/path"), Some((Command::Models, "")));
+        assert_eq!(
+            menu.submit("/tmp/path"),
+            Some((Entry::Builtin(Command::Models), ""))
+        );
         assert!(!menu.consumes_draft());
     }
 }

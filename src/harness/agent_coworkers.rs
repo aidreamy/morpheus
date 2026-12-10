@@ -21,7 +21,8 @@
 //! requester's loop drain ([`take_ready_deliveries`] →
 //! [`delivery_note`]). Nothing here is `agents_call`-specific.
 //!
-//! The registry is PROCESS-WIDE on purpose: the TUI builds a fresh
+//! The TUI uses a process-wide registry, and each desktop chat scopes its own.
+//! A frontend builds a fresh
 //! [`Harness`](super::core::Harness) for every turn, while the coworker set
 //! (and any request already queued to a coworker) outlives the turn that
 //! addressed it - a per-harness registry would strand every request the
@@ -47,7 +48,10 @@
 //! outlive its requester's turn, and the wrong loop must never inject it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 /// The top-level agent loop (the normal chat session) as a requester tag.
 pub const MAIN: &str = "main";
@@ -425,9 +429,65 @@ struct RegistryState {
     session_bindings: HashMap<u64, String>,
 }
 
-fn registry() -> &'static Mutex<RegistryState> {
-    static REGISTRY: OnceLock<Mutex<RegistryState>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(RegistryState::default()))
+/// A coworker registry shared by the turns and panes of one desktop chat.
+#[derive(Clone, Default)]
+pub struct CoworkerRegistry {
+    state: Arc<Mutex<RegistryState>>,
+    dispatch: Arc<tokio::sync::Notify>,
+}
+
+tokio::task_local! {
+    static CHAT_REGISTRY: CoworkerRegistry;
+    static SERVING_PANE: u64;
+}
+
+impl CoworkerRegistry {
+    pub fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        CHAT_REGISTRY.sync_scope(self.clone(), f)
+    }
+
+    pub async fn run<F: Future>(&self, future: F) -> F::Output {
+        CHAT_REGISTRY.scope(self.clone(), future).await
+    }
+
+    pub async fn run_pane<F: Future>(&self, coworker_id: u64, future: F) -> F::Output {
+        self.run(SERVING_PANE.scope(coworker_id, future)).await
+    }
+
+    pub async fn dispatch_ready(&self) {
+        self.dispatch.notified().await;
+    }
+
+    pub fn wake_dispatch(&self) {
+        self.dispatch.notify_one();
+    }
+
+    /// Labels can change while a sibling pane starts or closes. Resolve the
+    /// serving request by the identity of the pane that actually ran it.
+    pub fn complete(&self, coworker_id: u64, report: AgentCoworkerReport) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(label) = state
+            .coworkers
+            .iter()
+            .find(|pane| pane.coworker_id == coworker_id)
+            .map(|pane| pane.id.clone())
+            && let Some(request) = state.serving.remove(&label)
+        {
+            resolve_request(&mut state, &label, request, report);
+        }
+    }
+}
+
+fn registry() -> Arc<Mutex<RegistryState>> {
+    static REGISTRY: OnceLock<CoworkerRegistry> = OnceLock::new();
+    CHAT_REGISTRY
+        .try_with(|registry| registry.state.clone())
+        .unwrap_or_else(|_| {
+            REGISTRY
+                .get_or_init(CoworkerRegistry::default)
+                .state
+                .clone()
+        })
 }
 
 /// The actionable failure a requester receives when the coworker it addressed
@@ -472,7 +532,8 @@ fn removal_error(removed_label: &str, known: &[String]) -> String {
 /// - identity and label both survive: a no-op (binding/worktree syncs,
 ///   park/unpark - nothing outstanding is disturbed).
 pub fn set_coworkers(coworkers: Vec<AgentCoworkerDescriptor>) {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     // Identity of every label in the OUTGOING set: the diff's baseline.
     let mut old_identities: HashMap<String, u64> = state
         .coworkers
@@ -680,7 +741,8 @@ pub fn enqueue(
     requester: &'static str,
     mode: ReplyMode,
 ) -> Result<EnqueueHandle, String> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let target = state
         .coworkers
         .iter()
@@ -736,6 +798,7 @@ pub fn enqueue(
         .entry(coworker.to_string())
         .or_default()
         .push_back(request);
+    let _ = CHAT_REGISTRY.try_with(CoworkerRegistry::wake_dispatch);
     Ok(EnqueueHandle {
         request_id: state
             .queues
@@ -771,7 +834,8 @@ pub struct EnqueueHandle {
 /// the coworker has no queued request.
 #[must_use]
 pub fn pop_next_request(coworker: &str) -> Option<AgentCoworkerRequest> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     // A leftover serving entry on a coworker the App is about to dispatch to
     // is ORPHANED: the App only pops when the coworker is free (`!running`),
     // so any entry still here belongs to a turn that never completed -
@@ -828,7 +892,8 @@ pub fn has_queued_request(coworker: &str) -> bool {
 /// reason cannot be dropped on that path.
 #[must_use]
 pub fn complete_request(coworker: &str, report: AgentCoworkerReport) -> Option<&'static str> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let request = state.serving.remove(coworker)?;
     let requester = request.requester;
     resolve_request(&mut state, coworker, request, report);
@@ -883,7 +948,8 @@ fn fail_request(
 /// (Ctrl+X) goes through [`cancel_serving`] instead, so the requester is
 /// told the turn was cancelled rather than told to retry.
 pub fn fail_serving(coworker: &str, error: String) {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(request) = state.serving.remove(coworker) {
         fail_request(&mut state, coworker, request, error);
     }
@@ -917,7 +983,8 @@ pub fn cancel_serving(coworker: &str, reason: String) -> Option<&'static str> {
 /// keep the stop absolute: in-flight work is cancelled, and nothing parked
 /// behind it auto-starts a fresh turn on the pane the user just halted.
 fn drop_queued_requests(coworker: &str, error: &str) {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(queue) = state.queues.remove(coworker) {
         for request in queue {
             resolve_request(
@@ -941,7 +1008,8 @@ fn drop_queued_requests(coworker: &str, error: &str) {
 /// replacement, where surviving coworkers keep serving), this is the
 /// point-of-no-return failure.
 pub fn fail_coworker(coworker: &str, error: String) {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(request) = state.serving.remove(coworker) {
         fail_wait(&mut state, &request.id, error.clone());
     }
@@ -971,7 +1039,8 @@ pub fn fail_coworker(coworker: &str, error: String) {
 /// with the failure. Called on the requester loop's stop (Esc) - a stopped
 /// turn must never leave a wait-mode `agents_call` blocked forever.
 pub fn cancel_requester(requester: &'static str) {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let stale: Vec<String> = state
         .queues
         .values()
@@ -999,7 +1068,8 @@ pub fn cancel_requester(requester: &'static str) {
 /// finishes normally and `complete_request` finds no wait to resolve
 /// (the report is simply not delivered to a dead turn).
 pub fn cancel_wait(request_id: &str) {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     // The request may still be QUEUED (never dispatched) or already
     // IN-FLIGHT (the coworker is working on it). A queued entry is removed so
     // the App's queue service never dispatches a message whose requester
@@ -1034,7 +1104,8 @@ pub fn cancel_wait(request_id: &str) {
 /// this cannot hang the loop.
 #[must_use]
 pub fn has_outstanding_requests(requester: &str) -> bool {
-    let state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let state = registry.lock().unwrap_or_else(|p| p.into_inner());
     state
         .queues
         .values()
@@ -1104,7 +1175,8 @@ pub fn discard_call_reports() {
 fn take_deliveries(
     mut matches: impl FnMut(&AgentCoworkerDelivery) -> bool,
 ) -> Vec<AgentCoworkerDelivery> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     state
         .deliveries
         .extract_if(.., |delivery| matches(delivery))
@@ -1122,7 +1194,8 @@ pub fn take_ready_worktree_delivery(
     requester: &str,
     request_id: &str,
 ) -> Option<AgentCoworkerDelivery> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let index = state.deliveries.iter().position(|delivery| {
         delivery.requester == requester
             && delivery.request_id == request_id
@@ -1165,7 +1238,8 @@ pub fn record_session_binding(coworker_id: u64, session_id: String) {
 /// comes back to haunt a later absorb pass.
 #[must_use]
 pub fn drain_session_bindings() -> Vec<(u64, String)> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let mut facts: Vec<(u64, String)> = state.session_bindings.drain().collect();
     facts.sort_by_key(|(coworker_id, _)| *coworker_id);
     facts
@@ -1336,7 +1410,8 @@ pub fn report_block(
 /// "the bound advanced". Keyed by the coworker's IDENTITY - a recycled label
 /// never inherits a dead coworker's budget (Issue 3).
 fn claim_redirect(coworker_id: u64, end: AgentCoworkerTurnEnd) -> u32 {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     if end == AgentCoworkerTurnEnd::EndTurn {
         // A real closure closes the conversation: the next delegation to
         // this coworker starts with a full budget, unpenalised by this one.
@@ -1384,7 +1459,8 @@ pub fn enqueue_worktree_op(
     branch: Option<&str>,
     requester: &'static str,
 ) -> Result<String, String> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let known: Vec<String> = state.coworkers.iter().map(|p| p.id.clone()).collect();
     let target_coworker_id = state
         .coworkers
@@ -1446,7 +1522,8 @@ pub fn peek_worktree_op() -> Option<WorktreeOp> {
 /// someone else's drain).
 #[must_use]
 pub fn pop_worktree_op() -> Option<WorktreeOp> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     state.ops.pop_front()
 }
 
@@ -1458,7 +1535,8 @@ pub fn pop_worktree_op() -> Option<WorktreeOp> {
 /// (same path as a background `agents_call` report - [`delivery_note`]
 /// renders the automated notification).
 pub fn complete_worktree_op(op: &WorktreeOp, outcome: Result<String, String>) {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     state.deliveries.push(AgentCoworkerDelivery {
         coworker: op.coworker.clone(),
         coworker_id: op.coworker_id,
@@ -1486,7 +1564,8 @@ pub fn complete_worktree_op(op: &WorktreeOp, outcome: Result<String, String>) {
 /// coworker (its context is owned by its external CLI and is never touched
 /// here) - refused HERE so nothing parks.
 pub fn enqueue_compact_op(coworker: &str, requester: &'static str) -> Result<String, String> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let known: Vec<String> = state.coworkers.iter().map(|p| p.id.clone()).collect();
     let target = state
         .coworkers
@@ -1546,7 +1625,8 @@ pub fn peek_compact_op() -> Option<CompactOp> {
 /// else's drain).
 #[must_use]
 pub fn pop_compact_op() -> Option<CompactOp> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let op = state.compacts.pop_front()?;
     // The ask is now the App's to execute: mark the coworker's compaction in
     // flight (the per-coworker guard - a second enqueue fails fast instead of
@@ -1563,7 +1643,8 @@ pub fn pop_compact_op() -> Option<CompactOp> {
 /// (same path as a background `agents_call` report - [`delivery_note`]
 /// renders the automated notification).
 pub fn complete_compact_op(op: &CompactOp, outcome: Result<String, String>) {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     // The compaction is over (compacted, failed or refused): the coworker may
     // be asked to compact again and its turn may dispatch again.
     state.compacting.remove(&op.coworker_id);
@@ -1602,7 +1683,8 @@ pub fn take_ready_compact_delivery(
     requester: &str,
     request_id: &str,
 ) -> Option<AgentCoworkerDelivery> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let index = state.deliveries.iter().position(|delivery| {
         delivery.requester == requester
             && delivery.request_id == request_id
@@ -1752,7 +1834,8 @@ pub fn task_create(
     if title.trim().is_empty() {
         return Err("task title must not be empty".to_string());
     }
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let mut deps = deps;
     deps.sort_unstable();
     deps.dedup();
@@ -1796,6 +1879,18 @@ pub fn task_create(
     Ok(id)
 }
 
+fn task_caller<'a>(
+    state: &'a RegistryState,
+    label: &str,
+) -> Result<&'a AgentCoworkerDescriptor, String> {
+    let serving_id = SERVING_PANE.try_with(|id| *id).ok();
+    state
+        .coworkers
+        .iter()
+        .find(|pane| serving_id.map_or(pane.id == label, |id| pane.coworker_id == id))
+        .ok_or_else(|| format!("unknown caller '{label}'"))
+}
+
 /// Atomic update with caller authorization (used by panes). `caller` is
 /// `Some(coworker id)` for a pane; `None` for the coordinator (unrestricted).
 pub fn task_update_for(
@@ -1805,7 +1900,8 @@ pub fn task_update_for(
     artifacts: Option<Vec<String>>,
     owner: Option<String>,
 ) -> Result<String, String> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     let idx = state
         .tasks
         .iter()
@@ -1819,24 +1915,11 @@ pub fn task_update_for(
         if *c == *"main" {
             return Err("reserved caller label 'main'".to_string());
         }
-        if !state.coworkers.iter().any(|p| p.id == *c) {
-            return Err(format!("unknown caller '{}'", c));
-        }
-        let caller_id = state
-            .coworkers
-            .iter()
-            .find(|x| x.id == *c)
-            .map(|x| x.coworker_id);
-        if let Some(owner_id) = state.tasks[idx].owner_id {
-            if let Some(cid) = caller_id {
-                if owner_id != cid {
-                    return Err(format!("task #{task_id} is owned by another pane"));
-                }
-            } else {
-                return Err(format!("task #{task_id} is owned by another pane"));
-            }
-        } else {
-            return Err(format!("task #{task_id} is unowned; claim it first"));
+        let caller_id = task_caller(&state, c)?.coworker_id;
+        match state.tasks[idx].owner_id {
+            Some(owner_id) if owner_id == caller_id => {}
+            Some(_) => return Err(format!("task #{task_id} is owned by another pane")),
+            None => return Err(format!("task #{task_id} is unowned; claim it first")),
         }
         // Panes may only mark an owned, in-progress task as completed (or update
         // artifacts without changing status). Any other transition is coordinator-only.
@@ -1929,17 +2012,14 @@ pub fn task_list() -> Vec<Task> {
 }
 
 pub fn task_claim(task_id: u64, by: &str) -> Result<String, String> {
-    // Resolve identity before locking.
-    let by_id = if by == "main" {
-        None
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let (by, by_id) = if by == "main" {
+        (by.to_owned(), None)
     } else {
-        let coworkers = list_coworkers();
-        if !coworkers.iter().any(|c| c.id == by) {
-            return Err(format!("unknown caller '{}'", by));
-        }
-        coworkers.iter().find(|c| c.id == by).map(|c| c.coworker_id)
+        let caller = task_caller(&state, by)?;
+        (caller.id.clone(), Some(caller.coworker_id))
     };
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
     recompute_blocked(&mut state);
     let idx = state
         .tasks
@@ -1969,9 +2049,9 @@ pub fn task_claim(task_id: u64, by: &str) -> Result<String, String> {
     }
     let t = &mut state.tasks[idx];
     t.status = TaskStatus::InProgress;
-    t.owner = Some(by.to_string());
+    t.owner_is_coordinator = by_id.is_none();
+    t.owner = Some(by);
     t.owner_id = by_id;
-    t.owner_is_coordinator = by == "main";
     Ok(format!("Claimed task #{} ({})", task_id, t.title))
 }
 
@@ -1982,25 +2062,36 @@ pub fn task_claim(task_id: u64, by: &str) -> Result<String, String> {
 /// for something that does not exist.
 #[must_use]
 pub fn context_block() -> Option<String> {
+    context_block_for_tools(true, true)
+}
+
+pub(crate) fn context_block_for_tools(messages: bool, worktrees: bool) -> Option<String> {
     use std::fmt::Write as _;
     let coworkers = list_coworkers();
     if coworkers.is_empty() {
         return None;
     }
-    let mut block = String::from(
-        "## Agents Panes\n\
-         The /agents coworkers currently bound to this session - address each \
-         by its coworker id (`agents_call` to message one, `agents_worktree` to \
-         bind one to a worktree, realign it with the current branch, or clear it):\n",
-    );
+    let mut block =
+        String::from("## Agents Panes\nThe /agents coworkers currently bound to this session");
+    match (messages, worktrees) {
+        (true, true) => block.push_str(
+            " - address each by its coworker id (`agents_call` to message one, `agents_worktree` to \
+             bind one to a worktree, realign it with the current branch, or clear it):\n",
+        ),
+        (true, false) => block.push_str(" - use `agents_call` with the coworker's id to send a message.\n"),
+        (false, true) => block.push_str(" - use `agents_worktree` to manage worktree bindings.\n"),
+        (false, false) => block.push_str(".\n"),
+    }
     for coworker in coworkers
         .iter()
         .filter(|coworker| coworker.profile.is_none())
     {
         let session = if coworker.bound {
             "agent session bound"
-        } else {
+        } else if messages {
             "no session yet (the first agents_call wakes it)"
+        } else {
+            "no session yet"
         };
         let worktree = coworker
             .worktree
@@ -2138,7 +2229,8 @@ pub fn peer_block(own_id: &str) -> Option<String> {
 /// so the coworker's awareness can only arrive as prompt text - this keeps it
 /// once-per-change instead of once-per-turn.
 pub fn take_preamble(coworker_id: u64) -> Option<String> {
-    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
     if !state.coworkers.iter().any(|p| p.coworker_id == coworker_id) {
         return None;
     }
@@ -2420,6 +2512,55 @@ pub fn agents_task_list_tool() -> super::core::HarnessTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn desktop_chats_keep_overlapping_pane_names_isolated() {
+        let first = CoworkerRegistry::default();
+        let second = CoworkerRegistry::default();
+        first.scope(|| set_coworkers(vec![with_identity("claude", "claude", 10)]));
+        second.scope(|| set_coworkers(vec![with_identity("claude", "claude", 20)]));
+
+        let handle = first
+            .run(async {
+                tokio::task::yield_now().await;
+                enqueue("claude", "first chat", MAIN, ReplyMode::Wait).unwrap()
+            })
+            .await;
+        assert_eq!(handle.coworker_id, 10);
+        tokio::time::timeout(std::time::Duration::from_secs(1), first.dispatch_ready())
+            .await
+            .expect("the enqueue wakes the owning tab's dispatcher");
+        assert!(!second.scope(|| has_queued_request("claude")));
+        let request = first.scope(|| pop_next_request("claude")).unwrap();
+        assert_eq!(request.text, "first chat");
+
+        first.scope(|| {
+            set_coworkers(vec![
+                with_identity("claude#1", "claude", 10),
+                with_identity("claude#2", "claude", 11),
+            ])
+        });
+        let report = || AgentCoworkerReport::new(Ok("done".into()), AgentCoworkerTurnEnd::EndTurn);
+        let task = first
+            .scope(|| task_create("Review", None, Vec::new()))
+            .unwrap();
+        first
+            .run_pane(10, async {
+                task_claim(task, "claude").unwrap();
+            })
+            .await;
+        let tasks = first.scope(task_list);
+        assert_eq!(tasks[0].owner.as_deref(), Some("claude#1"));
+        assert_eq!(tasks[0].owner_id, Some(10));
+        second.complete(20, report());
+        assert!(first.scope(|| has_outstanding_requests(MAIN)));
+        first.complete(10, report());
+        assert_eq!(
+            handle.receiver.unwrap().await.unwrap().output,
+            Ok("done".into())
+        );
+        assert!(!first.scope(|| has_outstanding_requests(MAIN)));
+    }
 
     /// Serialize every test behind one lock (the registry is a
     /// process-global singleton) and RESET it when dropped, so a leaked
@@ -3147,11 +3288,11 @@ mod tests {
             block.contains("- claude - claude (agent session bound, cwd /workspace)"),
             "{block}"
         );
+        assert!(block.contains("- kilo - kilo (no session yet"), "{block}");
         assert!(
-            block.contains("- kilo - kilo (no session yet"),
-            "{block}"
+            block.contains("cwd /workspace"),
+            "every pane reports its cwd: {block}"
         );
-        assert!(block.contains("cwd /workspace"), "every pane reports its cwd: {block}");
     }
 
     /// Both context blocks carry the ambient-context suffix: the listing is

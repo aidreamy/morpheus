@@ -189,10 +189,13 @@ impl Render for Desktop {
                 this.toggle_menu(window, cx);
             }))
             .on_action(cx.listener(|this, command: &RunCommand, window, cx| {
-                this.run_command(command.0, &command.1, window, cx);
+                this.run_prompt_command(command, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &MessageHistory, window, cx| {
+                this.open_message_history(action, window, cx);
             }))
             .on_action(cx.listener(|this, model: &ChooseModel, window, cx| {
-                this.choose_model(model.0.clone(), window, cx);
+                this.choose_model(model, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 if !this.close_explorer_menu(window, cx)

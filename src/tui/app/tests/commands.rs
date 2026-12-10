@@ -3799,6 +3799,7 @@ async fn slash_cwd_moves_the_focused_pane_and_persists_the_override() {
             session_id: None,
             worktree: None,
             mode: None,
+            instance_id: None,
         }
     );
 

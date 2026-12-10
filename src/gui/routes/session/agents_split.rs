@@ -15,22 +15,30 @@ use gpui::{
 };
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
-    coordinator::turn::turn_picks,
+    coordinator::{
+        agent_commands::{is_blocked, menu_description},
+        turn::{ConfigTarget, match_option, model_option_id, turn_picks},
+    },
+    git::worktree::PaneWorktree,
     harness::{Mode, agent_mode::map_mode_to_agent},
+    types::AgentPaneRef,
 };
 use morpheus_agents::{
     acp::{self, SessionHandle, TurnOutcome},
-    events::{AgentPermissionOption, AgentSessionMode, PanePermissionAnswer, SubagentEvent},
+    events::{
+        AgentCommand, AgentConfigOption, AgentPermissionOption, AgentSessionMode,
+        PanePermissionAnswer, SubagentEvent,
+    },
     model_picks::ModelPicks,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    Attention, AttentionChanged, Chat, composer_frame, right_panel::Activity,
+    Attention, AttentionChanged, Chat, ToastRequested, composer_frame, right_panel::Activity,
     split_chat::SplitChat, transcript,
 };
 use crate::{
-    component::prompt::{Prompt, Submitted},
+    component::prompt::{ModeChanged, Prompt, Submitted},
     component::toast::{Toast, ToastVariant},
     theme,
     ui::button,
@@ -39,23 +47,10 @@ use crate::{
 pub(super) const MORPHEUS: &str = "morpheus";
 pub(super) const MAX_PANES: usize = 9;
 
-/// The argument tail when `text` is a `/cwd` invocation, `None` otherwise.
-/// Only a bare name followed by whitespace (or nothing) is the command: a
-/// path like `/cwd/x` is ordinary prose, which the grammar keeps from being
-/// hijacked.
-pub(super) fn cwd_args(text: &str) -> Option<&str> {
-    let rest = text.trim().strip_prefix("/cwd")?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest.trim_start())
-    } else {
-        None
-    }
-}
-
 #[derive(Default)]
 pub(super) struct AgentsSplit {
     pub(super) panes: Vec<AgentPane>,
-    pane_subscriptions: HashMap<EntityId, (Subscription, Subscription)>,
+    pane_subscriptions: HashMap<EntityId, Vec<Subscription>>,
     pub(super) chat: SplitChat,
     pub(super) selected: Option<EntityId>,
     pub(super) zoomed: bool,
@@ -86,10 +81,7 @@ impl AgentsSplit {
                     // A `/cwd` override outranks the workspace: a settings
                     // reload must not silently move the pane back.
                     pane.workspace = PathBuf::from(&config.cwd);
-                    pane.cwd = pane
-                        .cwd_override
-                        .clone()
-                        .unwrap_or_else(|| pane.workspace.clone());
+                    pane.refresh_cwd();
                 }),
             }
         }
@@ -121,44 +113,95 @@ impl AgentPane {
     pub(super) fn is_busy(&self, cx: &App) -> bool {
         match self {
             Self::Morpheus(chat) => chat.read(cx).is_busy(),
-            Self::External(pane) => pane.read(cx).turn.is_some(),
+            Self::External(pane) => {
+                let pane = pane.read(cx);
+                pane.turn.is_some() || pane.restoring || pane.changing_worktree
+            }
         }
     }
 
-    /// Whether this pane carries a `/cwd` override right now.
-    pub(super) fn has_cwd_override(&self, cx: &App) -> bool {
+    pub(super) fn apply_cwd_command(&self, args: &str, cx: &mut App) -> Result<String, String> {
         match self {
-            Self::Morpheus(chat) => chat.read(cx).cwd_override.is_some(),
-            Self::External(pane) => pane.read(cx).cwd_override.is_some(),
+            Self::Morpheus(chat) => chat.update(cx, |chat, cx| chat.apply_cwd_command(args, cx)),
+            Self::External(pane) => pane.update(cx, |pane, cx| pane.apply_cwd_command(args, cx)),
         }
     }
 
-    /// The directory this pane works in right now.
-    pub(super) fn cwd(&self, cx: &App) -> String {
+    pub(super) fn cwd(&self, cx: &App) -> PathBuf {
         match self {
-            Self::Morpheus(chat) => chat.read(cx).cwd().to_string(),
-            Self::External(pane) => pane.read(cx).cwd.display().to_string(),
+            Self::Morpheus(chat) => PathBuf::from(chat.read(cx).cwd()),
+            Self::External(pane) => pane.read(cx).cwd.clone(),
         }
     }
 
-    /// Bind (or clear) this pane's `/cwd` override, returning the short
-    /// outcome line. ACP panes close their live session (the workspace's
-    /// identity changed); morpheus panes rebuild their config.
-    pub(super) fn set_cwd(
-        &self,
-        cwd: Option<PathBuf>,
-        cx: &mut App,
-    ) -> Result<String, String> {
+    pub(super) fn worktree<'a>(&self, cx: &'a App) -> Option<&'a PaneWorktree> {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).worktree(),
+            Self::External(pane) => pane.read(cx).worktree.as_ref(),
+        }
+    }
+
+    pub(super) fn set_worktree_busy(&self, busy: bool, cx: &mut App) {
+        match self {
+            Self::Morpheus(chat) => chat.update(cx, |chat, cx| chat.set_worktree_busy(busy, cx)),
+            Self::External(pane) => pane.update(cx, |pane, cx| {
+                pane.changing_worktree = busy;
+                pane.prompt
+                    .update(cx, |prompt, cx| prompt.set_busy(busy, cx));
+                cx.notify();
+            }),
+        }
+    }
+
+    pub(super) fn set_worktree(&self, worktree: Option<PaneWorktree>, cx: &mut App) {
         match self {
             Self::Morpheus(chat) => chat.update(cx, |chat, cx| {
-                chat.set_cwd_override(cwd, cx)?;
-                Ok(format!("cwd: {}", morpheus::agent_cwd::display(std::path::Path::new(chat.cwd()))))
+                chat.session.main_agent_worktree = worktree;
+                chat.refresh_pane_cwd();
+                chat.persist(None);
+                cx.notify();
             }),
             Self::External(pane) => pane.update(cx, |pane, cx| {
-                pane.set_cwd_override(cwd, cx)?;
-                Ok(format!("cwd: {}", morpheus::agent_cwd::display(&pane.cwd)))
+                let previous = pane.cwd.clone();
+                pane.worktree = worktree;
+                pane.refresh_cwd();
+                if pane.cwd != previous {
+                    pane.session = None;
+                }
+                cx.notify();
             }),
         }
+    }
+
+    pub(super) fn reference(&self, mode: Mode, cx: &App) -> AgentPaneRef {
+        let (session_id, worktree, cwd, instance_id) = match self {
+            Self::Morpheus(chat) => {
+                let chat = chat.read(cx);
+                (
+                    chat.session_store.as_ref().map(|_| chat.session.id.clone()),
+                    chat.worktree().cloned(),
+                    chat.cwd_override.clone(),
+                    None,
+                )
+            }
+            Self::External(pane) => {
+                let pane = pane.read(cx);
+                (
+                    pane.session_id.clone(),
+                    pane.worktree.clone(),
+                    pane.cwd_override.clone(),
+                    pane.instance_id.clone(),
+                )
+            }
+        };
+        AgentPaneRef::WithMode {
+            agent: self.name(cx).to_owned(),
+            session_id,
+            worktree,
+            mode,
+            instance_id,
+        }
+        .with_cwd(cwd)
     }
 
     pub(super) fn model_details<'a>(&self, cx: &'a App) -> (Option<&'a str>, Option<&'a str>) {
@@ -169,7 +212,12 @@ impl AgentPane {
             }
             Self::External(pane) => {
                 let pane = pane.read(cx);
-                (pane.model.as_deref(), pane.reasoning.as_deref())
+                (
+                    pane.model_label
+                        .as_deref()
+                        .or(pane.observation.model.as_deref()),
+                    pane.reasoning.as_deref(),
+                )
             }
         }
     }
@@ -187,15 +235,21 @@ impl AgentPane {
         }
     }
 
-    pub(super) fn submit(&self, text: &str, mode: Mode, cx: &mut App) {
+    pub(super) fn submit(
+        &self,
+        text: &str,
+        mode: Mode,
+        coworker: Option<super::coworkers::DelegatedTurn>,
+        cx: &mut App,
+    ) {
         self.prompt(cx).clone().update(cx, |prompt, _| {
             prompt.set_initial_mode(mode);
         });
         match self {
-            Self::Morpheus(chat) => {
-                chat.update(cx, |chat, cx| chat.submit(text.to_owned(), Vec::new(), cx))
-            }
-            Self::External(pane) => pane.update(cx, |pane, cx| pane.submit(text, cx)),
+            Self::Morpheus(chat) => chat.update(cx, |chat, cx| {
+                chat.submit_turn(text.to_owned(), Vec::new(), coworker, cx)
+            }),
+            Self::External(pane) => pane.update(cx, |pane, cx| pane.submit(text, coworker, cx)),
         }
     }
 
@@ -203,6 +257,26 @@ impl AgentPane {
         match self {
             Self::Morpheus(chat) => chat.entity_id(),
             Self::External(pane) => pane.entity_id(),
+        }
+    }
+
+    pub(super) fn probe_commands(&self, cx: &mut App) {
+        if let Self::External(pane) = self {
+            pane.update(cx, ExternalPane::probe_commands);
+        }
+    }
+
+    pub(super) fn external_model_option(&self, cx: &App) -> Option<AgentConfigOption> {
+        match self {
+            Self::Morpheus(_) => None,
+            Self::External(pane) => pane.read(cx).model_option().cloned(),
+        }
+    }
+
+    pub(super) fn native_commands(&self, cx: &App) -> Vec<AgentCommand> {
+        match self {
+            Self::Morpheus(_) => Vec::new(),
+            Self::External(pane) => pane.read(cx).commands.clone(),
         }
     }
 
@@ -277,6 +351,7 @@ struct ExternalTurn {
     stop: Arc<AtomicBool>,
     answer: mpsc::UnboundedSender<PanePermissionAnswer>,
     permission: Option<Permission>,
+    coworker: Option<super::coworkers::DelegatedTurn>,
 }
 
 impl ExternalTurn {
@@ -304,6 +379,7 @@ impl ExternalTurn {
 
 pub(super) struct ExternalPane {
     agent: String,
+    pub(super) instance_id: Option<String>,
     /// The directory the pane ACTUALLY runs in (`workspace` unless a `/cwd`
     /// override is set). Every session open/prompt uses this field.
     cwd: PathBuf,
@@ -312,6 +388,9 @@ pub(super) struct ExternalPane {
     workspace: PathBuf,
     /// The pane's own `/cwd` override, when set.
     cwd_override: Option<PathBuf>,
+    worktree: Option<PaneWorktree>,
+    restoring: bool,
+    changing_worktree: bool,
     prompt: Entity<Prompt>,
     _submitted: Subscription,
     shared_prompt: Option<Entity<Prompt>>,
@@ -324,13 +403,26 @@ pub(super) struct ExternalPane {
     permission_focus: FocusHandle,
     result: Option<String>,
     modes: Option<Vec<AgentSessionMode>>,
-    model: Option<String>,
+    model_label: Option<String>,
+    pub(super) observation: morpheus::agent_profiles::AgentObservation,
+    pub(super) mode_current: Option<String>,
+    commands: Vec<AgentCommand>,
+    commands_loaded: bool,
+    snapshot_pending: bool,
+    config_options: Vec<AgentConfigOption>,
+    picked_config_ids: Vec<String>,
     reasoning: Option<String>,
 }
 
+struct ProfileChanged;
+impl EventEmitter<ProfileChanged> for ExternalPane {}
 impl EventEmitter<AttentionChanged> for ExternalPane {}
 
 impl ExternalPane {
+    pub(super) fn is_bound(&self) -> bool {
+        self.session_id.is_some()
+    }
+
     fn needs_permission(&self) -> bool {
         self.turn
             .as_ref()
@@ -339,15 +431,24 @@ impl ExternalPane {
 
     pub(super) fn new(agent: String, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
         let workspace = cwd.clone();
-        let prompt = cx.new(|cx| Prompt::agent(&[Mode::Build, Mode::Ask], Mode::Build, cx));
+        let prompt = cx.new(|cx| Prompt::agent(Mode::Build, true, cx));
         let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text), cx| {
-            pane.submit(text, cx)
+            pane.submit(text, None, cx)
         });
         Self {
             agent,
+            instance_id: Some(format!(
+                "gui-{}-{}-{}",
+                morpheus::types::now_ms(),
+                std::process::id(),
+                cx.entity_id()
+            )),
             cwd,
             workspace,
             cwd_override: None,
+            worktree: None,
+            restoring: false,
+            changing_worktree: false,
             prompt,
             _submitted: submitted,
             shared_prompt: None,
@@ -360,7 +461,14 @@ impl ExternalPane {
             permission_focus: cx.focus_handle().tab_stop(true),
             result: None,
             modes: None,
-            model: None,
+            model_label: None,
+            observation: Default::default(),
+            mode_current: None,
+            commands: Vec::new(),
+            config_options: Vec::new(),
+            picked_config_ids: Vec::new(),
+            commands_loaded: false,
+            snapshot_pending: false,
             reasoning: None,
         }
     }
@@ -370,8 +478,172 @@ impl ExternalPane {
             Some(turn) if turn.stop.load(Ordering::Relaxed) => "Stopping…",
             Some(turn) if turn.permission.is_some() => "Needs approval",
             Some(_) => "Running",
+            None if self.restoring => "Restoring history…",
+            None if self.changing_worktree => "Opening worktree…",
             None => "Ready",
         }
+    }
+
+    fn refresh_cwd(&mut self) {
+        self.cwd = self
+            .cwd_override
+            .as_ref()
+            .or_else(|| self.worktree.as_ref().map(|tree| &tree.path))
+            .unwrap_or(&self.workspace)
+            .clone();
+    }
+
+    fn restore(&mut self, reference: &AgentPaneRef, cx: &mut Context<Self>) {
+        self.instance_id = reference.instance_id().map(str::to_owned);
+        self.worktree = reference.worktree().cloned();
+        self.cwd_override = reference.cwd().map(PathBuf::from);
+        self.refresh_cwd();
+        self.session_id = reference.session_id().map(str::to_owned);
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        let agent = self.agent.clone();
+        let cwd = self.cwd.clone();
+        self.restoring = true;
+        self.prompt
+            .update(cx, |prompt, cx| prompt.set_busy(true, cx));
+        let (events, mut replay) = mpsc::unbounded_channel();
+        let worker = agent_runtime()
+            .spawn(async move { acp::replay(&agent, session_id, cwd, events).await });
+        cx.spawn(async move |pane, cx| {
+            let mut activity = Activity::default();
+            let mut observation = morpheus::agent_profiles::AgentObservation::default();
+            while let Some(event) = replay.recv().await {
+                observation.observe(&event);
+                activity.apply(event);
+            }
+            let result = worker.await;
+            let _ = pane.update(cx, |pane, cx| {
+                pane.restoring = false;
+                pane.prompt
+                    .update(cx, |prompt, cx| prompt.set_busy(false, cx));
+                match result {
+                    Ok(Ok(())) => {
+                        pane.activity = activity;
+                        pane.observation = observation;
+                        pane.scroll.scroll_to_bottom();
+                    }
+                    Ok(Err(error)) => pane.result = Some(error),
+                    Err(error) => pane.result = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn probe_commands(&mut self, cx: &mut Context<Self>) {
+        if self.commands_loaded || self.snapshot_pending || self.turn.is_some() || self.restoring {
+            return;
+        }
+        let agent = self.agent.clone();
+        let session = self.session_id.clone();
+        let cwd = self.cwd.clone();
+        let requested_cwd = cwd.clone();
+        let generation = self.generation;
+        self.snapshot_pending = true;
+        let worker =
+            agent_runtime().spawn(async move { acp::session_snapshot(&agent, session, cwd).await });
+        cx.spawn(async move |pane, cx| {
+            let result = worker.await;
+            let _ = pane.update(cx, |pane, cx| {
+                pane.snapshot_pending = false;
+                if pane.generation == generation
+                    && pane.cwd == requested_cwd
+                    && let Ok(Ok(snapshot)) = result
+                {
+                    pane.modes = Some(snapshot.modes);
+                    pane.config_options = snapshot.config_options;
+                    pane.mode_current = Some(snapshot.current_mode);
+                    pane.set_commands(snapshot.commands, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn model_option(&self) -> Option<&AgentConfigOption> {
+        match_option(&self.config_options, ConfigTarget::ByCategory("model"))
+            .filter(|option| !option.values.is_empty())
+    }
+
+    fn set_commands(&mut self, mut commands: Vec<AgentCommand>, cx: &mut Context<Self>) {
+        for command in &mut commands {
+            command.name = command.name.trim().trim_start_matches('/').to_owned();
+            command.description = menu_description(&command.description);
+        }
+        commands.retain(|command| {
+            !command.name.is_empty()
+                && !command.name.contains(char::is_whitespace)
+                && !is_blocked(&self.agent, &command.name)
+        });
+        self.observation.observe(&SubagentEvent::Commands {
+            commands: commands.clone(),
+        });
+        self.commands = commands;
+        self.commands_loaded = true;
+        self.refresh_native_menu(cx);
+    }
+
+    fn refresh_native_menu(&self, cx: &mut Context<Self>) {
+        let configures_model = self.model_option().is_some();
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.set_native_commands(self.commands.clone(), configures_model, cx);
+        });
+        cx.emit(ProfileChanged);
+        cx.notify();
+    }
+
+    fn select_model(
+        &mut self,
+        id: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.turn.is_some() || self.restoring || self.changing_worktree {
+            return Err("Wait for the pane to finish before changing its model.".into());
+        }
+        if model_option_id(&self.config_options) != Some(id) {
+            return Err("The pane's model options changed. Open /models again.".into());
+        }
+        let option = self
+            .config_options
+            .iter_mut()
+            .find(|option| option.id == id)
+            .filter(|option| option.values.iter().any(|item| item.value == value))
+            .ok_or("The selected model is no longer available.")?;
+        let mut picks = ModelPicks::new(&morpheus::setup::data_dir_override().join("agents"));
+        picks.set(&self.agent, value)?;
+        option.current = value.to_owned();
+        if !self.picked_config_ids.iter().any(|picked| picked == id) {
+            self.picked_config_ids.push(id.to_owned());
+        }
+        self.model_label = option
+            .values
+            .iter()
+            .find(|item| item.value == value)
+            .map(|item| item.name.clone());
+        if self.observation.model.as_deref() != Some(value) {
+            self.observation.tools.clear();
+            self.reasoning = None;
+            self.observation.reasoning = None;
+            self.observation.provider = if morpheus_agents::opencode::is_native(&self.agent) {
+                value
+                    .split_once('/')
+                    .map(|(provider, _)| provider.to_owned())
+            } else {
+                None
+            };
+        }
+        self.observation.model = Some(value.to_owned());
+        cx.emit(ProfileChanged);
+        cx.notify();
+        Ok(())
     }
 
     /// Apply a parsed `/cwd` tail, returning the one-line outcome shown in
@@ -403,11 +675,11 @@ impl ExternalPane {
         cwd: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.turn.is_some() {
+        if self.turn.is_some() || self.restoring || self.changing_worktree {
             return Err("The pane is working - run /cwd between messages.".to_string());
         }
-        self.cwd = cwd.clone().unwrap_or_else(|| self.workspace.clone());
         self.cwd_override = cwd;
+        self.refresh_cwd();
         // Drop the old workspace's live session (its Drop shuts it down);
         // `session_id` survives so the next turn resumes the conversation.
         self.session = None;
@@ -416,37 +688,42 @@ impl ExternalPane {
         Ok(())
     }
 
-    fn submit(&mut self, text: &str, cx: &mut Context<Self>) {
-        // `/cwd` is the pane's own directory move, never the agent's prompt:
-        // intercept it before any turn is dispatched (a harness has no such
-        // command, and sending it would just confuse the agent).
-        if let Some(args) = cwd_args(text) {
-            if self.shared_prompt.is_none() {
-                self.prompt.update(cx, Prompt::clear_field);
-            }
-            self.result = Some(match self.apply_cwd_command(args, cx) {
-                Ok(message) | Err(message) => message,
-            });
+    fn submit(
+        &mut self,
+        text: &str,
+        coworker: Option<super::coworkers::DelegatedTurn>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.turn.is_some() || self.restoring || self.changing_worktree || text.trim().is_empty()
+        {
+            return;
+        }
+        if let Some(command) = text
+            .trim_start()
+            .strip_prefix('/')
+            .and_then(|input| input.split_whitespace().next())
+            && is_blocked(&self.agent, command)
+        {
+            self.result =
+                Some("Use the pane's mode control to change its permission policy.".into());
             cx.notify();
             return;
         }
-        if self.turn.is_some() || text.trim().is_empty() {
-            return;
-        }
-        let input = text.to_owned();
+        let input = coworker
+            .as_ref()
+            .map_or_else(|| text.to_owned(), |turn| turn.peer_context(text));
         let agent = self.agent.clone();
         let cwd = self.cwd.clone();
         let resume = self.session_id.clone();
         let existing = self.session.clone();
         let mode = self.prompt.read(cx).mode();
         let modes = self.modes.clone();
-        if self.shared_prompt.is_none() {
-            self.prompt.update(cx, Prompt::clear_field);
-        }
+        let config_options = self.config_options.clone();
+        let picked_config_ids = self.picked_config_ids.clone();
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(true, cx));
         self.activity.apply(SubagentEvent::UserMessage {
-            text: input.clone(),
+            text: text.to_owned(),
         });
         self.result = None;
         self.scroll.scroll_to_bottom();
@@ -461,6 +738,7 @@ impl ExternalPane {
             stop: stop.clone(),
             answer,
             permission: None,
+            coworker,
         });
         cx.notify();
 
@@ -468,7 +746,11 @@ impl ExternalPane {
             let (open_agent, open_cwd, open_resume) = (agent.clone(), cwd.clone(), resume.clone());
             let (session, picks) = tokio::task::spawn_blocking(move || {
                 let picks = ModelPicks::new(&morpheus::setup::data_dir_override().join("agents"));
-                let picks = turn_picks(None, &[], picks.get(&open_agent));
+                let picks = turn_picks(
+                    Some(&config_options),
+                    &picked_config_ids,
+                    picks.get(&open_agent),
+                );
                 let session = match existing {
                     Some(session) if session.0.is_alive() && session.0.matches_cwd(&open_cwd) => {
                         session
@@ -522,7 +804,7 @@ impl ExternalPane {
                     input,
                     &picks,
                     mapped.as_deref(),
-                    Some(permission_rx),
+                    (mode != Mode::Yolo).then_some(permission_rx),
                     stop,
                     events,
                 )
@@ -577,16 +859,28 @@ impl ExternalPane {
         else {
             return;
         };
+        self.observation.observe(&event);
         match event {
-            SubagentEvent::Modes { modes, .. } => self.modes = Some(modes),
+            SubagentEvent::Commands { commands } => {
+                self.set_commands(commands, cx);
+            }
+            SubagentEvent::ConfigOptions { options } => {
+                self.config_options = options;
+                self.refresh_native_menu(cx);
+            }
+            SubagentEvent::Modes { current, modes, .. } => {
+                self.mode_current = Some(current);
+                self.modes = Some(modes);
+                cx.emit(ProfileChanged);
+            }
             SubagentEvent::SessionModel {
-                model,
                 model_label,
                 reasoning,
                 ..
             } => {
-                self.model = model_label.or(model);
+                self.model_label = model_label;
                 self.reasoning = reasoning;
+                cx.emit(ProfileChanged);
             }
             SubagentEvent::PermissionRequest {
                 call_id,
@@ -628,10 +922,11 @@ impl ExternalPane {
             return;
         }
         let had_permission = self.needs_permission();
-        let stopping = self
-            .turn
-            .take()
-            .is_some_and(|turn| turn.stop.load(Ordering::Relaxed));
+        let turn = self.turn.take().expect("the generation was checked");
+        let stopping = turn.stop.load(Ordering::Relaxed);
+        if let Some(coworker) = turn.coworker {
+            coworker.complete(super::coworkers::external_report(&outcome, stopping));
+        }
         if had_permission {
             cx.emit(AttentionChanged);
         }
@@ -811,7 +1106,10 @@ impl Render for ExternalPane {
                 format!("cwd · {}", morpheus::agent_cwd::label(&self.cwd)),
             )
             .on_click(cx.listener(|pane, _, window, cx| {
-                let prompt = pane.shared_prompt.clone().unwrap_or_else(|| pane.prompt.clone());
+                let prompt = pane
+                    .shared_prompt
+                    .clone()
+                    .unwrap_or_else(|| pane.prompt.clone());
                 prompt.update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
                 prompt.read(cx).focus(window);
             }));
@@ -885,7 +1183,8 @@ impl Render for ExternalPane {
                             format!("cwd · {}", morpheus::agent_cwd::label(&self.cwd)),
                         )
                         .on_click(cx.listener(|pane, _, window, cx| {
-                            pane.prompt.update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
+                            pane.prompt
+                                .update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
                             pane.prompt.read(cx).focus(window);
                         }))
                     }))
@@ -935,26 +1234,59 @@ impl Chat {
             );
             return None;
         }
+        let id = self.insert_agent(agent, None, cx)?;
+        self.persist_panes(cx);
+        Some(id)
+    }
+
+    fn insert_agent(
+        &mut self,
+        agent: &str,
+        reference: Option<&AgentPaneRef>,
+        cx: &mut Context<Self>,
+    ) -> Option<EntityId> {
         let pane = if agent.eq_ignore_ascii_case(MORPHEUS) {
-            AgentPane::Morpheus(cx.new(|cx| Chat::new_agent_pane(self.config.clone(), cx)))
+            let mut config = self.config.clone();
+            Arc::make_mut(&mut config).cwd = self.workspace_cwd.to_string_lossy().into_owned();
+            AgentPane::Morpheus(cx.new(|cx| Chat::new_agent_pane(config, cx)))
         } else {
-            let Some(agent) = acp::all_agent_names()
+            let known = acp::all_agent_names()
                 .into_iter()
-                .find(|known| known.eq_ignore_ascii_case(agent))
-            else {
-                self.toast(
-                    Toast::new(
-                        format!("Unknown agent {agent}. Use /agents to open the picker."),
-                        ToastVariant::Warning,
-                    ),
-                    cx,
-                );
-                return None;
+                .find(|known| known.eq_ignore_ascii_case(agent));
+            let agent = match (known, reference) {
+                (Some(known), _) => known,
+                (None, Some(reference)) => reference.agent(),
+                (None, None) => {
+                    self.toast(
+                        Toast::new(
+                            format!("Unknown agent {agent}. Use /agents to open the picker."),
+                            ToastVariant::Warning,
+                        ),
+                        cx,
+                    );
+                    return None;
+                }
             };
-            let cwd = PathBuf::from(self.cwd());
+            let cwd = self.workspace_cwd.clone();
             AgentPane::External(cx.new(|cx| ExternalPane::new(agent.to_owned(), cwd, cx)))
         };
         let id = pane.id();
+        if let Some(reference) = reference {
+            match &pane {
+                AgentPane::Morpheus(chat) => {
+                    chat.update(cx, |chat, cx| chat.restore_pane(reference, cx))
+                }
+                AgentPane::External(pane) => {
+                    pane.update(cx, |pane, cx| pane.restore(reference, cx))
+                }
+            }
+        }
+        let mode = reference
+            .and_then(AgentPaneRef::mode)
+            .unwrap_or(Mode::Build);
+        pane.prompt(cx)
+            .clone()
+            .update(cx, |prompt, _| prompt.set_initial_mode(mode));
         let subscription = match &pane {
             AgentPane::Morpheus(chat) => {
                 cx.subscribe(chat, move |owner, chat, _: &AttentionChanged, cx| {
@@ -989,6 +1321,8 @@ impl Chat {
                 status = next_status;
                 model = next_model.map(str::to_owned);
                 reasoning = next_reasoning.map(str::to_owned);
+                owner.persist_panes(cx);
+                owner.coworkers.wake_dispatch();
                 owner.agent_pane_changed(id, cx);
             }
         };
@@ -996,12 +1330,98 @@ impl Chat {
             AgentPane::Morpheus(chat) => cx.observe(chat, move |owner, _, cx| refresh(owner, cx)),
             AgentPane::External(pane) => cx.observe(pane, move |owner, _, cx| refresh(owner, cx)),
         };
-        self.agents
-            .pane_subscriptions
-            .insert(id, (subscription, changes));
+        let prompt = pane.prompt(cx).clone();
+        let mode = cx.subscribe(&prompt, |owner, _, _: &ModeChanged, cx| {
+            owner.persist_panes(cx);
+        });
+        let mut subscriptions = vec![subscription, changes, mode];
+        if let AgentPane::External(pane) = &pane {
+            subscriptions.push(cx.subscribe(pane, |owner, _, _: &ProfileChanged, cx| {
+                owner.refresh_native_commands(cx);
+                owner.sync_coworkers(cx);
+            }));
+        }
+        if let AgentPane::Morpheus(chat) = &pane {
+            subscriptions.push(cx.subscribe(chat, |_, _, toast: &ToastRequested, cx| {
+                cx.emit(toast.clone());
+            }));
+        }
+        self.agents.pane_subscriptions.insert(id, subscriptions);
         self.agents.panes.push(pane);
+        self.sync_coworkers(cx);
         self.agents.picking = false;
         Some(id)
+    }
+
+    pub(crate) fn external_model_option(
+        &self,
+        pane: EntityId,
+        cx: &App,
+    ) -> Option<AgentConfigOption> {
+        self.agents
+            .panes
+            .iter()
+            .find(|item| item.id() == pane)?
+            .external_model_option(cx)
+    }
+
+    pub(crate) fn select_external_model(
+        &mut self,
+        pane_id: EntityId,
+        option: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let pane = self
+            .agents
+            .panes
+            .iter()
+            .find_map(|pane| match pane {
+                AgentPane::External(pane) if pane.entity_id() == pane_id => Some(pane),
+                _ => None,
+            })
+            .ok_or("The agent pane was closed.")?;
+        pane.update(cx, |pane, cx| pane.select_model(option, value, cx))
+    }
+
+    pub(super) fn restore_panes(&mut self, cx: &mut Context<Self>) {
+        let references = self.session.agents_panes.clone().unwrap_or_default();
+        for reference in references.iter().take(MAX_PANES) {
+            self.insert_agent(reference.agent(), Some(reference), cx);
+        }
+    }
+
+    pub(super) fn pane_mode(&self, pane: &AgentPane, cx: &App) -> Mode {
+        if self.prompt.read(cx).target() == Some(pane.id()) {
+            self.prompt.read(cx).mode()
+        } else {
+            pane.prompt(cx).read(cx).mode()
+        }
+    }
+
+    pub(super) fn persist_panes(&mut self, cx: &mut Context<Self>) {
+        if self.is_agent_pane {
+            return;
+        }
+        self.sync_coworkers(cx);
+        let panes = (!self.agents.panes.is_empty()).then(|| {
+            self.agents
+                .panes
+                .iter()
+                .map(|pane| pane.reference(self.pane_mode(pane, cx), cx))
+                .collect()
+        });
+        if self.session.agents_panes == panes {
+            return;
+        }
+        self.session.agents_panes = panes;
+        self.session.agents_mode_open = self.session.agents_panes.is_some();
+        if self.turn.is_none()
+            && self.claim_session(cx)
+            && let Some(store) = &self.session_store
+        {
+            store.save_session_async(&self.session);
+        }
     }
 
     pub(super) fn select_agent(
@@ -1031,6 +1451,7 @@ impl Chat {
         self.right_panel.view = super::PanelView::Overview;
         self.right_panel.visibility = Some(true);
         pane.focus(window, cx);
+        pane.probe_commands(cx);
         cx.notify();
     }
 
@@ -1050,6 +1471,11 @@ impl Chat {
         self.agents.pane_subscriptions.remove(&id);
         self.update_pane_attention(id, None, cx);
         self.agents.panes.remove(index).stop(cx);
+        if self.agents.panes.is_empty() {
+            self.prompt
+                .update(cx, |prompt, cx| prompt.set_has_panes(false, cx));
+        }
+        self.persist_panes(cx);
         if self.agents.selected == Some(id) {
             self.agents.selected = None;
             self.agents.set_zoomed(false, cx);
@@ -1107,6 +1533,7 @@ mod tests {
             generation: 2,
             stop: Arc::new(AtomicBool::new(false)),
             answer,
+            coworker: None,
             permission: Some(Permission {
                 id: "current".into(),
                 title: String::new(),

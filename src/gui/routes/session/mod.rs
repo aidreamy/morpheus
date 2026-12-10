@@ -1,6 +1,7 @@
 mod agent_loop;
 mod agents_split;
 mod commands;
+mod coworkers;
 mod github;
 mod history;
 mod permission;
@@ -20,7 +21,6 @@ use gpui::{
     App, Div, Entity, EntityId, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window, div,
     prelude::*, px, relative,
 };
-use morpheus::harness::Mode;
 use morpheus::types::{Message, MessageRole, Part, Session, TextPart, now_ms};
 use morpheus::{
     ModelEntry, assembly::config::AgentConfig, git::worktree::PaneWorktree,
@@ -28,7 +28,7 @@ use morpheus::{
 };
 
 use crate::{
-    component::prompt::{Prompt, Submitted},
+    component::prompt::{ModeChanged, Prompt, Submitted},
     component::toast::{Toast, ToastVariant},
     keymap::{
         Cancel, CycleSubagentQueue, ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom,
@@ -39,6 +39,7 @@ use crate::{
 
 use self::agent_loop::{Turn, TurnInput};
 use self::commands::Compaction;
+pub(crate) use coworkers::ConfidenceTarget;
 pub(crate) use github::GitHubTurnTarget;
 pub(crate) use right_panel::View as PanelView;
 
@@ -75,13 +76,8 @@ const CONTENT_WIDTH: f32 = 760.;
 const CONTENT_PADDING: f32 = 24.;
 
 pub(super) const UNAVAILABLE_TOOLS: &[&str] = &[
-    "agents_call",
     "agents_compact",
     "agents_worktree",
-    "agents_task_create",
-    "agents_task_claim",
-    "agents_task_update",
-    "agents_task_list",
     #[cfg(feature = "embed")]
     "recall_search",
 ];
@@ -90,6 +86,7 @@ pub(super) const UNAVAILABLE_TOOLS: &[&str] = &[
 pub(crate) struct Chat {
     prompt: Entity<Prompt>,
     _prompt_submission: Subscription,
+    _prompt_mode: Subscription,
     shared_prompt: Option<Entity<Prompt>>,
     config: Arc<AgentConfig>,
     changing_worktree: bool,
@@ -101,6 +98,7 @@ pub(crate) struct Chat {
     right_panel: right_panel::RightPanelState,
     subagents: right_panel::Subagents,
     agents: agents_split::AgentsSplit,
+    coworkers: morpheus::harness::agent_coworkers::CoworkerRegistry,
     is_agent_pane: bool,
     /// The chat's workspace directory, from which panes start. A pane's own
     /// `/cwd` override is applied on top of it, never written back here.
@@ -131,11 +129,7 @@ impl Chat {
         let chat = cx.weak_entity();
         let prompt = cx.new(|cx| {
             if is_agent_pane {
-                Prompt::agent(
-                    &[Mode::Build, Mode::Ask, Mode::Manager],
-                    config.initial_mode,
-                    cx,
-                )
+                Prompt::agent(config.initial_mode, false, cx)
             } else {
                 let mut prompt = Prompt::new(cx);
                 let mode = Setup::load()
@@ -159,15 +153,24 @@ impl Chat {
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text), cx| {
             if let Some(pane) = chat.focused_chat_agent(cx) {
                 let mode = chat.prompt.read(cx).mode();
-                pane.submit(text, mode, cx);
+                pane.submit(text, mode, None, cx);
             } else {
-                let images = chat.prompt.update(cx, |prompt, _| prompt.take_images());
+                let images = if chat.prompt.read(cx).main_mode() == morpheus::harness::Mode::Command
+                {
+                    Vec::new()
+                } else {
+                    chat.prompt.update(cx, |prompt, _| prompt.take_images())
+                };
                 chat.submit(text.clone(), images, cx);
             }
+        });
+        let prompt_mode = cx.subscribe(&prompt, |chat, _, _: &ModeChanged, cx| {
+            chat.persist_panes(cx);
         });
         Self {
             prompt,
             _prompt_submission: prompt_submission,
+            _prompt_mode: prompt_mode,
             shared_prompt: None,
             workspace_cwd: std::path::PathBuf::from(&config.cwd),
             cwd_override: None,
@@ -181,6 +184,7 @@ impl Chat {
             right_panel: right_panel::RightPanelState::new(cx),
             subagents: right_panel::Subagents::default(),
             agents: agents_split::AgentsSplit::default(),
+            coworkers: Default::default(),
             is_agent_pane,
             turn: None,
             compaction: None,
@@ -281,6 +285,17 @@ impl Chat {
     }
 
     fn panel_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(prompt) = self
+            .agents
+            .panes
+            .iter()
+            .map(|pane| pane.prompt(cx))
+            .find(|prompt| prompt.read(cx).is_focused(window))
+            .cloned()
+            && prompt.update(cx, |prompt, cx| prompt.dismiss_commands(cx))
+        {
+            return true;
+        }
         if self.interrupt_focused_agent(true, window, cx) {
             return true;
         }
@@ -302,8 +317,22 @@ impl Chat {
     }
 
     pub(crate) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prompt
-            .update(cx, |prompt, cx| prompt.toggle_commands(window, cx));
+        let prompt = self
+            .agents
+            .panes
+            .iter()
+            .map(|pane| pane.prompt(cx))
+            .find(|prompt| prompt.read(cx).is_focused(window))
+            .unwrap_or(&self.prompt)
+            .clone();
+        prompt.update(cx, |prompt, cx| prompt.toggle_commands(window, cx));
+    }
+
+    pub(crate) fn morpheus_pane(&self, id: EntityId) -> Option<Entity<Chat>> {
+        self.agents.panes.iter().find_map(|pane| match pane {
+            agents_split::AgentPane::Morpheus(chat) if chat.entity_id() == id => Some(chat.clone()),
+            _ => None,
+        })
     }
 
     pub(crate) fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -316,9 +345,12 @@ impl Chat {
             model: model.clone(),
         });
         let base_urls = self.config.local_base_urls.clone();
-        self.prompt.update(cx, |prompt, cx| {
-            prompt.open_models(current, base_urls, window, cx)
-        });
+        self.shared_prompt
+            .as_ref()
+            .unwrap_or(&self.prompt)
+            .update(cx, |prompt, cx| {
+                prompt.open_models(current, base_urls, window, cx)
+            });
     }
 
     fn dismiss_commands(&self, cx: &mut Context<Self>) -> bool {
@@ -347,34 +379,31 @@ impl Chat {
     }
 
     fn submit(&mut self, text: String, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
-        // A morpheus PANE's `/cwd` moves THAT pane's working directory; the
-        // main chat never sees it (its prompt routes the command through the
-        // menu to the focused pane instead). ACP panes apply it themselves.
-        if self.is_agent_pane
-            && let Some(args) = agents_split::cwd_args(&text)
-        {
-            if self.shared_prompt.is_none() {
-                self.prompt.update(cx, Prompt::clear_field);
-            }
-            let message = match self.apply_cwd_command(args, cx) {
-                Ok(message) | Err(message) => message,
-            };
-            self.notice = Some(message);
-            cx.notify();
-            return;
-        }
+        self.submit_turn(text, images, None, cx);
+    }
+
+    fn submit_turn(
+        &mut self,
+        text: String,
+        images: Vec<Vec<u8>>,
+        coworker: Option<coworkers::DelegatedTurn>,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_busy() || (text.trim().is_empty() && images.is_empty()) {
             return;
         }
-        if self.is_agent_pane && self.shared_prompt.is_none() {
-            self.prompt.update(cx, Prompt::clear_field);
-        }
-
-        if !self.is_agent_pane && !self.claim_session(cx) {
+        if !self.claim_session(cx) {
             return;
         }
         self.record_submission(&text);
-        self.run_turn(TurnInput::Composer { text, images }, cx);
+        self.run_turn(
+            TurnInput::Composer {
+                text,
+                images,
+                coworker,
+            },
+            cx,
+        );
     }
 
     fn record_submission(&mut self, text: &str) {
@@ -531,7 +560,8 @@ impl Chat {
             base_url: next.local_base_urls.get(&config.provider).cloned(),
             ..next
         });
-        self.agents.update_workspace(&self.config, cx);
+        self.agents.update_workspace(&Arc::new(shared.clone()), cx);
+        self.sync_coworkers(cx);
     }
 
     pub(crate) fn update_provider(
@@ -583,6 +613,18 @@ impl Chat {
                 model.provider, model.model
             ));
         }
+        if !self.is_busy() {
+            if self.is_agent_pane && self.claim_session(cx) {
+                self.session.provider = Some(self.config.provider.clone());
+                self.session.model.clone_from(&self.config.model);
+                self.session.reasoning.clone_from(&self.config.reasoning);
+                if let Some(store) = &self.session_store {
+                    store.save_session_async(&self.session);
+                }
+            } else {
+                self.persist(None);
+            }
+        }
         cx.notify();
     }
 
@@ -620,24 +662,93 @@ impl Chat {
         self.persist(None);
     }
 
+    pub(crate) fn worktree_target(
+        &self,
+        pane: Option<EntityId>,
+        cx: &App,
+    ) -> Option<(std::path::PathBuf, bool, bool)> {
+        match pane {
+            None => Some((self.cwd().into(), self.is_busy(), self.worktree().is_some())),
+            Some(id) => self
+                .agents
+                .panes
+                .iter()
+                .find(|pane| pane.id() == id)
+                .map(|pane| (pane.cwd(cx), pane.is_busy(cx), pane.worktree(cx).is_some())),
+        }
+    }
+
+    pub(crate) fn worktree_in_use(
+        &self,
+        path: &std::path::Path,
+        skip_chat: bool,
+        skip_pane: Option<EntityId>,
+        cx: &App,
+    ) -> bool {
+        use morpheus::git::worktree::same_path;
+        (!skip_chat && same_path(std::path::Path::new(self.cwd()), path))
+            || self
+                .agents
+                .panes
+                .iter()
+                .any(|pane| Some(pane.id()) != skip_pane && same_path(&pane.cwd(cx), path))
+    }
+
+    pub(crate) fn set_target_worktree_busy(
+        &mut self,
+        pane: Option<EntityId>,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = pane {
+            if let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) {
+                pane.set_worktree_busy(busy, cx);
+            }
+        } else {
+            self.set_worktree_busy(busy, cx);
+        }
+    }
+
+    pub(crate) fn set_target_worktree(
+        &mut self,
+        pane: Option<EntityId>,
+        worktree: Option<PaneWorktree>,
+        config: &AgentConfig,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = pane {
+            if let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) {
+                pane.set_worktree(worktree, cx);
+                self.persist_panes(cx);
+            }
+        } else {
+            self.set_worktree(worktree, &Setup::load(), config, cx);
+        }
+    }
+
     /// Adopt a new shared workspace config without dropping this pane's own
     /// `/cwd` override (used when the desktop rebuilds every pane's config).
     pub(crate) fn apply_workspace(&mut self, config: &Arc<AgentConfig>) {
         self.workspace_cwd = std::path::PathBuf::from(&config.cwd);
-        self.config = if let Some(cwd) = &self.cwd_override {
-            let mut next = (**config).clone();
-            next.cwd = cwd.to_string_lossy().into_owned();
-            Arc::new(next)
-        } else {
-            config.clone()
-        };
+        let mut next = (**config).clone();
+        next.provider.clone_from(&self.config.provider);
+        next.model.clone_from(&self.config.model);
+        next.reasoning.clone_from(&self.config.reasoning);
+        next.base_url = next.local_base_urls.get(&next.provider).cloned();
+        self.config = Arc::new(next);
+        self.refresh_pane_cwd();
     }
 
     /// `/cwd` on the agent pane that currently owns the shared prompt. The
     /// main agent is not a pane: with no target this explains instead of
     /// moving the chat's own directory (which only `/worktree` can do).
-    pub(crate) fn set_focused_pane_cwd(&mut self, args: &str, cx: &mut Context<Self>) {
-        let Some(id) = self.prompt.read(cx).target() else {
+    pub(crate) fn set_focused_pane_cwd(
+        &mut self,
+        pane: Option<EntityId>,
+        args: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = pane else {
             self.toast(
                 Toast::new(
                     "Only agent panes have their own working directory - focus a pane first. \
@@ -651,32 +762,17 @@ impl Chat {
             return;
         };
         self.set_pane_cwd(id, args, cx);
+        self.persist_panes(cx);
     }
 
     /// Apply a `/cwd` tail to one pane (by entity id). The pane's own base
     /// directory resolves a relative path, so `/cwd ../other` is relative to
     /// where the pane is now, not to the workspace.
     pub(crate) fn set_pane_cwd(&mut self, id: EntityId, args: &str, cx: &mut Context<Self>) {
-        use morpheus::agent_cwd::{CwdCommand, display, parse_command, resolve};
-
         let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) else {
             return;
         };
-        let base = std::path::PathBuf::from(pane.cwd(cx));
-        let outcome = match parse_command(Some(args)) {
-            CwdCommand::Show => Ok(format!("cwd: {}", display(&base))),
-            CwdCommand::Reset => {
-                if pane.has_cwd_override(cx) {
-                    pane.set_cwd(None, cx)
-                } else {
-                    Ok(format!("cwd: {} (no override)", display(&base)))
-                }
-            }
-            CwdCommand::Set(raw) => match resolve(&raw, &base) {
-                Ok(path) => pane.set_cwd(Some(path), cx),
-                Err(message) => Err(message),
-            },
-        };
+        let outcome = pane.apply_cwd_command(args, cx);
 
         let (message, variant) = match outcome {
             Ok(message) => (message, ToastVariant::Info),
@@ -693,11 +789,7 @@ impl Chat {
     /// Apply one `/cwd` tail to THIS chat when it runs as an agent pane,
     /// returning the outcome line. Relative paths resolve against the pane's
     /// current directory, like the TUI's command.
-    fn apply_cwd_command(
-        &mut self,
-        args: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<String, String> {
+    fn apply_cwd_command(&mut self, args: &str, cx: &mut Context<Self>) -> Result<String, String> {
         use morpheus::agent_cwd::{CwdCommand, display, parse_command, resolve};
 
         let base = std::path::PathBuf::from(self.cwd());
@@ -736,13 +828,23 @@ impl Chat {
             return Err("The pane is working - run /cwd between messages.".to_string());
         }
         self.cwd_override = cwd;
-        let next = self
-            .cwd_override
-            .clone()
-            .unwrap_or_else(|| self.workspace_cwd.clone());
-        Arc::make_mut(&mut self.config).cwd = next.to_string_lossy().into_owned();
+        self.refresh_pane_cwd();
         cx.notify();
         Ok(())
+    }
+
+    fn refresh_pane_cwd(&mut self) {
+        let next = self
+            .cwd_override
+            .as_ref()
+            .or_else(|| {
+                self.session
+                    .main_agent_worktree
+                    .as_ref()
+                    .map(|tree| &tree.path)
+            })
+            .unwrap_or(&self.workspace_cwd);
+        Arc::make_mut(&mut self.config).cwd = next.to_string_lossy().into_owned();
     }
 
     fn push_text(&mut self, role: MessageRole, text: String) {
@@ -839,6 +941,8 @@ impl Render for Chat {
                 .as_ref()
                 .map(|worktree| format!("Worktree · {}", worktree.branch))
         });
+        let history_actions =
+            !self.is_agent_pane && self.session_store.is_some() && !self.is_busy();
         let transcript = transcript::render(
             &theme,
             &self.session.messages,
@@ -847,6 +951,7 @@ impl Render for Chat {
             #[cfg(feature = "speak")]
             &self.speech.audio,
             &cx.entity().downgrade(),
+            history_actions,
         );
         let feedback = |footer: Div| {
             footer
@@ -880,7 +985,10 @@ impl Render for Chat {
         // the command in whichever prompt serves this pane (the shared one in
         // a split, its own field otherwise), so the user only completes the
         // path. The main chat gets none - `/cwd` is pane-only.
-        let cwd_prompt = self.shared_prompt.clone().unwrap_or_else(|| self.prompt.clone());
+        let cwd_prompt = self
+            .shared_prompt
+            .clone()
+            .unwrap_or_else(|| self.prompt.clone());
         let cwd_button = |label: &str| {
             let target = cwd_prompt.clone();
             button(&theme, "morpheus-pane-cwd", label.to_owned()).on_click(cx.listener(
@@ -914,14 +1022,19 @@ impl Render for Chat {
         } else {
             div()
                 .relative()
-                .children((self.is_agent_pane && self.shared_prompt.is_none()).then(|| {
-                    div().flex().items_center().gap(px(6.)).mb(px(6.)).child(cwd_button(
-                        &format!(
-                            "cwd · {}",
-                            morpheus::agent_cwd::label(std::path::Path::new(&self.config.cwd))
-                        ),
-                    ))
-                }))
+                .children(
+                    (self.is_agent_pane && self.shared_prompt.is_none()).then(|| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .mb(px(6.))
+                            .child(cwd_button(&format!(
+                                "cwd · {}",
+                                morpheus::agent_cwd::label(std::path::Path::new(&self.config.cwd))
+                            )))
+                    }),
+                )
                 .child(self.prompt.clone())
                 .when(!self.is_agent_pane, |editor| {
                     editor.child(self.render_reasoning(&theme, cx))

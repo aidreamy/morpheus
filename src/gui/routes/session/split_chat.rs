@@ -237,6 +237,7 @@ impl Chat {
                 AgentTarget {
                     id: pane.id(),
                     name: pane.name(cx).to_owned(),
+                    external: matches!(pane, AgentPane::External(_)),
                     modes: prompt.agent_modes(),
                     mode: prompt.mode(),
                     busy: pane.is_busy(cx),
@@ -244,7 +245,21 @@ impl Chat {
             });
         self.prompt
             .update(cx, |prompt, cx| prompt.set_target(target, cx));
+        self.refresh_native_commands(cx);
         cx.notify();
+    }
+
+    pub(super) fn refresh_native_commands(&self, cx: &mut Context<Self>) {
+        let pane = self.focused_chat_agent(cx);
+        let commands = pane
+            .map(|pane| pane.native_commands(cx))
+            .unwrap_or_default();
+        let models = pane
+            .and_then(|pane| pane.external_model_option(cx))
+            .is_some();
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.set_native_commands(commands, models, cx)
+        });
     }
 
     pub(super) fn focus_chat_pane(
@@ -254,6 +269,9 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         self.set_prompt_owner(agent, cx);
+        if let Some(pane) = self.focused_chat_agent(cx) {
+            pane.probe_commands(cx);
+        }
         self.agents.chat.reveal(agent);
         self.prompt.read(cx).focus(window);
         cx.notify();

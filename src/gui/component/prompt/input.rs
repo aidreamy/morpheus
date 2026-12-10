@@ -36,10 +36,11 @@ impl Prompt {
         if key.key == "tab"
             && modifiers == Modifiers::none()
             && self.marked.is_none()
-            && self.field.is_none()
+            && (self.field.is_none() || self.agent_modes.is_some())
             && !self.busy()
-            && !self.single_line()
-            && (self.agent_modes.is_some() || self.menu.options(&self.text).is_empty())
+            && self.model_draft.is_none()
+            && (self.mode() == morpheus::harness::Mode::Command && !self.menu.is_forced()
+                || self.menu.options(&self.text).is_empty())
         {
             if !event.is_held {
                 self.cycle_mode_preview(cx);
@@ -60,8 +61,8 @@ impl Prompt {
         if modifiers == Modifiers::none()
             && matches!(key.key.as_str(), "up" | "down")
             && self.marked.is_none()
-            && self.field.is_none()
-            && self.agent_modes.is_none()
+            && (self.field.is_none() || self.agent_modes.is_some())
+            && (self.mode() != morpheus::harness::Mode::Command || self.menu.is_forced())
             && self.menu.move_selection(&self.text, key.key == "down")
         {
             cx.stop_propagation();

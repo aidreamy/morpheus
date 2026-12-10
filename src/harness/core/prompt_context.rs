@@ -40,7 +40,10 @@ impl Harness {
         self.context_manager
             .set_coworkers_block(self.external_agent_cards.clone().or_else(|| {
                 match &self.own_coworker_id {
-                    None => super::agent_coworkers::context_block(),
+                    None => super::agent_coworkers::context_block_for_tools(
+                        !self.disabled_tools.contains("agents_call"),
+                        !self.disabled_tools.contains("agents_worktree"),
+                    ),
                     Some(own_id) => super::agent_coworkers::peer_block(own_id),
                 }
             }));

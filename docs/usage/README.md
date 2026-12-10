@@ -33,6 +33,7 @@ stores the API key; a provider the built-in list does not cover is added under
 
 | Surface | Start it | What it is for |
 | --- | --- | --- |
+| Desktop GUI | `morpheus-gui` | Desktop chat, tabs, agent panes and project settings. Enable the `gui` Cargo feature to build it. |
 | Terminal UI | `morpheus` | The main experience: chat, tools, sessions, `/agents` split panes, settings. |
 | WhatsApp | `morpheus whatsapp` | Talk to the agent from a phone. The terminal only links the device and reports events; messages are answered in the background. |
 | Command line | `morpheus <command>` | Start or resume a session, update, print storage paths, show help. |
@@ -46,6 +47,7 @@ Morpheus is also scriptable through the environment variables listed in
 - [Installation](install.md): installs, build variants, updates, removal, and
   where Morpheus keeps its files.
 - [Command line](cli.md): every flag and command, with examples.
+- [Desktop GUI](gui.md) covers multi-agent workflows and parity with the terminal.
 - [Terminal UI](tui.md): modes, slash commands, keyboard shortcuts,
   multi-agent panes, sessions, context management and appearance.
 - [WhatsApp](whatsapp.md): pairing, who may talk to the agent, and the commands

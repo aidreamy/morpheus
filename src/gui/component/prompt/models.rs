@@ -95,7 +95,7 @@ impl Prompt {
     ) {
         if self.close_models() {
             self.focus(window);
-            window.dispatch_action(Box::new(ChooseModel(model)), cx);
+            window.dispatch_action(Box::new(ChooseModel(model, cx.entity_id())), cx);
             cx.notify();
         }
     }

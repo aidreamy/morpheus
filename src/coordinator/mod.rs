@@ -50,6 +50,7 @@
 //!   `agent_command_map::match_option` (a pure ACP-option resolver currently
 //!   parked under `routes::session`) moves into the library.
 
+pub mod agent_commands;
 pub mod policy;
 pub mod turn;
 pub mod verification;

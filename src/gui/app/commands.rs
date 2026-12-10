@@ -1,21 +1,25 @@
 use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
-use gpui::{AnyView, Context, Entity, EventEmitter, FocusHandle, Subscription, Window, prelude::*};
+use gpui::{
+    AnyView, Context, Entity, EntityId, EventEmitter, FocusHandle, Subscription, Window, prelude::*,
+};
 use morpheus::{
-    ModelEntry, assembly::config::AgentConfig, commands::Command, config, setup::Setup,
-    tools_config::save_tool_call_mode,
+    ModelEntry, agent_profiles::ConfidenceCommand, assembly::config::AgentConfig,
+    commands::Command, config, setup::Setup, tools_config::save_tool_call_mode,
 };
 
 use super::Desktop;
 use crate::{
     component::toast::{Toast, ToastVariant},
+    keymap::{ChooseModel, MessageHistory, RunCommand},
     routes::{
         Saved,
         issues::{Issues, Navigate},
         preferences::Preferences,
         providers::Providers,
         router::Router,
+        session::{Chat, ConfidenceTarget},
         settings::Settings,
     },
     ui::command_dialog::{CommandDialog, Confirmed},
@@ -35,10 +39,14 @@ pub(super) struct ActiveDialog {
 
 fn unavailable(command: Command) -> Option<&'static str> {
     match command {
-        Command::Confidence => Some("External agent panes are available in the terminal."),
-        Command::Undo => Some("Session revert points are available in the terminal."),
         Command::Download => Some("The local model installer is available in the terminal."),
-        Command::Voice => Some("Automatic speech is available in voice-enabled terminal builds."),
+        Command::Voice => {
+            if cfg!(feature = "speak") {
+                None
+            } else {
+                Some("Automatic speech requires a build with voice support.")
+            }
+        }
         Command::Background | Command::Wallpaper | Command::Bell | Command::Spinner => {
             Some("This command controls the terminal interface.")
         }
@@ -56,7 +64,9 @@ fn unavailable(command: Command) -> Option<&'static str> {
         | Command::ToolCall
         | Command::Rename
         | Command::Worktree
-        | Command::Cwd => None,
+        | Command::Cwd
+        | Command::Confidence
+        | Command::Undo => None,
     }
 }
 
@@ -69,6 +79,27 @@ impl Desktop {
         &mut self,
         command: Command,
         args: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_command_for(command, args, None, window, cx);
+    }
+
+    pub(super) fn run_prompt_command(
+        &mut self,
+        command: &RunCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.chats[self.active].read(cx).command_pane(command.2, cx);
+        self.run_command_for(command.0, &command.1, pane, window, cx);
+    }
+
+    fn run_command_for(
+        &mut self,
+        command: Command,
+        args: &str,
+        pane: Option<gpui::EntityId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -86,17 +117,37 @@ impl Desktop {
         }
 
         match (command, args) {
-            (Command::Models, "") => chat.update(cx, |chat, cx| chat.open_models(window, cx)),
-            (Command::Models, args) => self.select_model(args, cx),
-            (Command::Worktree, args) => self.run_worktree(args, window, cx),
-            // `/cwd` is the focused agent PANE's own working-directory move.
-            // The menu only lists it while a pane owns the prompt
-            // (`Menu::set_cwd_allowed`); reaching here without one is
-            // refused with an explanation instead of silently moving the
-            // main agent (which has no such command).
-            (Command::Cwd, args) => chat.update(cx, |chat, cx| {
-                chat.set_focused_pane_cwd(args, cx)
-            }),
+            (Command::Models, "") => {
+                if let Some(chat) = self.morpheus_target(pane, cx) {
+                    chat.update(cx, |chat, cx| chat.open_models(window, cx));
+                } else if let Some(pane) = pane
+                    && let Some(option) = chat.read(cx).external_model_option(pane, cx)
+                {
+                    self.show_dialog(window, cx, |cx| {
+                        CommandDialog::external_models(pane, option, cx)
+                    });
+                }
+            }
+            (Command::Models, args) => {
+                if let Some(chat) = self.morpheus_target(pane, cx) {
+                    self.select_model(&chat, args, cx);
+                } else if let Some(pane) = pane
+                    && let Some(option) = chat.read(cx).external_model_option(pane, cx)
+                    && let Err(message) = chat.update(cx, |chat, cx| {
+                        chat.select_external_model(pane, &option.id, args, cx)
+                    })
+                {
+                    self.toast_active(
+                        Toast::new(message, ToastVariant::Warning).title("Agent model"),
+                        cx,
+                    );
+                }
+            }
+            (Command::Worktree, args) => self.run_worktree(args, pane, window, cx),
+            (Command::Cwd, args) => {
+                chat.update(cx, |chat, cx| chat.set_focused_pane_cwd(pane, args, cx))
+            }
+            (Command::Confidence, args) => self.run_confidence(args, pane, window, cx),
             (Command::Agents, args) => {
                 chat.update(cx, |chat, cx| chat.open_agents(args, window, cx))
             }
@@ -121,8 +172,18 @@ impl Desktop {
                 self.show_dialog(window, cx, |cx| CommandDialog::themes(current, cx));
             }
             (Command::New, _) => self.open_chat(window, cx),
-            (Command::Compact, _) => chat.update(cx, |chat, cx| chat.compact(cx)),
-            (Command::Export, _) => chat.update(cx, |chat, cx| chat.export(cx)),
+            (Command::Compact | Command::Export, _) => {
+                if let Some(chat) = self.morpheus_target(pane, cx) {
+                    chat.update(cx, |chat, cx| {
+                        if command == Command::Compact {
+                            chat.compact(cx)
+                        } else {
+                            chat.export(cx)
+                        }
+                    });
+                }
+            }
+            (Command::Undo, _) => self.open_undo(window, cx),
             (Command::Router, _) => {
                 let view = cx.new(Router::new);
                 view.read(cx).focus(window, cx);
@@ -149,6 +210,32 @@ impl Desktop {
                 let mode = chat.read(cx).tool_call_mode();
                 self.show_dialog(window, cx, |cx| CommandDialog::tool_call(mode, cx));
             }
+            (Command::Voice, _) => {
+                let mut setup = Setup::load();
+                setup.voice.auto_generate = !setup.voice.auto_generate;
+                let toast = if setup.save() {
+                    self.reload_configuration(&setup, cx);
+                    Toast::new(
+                        if setup.voice.auto_generate {
+                            "Automatic speech enabled."
+                        } else {
+                            "Automatic speech disabled."
+                        },
+                        ToastVariant::Info,
+                    )
+                } else {
+                    Toast::new(
+                        "Could not save automatic speech settings.",
+                        ToastVariant::Warning,
+                    )
+                };
+                self.toast_active(
+                    toast
+                        .title("Voice")
+                        .duration(std::time::Duration::from_secs(4)),
+                    cx,
+                );
+            }
             (Command::Rename, _) => {
                 let title = chat.read(cx).title().to_owned();
                 self.show_dialog(window, cx, |cx| CommandDialog::rename(title, cx));
@@ -157,8 +244,115 @@ impl Desktop {
         }
     }
 
-    fn select_model(&mut self, args: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_message_history(
+        &mut self,
+        action: &MessageHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let chat = &self.chats[self.active];
+        if chat.entity_id() == action.0 && chat.read(cx).has_checkpoint(&action.1) {
+            self.show_dialog(window, cx, |cx| {
+                CommandDialog::history_actions(action.1.clone(), cx)
+            });
+        }
+    }
+
+    fn open_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.chats[self.active].clone();
+        let versions = chat.read(cx).undo_versions();
+        if versions.is_empty() {
+            self.toast_active(
+                Toast::new("No session reverts to undo.", ToastVariant::Info)
+                    .title("Restore session")
+                    .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
+            return;
+        }
+        self.show_dialog(window, cx, |cx| CommandDialog::undo_versions(versions, cx));
+    }
+
+    fn run_confidence(
+        &mut self,
+        args: &str,
+        pane: Option<gpui::EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = self.chats[self.active].clone();
+        let targets = chat.read(cx).confidence_targets(cx);
+        let parsed = ConfidenceCommand::parse(args);
+        let result = match parsed {
+            Ok(ConfidenceCommand::Show(None)) if targets.is_empty() => {
+                Err("Add an external agent with /agents first.")
+            }
+            Ok(ConfidenceCommand::Show(None)) => {
+                let target = targets
+                    .iter()
+                    .find(|target| Some(target.pane) == pane)
+                    .or_else(|| (targets.len() == 1).then(|| &targets[0]));
+                if let Some(target) = target {
+                    self.open_confidence(target.clone(), window, cx);
+                } else {
+                    self.show_dialog(window, cx, |cx| {
+                        CommandDialog::confidence_targets(targets, cx)
+                    });
+                }
+                Ok(())
+            }
+            Ok(command) => {
+                let id = match &command {
+                    ConfidenceCommand::Show(Some(id)) => id,
+                    ConfidenceCommand::Set { agent, .. } => agent,
+                    ConfidenceCommand::Show(None) => unreachable!(),
+                };
+                match targets
+                    .into_iter()
+                    .find(|target| target.profile.id.eq_ignore_ascii_case(id))
+                {
+                    Some(target) => match command {
+                        ConfidenceCommand::Set { level, .. } => {
+                            chat.update(cx, |chat, cx| chat.save_confidence(&target, level, cx))
+                        }
+                        ConfidenceCommand::Show(_) => {
+                            self.open_confidence(target, window, cx);
+                            Ok(())
+                        }
+                    },
+                    None => Err("Choose an external agent by its ID from /confidence."),
+                }
+            }
+            Err(message) => Err(message),
+        };
+        if let Err(message) = result {
+            self.toast_active(
+                Toast::new(message, ToastVariant::Warning)
+                    .title("Confidence")
+                    .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
+        }
+    }
+
+    fn open_confidence(
+        &mut self,
+        target: ConfidenceTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_dialog(window, cx, |cx| CommandDialog::confidence(target, cx));
+    }
+
+    fn morpheus_target(&self, pane: Option<EntityId>, cx: &gpui::App) -> Option<Entity<Chat>> {
+        let chat = &self.chats[self.active];
+        match pane {
+            Some(id) => chat.read(cx).morpheus_pane(id),
+            None => Some(chat.clone()),
+        }
+    }
+
+    fn select_model(&mut self, chat: &Entity<Chat>, args: &str, cx: &mut Context<Self>) {
         let mut words = args.split_whitespace();
         let model = match (words.next(), words.next(), words.next()) {
             (Some("auto"), None, None) => ModelEntry {
@@ -213,11 +407,15 @@ impl Desktop {
 
     pub(super) fn choose_model(
         &mut self,
-        model: ModelEntry,
+        action: &ChooseModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let chat = &self.chats[self.active];
+        let pane = self.chats[self.active].read(cx).command_pane(action.1, cx);
+        let Some(chat) = self.morpheus_target(pane, cx) else {
+            return;
+        };
+        let model = action.0.clone();
         let levels = if model.provider.is_empty() {
             config::auto_reasoning_levels()
         } else if config::model_supports_reasoning(&model.model) {
@@ -236,7 +434,7 @@ impl Desktop {
             })
             .flatten();
         self.show_dialog(window, cx, |cx| {
-            CommandDialog::reasoning(model, levels, current, cx)
+            CommandDialog::reasoning(pane, model, levels, current, cx)
         });
     }
 
@@ -368,8 +566,13 @@ impl Desktop {
         });
         let return_focus = view
             .read(cx)
-            .is_shortcuts()
-            .then(|| window.focused(cx))
+            .restore_focus()
+            .then(|| {
+                self.dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.return_focus.clone())
+                    .or_else(|| window.focused(cx))
+            })
             .flatten();
         view.read(cx).focus(window, cx);
         self.dialog = Some(ActiveDialog {
@@ -406,8 +609,18 @@ impl Desktop {
                 cx.refresh_windows();
             }
             Confirmed::Rename(title) => chat.update(cx, |chat, cx| chat.rename(title.clone(), cx)),
-            Confirmed::Model(model, effort) => {
-                chat.update(cx, |chat, cx| chat.apply_model(model, effort.clone(), cx));
+            Confirmed::Model(pane, model, effort) => {
+                if let Some(chat) = self.morpheus_target(*pane, cx) {
+                    chat.update(cx, |chat, cx| chat.apply_model(model, effort.clone(), cx));
+                }
+            }
+            Confirmed::ExternalModel(pane, option, value) => {
+                if let Err(error) = chat.update(cx, |chat, cx| {
+                    chat.select_external_model(*pane, option, value, cx)
+                }) {
+                    view.update(cx, |view, cx| view.feedback(&error, cx));
+                    return;
+                }
             }
             Confirmed::ToolCall(mode) => {
                 let mut setup = Setup::load();
@@ -430,6 +643,51 @@ impl Desktop {
                         cx,
                     )
                 });
+            }
+            Confirmed::RevertMessage(message) => {
+                if let Err(error) =
+                    chat.update(cx, |chat, cx| chat.revert_message(message, window, cx))
+                {
+                    view.update(cx, |view, cx| view.feedback(error, cx));
+                    return;
+                }
+            }
+            Confirmed::RestoreVersion(version) => {
+                if let Err(error) = chat.update(cx, |chat, cx| chat.restore_version(version, cx)) {
+                    view.update(cx, |view, cx| view.feedback(error, cx));
+                    return;
+                }
+            }
+            Confirmed::ForkMessage(message) => {
+                match chat.read(cx).fork_message(message) {
+                    Ok((store, session, context)) => {
+                        let chat = cx.new(|cx| {
+                            crate::routes::session::Chat::resume(
+                                self.config.clone(),
+                                store,
+                                session,
+                                context,
+                                cx,
+                            )
+                        });
+                        self.add_chat(chat, cx);
+                        self.activate(self.chats.len() - 1, window, cx);
+                    }
+                    Err(error) => view.update(cx, |view, cx| view.feedback(error, cx)),
+                }
+                return;
+            }
+            Confirmed::ConfidenceTarget(target) => {
+                self.open_confidence(target.clone(), window, cx);
+                return;
+            }
+            Confirmed::ConfidenceLevel(target, level) => {
+                if let Err(message) =
+                    chat.update(cx, |chat, cx| chat.save_confidence(target, *level, cx))
+                {
+                    view.update(cx, |view, cx| view.feedback(message, cx));
+                    return;
+                }
             }
             Confirmed::DeleteSessions(ids) => self.delete_history_sessions(ids.clone(), cx),
             Confirmed::DeleteFile(path) => self.delete_explorer_path(path.clone(), cx),

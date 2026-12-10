@@ -32,6 +32,8 @@ pub enum AgentPaneRef {
         /// The pane's OWN harness mode, when the user gave it one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<crate::harness::Mode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance_id: Option<String>,
     },
     /// A freshly picked pane that never ran yet: just the agent name. The
     /// next turn creates a new session and the pane promotes to `Bound`.
@@ -55,6 +57,8 @@ pub enum AgentPaneRef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<crate::git::worktree::PaneWorktree>,
         mode: crate::harness::Mode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance_id: Option<String>,
     },
     /// A pane with a durable agent context: `session_id` is the ACP session
     /// id the pane resumes on its next dispatch (its independent instance -
@@ -135,6 +139,17 @@ impl AgentPaneRef {
         }
     }
 
+    /// Stable profile identity for preferences recorded before a model is known.
+    #[must_use]
+    pub fn instance_id(&self) -> Option<&str> {
+        match self {
+            Self::WithMode { instance_id, .. } | Self::WithCwd { instance_id, .. } => {
+                instance_id.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     /// The worktree the pane is pinned to, when isolated. `None` for a
     /// name-only pane and for a [bound](Self::Bound) pane written before
     /// worktrees existed (the `#[serde(default)]` field loads as `None`
@@ -178,6 +193,7 @@ impl AgentPaneRef {
                 session_id: Some(session_id),
                 worktree,
                 mode: self.mode(),
+                instance_id: self.instance_id().map(str::to_owned),
             };
         }
         match self.mode() {
@@ -186,6 +202,7 @@ impl AgentPaneRef {
                 session_id: Some(session_id),
                 worktree,
                 mode,
+                instance_id: self.instance_id().map(str::to_owned),
             },
             None => Self::Bound {
                 agent: self.agent().to_string(),
@@ -208,6 +225,7 @@ impl AgentPaneRef {
                 session_id: self.session_id().map(str::to_string),
                 worktree: self.worktree().cloned(),
                 mode: self.mode(),
+                instance_id: self.instance_id().map(str::to_owned),
             };
         }
         if let Some(mode) = self.mode() {
@@ -216,6 +234,7 @@ impl AgentPaneRef {
                 session_id: self.session_id().map(str::to_string),
                 worktree: self.worktree().cloned(),
                 mode,
+                instance_id: self.instance_id().map(str::to_owned),
             };
         }
         if let Some(session_id) = self.session_id() {
@@ -975,6 +994,7 @@ mod tests {
             session_id: Some("sess-7".to_string()),
             worktree: None,
             mode: Some(crate::harness::Mode::Ask),
+            instance_id: Some("test-pane-7".into()),
         };
         let json = serde_json::to_string(&pinned).expect("serialize");
         assert!(json.contains("\"cwd\""), "{json:?}");
@@ -989,6 +1009,11 @@ mod tests {
         assert_eq!(cleared.cwd(), None);
         assert_eq!(cleared.session_id(), Some("sess-7"));
         assert_eq!(cleared.mode(), Some(crate::harness::Mode::Ask));
+        assert_eq!(cleared.instance_id(), Some("test-pane-7"));
+        assert_eq!(
+            cleared.bound_to("sess-8".into(), None).instance_id(),
+            Some("test-pane-7")
+        );
 
         // Legacy bound bytes still land in `Bound` (no cwd key).
         let legacy = serde_json::from_str::<AgentPaneRef>(r#"{"agent":"claude","session_id":"s"}"#)

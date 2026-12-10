@@ -1,4 +1,7 @@
-use gpui::{Div, ScrollHandle, SharedString, Stateful, div, prelude::*, px, relative};
+use gpui::{
+    Div, FontWeight, MouseButton, ScrollHandle, SharedString, Stateful, div, prelude::*, px,
+    relative,
+};
 use morpheus::types::{Message, MessageRole, Part};
 
 use super::{CONTENT_PADDING, CONTENT_WIDTH, tool_render};
@@ -11,6 +14,7 @@ pub(super) fn render(
     cache: &mut tool_render::Cache,
     #[cfg(feature = "speak")] audio: &std::collections::HashMap<String, super::speech::Audio>,
     chat: &gpui::WeakEntity<super::Chat>,
+    history_actions: bool,
 ) -> Stateful<Div> {
     // Use the previous layout to tell whether the reader is following the end.
     // GPUI then resolves the new bottom after laying out the text and footer.
@@ -22,7 +26,7 @@ pub(super) fn render(
         theme,
         scroll,
         messages.iter().filter_map(|entry| {
-            let body = message(theme, entry, chat, cache)?;
+            let body = message(theme, entry, chat, cache, history_actions)?;
             #[cfg(feature = "speak")]
             let body = body.children(audio.get(&entry.id).map(|audio| {
                 let chat = chat.clone();
@@ -70,6 +74,7 @@ fn message(
     message: &Message,
     chat: &gpui::WeakEntity<super::Chat>,
     cache: &mut tool_render::Cache,
+    history_actions: bool,
 ) -> Option<Stateful<Div>> {
     let mut blocks = Vec::new();
     let mut text = String::new();
@@ -151,6 +156,40 @@ fn message(
             .flex_col()
             .gap(px(10.))
             .children(blocks)
+            .when(
+                history_actions && message.role == MessageRole::User,
+                |entry| {
+                    let message = message.id.clone();
+                    let chat = chat.entity_id();
+                    entry
+                        .on_mouse_down(MouseButton::Right, {
+                            let message = message.clone();
+                            move |_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::keymap::MessageHistory(chat, message.clone())),
+                                    cx,
+                                )
+                            }
+                        })
+                        .child(
+                            div().flex().justify_end().child(
+                                crate::ui::button(theme, "history-actions", "⋯")
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted)
+                                    .on_click(move |_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(crate::keymap::MessageHistory(
+                                                chat,
+                                                message.clone(),
+                                            )),
+                                            cx,
+                                        )
+                                    }),
+                            ),
+                        )
+                },
+            )
     })
 }
 

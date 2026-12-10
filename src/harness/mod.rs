@@ -8,6 +8,7 @@ pub mod agent_instance;
 pub mod agent_mode;
 pub mod background;
 pub mod checkup;
+pub mod command;
 pub mod context;
 pub mod core;
 pub mod correction_memory;

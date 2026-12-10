@@ -1,4 +1,4 @@
-use gpui::{Action, App, KeyBinding, actions};
+use gpui::{Action, App, EntityId, KeyBinding, actions};
 use morpheus::{ModelEntry, commands::Command};
 
 use crate::{left_panel, routes::session::PanelView};
@@ -45,15 +45,19 @@ pub(crate) struct FocusAgentPane(pub(crate) usize);
 
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = desktop, no_json)]
-pub(crate) struct RunCommand(pub(crate) Command, pub(crate) String);
+pub(crate) struct RunCommand(pub(crate) Command, pub(crate) String, pub(crate) EntityId);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct MessageHistory(pub(crate) gpui::EntityId, pub(crate) String);
 
 #[derive(Clone, Action)]
 #[action(namespace = desktop, no_json)]
-pub(crate) struct ChooseModel(pub(crate) ModelEntry);
+pub(crate) struct ChooseModel(pub(crate) ModelEntry, pub(crate) EntityId);
 
 impl PartialEq for ChooseModel {
     fn eq(&self, other: &Self) -> bool {
-        self.0.provider == other.0.provider && self.0.model == other.0.model
+        self.0.provider == other.0.provider && self.0.model == other.0.model && self.1 == other.1
     }
 }
 
@@ -103,7 +107,10 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
             ("Ctrl+Backspace", "Delete the word before the caret"),
             ("Ctrl+← / Ctrl+→", "Move the caret by word"),
             ("Ctrl+C", "Copy the selection or clear the prompt"),
-            ("Ctrl+V", "Paste text, or attach a copied image or image path"),
+            (
+                "Ctrl+V",
+                "Paste text, or attach a copied image or image path",
+            ),
         ],
     },
     ShortcutGroup {

@@ -5,12 +5,13 @@ use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, FontWeight, Modifiers, ScrollHandle, Window,
     div, prelude::*, px,
 };
-use morpheus::ModelEntry;
+use morpheus::{ModelEntry, agent_profiles::Confidence};
 
 use super::button;
 use crate::{
     component::prompt::{Prompt, Submitted},
     keymap::SHORTCUTS,
+    routes::session::ConfidenceTarget,
     theme::{self, Theme},
 };
 
@@ -19,7 +20,13 @@ pub(crate) enum Confirmed {
     Rename(String),
     Theme(String),
     ToolCall(ToolCallMode),
-    Model(ModelEntry, Option<String>),
+    RevertMessage(String),
+    RestoreVersion(String),
+    ForkMessage(String),
+    ConfidenceTarget(ConfidenceTarget),
+    ConfidenceLevel(ConfidenceTarget, Option<Confidence>),
+    Model(Option<gpui::EntityId>, ModelEntry, Option<String>),
+    ExternalModel(gpui::EntityId, String, String),
     DeleteSessions(Vec<String>),
     DeleteFile(PathBuf),
     Close,
@@ -136,7 +143,116 @@ impl CommandDialog {
         )
     }
 
+    pub(crate) fn history_actions(message: String, cx: &mut Context<Self>) -> Self {
+        let items = vec![
+            Choice {
+                label: "Revert to before this message".into(),
+                detail: Some("The prior session state can be restored with /undo."),
+                value: Confirmed::RevertMessage(message.clone()),
+            },
+            Choice {
+                label: "Fork through this message".into(),
+                detail: Some("Open a new tab with the history up to this point."),
+                value: Confirmed::ForkMessage(message),
+            },
+        ];
+        Self::choices("Message history", items, None, cx)
+    }
+
+    pub(crate) fn undo_versions(versions: Vec<(String, String)>, cx: &mut Context<Self>) -> Self {
+        let items = versions
+            .into_iter()
+            .rev()
+            .map(|(version, prompt)| Choice {
+                label: if prompt.is_empty() {
+                    version.clone()
+                } else {
+                    format!("{version} · {prompt}")
+                },
+                detail: None,
+                value: Confirmed::RestoreVersion(version),
+            })
+            .collect();
+        Self::choices("Restore session", items, None, cx)
+    }
+
+    pub(crate) fn confidence_targets(
+        targets: Vec<ConfidenceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let items = targets
+            .into_iter()
+            .map(|target| Choice {
+                label: target.profile.summary(),
+                detail: None,
+                value: Confirmed::ConfidenceTarget(target),
+            })
+            .collect();
+        Self::choices("Agent confidence", items, None, cx)
+    }
+
+    pub(crate) fn confidence(target: ConfidenceTarget, cx: &mut Context<Self>) -> Self {
+        let current = target.profile.confidence;
+        let levels = std::iter::once(None).chain(Confidence::ALL.into_iter().map(Some));
+        let mut selected = 0;
+        let items = levels
+            .enumerate()
+            .map(|(index, level)| {
+                if current == level {
+                    selected = index;
+                }
+                let label = level.map_or("Unrated", Confidence::label);
+                Choice {
+                    label: label.to_owned(),
+                    detail: None,
+                    value: Confirmed::ConfidenceLevel(target.clone(), level),
+                }
+            })
+            .collect();
+        let mut dialog = Self::choices("Confidence", items, Some(selected), cx);
+        dialog.feedback = Some(target.profile.summary());
+        dialog
+    }
+
+    pub(crate) fn restore_focus(&self) -> bool {
+        self.is_shortcuts()
+            || matches!(
+                self.title,
+                "Agent confidence"
+                    | "Confidence"
+                    | "Reasoning effort"
+                    | "Worktrees"
+                    | "Agent model"
+            )
+    }
+
+    pub(crate) fn external_models(
+        pane: gpui::EntityId,
+        option: morpheus_agents::events::AgentConfigOption,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let current = option
+            .values
+            .iter()
+            .position(|item| item.value == option.current);
+        let items = option
+            .values
+            .into_iter()
+            .map(|item| Choice {
+                label: if item.name.is_empty() {
+                    item.value.clone()
+                } else {
+                    item.name
+                },
+                detail: None,
+                value: Confirmed::ExternalModel(pane, option.id.clone(), item.value),
+            })
+            .collect();
+        Self::choices("Agent model", items, current, cx)
+    }
+
     pub(crate) fn reasoning(
+        pane: Option<gpui::EntityId>,
         model: ModelEntry,
         levels: Vec<String>,
         current: Option<usize>,
@@ -151,7 +267,7 @@ impl CommandDialog {
                     level.clone()
                 },
                 detail: None,
-                value: Confirmed::Model(model.clone(), (level != "default").then_some(level)),
+                value: Confirmed::Model(pane, model.clone(), (level != "default").then_some(level)),
             })
             .collect();
         Self::choices("Reasoning effort", items, current, cx)
@@ -201,11 +317,10 @@ impl CommandDialog {
         } else {
             ("Delete file?", "file")
         };
-        let name = path
-            .file_name()
-            .map_or_else(|| path.to_string_lossy().into_owned(), |name| {
-                name.to_string_lossy().into_owned()
-            });
+        let name = path.file_name().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
         let detail = format!("Permanently delete the {kind} “{name}”. This cannot be undone.");
         Self::new(title, Body::DeleteFile { path, detail }, cx)
     }

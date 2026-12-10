@@ -1,10 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use gpui::{Context, Window};
+use gpui::{Context, EntityId, Window};
 use morpheus::{
     assembly::agent_runtime,
     git::worktree::{self, AssignedBy, Binding, WorktreeCommand, parse_worktree_command},
-    setup::Setup,
 };
 
 use super::Desktop;
@@ -14,16 +13,25 @@ use crate::{
 };
 
 impl Desktop {
-    pub(super) fn run_worktree(&mut self, args: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_worktree(
+        &mut self,
+        args: &str,
+        pane: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let chat = self.chats[self.active].clone();
+        let Some((cwd, busy, pinned)) = chat.read(cx).worktree_target(pane, cx) else {
+            return;
+        };
         let command = if args.is_empty() {
             Some(WorktreeCommand::List)
         } else {
             parse_worktree_command(Some(args))
         };
         match command {
-            Some(WorktreeCommand::List) => self.list_worktrees(window, cx),
-            Some(_) if chat.read(cx).is_busy() => {
+            Some(WorktreeCommand::List) => self.list_worktrees(cwd, window, cx),
+            Some(_) if busy => {
                 chat.update(cx, |chat, cx| {
                     chat.toast(
                         Toast::new(
@@ -38,11 +46,15 @@ impl Desktop {
             }
             Some(WorktreeCommand::Exit) => {
                 chat.update(cx, |chat, cx| {
-                    if chat.worktree().is_some() {
-                        chat.set_worktree(None, &Setup::load(), &self.config, cx);
+                    if pinned {
+                        chat.set_target_worktree(pane, None, &self.config, cx);
+                        let next = chat
+                            .worktree_target(pane, cx)
+                            .map(|(cwd, _, _)| cwd)
+                            .unwrap_or(cwd);
                         chat.toast(
                             Toast::new(
-                                format!("Working directory restored to {}.", chat.cwd()),
+                                format!("Working directory is {}.", next.display()),
                                 ToastVariant::Info,
                             )
                             .title("Worktree")
@@ -52,7 +64,7 @@ impl Desktop {
                     } else {
                         chat.toast(
                             Toast::new(
-                                "The main agent is not in a worktree.",
+                                "This agent has no worktree binding.",
                                 ToastVariant::Warning,
                             )
                             .title("Worktree")
@@ -63,7 +75,7 @@ impl Desktop {
                 });
             }
             Some(WorktreeCommand::Add { path, branch }) => {
-                self.attach_worktree(path.map(PathBuf::from), branch, cx);
+                self.attach_worktree(pane, path.map(PathBuf::from), branch, cx);
             }
             None => chat.update(cx, |chat, cx| {
                 chat.toast(
@@ -80,8 +92,7 @@ impl Desktop {
         }
     }
 
-    fn list_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = PathBuf::from(self.chats[self.active].read(cx).cwd());
+    fn list_worktrees(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let repo = PathBuf::from(&self.config.cwd);
         let dialog = self
             .show_dialog(window, cx, CommandDialog::worktrees)
@@ -114,10 +125,16 @@ impl Desktop {
         .detach();
     }
 
-    fn attach_worktree(&mut self, path: Option<PathBuf>, branch: String, cx: &mut Context<Self>) {
+    fn attach_worktree(
+        &mut self,
+        pane: Option<EntityId>,
+        path: Option<PathBuf>,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) {
         let repo = PathBuf::from(&self.config.cwd);
         let owner = &self.chats[self.active];
-        owner.update(cx, |chat, cx| chat.set_worktree_busy(true, cx));
+        owner.update(cx, |chat, cx| chat.set_target_worktree_busy(pane, true, cx));
         let owner = owner.downgrade();
         let worker = agent_runtime().spawn_blocking(move || {
             worktree::create_or_adopt(&repo, &branch, path.as_deref(), AssignedBy::User)
@@ -128,19 +145,26 @@ impl Desktop {
                 let Some(owner) = owner.upgrade() else {
                     return;
                 };
+                if owner.read(cx).worktree_target(pane, cx).is_none() {
+                    return;
+                }
                 let config = &desktop.config;
                 let (message, variant) = match result {
                     Ok(Ok((worktree, _)))
                         if desktop.chats.iter().any(|chat| {
-                            chat != &owner
-                                && worktree::same_path(
-                                    Path::new(chat.read(cx).cwd()),
-                                    &worktree.path,
-                                )
+                            chat.read(cx).worktree_in_use(
+                                &worktree.path,
+                                chat == &owner && pane.is_none(),
+                                pane.filter(|_| chat == &owner),
+                                cx,
+                            )
                         }) =>
                     {
                         (
-                            format!("Another chat is already using {}.", worktree.path.display()),
+                            format!(
+                                "Another agent is already using {}.",
+                                worktree.path.display()
+                            ),
                             ToastVariant::Warning,
                         )
                     }
@@ -155,7 +179,7 @@ impl Desktop {
                         let message =
                             format!("{action} {} · {}", worktree.branch, worktree.path.display());
                         owner.update(cx, |chat, cx| {
-                            chat.set_worktree(Some(worktree), &Setup::load(), config, cx)
+                            chat.set_target_worktree(pane, Some(worktree), config, cx)
                         });
                         (message, ToastVariant::Info)
                     }
@@ -169,7 +193,7 @@ impl Desktop {
                     ),
                 };
                 owner.update(cx, |chat, cx| {
-                    chat.set_worktree_busy(false, cx);
+                    chat.set_target_worktree_busy(pane, false, cx);
                     chat.toast(
                         Toast::new(message, variant)
                             .title("Worktree")

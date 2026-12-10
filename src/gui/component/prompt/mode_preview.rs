@@ -70,11 +70,21 @@ impl PreviewState {
     }
 }
 
-pub(super) fn next(mode: Mode) -> Mode {
+pub(super) const PANE_MODES: &[Mode] = &[Mode::Build, Mode::Ask, Mode::Yolo];
+
+pub(super) fn pane_mode(mode: Mode) -> Mode {
+    match mode {
+        Mode::Build | Mode::Ask | Mode::Yolo => mode,
+        Mode::Manager | Mode::Command => Mode::Yolo,
+    }
+}
+
+pub(super) fn next(mode: Mode, has_panes: bool) -> Mode {
     match mode {
         Mode::Build => Mode::Ask,
         Mode::Ask => Mode::Yolo,
         Mode::Yolo => Mode::Manager,
+        Mode::Manager if !has_panes => Mode::Command,
         Mode::Manager => Mode::Build,
         Mode::Command => Mode::Build,
     }
@@ -174,9 +184,14 @@ mod tests {
 
     #[test]
     fn cycle_only_visits_supported_modes() {
-        assert_eq!(next(Mode::Build), Mode::Ask);
-        assert_eq!(next(Mode::Ask), Mode::Yolo);
-        assert_eq!(next(Mode::Yolo), Mode::Manager);
-        assert_eq!(next(Mode::Manager), Mode::Build);
+        assert_eq!(next(Mode::Build, false), Mode::Ask);
+        assert_eq!(next(Mode::Ask, false), Mode::Yolo);
+        assert_eq!(next(Mode::Yolo, true), Mode::Manager);
+        assert_eq!(next(Mode::Manager, true), Mode::Build);
+        assert_eq!(next(Mode::Manager, false), Mode::Command);
+        assert_eq!(next(Mode::Command, false), Mode::Build);
+        assert_eq!(pane_mode(Mode::Manager), Mode::Yolo);
+        assert_eq!(pane_mode(Mode::Command), Mode::Yolo);
+        assert!(!PANE_MODES.contains(&Mode::Manager));
     }
 }

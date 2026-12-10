@@ -12,7 +12,10 @@ pub(super) use types::RightPanelState;
 pub(crate) use types::View;
 
 use gpui::{Context, Div, Pixels, Stateful, Window, div, prelude::*, px};
-use morpheus::types::{Message, Part, ToolPart};
+use morpheus::{
+    harness::agent_coworkers::{self, TaskStatus},
+    types::{Message, Part, ToolPart},
+};
 
 use super::{Chat, tool_render};
 use crate::{
@@ -111,6 +114,36 @@ pub(super) fn render(
                 .track_focus(&state.bash_focus)
                 .child(heading(theme, "Bash", bash::render(theme, chat, cx))),
         );
+    }
+    let tasks = chat.coworkers.scope(agent_coworkers::task_list);
+    if (view == View::Todo || overview) && !tasks.is_empty() {
+        body = body.child(heading(
+            theme,
+            "Shared tasks",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(tasks.into_iter().map(|task| {
+                    let status = match task.status {
+                        TaskStatus::Pending => "Pending",
+                        TaskStatus::InProgress => "In progress",
+                        TaskStatus::Completed => "Completed",
+                        TaskStatus::Blocked => "Blocked",
+                    };
+                    let metadata = if let Some(owner) = task.owner {
+                        format!("{status} · {owner}")
+                    } else {
+                        status.to_owned()
+                    };
+                    div().flex().flex_col().gap(px(2.)).child(task.title).child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted)
+                            .child(metadata),
+                    )
+                })),
+        ));
     }
     if view == View::Todo || (overview && latest.is_some()) {
         let todo = latest

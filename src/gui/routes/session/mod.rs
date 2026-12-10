@@ -18,8 +18,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use aiface::connector::ToolCallMode;
 use gpui::{
-    App, Div, Entity, EntityId, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window, div,
-    prelude::*, px, relative,
+    App, Div, Entity, EntityId, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window,
+    deferred, div, prelude::*, px, relative,
 };
 use morpheus::types::{Message, MessageRole, Part, Session, TextPart, now_ms};
 use morpheus::{
@@ -28,6 +28,7 @@ use morpheus::{
 };
 
 use crate::{
+    component::mini_explorer::{ExplorerEvent, MiniExplorer},
     component::prompt::{ModeChanged, Prompt, Submitted},
     component::toast::{Toast, ToastVariant},
     keymap::{
@@ -88,6 +89,8 @@ pub(crate) struct Chat {
     _prompt_submission: Subscription,
     _prompt_mode: Subscription,
     shared_prompt: Option<Entity<Prompt>>,
+    /// The folder picker opened by the pane footer's `/cwd` button.
+    cwd_explorer: Option<(Entity<MiniExplorer>, Subscription)>,
     config: Arc<AgentConfig>,
     changing_worktree: bool,
     session: Session,
@@ -172,6 +175,7 @@ impl Chat {
             _prompt_submission: prompt_submission,
             _prompt_mode: prompt_mode,
             shared_prompt: None,
+            cwd_explorer: None,
             workspace_cwd: std::path::PathBuf::from(&config.cwd),
             cwd_override: None,
             config,
@@ -739,6 +743,41 @@ impl Chat {
         self.refresh_pane_cwd();
     }
 
+    /// Open the folder picker for the agent pane that owns the shared prompt.
+    /// Picking a folder applies it as that pane's `/cwd`, the same path the
+    /// typed command takes.
+    pub(super) fn open_cwd_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.focused_chat_agent(cx).map(|pane| pane.cwd(cx)) else {
+            return;
+        };
+        let explorer = cx.new(|cx| MiniExplorer::new(start, cx));
+        let events = cx.subscribe_in(
+            &explorer,
+            window,
+            |chat, _, event, window, cx| match event {
+                ExplorerEvent::Picked(path) => {
+                    let id = chat.focused_chat_agent(cx).map(|pane| pane.id());
+                    chat.close_cwd_explorer(window, cx);
+                    if let Some(id) = id {
+                        let path = path.to_string_lossy().into_owned();
+                        chat.set_focused_pane_cwd(Some(id), &path, cx);
+                    }
+                }
+                ExplorerEvent::Dismissed => chat.close_cwd_explorer(window, cx),
+            },
+        );
+        explorer.read(cx).focus(window, cx);
+        self.cwd_explorer = Some((explorer, events));
+        cx.notify();
+    }
+
+    pub(super) fn close_cwd_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cwd_explorer.take().is_some() {
+            self.focus_prompt(window, cx);
+            cx.notify();
+        }
+    }
+
     /// `/cwd` on the agent pane that currently owns the shared prompt. The
     /// main agent is not a pane: with no target this explains instead of
     /// moving the chat's own directory (which only `/worktree` can do).
@@ -981,33 +1020,12 @@ impl Render for Chat {
                         .child(status)
                 }))
         };
-        // The `/cwd` button lives in the PANE's footer: clicking it starts
-        // the command in whichever prompt serves this pane (the shared one in
-        // a split, its own field otherwise), so the user only completes the
-        // path. The main chat gets none - `/cwd` is pane-only.
-        let cwd_prompt = self
-            .shared_prompt
-            .clone()
-            .unwrap_or_else(|| self.prompt.clone());
-        let cwd_button = |label: &str| {
-            let target = cwd_prompt.clone();
-            button(&theme, "morpheus-pane-cwd", label.to_owned()).on_click(cx.listener(
-                move |_, _, window, cx| {
-                    target.update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
-                    target.read(cx).focus(window);
-                },
-            ))
-        };
         let prompt = if compact {
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .child(div().min_w_0().flex_1().child(self.prompt.clone()))
-                .child(cwd_button(&format!(
-                    "cwd · {}",
-                    morpheus::agent_cwd::label(std::path::Path::new(&self.config.cwd))
-                )))
                 .child(if self.turn.is_some() {
                     button(&theme, "stop-morpheus-pane", "Stop")
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
@@ -1022,19 +1040,6 @@ impl Render for Chat {
         } else {
             div()
                 .relative()
-                .children(
-                    (self.is_agent_pane && self.shared_prompt.is_none()).then(|| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .mb(px(6.))
-                            .child(cwd_button(&format!(
-                                "cwd · {}",
-                                morpheus::agent_cwd::label(std::path::Path::new(&self.config.cwd))
-                            )))
-                    }),
-                )
                 .child(self.prompt.clone())
                 .when(!self.is_agent_pane, |editor| {
                     editor.child(self.render_reasoning(&theme, cx))
@@ -1174,6 +1179,30 @@ impl Render for Chat {
             .when(!sidebar_open && show_sidebar_during_drag, |chat| {
                 chat.child(self.render_sidebar_drop_preview(&theme, cx))
             })
+            .children(self.cwd_explorer.as_ref().map(|(explorer, _)| {
+                deferred(
+                    div()
+                        .id("cwd-explorer-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .items_start()
+                        .justify_center()
+                        .p(px(16.))
+                        .pt(px(96.))
+                        .bg(theme.scrim)
+                        .on_click(cx.listener(|chat, _, window, cx| {
+                            chat.close_cwd_explorer(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .id("cwd-explorer-panel")
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(explorer.clone()),
+                        ),
+                )
+            }))
     }
 }
 

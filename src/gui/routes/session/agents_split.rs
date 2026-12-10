@@ -1097,22 +1097,6 @@ impl Render for ExternalPane {
                 .result
                 .as_deref()
                 .or_else(|| self.turn.as_ref().map(|_| self.status()));
-            // The `/cwd` button is the pane's own directory control: clicking
-            // it starts the edit in whichever prompt serves this pane (the
-            // shared one in a split, its own otherwise).
-            let cwd_button = button(
-                theme,
-                "external-cwd",
-                format!("cwd · {}", morpheus::agent_cwd::label(&self.cwd)),
-            )
-            .on_click(cx.listener(|pane, _, window, cx| {
-                let prompt = pane
-                    .shared_prompt
-                    .clone()
-                    .unwrap_or_else(|| pane.prompt.clone());
-                prompt.update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
-                prompt.read(cx).focus(window);
-            }));
             return body
                 .child(transcript::frame(
                     theme,
@@ -1137,14 +1121,6 @@ impl Render for ExternalPane {
                                             .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
                                     )
                                 })
-                        }))
-                        .children((!split).then(|| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .mb(px(6.))
-                                .child(cwd_button)
                         }))
                         .children((!split).then(|| self.prompt.clone()))
                 }));
@@ -1176,18 +1152,6 @@ impl Render for ExternalPane {
                     .items_center()
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(self.prompt.clone()))
-                    .children((!split).then(|| {
-                        button(
-                            theme,
-                            "external-cwd",
-                            format!("cwd · {}", morpheus::agent_cwd::label(&self.cwd)),
-                        )
-                        .on_click(cx.listener(|pane, _, window, cx| {
-                            pane.prompt
-                                .update(cx, |prompt, cx| prompt.set_text("/cwd ", cx));
-                            pane.prompt.read(cx).focus(window);
-                        }))
-                    }))
                     .child(if self.turn.is_some() {
                         button(theme, "stop-external-agent", "Stop")
                             .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx)))

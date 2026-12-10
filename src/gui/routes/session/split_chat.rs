@@ -9,6 +9,7 @@ use super::{Chat, agents_split::AgentPane};
 use crate::{
     component::{agent_logo, prompt::AgentTarget},
     theme::{self, Theme},
+    ui::button,
 };
 
 const MIN_PANE_WIDTH: Pixels = px(180.);
@@ -531,6 +532,21 @@ impl Chat {
         let tab = cx.entity_id();
         let drop_hover = theme.focus.opacity(0.12);
         let focus = slot.focus.clone();
+        // The `/cwd` button lives in its own pane's footer, so it sits under the
+        // agent it edits. It opens the folder picker instead of typing the
+        // command. Only a delegated pane owning the shared prompt shows it: the
+        // main agent has no such command.
+        let cwd = pane.filter(|_| focused).map(|pane| pane.cwd(cx));
+        let cwd_button = cwd.map(|cwd| {
+            button(
+                theme,
+                "chat-pane-cwd",
+                format!("cwd · {}", morpheus::agent_cwd::label(&cwd)),
+            )
+            .on_click(cx.listener(|chat, _, window, cx| {
+                chat.open_cwd_explorer(window, cx);
+            }))
+        });
         div()
             .id(("chat-pane", agent.unwrap_or_else(|| cx.entity_id())))
             .track_focus(&slot.focus)
@@ -589,6 +605,15 @@ impl Chat {
                     )),
             )
             .child(body)
+            .children(cwd_button.map(|button| {
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .px(px(12.))
+                    .pb(px(4.))
+                    .child(button)
+            }))
     }
 
     pub(super) fn prompt_model_label(&self, agent: Option<EntityId>, cx: &App) -> String {

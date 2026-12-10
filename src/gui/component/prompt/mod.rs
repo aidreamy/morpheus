@@ -313,9 +313,9 @@ impl Prompt {
     }
 
     /// Replace the draft with `text` and put the caret at its end. Used by
-    /// the pane footer's `/cwd` button to start the edit with the command
-    /// already typed. Keeps the image attachments (only `clear_field` drops
-    /// them) so prefilling never loses a draft's pictures.
+    /// the slash menu to leave a command's hint typed, and by draft restores.
+    /// Keeps the image attachments (only `clear_field` drops them) so
+    /// prefilling never loses a draft's pictures.
     pub(crate) fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.text = text.into();
         self.caret = self.text.len();

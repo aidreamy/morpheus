@@ -6368,3 +6368,128 @@ async fn issues_and_settings_open_independently_from_the_slash_menu() {
     .unwrap();
     assert!(matches!(app.mode(), super::super::AppMode::Session));
 }
+
+/// The band's `/models` control IS the slash command: one press opens the
+/// model picker (the `/models` dispatch, not a copy of it), and the release
+/// neither blurs the prompt nor edits the draft.
+#[tokio::test]
+async fn control_band_models_button_opens_the_model_picker() {
+    use crossterm::event::{
+        KeyModifiers, MouseButton as CBtn, MouseEvent as CMouse, MouseEventKind as CKind,
+    };
+
+    use crate::component::prompt::{CONTROL_BAND_INSET, ControlBandButton, control_band_button_at};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("band".into(), "band".into(), 0);
+    app.state.current_session_id = Some("band".into());
+    app.set_test_size(100, 40);
+    app.prompt_view.input = "keep me".into();
+    app.prompt_view.cursor_pos = app.prompt_view.input.len();
+
+    let prompt_area = app.compute_prompt_area().unwrap();
+    let x = prompt_area.x + CONTROL_BAND_INSET + 2;
+    let y = prompt_area.y - 1;
+    assert_eq!(
+        control_band_button_at(prompt_area, x, y),
+        Some(ControlBandButton::Models),
+        "the band's first control is /models"
+    );
+
+    app.handle_mouse_event(CMouse {
+        kind: CKind::Down(CBtn::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+    .unwrap();
+    assert!(
+        app.is_model_dialog_visible(),
+        "the press opens the picker, like typing /models"
+    );
+
+    app.handle_mouse_event(CMouse {
+        kind: CKind::Up(CBtn::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+    .unwrap();
+    assert!(
+        app.prompt_view.is_focused,
+        "the release belongs to the button and must not blur the prompt"
+    );
+    assert_eq!(
+        app.prompt_view.input, "keep me",
+        "the button never edits the draft"
+    );
+}
+
+/// The band's `correct` control is the right-button gesture's single-press
+/// entrance: it starts the very same correction request, and an empty draft
+/// is refused with the usual warning instead of firing into nothing.
+#[tokio::test]
+async fn control_band_correct_button_starts_the_prompt_correction() {
+    use crossterm::event::{
+        KeyModifiers, MouseButton as CBtn, MouseEvent as CMouse, MouseEventKind as CKind,
+    };
+
+    use crate::component::prompt::{ControlBandButton, control_band_button_at};
+
+    fn press(app: &mut App, x: u16, y: u16) {
+        app.handle_mouse_event(CMouse {
+            kind: CKind::Down(CBtn::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        })
+        .unwrap();
+    }
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("band".into(), "band".into(), 0);
+    app.state.current_session_id = Some("band".into());
+    app.set_test_size(100, 40);
+    app.prompt_view.input = "texto".into();
+    app.prompt_view.cursor_pos = app.prompt_view.input.len();
+
+    let prompt_area = app.compute_prompt_area().unwrap();
+    let (x, y) = (prompt_area.x..prompt_area.right())
+        .find(|&x| {
+            control_band_button_at(prompt_area, x, prompt_area.y - 1)
+                == Some(ControlBandButton::Correct)
+        })
+        .map(|x| (x, prompt_area.y - 1))
+        .expect("the band draws the correction control");
+
+    press(&mut app, x, y);
+    assert!(
+        app.prompt_correction_active,
+        "the button starts the same correction the right-button gesture does"
+    );
+    app.cancel_prompt_correction();
+
+    // An empty draft has nothing to correct: the press warns instead of
+    // starting a request.
+    let mut empty = App::new("/tmp".to_string());
+    empty
+        .state
+        .add_empty_session("empty".into(), "empty".into(), 0);
+    empty.state.current_session_id = Some("empty".into());
+    empty.set_test_size(100, 40);
+    let prompt_area = empty.compute_prompt_area().unwrap();
+    press(&mut empty, x, prompt_area.y - 1);
+    assert!(!empty.prompt_correction_active);
+    assert_eq!(
+        empty
+            .toast_state
+            .current
+            .as_ref()
+            .map(|toast| toast.message.as_str()),
+        Some("Write a prompt before correcting it.")
+    );
+}

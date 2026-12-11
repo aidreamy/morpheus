@@ -234,9 +234,10 @@ impl App {
                     .as_ref()
                     .and_then(|metadata| metadata.usage)
             } else {
-                self.context_info
-                    .as_ref()
-                    .map(|info| (info.total_tokens as u64, info.max_tokens as u64))
+                // Local costs and credits can arrive before context metadata.
+                Some(self.context_info.as_ref().map_or((0, 0), |info| {
+                    (info.total_tokens as u64, info.max_tokens as u64)
+                }))
             };
             if matches!(self.mode(), AppMode::Session)
                 && has_content
@@ -586,6 +587,12 @@ impl App {
             // footer; a populated one stays bottom-anchored.
             let prompt_area_y =
                 Self::prompt_vertical_layout(area.y, footer_y, prompt_h, is_empty_session);
+            // The prompt's control band owns the rows directly above the box:
+            // everything that grows upward from the prompt anchors to the
+            // band's top, so no layer paints over it. The box keeps its own
+            // geometry - the band never enters `required_height`.
+            let prompt_band_h = self.prompt_band_h();
+            let prompt_top_y = prompt_area_y.saturating_sub(prompt_band_h);
 
             // Both spinners share the row above the prompt. The correction
             // indicator yields to the agent loop rather than replacing it.
@@ -599,8 +606,8 @@ impl App {
 
             // Long queued messages wrap into several rows; clamp the strip so
             // it never covers the header row (area.y + 1) or runs off-screen.
-            let pending_h = pending_h.min(prompt_area_y.saturating_sub(area.y + 1));
-            let pending_area_y = prompt_area_y.saturating_sub(pending_h);
+            let pending_h = pending_h.min(prompt_top_y.saturating_sub(area.y + 1));
+            let pending_area_y = prompt_top_y.saturating_sub(pending_h);
             // The spinner sits ABOVE the pending queues when they are shown;
             // with no queues (pending_h = 0) it stays in exactly the same spot
             // (directly above the prompt).
@@ -1062,6 +1069,23 @@ impl App {
                                     .or_else(|| metadata.and_then(|m| m.reasoning.as_deref())),
                             }
                         });
+                        // The menu is serving a focused pane's own command
+                        // list: the prompt footer then tells the user how to
+                        // get back to the main agent's menu (`alt+0`
+                        // unfocuses every pane and restores the morpheus
+                        // set), a switch the pane's list gives no hint of.
+                        let agent_slash_menu = self.slash_menu.visible
+                            && self.slash_menu.source
+                                == crate::ui::slash_menu::Source::Agent
+                            && self
+                                .agents_split
+                                .as_ref()
+                                .is_some_and(|split| split.focused.is_some());
+                        // The band's focus is hover: the prompt derives both
+                        // its height and its per-control highlight from the
+                        // pointer cell, the same footprint
+                        // `App::prompt_band_hovered` reserves rows for.
+                        let control_band_cursor = Some((self.last_mouse_x, self.last_mouse_y));
                         self.prompt_view.render(
                             buf,
                             prompt_area,
@@ -1074,6 +1098,8 @@ impl App {
                             provider,
                             model_name,
                             reasoning,
+                            agent_slash_menu,
+                            control_band_cursor,
                             pane_badge,
                         );
                         if avatar_space > 0 && !hide_prompt_and_spinner {

@@ -666,9 +666,12 @@ async fn prompt_correction_spinner_yields_to_the_agent_loop_spinner() {
         .collect();
     assert!(!rendered.contains("correcting"));
     // The empty session centers the prompt, so the spinner must begin relative
-    // to that narrow prompt area rather than the full session width.
+    // to that narrow prompt area rather than the full session width - and one
+    // row above the prompt's control band, which owns the rows under it.
     let correction_spinner_x = prompt_area.x + 1;
-    let spinner_y = prompt_area.y.saturating_sub(1);
+    let spinner_y = prompt_area
+        .y
+        .saturating_sub(crate::component::prompt::CONTROL_BAND_H + 1);
     assert_ne!(
         terminal
             .backend()

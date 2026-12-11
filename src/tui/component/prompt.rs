@@ -21,6 +21,13 @@ use crate::util::edit_history::{EditHistory, EditKind, RedoOutcome, UndoOutcome}
 use crate::util::image_attach::try_load_image;
 
 const BASE_H: u16 = 2;
+/// Height of the control band drawn directly above the prompt box: the
+/// future home of the TUI's control panel (the GUI panel's counterpart).
+/// Shorter than the box on purpose - it is a mini band, not a second input.
+pub(crate) const CONTROL_BAND_H: u16 = 2;
+/// Columns the control band is inset from the prompt box on each side: it
+/// is narrower than the box, its rails lining up with the box's text gutter.
+const CONTROL_BAND_INSET: u16 = 3;
 const AGENT_H: u16 = 1;
 const CAP_H: u16 = 1;
 const FOOTER_H: u16 = 1;
@@ -245,6 +252,29 @@ pub struct PanePromptInfo<'a> {
     pub provider_label: Option<&'a str>,
     /// Reasoning level display, when the harness offers a real choice.
     pub reasoning: Option<&'a str>,
+}
+
+/// Draw the empty control band above the prompt box: the box's own wall
+/// chrome (`│` rails on both sides, `background_element` fill between
+/// them), inset [`CONTROL_BAND_INSET`] columns on each side and
+/// [`CONTROL_BAND_H`] rows tall. The band ends exactly where the box
+/// starts, so the two read as one stack while the box geometry itself is
+/// untouched.
+fn render_control_band(buf: &mut Buffer, area: Rect, rail_color: RGBA, theme: &Theme) {
+    let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
+    // No prompt box (a dialog owns the spot, or the session hides it) means
+    // no chrome either; a band narrower than its rails would be noise; and
+    // the band never rises above row 0.
+    if area.height == 0 || width < 8 || area.y < CONTROL_BAND_H {
+        return;
+    }
+    let band = Rect::new(
+        area.x + CONTROL_BAND_INSET,
+        area.y - CONTROL_BAND_H,
+        width,
+        CONTROL_BAND_H,
+    );
+    wall::render(buf, band, rail_color, theme.background_element);
 }
 
 pub struct PromptView {
@@ -1357,6 +1387,12 @@ impl PromptView {
         let agent_color = agent_mode_color(theme, agent_colors, unique_agents, mode);
 
         wall::render(buf, input_area, agent_color, theme.background_element);
+
+        // The control band is prompt chrome: the same `│` rails and
+        // `background_element` fill as the box below, stacked directly on
+        // top of it - no border characters of its own, only fewer rows and
+        // a narrower span. Empty for now; the controls move in later.
+        render_control_band(buf, area, agent_color, theme);
 
         let x_off = input_area.x + 3;
         let text_start = input_area.y + 1;
@@ -2660,6 +2696,65 @@ mod tests {
                 "\u{2580}",
                 "opaque themes must keep painting the blend band (x={x})"
             );
+        }
+    }
+
+    #[test]
+    fn control_band_stacks_on_the_box_with_its_own_rails_only() {
+        use crate::theme::ThemeRegistry;
+
+        let theme = ThemeRegistry::new().default_theme().clone();
+        let state = AppState::new();
+        let mut view = PromptView::new();
+
+        // One row of headroom above the band so it can be drawn.
+        let area = Rect::new(0, CONTROL_BAND_H, 80, 10);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, CONTROL_BAND_H + 10));
+        view.render(
+            &mut buf,
+            area,
+            &state,
+            state.mode,
+            &theme,
+            &AgentColors::from_theme(&theme),
+            &[],
+            SystemTime::now(),
+            "",
+            "",
+            None,
+            false,
+            None,
+        );
+
+        // The band is narrower than the box: its rails line up with the
+        // box's text gutter (three columns in), not with the box's rails.
+        let band_left = area.x + CONTROL_BAND_INSET;
+        let band_right = area.x + area.width - CONTROL_BAND_INSET - 1;
+        assert!(
+            band_left > area.x && band_right < area.right() - 1,
+            "the band must be narrower than the prompt box"
+        );
+        // It is only as tall as `CONTROL_BAND_H`, ending where the box begins.
+        for y in area.y - CONTROL_BAND_H..area.y {
+            assert_eq!(buf[(band_left, y)].symbol(), "│", "left rail at y={y}");
+            assert_eq!(buf[(band_right, y)].symbol(), "│", "right rail at y={y}");
+            // No border CHARACTERS of its own: the box's wall chrome only.
+            for x in band_left..=band_right {
+                let glyph = buf[(x, y)].symbol();
+                assert!(
+                    !matches!(glyph, "╭" | "╮" | "─" | "╵" | "┌" | "┐"),
+                    "the band must not draw a border of its own (x={x}, y={y})"
+                );
+            }
+        }
+        // Columns outside the band are untouched (the box below spans wider).
+        assert_eq!(buf[(area.x + 1, area.y - 1)].symbol(), " ");
+        assert_eq!(buf[(area.right() - 2, area.y - 1)].symbol(), " ");
+
+        // The box keeps its own geometry: its rails still sit on its edges.
+        for y in area.y..area.y + 2 {
+            assert_eq!(buf[(area.x, y)].symbol(), "│", "box rail at y={y}");
+            assert_eq!(buf[(area.right() - 1, y)].symbol(), "│");
         }
     }
 

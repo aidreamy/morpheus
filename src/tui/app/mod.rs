@@ -1893,6 +1893,22 @@ impl App {
         }
     }
 
+    /// Height of the prompt's control band (`0` while the prompt is
+    /// hidden). The band is chrome of the prompt, so every geometry helper
+    /// that anchors rows ABOVE the prompt (transcript end, spinner, pending
+    /// strip, pill) must step over it; the prompt box itself never moves.
+    pub(super) fn prompt_band_h(&self) -> u16 {
+        let hidden = self.question_dialog.visible
+            || self.permission_dialog.visible
+            || self.queue_choice_dialog.visible
+            || self.free_gateway_dialog.visible;
+        if matches!(self.mode(), AppMode::Session) && !hidden {
+            crate::component::prompt::CONTROL_BAND_H
+        } else {
+            0
+        }
+    }
+
     /// The session transcript viewport (shared by render and the mouse
     /// dispatch): the main area minus header, prompt, spinner and question
     /// rows. Used for click hit-testing AND hover tracking so both map
@@ -1927,7 +1943,10 @@ impl App {
             (agent_spinner_active || correction_spinner_active) && !self.question_dialog.visible,
         );
         let prompt_area_y = footer_y.saturating_sub(prompt_h);
-        let spinner_area_y = prompt_area_y.saturating_sub(spinner_h);
+        // The spinner and the question dialog ride above the control band,
+        // never on it - its rows belong to the prompt.
+        let prompt_top_y = prompt_area_y.saturating_sub(self.prompt_band_h());
+        let spinner_area_y = prompt_top_y.saturating_sub(spinner_h);
         let question_h = question_h.min(spinner_area_y.saturating_sub(area.y + 1));
         let question_area_y = spinner_area_y.saturating_sub(question_h);
         let session_bottom = question_area_y;
@@ -2188,9 +2207,11 @@ impl App {
         let prompt_area_y =
             Self::prompt_vertical_layout(area.y, footer_y, prompt_h, is_empty_session);
 
-        // Same clamp as `render()`: the wrapped strip never covers the header.
-        let pending_h = pending_h.min(prompt_area_y.saturating_sub(area.y + 1));
-        let pending_area_y = prompt_area_y.saturating_sub(pending_h);
+        // Same clamp as `render()`: the wrapped strip never covers the header
+        // and never sits on the prompt's control band.
+        let prompt_top_y = prompt_area_y.saturating_sub(self.prompt_band_h());
+        let pending_h = pending_h.min(prompt_top_y.saturating_sub(area.y + 1));
+        let pending_area_y = prompt_top_y.saturating_sub(pending_h);
         Some(Rect::new(
             main_area.x + 2,
             pending_area_y,

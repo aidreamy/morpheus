@@ -651,6 +651,7 @@ async fn pane_model_persists_in_the_session_markers() {
         input_history: Vec::new(),
         ctx_ids: std::collections::HashMap::new(),
         main_agent_worktree: None,
+        execution: Default::default(),
     });
     app.agents_split.as_mut().unwrap().panes[0].session_id = Some(session_id.clone());
 
@@ -794,6 +795,7 @@ async fn hydrated_manager_pane_shows_the_session_model_on_the_badge() {
         input_history: Vec::new(),
         ctx_ids: std::collections::HashMap::new(),
         main_agent_worktree: None,
+        execution: Default::default(),
     });
     app.agents_split.as_mut().unwrap().panes[0].session_id = Some(session_id);
 

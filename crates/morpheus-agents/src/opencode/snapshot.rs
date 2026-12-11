@@ -110,7 +110,7 @@ pub async fn snapshot(
     result
 }
 
-async fn snapshot_from(
+pub(super) async fn snapshot_from(
     server: &Server,
     session_id: Option<&str>,
 ) -> Result<SessionSnapshot, String> {

@@ -39,6 +39,7 @@ fn app_with_queues() -> App {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages: vec![],
     };
     app.state.add_session(session);
@@ -345,6 +346,7 @@ async fn edit_hint_is_dropped_when_submitting_from_another_session() {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages: vec![],
     };
     app.state.add_session(session_b);

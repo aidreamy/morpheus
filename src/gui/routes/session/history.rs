@@ -33,6 +33,7 @@ pub(super) fn empty_session(entity_id: EntityId) -> Session {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
     }
 }
 
@@ -70,6 +71,16 @@ impl Chat {
             }
         }
         self.session = session;
+        self.external_primary = None;
+        let external = self.session.execution.primary_harness
+            != morpheus::session::execution::PrimaryHarness::Morpheus;
+        let fallback = self.prompt.read(cx).main_mode();
+        let mode = self.session.execution.restore_primary_mode(fallback);
+        let manager_available = self.session.execution.allows_primary_manager();
+        self.prompt.update(cx, |prompt, _| {
+            prompt.set_primary_harness(external, Some(mode));
+            prompt.set_primary_manager_available(manager_available);
+        });
         self.transcript_cache = super::transcript::Cache::new();
         self.session_store = Some(Self::watch_store(store, cx));
         self.pending_pane_session = None;
@@ -95,6 +106,9 @@ impl Chat {
     }
 
     pub(super) fn restore_pane(&mut self, reference: &AgentPaneRef, cx: &mut Context<Self>) {
+        if let Some(id) = reference.instance_id() {
+            self.pane_instance_id = Some(id.to_owned());
+        }
         if let Some(id) = reference.session_id()
             && let Err(message) = self.open_bound_pane(id, cx)
         {
@@ -229,7 +243,10 @@ impl Chat {
         let Some(store) = &self.session_store else {
             return;
         };
-        if !is_valid_session(&self.session) && self.session.agents_panes.is_none() {
+        if !is_valid_session(&self.session)
+            && self.session.agents_panes.is_none()
+            && self.session.execution == Default::default()
+        {
             return;
         }
         self.session.provider = Some(self.config.provider.clone());
@@ -264,6 +281,9 @@ impl Chat {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        if *self.primary_harness() != morpheus::session::execution::PrimaryHarness::Morpheus {
+            return Err("Use the external harness's own controls to rewind its context.");
+        }
         if !self.has_checkpoint(message) {
             return Err("The message is unavailable while the session is working.");
         }
@@ -312,6 +332,9 @@ impl Chat {
         version: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        if *self.primary_harness() != morpheus::session::execution::PrimaryHarness::Morpheus {
+            return Err("Use the external harness's own controls to rewind its context.");
+        }
         if self.is_busy() {
             return Err("Wait for the main agent to finish.");
         }

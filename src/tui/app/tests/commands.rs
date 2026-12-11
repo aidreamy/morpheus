@@ -10,7 +10,7 @@ fn slash_cmd(name: &str) -> crate::ui::slash_menu::SlashCommand {
 }
 
 #[tokio::test]
-async fn manager_mcp_slash_command_selects_and_revokes_one_pane() {
+async fn preview_manager_syntax_does_not_change_the_focused_role() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".into());
@@ -18,28 +18,329 @@ async fn manager_mcp_slash_command_selects_and_revokes_one_pane() {
         name: "claude".into(),
         instances: 2,
     }]);
-
-    for (command, manager) in [
-        ("/agents manager claude#2", Some(1)),
-        ("/agents manager claude#1", Some(0)),
-        ("/agents manager off", None),
-    ] {
-        app.prompt_view.input = command.into();
-        app.slash_menu_refresh();
-        let command = app.slash_menu.get_selected_command().unwrap().clone();
-        assert_eq!(command.name, "agents");
-        app.run_slash_command(&command);
-        let managers: Vec<_> = app
-            .agents_split
+    app.prompt_view.input = "/agents manager claude#2".into();
+    app.run_slash_command(&slash_cmd("agents"));
+    assert!(
+        app.agents_split
             .as_ref()
             .unwrap()
             .panes
             .iter()
-            .enumerate()
-            .filter_map(|(index, pane)| pane.manager_mcp.is_some().then_some(index))
-            .collect();
-        assert_eq!(managers, manager.into_iter().collect::<Vec<_>>());
+            .all(|pane| pane.manager_mcp.is_none())
+    );
+}
+
+#[tokio::test]
+async fn focused_manager_toggle_persists_and_returns_authority_to_the_primary_chat() {
+    use morpheus::harness::Mode;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.state.mode = Mode::Manager;
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "claude".into(),
+        instances: 2,
+    }]);
+
+    app.prompt_view.input = "/manager".into();
+    app.slash_menu_refresh();
+    let command = app.slash_menu.get_selected_command().unwrap().clone();
+    assert_eq!(command.name, "manager");
+    app.run_slash_command(&command);
+    let manager_id = app.agents_split.as_ref().unwrap().panes[0]
+        .instance_id
+        .clone()
+        .unwrap();
+    let session_id = app.state.current_session_id.as_ref().unwrap();
+    let stored = app.session_store.load_session(session_id).unwrap();
+    assert!(stored.execution.is_pane_manager(&manager_id));
+    assert_eq!(stored.execution.primary_mode, Some(Mode::Build));
+    assert!(
+        app.agents_split.as_ref().unwrap().panes[0]
+            .manager_mcp
+            .is_some()
+    );
+
+    app.prompt_view.input = "/manager".into();
+    app.run_slash_command(&command);
+    assert_eq!(app.state.mode, Mode::Manager);
+    assert!(
+        !app.state
+            .current_session()
+            .unwrap()
+            .execution
+            .is_pane_manager(&manager_id)
+    );
+    assert!(
+        app.agents_split.as_ref().unwrap().panes[0]
+            .manager_mcp
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn focused_morpheus_manager_receives_a_scope_without_an_mcp_endpoint() {
+    use morpheus::harness::{Mode, agent_coworkers::CoworkerRegistry};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.state.mode = Mode::Manager;
+    app.open_agents_split(vec![
+        crate::ui::agents_picker::AgentPick {
+            name: "morpheus".into(),
+            instances: 1,
+        },
+        crate::ui::agents_picker::AgentPick {
+            name: "claude".into(),
+            instances: 1,
+        },
+    ]);
+    let split = app.agents_split.as_ref().unwrap();
+    let id = split.panes[0].id;
+    let worker = split.panes[1].id;
+    let registry = CoworkerRegistry::current();
+    app.update_focused_manager(Some(&[worker].into_iter().collect()))
+        .unwrap();
+    assert!(registry.pane_manager_active(id));
+    assert_eq!(app.state.mode, Mode::Manager);
+    assert!(
+        app.agents_split.as_ref().unwrap().panes[0]
+            .manager_mcp
+            .is_none()
+    );
+    app.update_focused_manager(None).unwrap();
+    assert!(!registry.pane_manager_active(id));
+    assert_eq!(app.state.mode, Mode::Manager);
+}
+
+#[tokio::test]
+async fn manager_add_and_edit_use_the_scope_picker() {
+    use morpheus::harness::Mode;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.state.mode = Mode::Manager;
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "morpheus".into(),
+        instances: 3,
+    }]);
+    app.prompt_view.input = "/manager add".into();
+    app.slash_menu_refresh();
+    let command = app.slash_menu.get_selected_command().unwrap().clone();
+    app.run_slash_command(&command);
+    assert!(app.is_agent_config_dialog_visible());
+    app.handle_agent_config_dialog_key(KeyCode::Down);
+    app.handle_agent_config_dialog_key(KeyCode::Char(' '));
+    app.handle_agent_config_dialog_key(KeyCode::Enter);
+
+    let split = app.agents_split.as_ref().unwrap();
+    let id = split.panes[0].instance_id.clone().unwrap();
+    let initial = split.panes[1].instance_id.clone().unwrap();
+    let replacement = split.panes[2].instance_id.clone().unwrap();
+    assert_eq!(app.state.mode, Mode::Manager);
+    assert_eq!(
+        app.state
+            .current_session()
+            .unwrap()
+            .execution
+            .manager_workers(&id)
+            .unwrap(),
+        &[initial].into_iter().collect(),
+    );
+    app.prompt_view.input = "/manager edit".into();
+    app.run_slash_command(&command);
+    assert!(app.is_agent_config_dialog_visible());
+    app.handle_agent_config_dialog_key(KeyCode::Down);
+    app.handle_agent_config_dialog_key(KeyCode::Char(' '));
+    app.handle_agent_config_dialog_key(KeyCode::Down);
+    app.handle_agent_config_dialog_key(KeyCode::Char(' '));
+    app.handle_agent_config_dialog_key(KeyCode::Enter);
+    assert_eq!(
+        app.state
+            .current_session()
+            .unwrap()
+            .execution
+            .manager_workers(&id)
+            .unwrap(),
+        &[replacement].into_iter().collect(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn primary_manager_streams_an_acp_turn_into_the_primary_transcript() {
+    let _guard = HOME_LOCK.lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(assert_primary_manager_streams_an_acp_turn());
+}
+
+#[cfg(unix)]
+async fn assert_primary_manager_streams_an_acp_turn() {
+    use crate::types::{MessageRole, Part, SessionStatus};
+    use morpheus::harness::Mode;
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+
+    isolate_home();
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("primary-fixture.py");
+    std::fs::write(&path, r#"
+import json
+import sys
+
+def send(message):
+    print(json.dumps({'jsonrpc': '2.0', **message}), flush=True)
+
+def update(session, **payload):
+    send({'method': 'session/update', 'params': {'sessionId': session, 'update': payload}})
+
+def model_option(model):
+    return {'id': 'model', 'name': 'Model', 'category': 'model', 'type': 'select',
+            'currentValue': model, 'options': [{'value': 'fixture-one', 'name': 'Fixture One'},
+                                              {'value': 'fixture-two', 'name': 'Fixture Two'}]}
+
+for line in sys.stdin:
+    message = json.loads(line)
+    if 'id' not in message:
+        continue
+    method = message['method']
+    if method == 'initialize':
+        result = {'protocolVersion': 1, 'agentCapabilities': {}}
+    elif method == 'session/new':
+        assert message['params']['mcpServers'][0]['name'] == 'morpheus-coordination'
+        result = {'sessionId': 'primary-fixture-session', 'configOptions': [model_option('fixture-one')]}
+    elif method == 'session/set_config_option':
+        result = {'configOptions': [model_option(message['params']['value'])]}
+    elif method == 'session/prompt':
+        session = message['params']['sessionId']
+        update(session, sessionUpdate='usage_update', size=4096, used=42)
+        update(session, sessionUpdate='available_commands_update', availableCommands=[
+            {'name': '/fixture', 'description': 'Fixture command'},
+            {'name': '/manager', 'description': 'Reserved name'},
+        ])
+        update(session, sessionUpdate='plan', entries=[
+            {'content': 'Inspect the fixture', 'priority': 'medium', 'status': 'completed'},
+        ])
+        update(session, sessionUpdate='agent_message_chunk', content={'type': 'text', 'text': 'Fixture answer.'})
+        result = {'stopReason': 'end_turn'}
+    else:
+        send({'id': message['id'], 'error': {'code': -32601, 'message': 'Unknown method'}})
+        continue
+    send({'id': message['id'], 'result': result})
+"#).unwrap();
+    let workspace = fixture.path().to_string_lossy().into_owned();
+    let mut app = App::new(workspace.clone());
+    morpheus_agents::acp::register_custom_agents(&[(
+        "primary-fixture".into(),
+        format!("python3 {}", path.display()),
+    )])
+    .unwrap();
+    app.start_new_session();
+    app.state.mode = Mode::Ask;
+    app.select_primary_harness(PrimaryHarness::External {
+        agent: "primary-fixture".into(),
+        transport: AgentTransport::Acp,
+    });
+    assert_eq!(app.state.mode, Mode::Build);
+    app.cycle_harness_mode();
+    assert_eq!(app.state.mode, Mode::Yolo);
+    app.cycle_harness_mode();
+    assert_eq!(app.state.mode, Mode::Manager);
+    async fn settle(app: &mut App) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                app.poll_events();
+                if app.state.status == SessionStatus::Idle {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
+    app.submit_prompt_message("Review the guide".into());
+    settle(&mut app).await;
+    let session = app.state.current_session().unwrap();
+    let answer = session.messages.last().unwrap();
+    assert_eq!(answer.role, MessageRole::Assistant);
+    assert_eq!(answer.agent.as_deref(), Some("primary-fixture"));
+    assert_eq!(answer.model.as_deref(), Some("fixture-one"));
+    assert!(matches!(&answer.parts[0], Part::Text(part) if part.text == "Fixture answer."));
+    assert_eq!(
+        session
+            .execution
+            .primary_binding(std::path::Path::new(&workspace)),
+        Some("primary-fixture-session")
+    );
+    assert!(session.messages.iter().flat_map(|message| &message.parts).any(|part| {
+        matches!(part, Part::Tool(tool) if tool.output.as_deref().is_some_and(|output| output.contains("Inspect the fixture")))
+    }));
+    let metadata = app.external_primary_metadata().unwrap();
+    assert_eq!(metadata.usage, Some((42, 4096)));
+    assert_eq!(metadata.commands.len(), 1);
+    assert_eq!(metadata.commands[0].name, "fixture");
+    app.open_primary_model_picker();
+    assert!(app.is_agent_config_dialog_visible());
+    app.handle_agent_config_dialog_key(KeyCode::Down);
+    app.handle_agent_config_dialog_key(KeyCode::Enter);
+    let session = app.state.current_session().unwrap();
+    assert_eq!(
+        session
+            .execution
+            .primary_config_picks(std::path::Path::new(&workspace)),
+        vec![("model".into(), "fixture-two".into())]
+    );
+    let assistant_count = session
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant)
+        .count();
+    let harness = session.execution.primary_harness.clone();
+    app.state
+        .current_session_mut()
+        .unwrap()
+        .execution
+        .bind_external(harness, workspace.clone().into(), "missing-context".into());
+    app.external_primary = None;
+    app.submit_prompt_message("This prompt needs the previous context first.".into());
+    settle(&mut app).await;
+    let session = app.state.current_session().unwrap();
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::Assistant)
+            .count(),
+        assistant_count
+    );
+    assert_eq!(
+        session
+            .execution
+            .primary_binding(std::path::Path::new(&workspace)),
+        Some("primary-fixture-session")
+    );
+
+    app.submit_prompt_message("Use the fresh context.".into());
+    settle(&mut app).await;
+    let reply = app
+        .state
+        .current_session()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap();
+    assert_eq!(reply.role, MessageRole::Assistant);
+    assert_eq!(reply.model.as_deref(), Some("fixture-two"));
+    morpheus_agents::acp::register_custom_agents(&[]).unwrap();
 }
 
 #[tokio::test]
@@ -2673,6 +2974,7 @@ async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
         input_history: Vec::new(),
         ctx_ids: std::collections::HashMap::new(),
         main_agent_worktree: None,
+        execution: Default::default(),
     });
 
     // The manager turn completes: the Done now carries the pane's session.
@@ -4924,9 +5226,8 @@ async fn manager_pane_slash_source_lists_worktree_exactly_once() {
         "the manager pane lists /worktree exactly once: {:?}",
         entries.iter().map(|e| &e.name).collect::<Vec<_>>()
     );
-    // A morpheus pane is a pane, not the main agent: it serves
-    // `/confidence` and `/cwd` exactly once (the base list omits both).
-    for pane_only in ["confidence", "cwd"] {
+    // The primary menu omits these pane commands.
+    for pane_only in ["confidence", "cwd", "manager"] {
         let count = entries.iter().filter(|e| e.name == pane_only).count();
         assert_eq!(
             count,
@@ -4944,10 +5245,11 @@ async fn manager_pane_slash_source_lists_worktree_exactly_once() {
         .filter(|e| e.name == "worktree")
         .count();
     assert_eq!(menu_count, 1, "the synced menu carries one /worktree row");
+    assert!(!entries.iter().any(|entry| entry.name == "harness"));
     assert_eq!(
         app.slash_menu.commands.len(),
         crate::ui::slash_menu::SlashMenu::morpheus_commands().len() + 2,
-        "the pane's list is the base morpheus list plus /cwd and /confidence"
+        "pane scope adds /cwd, /confidence, and /manager and excludes /harness"
     );
 }
 
@@ -5891,8 +6193,8 @@ async fn agents_compact_waits_for_a_running_pane_instead_of_failing() {
 
 #[tokio::test]
 async fn confidence_is_scoped_per_agent_and_model_across_sibling_panes() {
-    use morpheus::agent_profiles::Confidence;
     use crate::routes::session::agents_split::AgentSessionInfo;
+    use morpheus::agent_profiles::Confidence;
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".into());
@@ -5975,7 +6277,10 @@ async fn confidence_is_scoped_per_model_from_config_options() {
         app.pane_profile(split, 0).unwrap().model.as_deref(),
         Some("sonnet")
     );
-    assert_eq!(app.pane_profile(split, 1).unwrap().model.as_deref(), Some("opus"));
+    assert_eq!(
+        app.pane_profile(split, 1).unwrap().model.as_deref(),
+        Some("opus")
+    );
     assert_eq!(
         app.pane_profile(split, 0).unwrap().confidence,
         Some(Confidence::Low)

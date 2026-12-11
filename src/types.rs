@@ -35,6 +35,17 @@ pub enum AgentPaneRef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instance_id: Option<String>,
     },
+    /// An identified pane whose mode can still follow the primary chat.
+    Identified {
+        agent: String,
+        instance_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<crate::git::worktree::PaneWorktree>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<crate::harness::Mode>,
+    },
     /// A freshly picked pane that never ran yet: just the agent name. The
     /// next turn creates a new session and the pane promotes to `Bound`.
     Name(String),
@@ -112,6 +123,7 @@ impl AgentPaneRef {
             Self::Bound { agent, .. }
             | Self::Unbound { agent, .. }
             | Self::WithCwd { agent, .. }
+            | Self::Identified { agent, .. }
             | Self::WithMode { agent, .. } => agent,
         }
     }
@@ -122,9 +134,9 @@ impl AgentPaneRef {
         match self {
             Self::Name(_) | Self::Unbound { .. } => None,
             Self::Bound { session_id, .. } => Some(session_id),
-            Self::WithMode { session_id, .. } | Self::WithCwd { session_id, .. } => {
-                session_id.as_deref()
-            }
+            Self::WithMode { session_id, .. }
+            | Self::WithCwd { session_id, .. }
+            | Self::Identified { session_id, .. } => session_id.as_deref(),
         }
     }
 
@@ -135,7 +147,7 @@ impl AgentPaneRef {
         match self {
             Self::Name(_) | Self::Bound { .. } | Self::Unbound { .. } => None,
             Self::WithMode { mode, .. } => Some(*mode),
-            Self::WithCwd { mode, .. } => *mode,
+            Self::WithCwd { mode, .. } | Self::Identified { mode, .. } => *mode,
         }
     }
 
@@ -143,6 +155,7 @@ impl AgentPaneRef {
     #[must_use]
     pub fn instance_id(&self) -> Option<&str> {
         match self {
+            Self::Identified { instance_id, .. } => Some(instance_id),
             Self::WithMode { instance_id, .. } | Self::WithCwd { instance_id, .. } => {
                 instance_id.as_deref()
             }
@@ -160,7 +173,9 @@ impl AgentPaneRef {
             Self::Name(_) => None,
             Self::Bound { worktree, .. } => worktree.as_ref(),
             Self::Unbound { worktree, .. } => Some(worktree),
-            Self::WithMode { worktree, .. } | Self::WithCwd { worktree, .. } => worktree.as_ref(),
+            Self::WithMode { worktree, .. }
+            | Self::WithCwd { worktree, .. }
+            | Self::Identified { worktree, .. } => worktree.as_ref(),
         }
     }
 
@@ -170,9 +185,7 @@ impl AgentPaneRef {
     pub fn cwd(&self) -> Option<&std::path::Path> {
         match self {
             Self::WithCwd { cwd, .. } => Some(cwd),
-            Self::Name(_) | Self::Bound { .. } | Self::Unbound { .. } | Self::WithMode { .. } => {
-                None
-            }
+            _ => None,
         }
     }
 
@@ -194,6 +207,15 @@ impl AgentPaneRef {
                 worktree,
                 mode: self.mode(),
                 instance_id: self.instance_id().map(str::to_owned),
+            };
+        }
+        if let Some(instance_id) = self.instance_id() {
+            return Self::Identified {
+                agent: self.agent().to_owned(),
+                instance_id: instance_id.to_owned(),
+                session_id: Some(session_id),
+                worktree,
+                mode: self.mode(),
             };
         }
         match self.mode() {
@@ -226,6 +248,15 @@ impl AgentPaneRef {
                 worktree: self.worktree().cloned(),
                 mode: self.mode(),
                 instance_id: self.instance_id().map(str::to_owned),
+            };
+        }
+        if let Some(instance_id) = self.instance_id() {
+            return Self::Identified {
+                agent,
+                instance_id: instance_id.to_owned(),
+                session_id: self.session_id().map(str::to_owned),
+                worktree: self.worktree().cloned(),
+                mode: self.mode(),
             };
         }
         if let Some(mode) = self.mode() {
@@ -360,6 +391,8 @@ pub struct Session {
     /// stored once at startup and never mutated, so it IS the original).
     #[serde(default)]
     pub main_agent_worktree: Option<crate::git::worktree::PaneWorktree>,
+    #[serde(default)]
+    pub execution: crate::session::execution::SessionExecution,
 }
 
 impl Session {
@@ -712,6 +745,7 @@ mod tests {
             input_history: Vec::new(),
             ctx_ids: Default::default(),
             main_agent_worktree: None,
+            execution: Default::default(),
             messages: vec![
                 Message {
                     id: "msg-0".into(),

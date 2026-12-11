@@ -1,5 +1,6 @@
 use std::io;
 use std::io::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -10,6 +11,38 @@ use crate::component::any_spinner::AnySpinner as AgentSpinner;
 use crate::routes::session::queue_choice::QueueTarget;
 use crate::types::SessionStatus;
 use morpheus::harness::HarnessEvent;
+use morpheus::session::{
+    execution::PrimaryHarness,
+    external::{ExternalPrimary, ExternalPrompt},
+};
+
+pub(super) struct PrimaryExternalConnection {
+    session_id: String,
+    harness: PrimaryHarness,
+    workspace: std::path::PathBuf,
+    manager: Option<morpheus::mcp_server::ManagerEndpoint>,
+    live: ExternalPrimary,
+}
+
+impl Drop for PrimaryExternalConnection {
+    fn drop(&mut self) {
+        self.live.shutdown();
+    }
+}
+
+impl PrimaryExternalConnection {
+    pub(super) fn revoke_manager(&self) {
+        if let Some(manager) = &self.manager {
+            manager.revoke();
+        }
+    }
+
+    pub(super) fn manager_discovery(&self) -> Option<bool> {
+        self.manager
+            .as_ref()
+            .map(morpheus::mcp_server::ManagerEndpoint::tools_discovered)
+    }
+}
 
 /// Grace window granted to the user when a Queue Actions box is opened:
 /// during the next 5 seconds the TUI may not hand the next queued message
@@ -35,6 +68,245 @@ pub(super) use morpheus::assembly::AGENT_RUNTIME;
 pub(super) use morpheus::github::issues::guard_harness as github_report_harness;
 
 impl App {
+    pub(in crate::app) fn ensure_harness_session(&mut self) -> Result<(), String> {
+        if self.state.current_session().is_none() {
+            let (id, created_at) = self
+                .session_store
+                .claim_fresh_session_id()
+                .ok_or("Could not create a session.")?;
+            let title = crate::session::store::format_session_timestamp(created_at);
+            self.state.add_empty_session(id.clone(), title, created_at);
+            self.state.current_session_id = Some(id);
+        }
+        Ok(())
+    }
+
+    pub(in crate::app) fn select_primary_harness(&mut self, harness: PrimaryHarness) {
+        if self.state.status == SessionStatus::Working
+            || self.manual_compaction_active
+            || self
+                .state
+                .current_pending_queues()
+                .is_some_and(|queues| !queues.is_empty())
+        {
+            self.primary_harness_notice(
+                "Finish the current turn and queued prompts before changing harness.",
+            );
+            return;
+        }
+        if self
+            .agents_split
+            .as_ref()
+            .and_then(|split| split.focused_pane())
+            .is_some()
+        {
+            return;
+        }
+        if let Err(error) = self.ensure_harness_session() {
+            self.primary_harness_notice(&error);
+            return;
+        }
+        let mode = morpheus::session::execution::primary_mode_for_harness(
+            self.state.mode,
+            harness != PrimaryHarness::Morpheus,
+        );
+        let Some(session) = self.state.current_session_mut() else {
+            return;
+        };
+        if session.execution.primary_harness == harness {
+            return;
+        }
+        session.execution.primary_harness = harness;
+        session.execution.primary_mode = Some(mode);
+        self.external_primary = None;
+        self.session_store.save_session(session);
+        let id = session.id.clone();
+        self.state.mode = mode;
+        self.state.ensure_session_summary(&id);
+        self.sync_agents_pane_registry();
+    }
+
+    pub(in crate::app) fn primary_harness_notice(&mut self, message: &str) {
+        self.toast_state.show(crate::ui::toast::ToastOptions {
+            title: Some("Primary harness".into()),
+            message: message.into(),
+            variant: crate::ui::toast::ToastVariant::Warning,
+            duration_ms: 4000,
+        });
+    }
+
+    pub(in crate::app) fn external_primary_focused(&self) -> bool {
+        self.agents_split
+            .as_ref()
+            .and_then(|split| split.focused_pane())
+            .is_none()
+            && self.state.current_session().is_some_and(|session| {
+                session.execution.primary_harness != PrimaryHarness::Morpheus
+            })
+    }
+
+    pub(super) fn external_primary_metadata(
+        &self,
+    ) -> Option<Arc<morpheus::session::external::ExternalMetadata>> {
+        let session = self.state.current_session()?;
+        let live = self.external_primary.as_ref()?;
+        (self.state.mode != morpheus::harness::Mode::Command
+            && session.id == live.session_id
+            && session.execution.primary_harness == live.harness
+            && self.state.main_agent_cwd() == live.workspace)
+            .then(|| live.live.metadata())
+    }
+
+    fn start_external_primary_turn(&mut self, input: String) {
+        use morpheus::harness::{
+            Mode,
+            agent_coworkers::{CoworkerRegistry, PRIMARY_MANAGER_ID},
+        };
+        use morpheus::mcp_server::ManagerEndpoint;
+        use morpheus::types::{Message, MessageRole, Part, TextPart};
+
+        let Some(session) = self.state.current_session() else {
+            return;
+        };
+        let mode = self.state.mode;
+        if mode == Mode::Ask {
+            self.primary_harness_notice(
+                "Select Build, Yolo, or Manager to use the external harness.",
+            );
+            return;
+        }
+        let session_id = session.id.clone();
+        let harness = session.execution.primary_harness.clone();
+        let workspace = self.state.main_agent_cwd();
+        let picks = session.execution.primary_config_picks(&workspace);
+        let managing = mode == Mode::Manager;
+        if self.external_primary.as_ref().is_none_or(|connection| {
+            connection.session_id != session_id
+                || connection.harness != harness
+                || connection.workspace != workspace
+                || connection.manager.is_some() != managing
+                || connection
+                    .manager
+                    .as_ref()
+                    .is_some_and(|manager| !manager.is_active())
+                || !connection.live.is_alive()
+        }) {
+            self.external_primary = None;
+            let resume = session
+                .execution
+                .primary_binding(&workspace)
+                .map(str::to_owned);
+            let opened = (|| {
+                let manager = managing
+                    .then(|| {
+                        ManagerEndpoint::bind_for_session(
+                            &self.tokio_handle,
+                            CoworkerRegistry::current(),
+                            PRIMARY_MANAGER_ID,
+                            morpheus::mcp_server::ManagerHistory::new(
+                                self.session_store.clone(),
+                                session_id.clone(),
+                                "primary".into(),
+                            ),
+                        )
+                    })
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+                let registration = manager
+                    .as_ref()
+                    .map(ManagerEndpoint::registration)
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+                let live =
+                    ExternalPrimary::open(&harness, resume, workspace.clone(), registration)?;
+                Ok::<_, String>(PrimaryExternalConnection {
+                    session_id: session_id.clone(),
+                    harness: harness.clone(),
+                    workspace: workspace.clone(),
+                    manager,
+                    live,
+                })
+            })();
+            match opened {
+                Ok(connection) => self.external_primary = Some(connection),
+                Err(error) => {
+                    self.primary_harness_notice(&error);
+                    self.pending_user_images.clear();
+                    return;
+                }
+            }
+        }
+        let Some(connection) = &self.external_primary else {
+            return;
+        };
+        let live = connection.live.clone();
+        let images = std::mem::take(&mut self.pending_user_images);
+        let Some(session) = self.state.current_session_mut() else {
+            return;
+        };
+        let mut parts = vec![Part::Text(TextPart {
+            text: input.clone(),
+            synthetic: false,
+        })];
+        parts.extend(images.iter().map(|image| {
+            Part::File(morpheus::types::FilePart {
+                filename: "Image".into(),
+                mime: image.media_type.clone(),
+                image_data: Some(image.data.as_str().into()),
+            })
+        }));
+        session.messages.push(Message {
+            id: format!("msg-{}", session.messages.len()),
+            role: MessageRole::User,
+            parts,
+            created_at: 0,
+            agent: None,
+            model: None,
+        });
+        self.external_primary_turn_start = Some(session.messages.len());
+        self.session_view.scroll_to_bottom();
+        self.mirror_main_input(&input);
+        self.stop_signal.store(false, Ordering::Relaxed);
+        self.state.status = SessionStatus::Working;
+        self.agent_activity = crate::types::AgentActivity::Working;
+        self.agent_spinner = Some(AgentSpinner::new(
+            self.agent_activity.label(),
+            &self.theme,
+            self.setup.appearance.spinner,
+        ));
+        let (perm_tx, approvals) = mpsc::unbounded_channel();
+        self.perm_tx = perm_tx;
+        self.active_loop_session_id = Some(session_id.clone());
+        self.deleted_loop_session_id = None;
+        self.state.pin_session(&session_id);
+        let stop = self.stop_signal.clone();
+        let events = self.event_tx.clone();
+        self.tokio_handle.spawn(async move {
+            let outcome = live
+                .run(
+                    ExternalPrompt {
+                        text: input,
+                        images,
+                        picks,
+                        mode,
+                    },
+                    approvals,
+                    stop,
+                    events.clone(),
+                )
+                .await;
+            let _ = events.send(HarnessEvent::ExternalPrimaryDone {
+                session_id,
+                harness,
+                workspace,
+                binding: outcome.session_id,
+                output: outcome.output,
+                stop_reason: outcome.stop_reason,
+                model: live.metadata().model.clone(),
+            });
+        });
+    }
+
     /// True while the loop must not consume the next queued message: either
     /// a Queue Actions box is open (the queued indexes it carries must stay
     /// stable until its action runs), the user is still inside the
@@ -180,6 +452,7 @@ impl App {
         // one in-flight message at a time, both sides are queues, and the
         // deque entry retires on acknowledgment (`UserMessageInjected`).
         if self.state.status == SessionStatus::Working
+            && self.external_primary_turn_start.is_none()
             && !self.next_request_in_flight
             && let Some(owner) = self.active_loop_session_id.clone()
             && self.state.current_session_id.as_deref() == Some(owner.as_str())
@@ -268,6 +541,14 @@ impl App {
         // never runs, so there is no connector to build either.
         if self.state.mode == morpheus::harness::Mode::Command {
             self.start_command_execution(msg);
+            return;
+        }
+        if report.is_none()
+            && self.state.current_session().is_some_and(|session| {
+                session.execution.primary_harness != PrimaryHarness::Morpheus
+            })
+        {
+            self.start_external_primary_turn(msg);
             return;
         }
 

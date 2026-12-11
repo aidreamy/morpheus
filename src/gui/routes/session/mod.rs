@@ -105,6 +105,7 @@ pub(crate) struct Chat {
     session: Session,
     session_store: Option<SessionStore>,
     pending_pane_session: Option<String>,
+    pane_instance_id: Option<String>,
     title_task: Option<gpui::Task<()>>,
     context: Option<ContextManagerState>,
     transcript_scroll: ScrollHandle,
@@ -113,6 +114,7 @@ pub(crate) struct Chat {
     subagents: right_panel::Subagents,
     agents: agents_split::AgentsSplit,
     coworkers: morpheus::harness::agent_coworkers::CoworkerRegistry,
+    _coworker_watch: Option<gpui::Task<()>>,
     is_agent_pane: bool,
     /// The chat's workspace directory, from which panes start. A pane's own
     /// `/cwd` override is applied on top of it, never written back here.
@@ -121,6 +123,7 @@ pub(crate) struct Chat {
     /// the main chat and for a pane still in the workspace directory.
     cwd_override: Option<std::path::PathBuf>,
     turn: Option<Turn>,
+    external_primary: Option<agent_loop::PrimaryExternalConnection>,
     queue: queue::Queue,
     compaction: Option<Compaction>,
     next_approval: u64,
@@ -136,8 +139,15 @@ impl Chat {
         Self::with_prompt(config, false, cx)
     }
 
-    fn new_agent_pane(config: Arc<AgentConfig>, cx: &mut Context<Self>) -> Self {
-        Self::with_prompt(config, true, cx)
+    fn new_agent_pane(
+        config: Arc<AgentConfig>,
+        coworkers: morpheus::harness::agent_coworkers::CoworkerRegistry,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut chat = Self::with_prompt(config, true, cx);
+        chat.pane_instance_id = Some(agents_split::pane_instance_id(cx.entity_id()));
+        chat.coworkers = coworkers;
+        chat
     }
 
     fn with_prompt(config: Arc<AgentConfig>, is_agent_pane: bool, cx: &mut Context<Self>) -> Self {
@@ -193,8 +203,18 @@ impl Chat {
             }
         });
         let prompt_mode = cx.subscribe(&prompt, |chat, _, _: &ModeChanged, cx| {
+            if chat.session.execution.primary_mode.is_some() {
+                let mode = chat.prompt.read(cx).main_mode();
+                if chat.session.execution.primary_mode != Some(mode) {
+                    chat.session.execution.primary_mode = Some(mode);
+                    chat.persist(None);
+                }
+            }
             chat.persist_panes(cx);
+            chat.refresh_native_commands(cx);
         });
+        let coworkers = morpheus::harness::agent_coworkers::CoworkerRegistry::default();
+        let coworker_watch = (!is_agent_pane).then(|| Self::watch_coworkers(coworkers.clone(), cx));
         Self {
             prompt,
             _prompt_submission: prompt_submission,
@@ -208,6 +228,7 @@ impl Chat {
             session: history::empty_session(cx.entity_id()),
             session_store: None,
             pending_pane_session: None,
+            pane_instance_id: None,
             title_task: None,
             context: None,
             transcript_scroll: ScrollHandle::new(),
@@ -215,9 +236,11 @@ impl Chat {
             right_panel: right_panel::RightPanelState::new(cx),
             subagents: right_panel::Subagents::default(),
             agents: agents_split::AgentsSplit::default(),
-            coworkers: Default::default(),
+            coworkers,
+            _coworker_watch: coworker_watch,
             is_agent_pane,
             turn: None,
+            external_primary: None,
             queue: queue::Queue::default(),
             compaction: None,
             next_approval: 0,
@@ -399,6 +422,92 @@ impl Chat {
             .update(cx, |prompt, cx| {
                 prompt.open_models(current, base_urls, window, cx)
             });
+    }
+
+    pub(crate) fn primary_harness(&self) -> &morpheus::session::execution::PrimaryHarness {
+        &self.session.execution.primary_harness
+    }
+
+    fn primary_agent_name(&self, mode: Mode) -> Option<&str> {
+        match self.primary_harness() {
+            morpheus::session::execution::PrimaryHarness::External { agent, .. }
+                if !self.is_agent_pane && mode != Mode::Command =>
+            {
+                Some(agent)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn primary_model_option(
+        &self,
+    ) -> Option<morpheus_agents::events::AgentConfigOption> {
+        let mut option = self.primary_metadata()?.model_option()?;
+        if let Some((_, current)) = self
+            .session
+            .execution
+            .primary_config_picks(std::path::Path::new(&self.config.cwd))
+            .into_iter()
+            .find(|(id, _)| id == &option.id)
+        {
+            option.current = current;
+        }
+        Some(option)
+    }
+
+    pub(crate) fn select_primary_model(
+        &mut self,
+        id: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Finish the turn before changing the external model.".into());
+        }
+        if !self.primary_model_option().is_some_and(|option| {
+            option.id == id && option.values.iter().any(|item| item.value == value)
+        }) {
+            return Err("The external model choices changed. Reopen /models.".into());
+        }
+        if !self.session.execution.select_primary_config(
+            std::path::Path::new(&self.config.cwd),
+            id.to_owned(),
+            value.to_owned(),
+        ) {
+            return Err(
+                "The external session is unavailable. Start a turn and reopen /models.".into(),
+            );
+        }
+        self.persist(None);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn select_primary_harness(
+        &mut self,
+        harness: morpheus::session::execution::PrimaryHarness,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.is_busy() || !self.queue.is_empty() {
+            return Err("Finish the turn and queued prompts before changing harness.");
+        }
+        if self.session.execution.primary_harness != harness {
+            if !self.claim_session(cx) {
+                return Err("Could not open the session.");
+            }
+            self.external_primary = None;
+            let external = harness != morpheus::session::execution::PrimaryHarness::Morpheus;
+            self.session.execution.primary_harness = harness;
+            self.session.execution.primary_mode = Some(
+                self.prompt
+                    .update(cx, |prompt, _| prompt.set_primary_harness(external, None)),
+            );
+            self.persist(None);
+            self.sync_coworkers(cx);
+            self.refresh_native_commands(cx);
+            cx.notify();
+        }
+        Ok(())
     }
 
     fn dismiss_commands(&self, cx: &mut Context<Self>) -> bool {
@@ -1052,6 +1161,7 @@ impl Render for Chat {
         let attached = self.shared_prompt.is_some();
         let compact = self.is_agent_pane && !attached && !self.prompt.read(cx).agent_expanded();
         let active_prompt = self.shared_prompt.as_ref().unwrap_or(&self.prompt).read(cx);
+        let main_mode = active_prompt.main_mode();
         let owner = attached.then(|| cx.entity_id());
         let focus_prompt = !self.agents.zoomed
             && active_prompt.target() == owner
@@ -1166,9 +1276,35 @@ impl Render for Chat {
                         editor.child(self.render_reasoning(&theme, cx))
                     })
             };
-        let column = div().flex().flex_col().flex_1().min_w_0().min_h_0();
+        let brand = self.primary_agent_name(main_mode);
+        let managing = !self.is_agent_pane && main_mode == Mode::Manager;
+        let usage = self.primary_metadata().and_then(|metadata| metadata.usage);
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .children(brand.map(|agent| {
+                crate::component::agent_logo::with_tooltip(
+                    agent,
+                    crate::component::agent_logo::display(&theme, agent, px(18.))
+                        .id("primary-harness-logo"),
+                )
+            }))
+            .children(managing.then_some("Manager"))
+            .children(usage.map(|(tokens, limit)| {
+                div()
+                    .text_color(theme.muted)
+                    .child(format!("{tokens} / {limit} tokens"))
+            }));
+        let column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0();
         let column = if self.agents.chat.is_empty() {
             column
+                .children((brand.is_some() || managing || usage.is_some()).then_some(header))
                 .child(transcript)
                 .child(composer_frame(compact, |footer| {
                     feedback(footer).children((!attached).then_some(prompt))

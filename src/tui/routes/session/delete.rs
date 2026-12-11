@@ -370,6 +370,7 @@ mod tests {
             input_history: Vec::new(),
             ctx_ids: std::collections::HashMap::new(),
             main_agent_worktree: None,
+            execution: Default::default(),
         };
         let pane = crate::types::Session {
             id: pane_id.to_string(),
@@ -389,6 +390,7 @@ mod tests {
                 input_history: Vec::new(),
                 ctx_ids: std::collections::HashMap::new(),
                 main_agent_worktree: None,
+                execution: Default::default(),
             }
         };
         parent.messages = Vec::new();

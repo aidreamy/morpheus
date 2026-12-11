@@ -179,6 +179,30 @@ impl App {
                 sidebar_w,
                 right_panel_w,
             } = self.session_main_area(area);
+            let primary_brand = self.state.current_session().and_then(|session| {
+                match &session.execution.primary_harness {
+                    morpheus::session::execution::PrimaryHarness::External { agent, .. }
+                        if self.state.mode != morpheus::harness::Mode::Command
+                            && matches!(self.mode(), AppMode::Session) =>
+                    {
+                        Some(display_name(agent))
+                    }
+                    _ => None,
+                }
+            });
+            let external_metadata = self.external_primary_metadata();
+            if let Some(name) = primary_brand {
+                let x = area.x.saturating_add(title_w).saturating_add(3);
+                crate::routes::session::agents_split::draw_agent_name(
+                    buf,
+                    name,
+                    x,
+                    area.y,
+                    main_area.right().saturating_sub(x),
+                    &self.theme,
+                    true,
+                );
+            }
 
             // The ASCII wallpaper is the BASE layer: painted right after the
             // background fill, with no background style of its own, so every
@@ -205,13 +229,19 @@ impl App {
                 .state
                 .current_session()
                 .is_some_and(|s| !s.messages.is_empty());
-            if matches!(self.mode(), AppMode::Session) && has_content {
-                let tokens = self
-                    .context_info
+            let budget = if primary_brand.is_some() {
+                external_metadata
                     .as_ref()
-                    .map_or(0, |info| info.total_tokens);
-                let max = self.context_info.as_ref().map_or(0, |info| info.max_tokens);
-
+                    .and_then(|metadata| metadata.usage)
+            } else {
+                self.context_info
+                    .as_ref()
+                    .map(|info| (info.total_tokens as u64, info.max_tokens as u64))
+            };
+            if matches!(self.mode(), AppMode::Session)
+                && has_content
+                && let Some((tokens, max)) = budget
+            {
                 // "9,612 / 100,000 tok" + bar + pct, composed in
                 // `component::budget` (the pane headers paint the same
                 // pair).
@@ -246,8 +276,10 @@ impl App {
                 //
                 // Computed BEFORE the variant selection: the cost's width is
                 // part of the cluster the inequality sizes.
-                let credits_mode = self.hypercredit_balance.is_some();
-                let cost_str = if credits_mode {
+                let credits_mode = primary_brand.is_none() && self.hypercredit_balance.is_some();
+                let cost_str = if primary_brand.is_some() {
+                    None
+                } else if credits_mode {
                     self.hypercredit_balance.map(|b| format!("\u{25c6} {b:.0}"))
                 } else {
                     self.session_cost().map(crate::usage::format_usd)
@@ -258,14 +290,19 @@ impl App {
                 // with the variant, so the selection math stays exact.
                 let cost_gap: u16 = if cost_str.is_some() { 2 } else { 0 };
 
-                let title_end = area.x.saturating_add(1).saturating_add(title_w);
+                let brand_width = primary_brand.map_or(0, |name| name.chars().count() as u16 + 3);
+                let title_end = area
+                    .x
+                    .saturating_add(1)
+                    .saturating_add(title_w)
+                    .saturating_add(brand_width);
                 let cluster_left = title_end.max(main_area.x);
                 let avail = main_area
                     .right()
                     .saturating_sub(cluster_left)
                     .saturating_sub(2)
                     .saturating_sub(cost_w + cost_gap);
-                let block = budget_block(tokens as u64, max as u64, avail);
+                let block = budget_block(tokens, max, avail);
                 // No variant fits: empty strings paint nothing below, and
                 // the cost hides with the budget (nothing readable would
                 // survive the overlap anyway).
@@ -956,9 +993,7 @@ impl App {
                             .agents_split
                             .as_ref()
                             .and_then(|split| split.focused_pane())
-                            .map_or(self.state.mode, |pane| {
-                                pane.effective_mode(self.state.mode)
-                            });
+                            .map_or(self.state.mode, |pane| pane.effective_mode(self.state.mode));
                         let mut name_styles = Vec::new();
                         // The badge's inputs, resolved BEFORE the prompt's
                         // mutable borrow: the ACP harness's own report, or -
@@ -988,17 +1023,43 @@ impl App {
                                 // once: the badge logo IS the pane logo.
                                 name_styles = brand_name_styles(name, &self.theme, true);
                             }
+                        } else if prompt_mode != morpheus::harness::Mode::Command
+                            && let Some(session) = self.state.current_session()
+                            && let morpheus::session::execution::PrimaryHarness::External {
+                                agent,
+                                ..
+                            } = &session.execution.primary_harness
+                        {
+                            let name = display_name(agent);
+                            badge_name = Some(name);
+                            name_styles = brand_name_styles(name, &self.theme, true);
                         }
                         let pane_badge: Option<PanePromptInfo<'_>> = badge_name.map(|name| {
                             let info = badge_info.as_ref();
+                            let metadata = focused_index
+                                .is_none()
+                                .then_some(external_metadata.as_ref())
+                                .flatten();
                             PanePromptInfo {
                                 name,
                                 name_styles: &name_styles,
-                                model: info.and_then(|i| i.model.as_deref()).unwrap_or(""),
-                                model_label: info.and_then(|i| i.model_label.as_deref()),
-                                provider: info.and_then(|i| i.provider.as_deref()).unwrap_or(""),
-                                provider_label: info.and_then(|i| i.provider_label.as_deref()),
-                                reasoning: info.and_then(|i| i.reasoning.as_deref()),
+                                model: info
+                                    .and_then(|i| i.model.as_deref())
+                                    .or_else(|| metadata.and_then(|m| m.model.as_deref()))
+                                    .unwrap_or(""),
+                                model_label: info
+                                    .and_then(|i| i.model_label.as_deref())
+                                    .or_else(|| metadata.and_then(|m| m.model_label.as_deref())),
+                                provider: info
+                                    .and_then(|i| i.provider.as_deref())
+                                    .or_else(|| metadata.and_then(|m| m.provider.as_deref()))
+                                    .unwrap_or(""),
+                                provider_label: info
+                                    .and_then(|i| i.provider_label.as_deref())
+                                    .or_else(|| metadata.and_then(|m| m.provider_label.as_deref())),
+                                reasoning: info
+                                    .and_then(|i| i.reasoning.as_deref())
+                                    .or_else(|| metadata.and_then(|m| m.reasoning.as_deref())),
                             }
                         });
                         self.prompt_view.render(

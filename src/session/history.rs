@@ -155,6 +155,16 @@ pub(crate) enum MetadataDelta {
         model: Option<String>,
         reasoning: Option<String>,
     },
+    Execution {
+        state: super::execution::SessionExecution,
+    },
+    CoordinationReceipt {
+        receipt: super::execution::CoordinationReceipt,
+    },
+    CoordinationUpdate {
+        request_id: String,
+        update: crate::harness::agent_coworkers::PeerUpdate,
+    },
     /// The `/agents` split-pane mode left on this session: `Some` carries
     /// the chosen pane set (morpheus only when the user marked it) so reopening
     /// the session restores the mode with the same panes - and, for panes
@@ -359,6 +369,7 @@ impl BranchProjection {
                 input_history: Vec::new(),
                 ctx_ids: HashMap::new(),
                 main_agent_worktree: None,
+                execution: Default::default(),
             },
             cwd: metadata.cwd,
             context: None,
@@ -818,6 +829,10 @@ impl HistoryProjection {
                 branch.session.provider = metadata.provider.clone();
                 branch.session.model = metadata.model.clone();
                 branch.session.reasoning = metadata.reasoning.clone();
+                branch.session.execution.reset_for_fork();
+                branch.session.agents_panes = None;
+                branch.session.agents_mode_open = false;
+                branch.session.agents_hidden.clear();
                 branch.cwd = metadata.cwd.clone();
                 branch.deleted = false;
                 branch
@@ -849,7 +864,10 @@ impl HistoryProjection {
                     prompt_preview: prompt_preview.clone(),
                     previous,
                 });
-                self.resolve(target)?
+                let mut reverted = self.resolve(target)?;
+                reverted.session.execution =
+                    self.branches[&event.branch_id].session.execution.clone();
+                reverted
             }
             Delta::Rollback { target, .. } => {
                 if target.branch_id != event.branch_id {
@@ -858,7 +876,15 @@ impl HistoryProjection {
                         target: target.branch_id.clone(),
                     });
                 }
-                self.resolve(target)?
+                let mut restored = self.resolve(target)?;
+                restored.session.execution = self
+                    .branches
+                    .get(&event.branch_id)
+                    .ok_or_else(|| ReplayError::MissingBranch(event.branch_id.clone()))?
+                    .session
+                    .execution
+                    .clone();
+                restored
             }
             _ => self
                 .branches
@@ -973,6 +999,29 @@ fn apply_metadata(state: &mut BranchProjection, change: &MetadataDelta) {
             state.session.agents_mode_open = *mode_open;
             state.session.agents_hidden = hidden.clone();
             state.session.main_agent_worktree = main_worktree.clone();
+        }
+        MetadataDelta::Execution { state: execution } => {
+            let receipts = std::mem::take(&mut state.session.execution.receipts);
+            state.session.execution = execution.clone();
+            state.session.execution.receipts = receipts;
+        }
+        MetadataDelta::CoordinationReceipt { receipt } => {
+            let stored = state
+                .session
+                .execution
+                .receipts
+                .entry(receipt.request_id.clone())
+                .or_insert_with(|| receipt.clone());
+            if let Some(report) = &receipt.report {
+                stored.report = Some(report.clone());
+            }
+        }
+        MetadataDelta::CoordinationUpdate { request_id, update } => {
+            if let Some(receipt) = state.session.execution.receipts.get_mut(request_id)
+                && !receipt.updates.contains(update)
+            {
+                receipt.updates.push(update.clone());
+            }
         }
         MetadataDelta::InputHistory { entries } => {
             state.session.input_history = entries.clone();
@@ -1259,6 +1308,7 @@ pub(crate) fn parse_jsonl(session_id: &str, contents: &str) -> ParsedHistory {
             input_history: Vec::new(),
             ctx_ids: HashMap::new(),
             main_agent_worktree: None,
+            execution: Default::default(),
         };
         for stored in legacy_messages {
             if !stored.ctx_ids.is_empty() {

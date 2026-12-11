@@ -6227,6 +6227,7 @@ mod tests {
             input_history: Vec::new(),
             ctx_ids: Default::default(),
             main_agent_worktree: None,
+            execution: Default::default(),
         }
     }
 

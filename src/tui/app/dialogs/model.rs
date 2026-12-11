@@ -21,6 +21,10 @@ impl App {
     }
 
     pub(in crate::app) fn open_model_dialog(&mut self) {
+        if self.external_primary_focused() {
+            self.open_primary_model_picker();
+            return;
+        }
         self.summarization_model_edit = None;
         self.pane_model_edit = None;
         let current = self.llm_config.model.clone().unwrap_or_default();

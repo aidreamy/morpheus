@@ -22,6 +22,7 @@ fn app_with_user_message() -> App {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages: vec![
             Message {
                 id: "u1".into(),
@@ -185,6 +186,50 @@ async fn message_actions_fork_branches_new_session_up_to_message() {
 }
 
 #[tokio::test]
+async fn external_primary_fork_replays_without_parent_bindings() {
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = app_with_user_message();
+    let workspace = app.state.main_agent_cwd();
+    let harness = PrimaryHarness::External {
+        agent: "opencode".into(),
+        transport: AgentTransport::Native,
+    };
+    let parent = app.state.current_session_mut().unwrap();
+    parent.execution.primary_harness = harness.clone();
+    parent
+        .execution
+        .bind_external(harness.clone(), workspace.clone(), "parent-context".into());
+    parent.execution.toggle_pane_manager("parent-manager");
+    parent.agents_mode_open = true;
+    parent.agents_panes = Some(vec![crate::types::AgentPaneRef::Bound {
+        agent: "opencode".into(),
+        session_id: "parent-pane-context".into(),
+        worktree: None,
+    }]);
+
+    app.run_message_action(2, "u2");
+
+    let fork = app.state.current_session().unwrap();
+    assert_ne!(fork.id, "t");
+    assert_eq!(fork.execution.primary_harness, harness);
+    assert_eq!(fork.execution.primary_binding(&workspace), None);
+    assert!(!fork.execution.is_pane_manager("parent-manager"));
+    assert!(fork.agents_panes.is_none());
+    let parent = app.session_store.load_session("t").unwrap();
+    assert_eq!(
+        parent.execution.primary_binding(&workspace),
+        Some("parent-context")
+    );
+    assert_eq!(
+        parent.agents_panes.unwrap()[0].session_id(),
+        Some("parent-pane-context")
+    );
+}
+
+#[tokio::test]
 async fn message_actions_copy_writes_clipboard_text() {
     // Clipboard may be unavailable in headless CI; only assert the text
     // extraction path via a missing-message no-op and the toast for empty.
@@ -282,6 +327,7 @@ async fn message_actions_single_user_message_shows_all_options() {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages: vec![Message {
             id: "u1".into(),
             role: MessageRole::User,
@@ -549,6 +595,7 @@ fn app_with_morpheus_pane() -> App {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages: vec![
             make("m0", MessageRole::User, "first prompt", now),
             make("m1", MessageRole::Assistant, "first answer", now + 1),
@@ -1022,6 +1069,7 @@ fn app_with_manager_context_session() -> App {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages,
     };
     app.session_store
@@ -1171,6 +1219,7 @@ async fn pane_action_targets_the_clicked_prompt_across_agent_call_prompts() {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages: vec![
             make("msg-0", MessageRole::User, "first prompt", now),
             make("msg-1", MessageRole::Assistant, "first answer", now + 1),
@@ -1375,6 +1424,7 @@ async fn pane_action_refuses_an_unmatched_prompt_instead_of_guessing() {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages: vec![
             make("msg-0", MessageRole::User, "first prompt", 1_000),
             make("msg-1", MessageRole::Assistant, "first answer", 1_001),

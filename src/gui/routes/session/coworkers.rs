@@ -26,28 +26,28 @@ pub(crate) struct ConfidenceTarget {
 
 pub(super) struct DelegatedTurn {
     registry: CoworkerRegistry,
-    pane: EntityId,
+    participant: u64,
     label: String,
 }
 
 impl DelegatedTurn {
     pub(super) fn workspace(&self) -> (CoworkerRegistry, u64, String) {
-        (
-            self.registry.clone(),
-            self.pane.as_u64(),
-            self.label.clone(),
-        )
+        (self.registry.clone(), self.participant, self.label.clone())
     }
 
     pub(super) fn peer_context(&self, input: &str) -> String {
-        let preamble = self
-            .registry
-            .scope(|| agent_coworkers::take_preamble(self.pane.as_u64()));
+        let preamble = self.registry.scope(|| {
+            if agent_coworkers::serving_manager_request(&self.label) {
+                None
+            } else {
+                agent_coworkers::take_preamble(self.participant)
+            }
+        });
         morpheus::coordinator::turn::assemble_turn_input(None, preamble, input.to_owned())
     }
 
     pub(super) fn complete(self, report: AgentCoworkerReport) {
-        self.registry.complete(self.pane.as_u64(), report);
+        self.registry.complete(self.participant, report);
     }
 }
 
@@ -126,6 +126,7 @@ impl Chat {
                     worktree: pane.worktree(cx).map(|tree| tree.name.clone()),
                     mode: format!("{mode:?}"),
                     busy: pane.is_busy(cx),
+                    instance_id: pane.instance_id(cx).map(str::to_owned),
                     ..Default::default()
                 };
                 let is_morpheus = match pane {
@@ -139,7 +140,6 @@ impl Chat {
                     }
                     AgentPane::External(pane) => {
                         let pane = pane.read(cx);
-                        profile.instance_id.clone_from(&pane.instance_id);
                         profile.model = pane.observation.model.clone();
                         profile.provider = pane.observation.provider.clone();
                         profile.reasoning = pane.observation.reasoning.clone();
@@ -223,6 +223,16 @@ impl Chat {
     }
 
     fn sync_coworkers_with_setup(&self, setup: &Setup, cx: &App) {
+        self.coworkers.set_coordination_history(
+            self.session_store
+                .as_ref()
+                .map(|store| (store, self.session.id.as_str())),
+        );
+        if self.session.execution.primary_mode != Some(morpheus::harness::Mode::Manager)
+            && let Some(connection) = &self.external_primary
+        {
+            connection.revoke_manager();
+        }
         let coworkers: Vec<_> = self
             .coworker_profiles(setup, cx)
             .into_iter()
@@ -239,13 +249,65 @@ impl Chat {
             })
             .collect();
         self.coworkers.scope(|| {
-            if agent_coworkers::list_coworkers() != coworkers {
+            let execution = &self.session.execution;
+            if let Some(mode) = execution.primary_mode {
+                let targets = |manager| {
+                    coworkers
+                        .iter()
+                        .filter_map(|pane| {
+                            let worker = pane
+                                .profile
+                                .as_ref()
+                                .and_then(|profile| profile.instance_id.as_deref())
+                                .unwrap_or_default();
+                            execution
+                                .may_delegate(manager, worker)
+                                .then_some(pane.coworker_id)
+                        })
+                        .collect()
+                };
+                agent_coworkers::set_coworkers_with_access(
+                    coworkers.clone(),
+                    Some(agent_coworkers::CoordinationAccess {
+                        primary_enabled: mode == morpheus::harness::Mode::Manager,
+                        primary: targets(None),
+                        panels: coworkers
+                            .iter()
+                            .filter_map(|pane| {
+                                let id = pane.profile.as_ref()?.instance_id.as_deref()?;
+                                execution
+                                    .is_pane_manager(id)
+                                    .then(|| (pane.coworker_id, targets(Some(id))))
+                            })
+                            .collect(),
+                    }),
+                );
+            } else if agent_coworkers::list_coworkers() != coworkers {
                 agent_coworkers::set_coworkers(coworkers);
             }
         });
     }
 
-    pub(super) fn serve_coworkers(&self, cx: &mut Context<Self>) {
+    pub(super) fn serve_coworkers(&mut self, cx: &mut Context<Self>) {
+        use agent_coworkers::{PRIMARY_MANAGER_ID, PRIMARY_MANAGER_QUEUE};
+        if !self.is_busy()
+            && self.prompt.read(cx).main_mode() == morpheus::harness::Mode::Manager
+            && let Some(request) = self
+                .coworkers
+                .scope(|| agent_coworkers::pop_next_request(PRIMARY_MANAGER_QUEUE))
+        {
+            self.start_submission(
+                request.text,
+                Vec::new(),
+                morpheus::harness::Mode::Manager,
+                Some(DelegatedTurn {
+                    registry: self.coworkers.clone(),
+                    participant: PRIMARY_MANAGER_ID,
+                    label: PRIMARY_MANAGER_QUEUE.into(),
+                }),
+                cx,
+            );
+        }
         let coworkers = self.coworkers.scope(agent_coworkers::list_coworkers);
         for coworker in coworkers {
             let id = EntityId::from(coworker.coworker_id);
@@ -271,7 +333,7 @@ impl Chat {
                     crate::component::prompt::Delivery::Turn,
                     Some(DelegatedTurn {
                         registry: self.coworkers.clone(),
-                        pane: id,
+                        participant: id.as_u64(),
                         label: coworker.id,
                     }),
                     cx,
@@ -280,8 +342,10 @@ impl Chat {
         }
     }
 
-    pub(super) fn watch_coworkers(&self, cx: &mut Context<Self>) -> gpui::Task<()> {
-        let registry = self.coworkers.clone();
+    pub(super) fn watch_coworkers(
+        registry: agent_coworkers::CoworkerRegistry,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<()> {
         cx.spawn(async move |chat, cx| {
             loop {
                 registry.dispatch_ready().await;

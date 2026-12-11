@@ -166,6 +166,20 @@ impl Harness {
             }
         }
 
+        if tool_name == "agents_peer_update" {
+            self.tool_issuer.pop_front();
+            let args = serde_json::from_value(serde_json::Value::Object(args_map.clone()))
+                .map_err(|error| format!("Invalid peer update: {error}"))?;
+            let registry = super::agent_coworkers::CoworkerRegistry::current();
+            return super::agent_coworkers::exchange_peer_updates(
+                &registry,
+                super::agent_coworkers::current_manager_id(),
+                args,
+            )
+            .await
+            .map(|result| result.to_string());
+        }
+
         // The /agents coworker tool (`agents_call`): enqueue the message in the
         // coworker registry and either await the coworker's report (wait mode,
         // raced against the stop signal so Esc unblocks the tool) or
@@ -191,17 +205,11 @@ impl Harness {
             if coworker.is_empty() || input.trim().is_empty() {
                 return Err("`agents_call` requires a non-empty `pane` and `input`.".to_string());
             }
-            // Coworker-call guard (defense in depth): `with_own_coworker_id` strips
-            // the tool from every coworker loop, so this arm is unreachable from
-            // a coworker - but if a coworker ever reaches it anyway (a re-added
-            // tool, a stale harness), refuse BEFORE the registry is
-            // touched: a coworker must never queue work into the coworker set.
-            // NO pop here - the arm already popped this call at its top,
-            // and every error path after that point pops nothing.
-            if self.own_coworker_id.is_some() {
+            if self.own_coworker_id.is_some()
+                && !super::agent_coworkers::current_pane_can_delegate()
+            {
                 return Err(
-                    "`agents_call` is not available to a pane: pane agents execute their \
-                     delegated task and report back - the coordinating agent owns the panes."
+                    "`agents_call` is only available to a pane with an active Manager grant."
                         .to_string(),
                 );
             }
@@ -213,9 +221,7 @@ impl Harness {
             // (a manager targeting ANOTHER morpheus coworker) is refused inside
             // `agent_coworkers::enqueue` with a pointer to background mode. Sibling
             // morpheus coworkers reached in background stay addressable.
-            if self.coworkers_requester == super::agent_coworkers::MANAGER
-                && self.own_coworker_id.as_deref() == Some(coworker.as_str())
-            {
+            if self.own_coworker_id.as_deref() == Some(coworker.as_str()) {
                 return Err(format!(
                     "`agents_call` cannot target this coworker's own session ('{coworker}'): the manager is already running in it, so the request could never be served. Address a different coworker."
                 ));
@@ -229,12 +235,31 @@ impl Harness {
             } else {
                 super::agent_coworkers::ReplyMode::Wait
             };
-            let handle = match super::agent_coworkers::enqueue(
-                &coworker,
-                &input,
-                self.coworkers_requester,
-                mode,
-            ) {
+            let peer = args_map
+                .get("manager_task")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let request = if peer {
+                let participants = args_map
+                    .get("manager_participants")
+                    .map(|value| {
+                        serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_| {
+                            "`manager_participants` must list Manager labels.".to_owned()
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                super::agent_coworkers::enqueue_manager_request(
+                    &coworker,
+                    &input,
+                    self.coworkers_requester,
+                    &participants,
+                )
+                .await
+            } else {
+                super::agent_coworkers::enqueue(&coworker, &input, self.coworkers_requester, mode)
+            };
+            let handle = match request {
                 Ok(handle) => handle,
                 Err(error) => return Err(error),
             };

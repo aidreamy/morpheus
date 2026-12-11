@@ -18,8 +18,6 @@ use crate::util::selection;
 
 impl App {
     pub(super) fn cycle_harness_mode(&mut self) {
-        use morpheus::harness::Mode;
-
         if !matches!(self.mode(), AppMode::Session) {
             return;
         }
@@ -46,19 +44,27 @@ impl App {
             super::agents_dispatch::persist_pane_refs(self);
             return;
         }
-        let has_panes = self
+        let external = self.external_primary_focused();
+        let manager_available = self
             .state
             .current_session()
-            .is_some_and(|s| s.agents_panes.is_some());
-        self.state.mode = match self.state.mode {
-            Mode::Build => Mode::Ask,
-            Mode::Ask => Mode::Yolo,
-            // A session with registered panes uses Manager for its shared prompt.
-            Mode::Yolo if has_panes => Mode::Manager,
-            Mode::Yolo => Mode::Command,
-            Mode::Command | Mode::Manager => Mode::Build,
-        };
+            .is_some_and(|session| {
+                (external || session.agents_panes.is_some())
+                    && session.execution.allows_primary_manager()
+            });
+        self.state.mode = morpheus::session::execution::next_primary_mode(
+            session_mode,
+            external,
+            manager_available,
+        );
         self.setup.set_mode_selection(self.state.mode);
+        let mode = self.state.mode;
+        if let Some(session) = self.state.current_session_mut()
+            && session.execution.primary_mode.is_some()
+        {
+            session.execution.primary_mode = Some(mode);
+            self.session_store.save_session(session);
+        }
         self.sync_agents_pane_registry();
     }
 
@@ -1630,6 +1636,18 @@ impl App {
                     // turn: the command, not the prompt, owns the draft and
                     // every image attached to it.
                     let trimmed = self.prompt_view.input.trim_start();
+                    if let Some(name) = trimmed
+                        .split_whitespace()
+                        .next()
+                        .and_then(|name| name.strip_prefix('/'))
+                        && let Some(
+                            command @ (morpheus::commands::Command::Manager
+                            | morpheus::commands::Command::Harness),
+                        ) = morpheus::commands::Command::from_name(&name.to_ascii_lowercase())
+                    {
+                        self.run_slash_command(&command.into());
+                        return Ok(false);
+                    }
                     if let Some(rest) = trimmed.strip_prefix("/wallpaper")
                         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
                     {

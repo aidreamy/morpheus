@@ -28,7 +28,11 @@ pub(crate) enum Confirmed {
     ConfidenceTarget(ConfidenceTarget),
     ConfidenceLevel(ConfidenceTarget, Option<Confidence>),
     Model(Option<gpui::EntityId>, ModelEntry, Option<String>),
-    ExternalModel(gpui::EntityId, String, String),
+    ExternalModel(Option<gpui::EntityId>, String, String),
+    PrimaryHarness(morpheus::session::execution::PrimaryHarness),
+    ScopeWorker(gpui::EntityId),
+    ScopeApply,
+    ManagerScope(gpui::EntityId, Vec<gpui::EntityId>),
     DeleteSessions(Vec<String>),
     DeleteFile(PathBuf),
     Close,
@@ -38,6 +42,13 @@ struct Choice {
     label: String,
     detail: Option<&'static str>,
     value: Confirmed,
+}
+
+impl Choice {
+    fn matches_search(&self, query: &str) -> bool {
+        matches!(self.value, Confirmed::ScopeApply)
+            || self.label.to_lowercase().contains(&query.to_lowercase())
+    }
 }
 
 enum Body {
@@ -65,6 +76,8 @@ pub(crate) struct CommandDialog {
     scroll: ScrollHandle,
     body: Body,
     feedback: Option<String>,
+    search: Option<String>,
+    scope: Option<(gpui::EntityId, Vec<gpui::EntityId>)>,
 }
 
 impl EventEmitter<Confirmed> for CommandDialog {}
@@ -77,6 +90,8 @@ impl CommandDialog {
             scroll: ScrollHandle::new(),
             body,
             feedback: None,
+            search: None,
+            scope: None,
         }
     }
 
@@ -160,19 +175,24 @@ impl CommandDialog {
         )
     }
 
-    pub(crate) fn history_actions(message: String, cx: &mut Context<Self>) -> Self {
-        let items = vec![
-            Choice {
+    pub(crate) fn history_actions(
+        message: String,
+        can_revert: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut items = Vec::new();
+        if can_revert {
+            items.push(Choice {
                 label: "Revert to before this message".into(),
                 detail: Some("The prior session state can be restored with /undo."),
                 value: Confirmed::RevertMessage(message.clone()),
-            },
-            Choice {
-                label: "Fork through this message".into(),
-                detail: Some("Open a new tab with the history up to this point."),
-                value: Confirmed::ForkMessage(message),
-            },
-        ];
+            });
+        }
+        items.push(Choice {
+            label: "Fork through this message".into(),
+            detail: Some("Open a new tab with the history up to this point."),
+            value: Confirmed::ForkMessage(message),
+        });
         Self::choices("Message history", items, None, cx)
     }
 
@@ -240,11 +260,13 @@ impl CommandDialog {
                     | "Reasoning effort"
                     | "Worktrees"
                     | "Agent model"
+                    | "Primary harness"
+                    | "Manager scope"
             )
     }
 
     pub(crate) fn external_models(
-        pane: gpui::EntityId,
+        pane: Option<gpui::EntityId>,
         option: morpheus_agents::events::AgentConfigOption,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -308,6 +330,73 @@ impl CommandDialog {
         );
         dialog.scroll.scroll_to_item(selected);
         dialog
+    }
+
+    pub(crate) fn primary_harness(
+        current: &morpheus::session::execution::PrimaryHarness,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let catalog = morpheus::session::external::harness_catalog();
+        let selected = catalog.iter().position(|(harness, _)| harness == current);
+        let items = catalog
+            .into_iter()
+            .map(|(harness, label)| Choice {
+                label,
+                detail: None,
+                value: Confirmed::PrimaryHarness(harness),
+            })
+            .collect();
+        let mut dialog = Self::choices("Primary harness", items, selected, cx);
+        dialog.search = Some(String::new());
+        dialog
+    }
+
+    pub(crate) fn manager_scope(
+        manager: gpui::EntityId,
+        options: Vec<(gpui::EntityId, String, bool)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut workers = Vec::new();
+        let mut items = vec![Choice {
+            label: "Apply scope".into(),
+            detail: None,
+            value: Confirmed::ScopeApply,
+        }];
+        items.extend(options.into_iter().map(|(id, label, selected)| {
+            if selected {
+                workers.push(id);
+            }
+            Choice {
+                label,
+                detail: None,
+                value: Confirmed::ScopeWorker(id),
+            }
+        }));
+        let mut dialog = Self::choices("Manager scope", items, None, cx);
+        dialog.search = Some(String::new());
+        dialog.scope = Some((manager, workers));
+        dialog
+    }
+
+    fn activate_choice(&mut self, value: Confirmed, cx: &mut Context<Self>) {
+        match value {
+            Confirmed::ScopeWorker(id) => {
+                if let Some((_, workers)) = &mut self.scope {
+                    if workers.contains(&id) {
+                        workers.retain(|worker| *worker != id);
+                    } else {
+                        workers.push(id);
+                    }
+                    cx.notify();
+                }
+            }
+            Confirmed::ScopeApply => {
+                if let Some((manager, workers)) = &self.scope {
+                    cx.emit(Confirmed::ManagerScope(*manager, workers.clone()));
+                }
+            }
+            _ => cx.emit(value),
+        }
     }
 
     pub(crate) fn delete_sessions(ids: Vec<String>, cx: &mut Context<Self>) -> Self {
@@ -455,54 +544,67 @@ impl Render for CommandDialog {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .children(items.iter().enumerate().map(|(index, item)| {
-                    let value = item.value.clone();
-                    let is_current = *current == Some(index);
-                    div()
-                        .id(("dialog-option", index))
-                        .w_full()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface)
-                        .cursor_pointer()
-                        .when(*selected == index, |row| {
-                            row.bg(theme.selected).border_color(theme.focus)
+                .children(
+                    items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| {
+                            self.search.as_deref().is_none_or(|query| {
+                                item.matches_search(query)
+                            })
                         })
-                        .child(
+                        .map(|(index, item)| {
+                            let value = item.value.clone();
+                            let is_current = *current == Some(index) || matches!(&item.value, Confirmed::ScopeWorker(id)
+                                if self.scope.as_ref().is_some_and(|(_, workers)| workers.contains(id)));
+                            let selection_label = if self.scope.is_some() { "Selected" } else { "Current" };
                             div()
+                                .id(("dialog-option", index))
+                                .w_full()
                                 .flex()
-                                .flex_col()
-                                .flex_1()
-                                .gap(px(2.))
-                                .min_w_0()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(12.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.surface)
+                                .cursor_pointer()
+                                .when(*selected == index, |row| {
+                                    row.bg(theme.selected).border_color(theme.focus)
+                                })
                                 .child(
                                     div()
-                                        .text_size(px(14.))
-                                        .line_height(px(20.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(item.label.clone()),
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .gap(px(2.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .line_height(px(20.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(item.label.clone()),
+                                        )
+                                        .children(item.detail.map(|detail| {
+                                            hint(&theme, detail).line_height(px(17.))
+                                        })),
                                 )
                                 .children(
-                                    item.detail
-                                        .map(|detail| hint(&theme, detail).line_height(px(17.))),
-                                ),
-                        )
-                        .children(is_current.then(|| hint(&theme, "Current").flex_shrink_0()))
-                        .on_mouse_move(cx.listener(move |dialog, _, _, cx| {
-                            dialog.point_to_choice(index, cx);
-                        }))
-                        .on_click(cx.listener(move |dialog, _, _, cx| {
-                            dialog.point_to_choice(index, cx);
-                            cx.emit(value.clone());
-                        }))
-                }))
+                                    is_current.then(|| hint(&theme, selection_label).flex_shrink_0()),
+                                )
+                                .on_mouse_move(cx.listener(move |dialog, _, _, cx| {
+                                    dialog.point_to_choice(index, cx);
+                                }))
+                                .on_click(cx.listener(move |dialog, _, _, cx| {
+                                    dialog.point_to_choice(index, cx);
+                                    dialog.activate_choice(value.clone(), cx);
+                                }))
+                        }),
+                )
                 .into_any_element(),
             Body::Worktrees(rows) => div()
                 .flex()
@@ -647,13 +749,64 @@ impl Render for CommandDialog {
                     if event.keystroke.modifiers != Modifiers::none() {
                         return;
                     }
+                    if let Some(search) = &mut dialog.search {
+                        let edited = match event.keystroke.key.as_str() {
+                            "backspace" => {
+                                search.pop();
+                                true
+                            }
+                            "up" | "down" | "enter" => false,
+                            _ => {
+                                if let Some(text) = &event.keystroke.key_char {
+                                    search.push_str(text);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        };
+                        if edited {
+                            *selected = items
+                                .iter()
+                                .position(|item| item.matches_search(search))
+                                .unwrap_or(0);
+                            dialog.scroll.scroll_to_item(0);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    let visible: Vec<_> = items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, item)| {
+                            dialog
+                                .search
+                                .as_deref()
+                                .is_none_or(|query| item.matches_search(query))
+                                .then_some(index)
+                        })
+                        .collect();
+                    if visible.is_empty() {
+                        return;
+                    }
+                    let mut position = visible
+                        .iter()
+                        .position(|index| index == selected)
+                        .unwrap_or(0);
                     match event.keystroke.key.as_str() {
-                        "up" => *selected = (*selected + items.len() - 1) % items.len(),
-                        "down" => *selected = (*selected + 1) % items.len(),
-                        "enter" if !event.is_held => cx.emit(items[*selected].value.clone()),
+                        "up" => position = (position + visible.len() - 1) % visible.len(),
+                        "down" => position = (position + 1) % visible.len(),
+                        "enter" if !event.is_held => {
+                            let value = items[visible[position]].value.clone();
+                            dialog.activate_choice(value, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         _ => return,
                     }
-                    dialog.scroll.scroll_to_item(*selected);
+                    *selected = visible[position];
+                    dialog.scroll.scroll_to_item(position);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -663,6 +816,11 @@ impl Render for CommandDialog {
                     .text_size(px(if is_picker { 18. } else { 16. }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.title),
+            )
+            .children(
+                self.search
+                    .as_ref()
+                    .map(|query| hint(&theme, format!("Search  {query}"))),
             )
             .child(body)
             .children(

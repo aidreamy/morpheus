@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `/harness` lets the terminal and desktop primary chat use Morpheus, an
+  installed ACP agent, or an available native server. The session remembers
+  the selected harness and resumes its provider context when available.
+  Command mode runs local Bash through Morpheus. A fork opens a separate
+  provider context.
+  [Terminal usage](docs/usage/tui.md#primary-harness-and-managers) ·
+  [Desktop usage](docs/usage/gui.md#primary-harness-and-managers)
+
+- `/manager add` and `/manager edit` assign workers to the focused pane from
+  a searchable picker. Scoped Managers can request work from one another
+  and exchange clarifications, blockers, and artifact references. The
+  session stores Manager roles, worker assignments, and task receipts.
+
 - The TUI's `/issues` dashboard summarizes recurring development practices,
   reported regressions, reopened issues and reports that need clarification
   from GitHub issues and pull request feedback. Configure the repository and
@@ -107,6 +120,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an agent, with each task's permissions and approvals applied as usual.
 
 ### Changed
+
+- The focused pane's `/manager` command replaces the `/agents manager`
+  preview. It promotes the pane as the sole Manager or demotes it. The
+  primary chat resumes coordination when the last pane Manager steps down.
 
 - The sub-agent implementation moved out of `morpheus-tools` into its own
   `morpheus-agents` crate, which now owns the ACP client harnesses, the ACP

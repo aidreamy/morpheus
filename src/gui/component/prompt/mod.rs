@@ -80,7 +80,8 @@ pub(crate) struct Prompt {
     model_picker: ModelPicker,
     model_draft: Option<Draft>,
     preview_mode: Mode,
-    has_panes: bool,
+    external_primary: bool,
+    primary_manager_available: bool,
     eye_preview: Rc<RefCell<mode_preview::PreviewState>>,
     field: Option<Field>,
     agent_modes: Option<&'static [Mode]>,
@@ -151,7 +152,8 @@ impl Prompt {
             model_picker: ModelPicker::default(),
             model_draft: None,
             preview_mode: Mode::Build,
-            has_panes: false,
+            external_primary: false,
+            primary_manager_available: true,
             eye_preview: Rc::default(),
             field: None,
             agent_modes: None,
@@ -218,16 +220,18 @@ impl Prompt {
         self.preview_mode = if self.agent_modes.is_some() {
             mode_preview::pane_mode(mode)
         } else {
-            mode
+            morpheus::session::execution::primary_mode_for_harness(mode, self.external_primary)
         };
     }
 
-    pub(crate) fn set_has_panes(&mut self, has_panes: bool, cx: &mut Context<Self>) {
-        self.has_panes = has_panes;
-        if has_panes && self.preview_mode == Mode::Command {
-            self.preview_mode = Mode::Manager;
-            cx.notify();
-        }
+    pub(crate) fn set_primary_harness(&mut self, external: bool, mode: Option<Mode>) -> Mode {
+        self.external_primary = external;
+        self.set_initial_mode(mode.unwrap_or(self.preview_mode));
+        self.preview_mode
+    }
+
+    pub(crate) fn set_primary_manager_available(&mut self, available: bool) {
+        self.primary_manager_available = available;
     }
 
     pub(crate) fn set_tab_focus(&mut self, enabled: bool) {
@@ -524,7 +528,11 @@ impl Prompt {
         } else if let Some(modes) = self.agent_modes {
             self.preview_mode = next_agent_mode(modes, self.preview_mode);
         } else {
-            self.preview_mode = mode_preview::next(self.preview_mode, self.has_panes);
+            self.preview_mode = morpheus::session::execution::next_primary_mode(
+                self.preview_mode,
+                self.external_primary,
+                self.primary_manager_available,
+            );
             morpheus::setup::Setup::load().set_mode_selection(self.preview_mode);
         }
         cx.emit(ModeChanged);

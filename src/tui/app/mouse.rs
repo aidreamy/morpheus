@@ -1839,6 +1839,8 @@ impl App {
                     if self.is_agent_config_dialog_visible() {
                         self.agent_config_edit = None;
                         self.confidence_edit = None;
+                        self.manager_scope_edit = None;
+                        self.primary_harness_choices = None;
                         self.dialog.pop();
                         return Ok(true);
                     }

@@ -4,6 +4,8 @@
 pub enum Scope {
     Global,
     Agent,
+    Pane,
+    Primary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub enum Command {
     Worktree,
     Cwd,
     Confidence,
+    Manager,
+    Harness,
 }
 
 impl Command {
@@ -58,6 +62,8 @@ impl Command {
         Self::Worktree,
         Self::Cwd,
         Self::Confidence,
+        Self::Manager,
+        Self::Harness,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -109,6 +115,8 @@ impl Command {
                 "Set confidence in an external agent for its current model",
                 Global,
             ),
+            Self::Manager => ("manager", "Toggle coordination for this pane", Scope::Pane),
+            Self::Harness => ("harness", "Select the primary chat harness", Scope::Primary),
         }
     }
 }

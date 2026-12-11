@@ -141,6 +141,14 @@ impl Harness {
             harness
                 .harness_tools
                 .push(super::agent_coworkers::agents_call_tool());
+            if super::agent_coworkers::CoworkerRegistry::current()
+                .manager_peers(super::agent_coworkers::current_manager_id())
+                .is_some_and(|peers| !peers.is_empty())
+            {
+                harness
+                    .harness_tools
+                    .push(super::agent_coworkers::peer_updates_tool());
+            }
             harness
                 .harness_tools
                 .push(super::agent_coworkers::agents_worktree_tool());
@@ -402,21 +410,16 @@ impl Harness {
     }
 
     /// Bind this harness to the `/agents` coworker it runs in (the coworker's
-    /// registry id: `"morpheus"`, `"morpheus#2"`, …). A pane loop NEVER coordinates:
-    /// binding the id strips the `agents_call` tool (registered in `new`
-    /// before the id was known) and the header's coworkers block (skipped in
-    /// `format_header_context`). The reported replication bug lived exactly
-    /// here: a morpheus coworker ran the manager instructions + the tool, so one
-    /// delegation from the main agent made the coworker's own manager loop
-    /// re-delegate to EVERY sibling - the call propagated to all the morpheus
-    /// agents instead of staying in the addressed one. Coordination belongs
-    /// to the TOP-LEVEL agent alone; a coworker does its work and reports back.
-    /// `None` for the MAIN loop, which owns no coworker and keeps the tool.
+    /// registry id: `"morpheus"`, `"morpheus#2"`, …). A pane keeps
+    /// `agents_call` only when the workspace has granted it Manager authority.
+    /// Each invocation still checks the caller's current grant and scope.
     #[must_use]
     pub fn with_own_coworker_id(mut self, id: Option<String>) -> Self {
         self.own_coworker_id = id;
         if self.own_coworker_id.is_some() {
-            self.harness_tools.retain(|tool| tool.name != "agents_call");
+            if !super::agent_coworkers::current_pane_can_delegate() {
+                self.harness_tools.retain(|tool| tool.name != "agents_call");
+            }
             // The worktree ask is coordination tooling: a coworker never
             // rebinds itself or a peer (same supremacy invariant as the
             // stripped `agents_call`).

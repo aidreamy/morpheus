@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::server::Server;
 use super::{snapshot, turn};
-use crate::acp::TurnOutcome;
+use crate::acp::{LivePrompt, McpServerStdio, SessionSnapshot, TurnOutcome};
 use crate::events::{AgentSessionMode, PanePermissionAnswer, SubagentEvent};
 
 /// One live native session.
@@ -25,6 +25,9 @@ pub struct Session {
     /// this handle runs on.
     session_id: Mutex<Option<String>>,
     shutdown: AtomicBool,
+    mcp_servers: Vec<McpServerStdio>,
+    mcp_connected: tokio::sync::OnceCell<()>,
+    catalog: tokio::sync::OnceCell<SessionSnapshot>,
 }
 
 impl std::fmt::Debug for Session {
@@ -48,6 +51,7 @@ impl Session {
         cwd: &Path,
         resume: Option<String>,
         backend: super::Backend,
+        mcp_servers: Vec<McpServerStdio>,
     ) -> Result<Self, String> {
         let server = Server::start(cwd, backend)?;
         Ok(Self {
@@ -55,6 +59,9 @@ impl Session {
             cwd: cwd.to_path_buf(),
             session_id: Mutex::new(resume.filter(|id| !id.is_empty())),
             shutdown: AtomicBool::new(false),
+            mcp_servers,
+            mcp_connected: tokio::sync::OnceCell::new(),
+            catalog: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -90,6 +97,48 @@ impl Session {
         }
     }
 
+    async fn connect_mcp_servers(&self) -> Result<(), String> {
+        if self.mcp_servers.is_empty() {
+            return Ok(());
+        }
+        self.mcp_connected.get_or_try_init(|| async {
+            self.server.ensure_ready().await?;
+            for server in &self.mcp_servers {
+                let command = std::iter::once(server.command.to_string_lossy().as_ref().to_owned())
+                    .chain(server.args.iter().cloned()).collect::<Vec<_>>();
+                let environment = server.env.iter().map(|entry| (&entry.name, &entry.value)).collect::<std::collections::BTreeMap<_, _>>();
+                let data = serde_json::json!({
+                    "name": server.name,
+                    "config": { "type": "local", "command": command, "environment": environment, "enabled": true },
+                });
+                let response: serde_json::Value = self.server.http().post("/mcp", &data).await
+                    .map_err(|_| format!("The native server refused the '{}' MCP registration.", server.name))?;
+                if response[&server.name]["status"] != "connected" {
+                    return Err(format!("The native server did not connect to the '{}' MCP server.", server.name));
+                }
+            }
+            Ok(())
+        }).await.map(|_| ())
+    }
+
+    async fn publish_catalog(&self, session: &str, chunks: &UnboundedSender<SubagentEvent>) {
+        let Ok(Ok(catalog)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.catalog
+                .get_or_try_init(|| snapshot::snapshot_from(&self.server, Some(session))),
+        )
+        .await
+        else {
+            return;
+        };
+        let _ = chunks.send(SubagentEvent::Commands {
+            commands: catalog.commands.clone(),
+        });
+        let _ = chunks.send(SubagentEvent::ConfigOptions {
+            options: catalog.config_options.clone(),
+        });
+    }
+
     /// Run one turn, resuming the stored session when the server still knows
     /// it and opening one on the first call otherwise.
     ///
@@ -99,9 +148,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub async fn run_turn(
         &self,
-        input: String,
-        images: Vec<Vec<u8>>,
-        picks: &[(String, String)],
+        prompt: LivePrompt,
         mode: Option<&str>,
         permission_rx: Option<UnboundedReceiver<PanePermissionAnswer>>,
         stop_signal: std::sync::Arc<AtomicBool>,
@@ -117,7 +164,14 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let model = turn::model_from_picks(picks);
+        tokio::select! {
+            biased;
+            () = turn::wait_for_stop(&stop_signal) => return turn::cancelled(resume.as_deref(), String::new()),
+            result = self.connect_mcp_servers() => if let Err(error) = result {
+                return crate::acp::failed_outcome(error);
+            },
+        }
+        let model = turn::model_from_picks(&prompt.picks);
         let session =
             match turn::prepare_session(&self.server, resume.as_deref(), &stop_signal).await {
                 Ok(Some(session)) => session,
@@ -128,19 +182,26 @@ impl Session {
             .session_id
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(session.clone());
-        match turn::run(
-            &self.server,
-            &session,
-            &input,
-            &images,
-            model,
-            mode,
-            permission_rx,
-            &stop_signal,
-            &chunk_tx,
-        )
-        .await
+        if let Some(outcome) =
+            crate::acp::replaced_context(prompt.expected_session.as_deref(), &session)
         {
+            return outcome;
+        }
+        let (outcome, ()) = tokio::join!(
+            turn::run(
+                &self.server,
+                &session,
+                &prompt.text,
+                &prompt.images,
+                model,
+                mode,
+                permission_rx,
+                &stop_signal,
+                &chunk_tx,
+            ),
+            self.publish_catalog(&session, &chunk_tx),
+        );
+        match outcome {
             Ok(outcome) => outcome,
             Err(error) => crate::acp::failed_outcome(error),
         }

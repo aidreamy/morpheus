@@ -91,6 +91,17 @@ impl App {
     /// 2 = Fork (same order as the opencode dialog).
     pub(in crate::app) fn run_message_action(&mut self, action: usize, message_id: &str) {
         use crate::ui::toast::{ToastOptions, ToastVariant};
+        if action == 0
+            && self.state.current_session().is_some_and(|session| {
+                session.execution.primary_harness
+                    != morpheus::session::execution::PrimaryHarness::Morpheus
+            })
+        {
+            self.primary_harness_notice(
+                "Use the external harness's own controls to rewind its context.",
+            );
+            return;
+        }
         let working = self.state.status == SessionStatus::Working;
         let session = self.state.current_session();
         let msg_idx = session.and_then(|s| s.messages.iter().position(|m| m.id == message_id));
@@ -226,22 +237,23 @@ impl App {
                     return;
                 }
                 let new_id = forked.id.clone();
-                // The open-lock is already this process's (taken by the
-                // claim above, idempotent per process), so the fork becomes
-                // selectable without another acquisition step.
+                // Replay removes live bindings and pane grants inherited from
+                // the parent before the new conversation enters the cache.
+                let Some(forked) = self.session_store.load_session(&new_id) else {
+                    self.session_store.release_session_lock(&new_id);
+                    self.toast_state.show(ToastOptions {
+                        title: Some("Fork".into()),
+                        message: "Could not open the saved branch.".into(),
+                        variant: ToastVariant::Warning,
+                        duration_ms: 4000,
+                    });
+                    return;
+                };
                 self.state.add_session(forked);
-                self.finalize_stale_compaction_lines();
-                // The fork branches the conversation: the panel starts clean
-                // like every other session-selection path, then is rebuilt
-                // from the fork's OWN message history (the part before the
-                // fork point, which is what the fork persisted).
-                self.state.right_panel =
-                    crate::routes::session::right_panel::types::RightPanelState::new();
-                // The claim above makes this switch's own lock check succeed
-                // (claims are idempotent per process).
-                self.state.switch_to_session(new_id, &self.session_store);
-                self.rehydrate_right_panel();
-                self.session_view.hovered_msg_idx = None;
+                if !self.switch_session_locked(&new_id) {
+                    return;
+                }
+                self.restore_current_session_model();
                 self.toast_state.show(ToastOptions {
                     title: Some("Fork".into()),
                     message: "New session created from this point.".into(),
@@ -467,6 +479,7 @@ impl App {
                     input_history: Vec::new(),
                     ctx_ids: std::collections::HashMap::new(),
                     main_agent_worktree: None,
+                    execution: Default::default(),
                 };
                 // Saved WITH its context so the fork is a real conversation
                 // for the MAIN agent (a display-only branch would open with

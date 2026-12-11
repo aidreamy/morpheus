@@ -264,9 +264,27 @@ pub fn open_session(
     resume: Option<String>,
     cwd: PathBuf,
 ) -> Result<SessionHandle, String> {
-    let backend = Backend::from_agent(agent).expect("is_native validated the agent");
+    open_session_with_mcp(agent, resume, cwd, Vec::new())
+}
+
+/// Register coordination servers with this native process before its first turn.
+pub fn open_session_with_mcp(
+    agent: &str,
+    resume: Option<String>,
+    cwd: PathBuf,
+    mcp_servers: Vec<crate::acp::McpServer>,
+) -> Result<SessionHandle, String> {
+    let backend = Backend::from_agent(agent)
+        .ok_or_else(|| format!("No native server is configured for '{agent}'."))?;
+    let mcp_servers = mcp_servers
+        .into_iter()
+        .map(|server| match server {
+            crate::acp::McpServer::Stdio(server) => Ok(server),
+            _ => Err("Native coordination requires a local MCP server.".to_string()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let cwd = prepare_session_cwd(&cwd, CwdStrictness::Strict);
-    let session = session::Session::start(&cwd, resume, backend)?;
+    let session = session::Session::start(&cwd, resume, backend, mcp_servers)?;
     Ok(SessionHandle::from_native(Arc::new(session), cwd))
 }
 

@@ -15,8 +15,8 @@ use crate::session::store::is_valid_session;
 use crate::types::{Part, Session, SessionStatus};
 use crate::ui::dialogs::DialogType;
 use morpheus::harness::HarnessEvent;
-use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
 use morpheus::harness::context::ContextManagerState;
+use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
 use morpheus_agents::events::SubagentEvent;
 
 /// Process-wide sequence for live-created tool parts' `tool_call_id`s. The
@@ -313,8 +313,7 @@ impl App {
 
     pub(super) fn poll_events(&mut self) {
         use crate::types::{
-            Message, MessageRole, Part, SessionStatus, TextPart, ToolPart,
-            ToolStatus,
+            Message, MessageRole, Part, SessionStatus, TextPart, ToolPart, ToolStatus,
         };
         use crate::ui::toast::{ToastOptions, ToastVariant};
 
@@ -1509,7 +1508,11 @@ impl App {
                     let Some(session) = self.state.session_cache.get_mut(&sid) else {
                         continue;
                     };
-                    let effect = self.replies.entry(sid).or_default().reasoning(&text, session);
+                    let effect = self
+                        .replies
+                        .entry(sid)
+                        .or_default()
+                        .reasoning(&text, session);
                     if effect == ReplyEffect::Unchanged {
                         continue;
                     }
@@ -1520,10 +1523,153 @@ impl App {
                     self.set_agent_activity(crate::types::AgentActivity::Pondering);
                 }
 
+                HarnessEvent::ExternalPrimaryMetadata => {
+                    super::agents_dispatch::sync_slash_source(self);
+                }
+                HarnessEvent::ExternalPrimaryDone {
+                    session_id,
+                    harness,
+                    workspace,
+                    binding,
+                    output,
+                    stop_reason,
+                    model,
+                } => {
+                    if self.active_loop_session_id.as_deref() != Some(session_id.as_str()) {
+                        continue;
+                    }
+                    let Some(start) = self.external_primary_turn_start.take() else {
+                        continue;
+                    };
+                    let failed = stop_reason == "error";
+                    let cancelled = stop_reason == "cancelled";
+                    use morpheus::harness::agent_coworkers::{
+                        AgentCoworkerReport, AgentCoworkerTurnEnd, PRIMARY_MANAGER_QUEUE,
+                        complete_request,
+                    };
+                    let _ = complete_request(
+                        PRIMARY_MANAGER_QUEUE,
+                        AgentCoworkerReport::new(
+                            if failed {
+                                Err(output.clone())
+                            } else {
+                                Ok(output.clone())
+                            },
+                            AgentCoworkerTurnEnd::parse(&stop_reason),
+                        ),
+                    );
+                    self.seal_stream_attempt();
+                    self.mirror_main_done(failed || cancelled);
+                    if self.deleted_loop_session_id.is_none()
+                        && let Some(session) = self.state.session_cache.get_mut(&session_id)
+                    {
+                        if let morpheus::session::execution::PrimaryHarness::External {
+                            agent,
+                            ..
+                        } = &harness
+                        {
+                            if !failed
+                                && !output.trim().is_empty()
+                                && !session.messages.iter().skip(start).any(|message| {
+                                    message.role == MessageRole::Assistant
+                                        && message
+                                            .parts
+                                            .iter()
+                                            .any(|part| matches!(part, Part::Text(_)))
+                                })
+                            {
+                                session.messages.push(Message {
+                                    id: format!("msg-{}", session.messages.len()),
+                                    role: MessageRole::Assistant,
+                                    parts: vec![Part::Text(TextPart {
+                                        text: output.clone(),
+                                        synthetic: false,
+                                    })],
+                                    created_at: 0,
+                                    agent: Some(agent.clone()),
+                                    model: None,
+                                });
+                            }
+                            for message in session.messages.iter_mut().skip(start) {
+                                if message.role == MessageRole::Assistant {
+                                    message.agent = Some(agent.clone());
+                                    message.model.clone_from(&model);
+                                }
+                            }
+                        }
+                        if let Some(binding) = binding {
+                            session.execution.bind_external(harness, workspace, binding);
+                        }
+                        self.session_store.save_session_async(session);
+                        self.state.ensure_session_summary(&session_id);
+                    }
+                    if failed {
+                        self.toast_state.show(ToastOptions {
+                            title: Some("External harness".into()),
+                            message: output,
+                            variant: ToastVariant::Error,
+                            duration_ms: 5000,
+                        });
+                    } else if !cancelled
+                        && self.state.current_session_id.as_deref() == Some(&session_id)
+                        && self.state.mode == morpheus::harness::Mode::Manager
+                        && self
+                            .external_primary
+                            .as_ref()
+                            .and_then(|connection| connection.manager_discovery())
+                            == Some(false)
+                    {
+                        self.primary_harness_notice(
+                            "The harness did not discover the Manager tools during this turn.",
+                        );
+                    }
+                    self.permission_dialog.visible = false;
+                    self.state.status = SessionStatus::Idle;
+                    self.end_loop_owner_turn();
+                    if !self.handle_loop_end(!failed) && !self.any_agent_running() {
+                        self.trigger_bell();
+                    }
+                }
                 HarnessEvent::Done {
                     context,
                     checkup_verdict,
                 } => {
+                    use morpheus::harness::agent_coworkers::{
+                        AgentCoworkerReport, AgentCoworkerTurnEnd, PRIMARY_MANAGER_QUEUE,
+                        complete_request, serving_manager_request,
+                    };
+                    if serving_manager_request(PRIMARY_MANAGER_QUEUE) {
+                        use morpheus::harness::context::ContextItem;
+                        let output = context
+                            .items
+                            .iter()
+                            .rev()
+                            .take_while(|item| !matches!(item, ContextItem::User { .. }))
+                            .find_map(|item| match item {
+                                ContextItem::Closure { content, .. }
+                                    if !content.trim().is_empty() =>
+                                {
+                                    Some((content.clone(), AgentCoworkerTurnEnd::EndTurn))
+                                }
+                                ContextItem::Assistant { original, .. }
+                                    if !original.trim().is_empty() =>
+                                {
+                                    Some((original.clone(), AgentCoworkerTurnEnd::Partial))
+                                }
+                                _ => None,
+                            });
+                        let (output, end) = match output {
+                            Some((output, end)) => (Ok(output), end),
+                            None => (
+                                Err("The primary Manager ended without a report.".into()),
+                                AgentCoworkerTurnEnd::Incomplete,
+                            ),
+                        };
+                        let _ = complete_request(
+                            PRIMARY_MANAGER_QUEUE,
+                            AgentCoworkerReport::new(output, end),
+                        );
+                    }
                     // Capture the plan BEFORE `context` is consumed by the
                     // save below: the pending-todos wake (fired after the
                     // persist) reads this snapshot.
@@ -1795,6 +1941,17 @@ impl App {
                 }
 
                 HarnessEvent::Stopped { context } => {
+                    use morpheus::harness::agent_coworkers::{
+                        AgentCoworkerReport, AgentCoworkerTurnEnd, PRIMARY_MANAGER_QUEUE,
+                        complete_request,
+                    };
+                    let _ = complete_request(
+                        PRIMARY_MANAGER_QUEUE,
+                        AgentCoworkerReport::new(
+                            Err("The primary Manager was stopped.".into()),
+                            AgentCoworkerTurnEnd::Cancelled,
+                        ),
+                    );
                     let resume_context = self.coworker_resume_context(&context);
                     // The main-agent mirror seals its interrupted turn as
                     // Failed, with the interruption notice as the transcript's
@@ -2043,6 +2200,10 @@ impl App {
                     // ended the agent loop. A manual compaction failure keeps
                     // the app Idle and does not park/requeue the loop queues.
                     if !manual {
+                        use morpheus::harness::agent_coworkers::{
+                            PRIMARY_MANAGER_QUEUE, fail_serving,
+                        };
+                        fail_serving(PRIMARY_MANAGER_QUEUE, message.clone());
                         // The decision model's audit of a heuristic guard stop:
                         // an improper stop is never silent.
                         // Record-everywhere, toast-on-disagreement: the verdict
@@ -2129,8 +2290,7 @@ impl App {
                             .session_cache
                             .get(id)
                             .is_some_and(crate::session::store::is_valid_session);
-                        if should_save && let Some(session) = self.state.session_cache.get_mut(id)
-                        {
+                        if should_save && let Some(session) = self.state.session_cache.get_mut(id) {
                             match context {
                                 Some(ctx) => self
                                     .session_store

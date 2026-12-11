@@ -2,13 +2,13 @@
 
 `morpheus` starts the interactive session. Type a prompt and press Enter; the
 agent works with its tools and streams the answer back into the transcript.
-Everything configurable from the UI is written to `setup.json`, so a choice made
-once survives restarts and new sessions.
+Global preferences are stored in `setup.json`. Harness selection, pane
+assignments, and other conversation choices are stored with the session.
 
 ## Modes
 
-The mode decides what the agent may do. **Tab** cycles it, and the choice is
-saved for new sessions.
+The mode decides what the agent may do. **Tab** cycles it. The table
+describes the controls enforced by the Morpheus harness.
 
 | Mode | Behavior |
 | --- | --- |
@@ -18,9 +18,10 @@ saved for new sessions.
 | **Command** | The prompt is a plain shell: input goes straight to `bash_run`, no model call is made. Command and output are kept in the transcript but hidden from the model. |
 | **Manager** | Coordination mode: every tool except the file writers, and `bash_run` refuses commands that write to the filesystem. Meant for delegating work to sub-agents and `/agents` panes. |
 
-The cycle is Build → Ask → Yolo → Command → Build. While the session has
-`/agents` panes, Command is replaced by Manager, because the shared prompt is
-already routed to agents in that state.
+The cycle is Build → Ask → Yolo → Command → Build. In a session with
+registered panes or an external primary harness, Manager appears between
+Yolo and Command. Focus the primary chat with **Alt+0** to cycle its modes.
+External primary harnesses offer Build, Yolo, Manager, and Command.
 
 ## Slash commands
 
@@ -35,7 +36,9 @@ Type `/` to open the command menu and keep typing to filter it.
 | `/issues` | Issue and review metrics dashboard for the current project. |
 | `/tools` | Enable or disable internal tools. |
 | `/toolcall` | How tool calls are sent: native structured calls, or inline JSON text. |
-| `/agents` | Split the chat into agent panes. Use `/agents manager <pane>` to give an external pane coordination tools. |
+| `/agents` | Split the chat into agent panes. |
+| `/harness` | Select the primary chat harness from the `Alt+0` prompt. |
+| `/manager` | Toggle coordination for the focused pane. Use `add` to create a scoped Manager and `edit` to change its worker assignments. |
 | `/worktree` | Bind the current agent to a git worktree: `add <branch>`, `add <path> <branch>`, `list`, `exit`. |
 | `/cwd` | Panes only: move the focused agent pane to any directory: `/cwd <path>`, `/cwd reset`, or bare `/cwd` to report. Relative paths resolve from the pane's current directory and it outranks the worktree pin. |
 | `/compact` | Compact the context now instead of waiting for the automatic threshold. |
@@ -50,25 +53,73 @@ Type `/` to open the command menu and keep typing to filter it.
 | `/bell` | Ring the terminal bell when the loop finishes. |
 | `/voice` | Toggle automatic speech generation (voice builds only). |
 
-With an `/agents` split open, the focused pane serves its own command list (the
-external agent's native commands); the Morpheus commands above apply to the main
-agent and to app-wide state.
+With an `/agents` split open, the focused pane offers its own commands and
+Morpheus pane controls. `/harness` belongs to the primary prompt and
+`/manager` belongs to the focused pane.
 
-## External coordination preview
+## Primary harness and Managers
 
-Open `/agents` and select an external agent and at least one worker. Enter
-`/agents manager <pane>` using the pane label, such as `opencode` or `devin#2`,
-then send the task to that pane. It opens through ACP and receives three MCP
-tools to list workers, delegate work, and read reports by receipt. Give the
-manager its instructions directly. ACP passes its permission requests to the
-usual pane dialog. Pending receipts and unread reports stay available.
-Completed receipts can expire after the manager reads the report and accepts
-more work.
+Focus the primary chat with **Alt+0** and enter `/harness`. Search for
+Morpheus, an installed ACP agent, or an available native server, then press
+**Enter** to select it. The next prompt runs in the same chat with the chosen
+agent. The prompt shows the agent's brand colors. Build, Yolo, and Manager
+route to the selected harness. Command runs Bash through Morpheus and
+leaving it returns to the selected harness. Select Morpheus to use Ask.
+External harnesses control their own tools and publish the approvals their
+transport supports. Manager grants apply to Morpheus delegation.
 
-The selection applies to the live split. Use `/agents manager off` to revoke
-access and return the pane to its normal backend. Worker turns that already
-started can finish. Closing the split or removing the manager pane also
-revokes access. A new application process starts without an external manager.
+To coordinate from a pane, open `/agents`, focus an agent with **Alt+1**
+through **Alt+9**, and enter `/manager`. That pane becomes the only
+Manager. Enter `/manager` in the same pane to demote it. When no other
+Manager remains, the primary
+chat takes over. Each Manager can receive instructions directly.
+
+Use `/manager add` to keep the existing Managers and assign workers to the
+focused pane. Search by agent name or pane label, press **Space** to toggle
+a worker, and press **Enter** to confirm. You can also click rows and select
+**Apply scope**. Use `/manager edit` to update an existing scope. Each
+assigned worker has one Manager that can send it work directly.
+Assign a scope to an exclusive pane Manager before activating the primary
+Manager alongside it.
+
+External Managers use MCP to discover their workers and peers, send tasks,
+and read reports by receipt. A peer request starts a workflow with the
+sender and recipient. Name any additional Managers when creating the
+request so they can receive follow-up tasks. Both parties to a task can
+exchange clarifications, blockers, and artifact references without
+starting a turn. The session saves harness selection, confirmed backend
+sessions, and Manager assignments. External harnesses own their prompt
+context. The local transcript remains visible across harness switches.
+An external Manager can look up a saved report by its receipt after
+reopening the session. A task still awaiting a report at exit shows as
+interrupted when reopened.
+Use `/models` once the external harness advertises model choices. Use the
+harness's own controls for its compaction and rewind operations.
+
+Morpheus keeps a separate provider session for each harness, transport, and
+workspace. When the previously saved provider session is unavailable, Morpheus
+opens a fresh one and asks you to resend the prompt. Finish the active turn
+and queued prompts before switching the primary harness. Finish or stop the
+affected turns before transferring a running Manager's role.
+Forking a conversation keeps its selected harness and transcript prefix.
+The fork opens its own provider context and starts with a fresh set of panes.
+
+### Harness compatibility
+
+| Harness and transport | Verified behavior |
+| --- | --- |
+| Morpheus | Local Command, session replay, focused pane roles, and scoped peer requests in regression tests. |
+| OpenCode 1.19.5 Native | Primary chat and live desktop Manager delegation to two ACP workers. |
+| OpenCode 1.19.5 ACP | Session setup, MCP tool discovery, and a turn against a local model fixture. The live model prompt timed out. |
+| Kilo 7.8.32 Native | Live desktop primary chat and desktop Manager delegation with a local model fixture. |
+| Kilo 7.8.32 ACP | Live desktop primary chat and two worker turns delegated from the desktop's native OpenCode Manager. |
+
+The picker also lists custom ACP harnesses configured in Morpheus. Model,
+resume, and permission support depend on the selected backend and transport.
+The external Manager role grants Morpheus coordination tools. File and shell
+permissions for the harness's own tools follow its published controls and
+configuration. See the [acceptance checklist](../../src/TODO-harness-manager.md)
+for remaining transport and mode checks.
 
 ## Issues dashboard
 
@@ -206,9 +257,9 @@ started where you are now.
 
 `/agents` opens a picker of installed external agents (Claude, Gemini, Codex,
 Cline, ACP harnesses and Morpheus itself) with an instance count per agent.
-Confirmed panes are independent: each keeps its own session, model and
-optionally its own git worktree, and the main agent coordinates them from the
-shared prompt.
+Each confirmed pane keeps its own session, model, and optional git worktree.
+Assign coordination from the shared prompt using
+[Manager mode or a focused Manager pane](#primary-harness-and-managers).
 
 | Key | Action |
 | --- | --- |
@@ -219,9 +270,8 @@ shared prompt.
 | `Ctrl+Z` | Restore the most recently hidden pane. |
 | `Esc` | Park the split. Turns keep running in the background; re-entering `/agents` brings the same panes back. |
 
-A message typed while a pane is focused goes to that pane. With no pane focused
-the main agent answers, which is what Manager mode is for: it plans with the TODO
-tool and delegates the file work to the panes.
+A message goes to the focused pane or to the primary chat after **Alt+0**.
+An active Manager can plan and delegate to its assigned workers.
 
 Register a custom harness in `/settings` → Integrations → ACP agents as
 `name` + `command args`; it then appears in the picker. `/worktree` isolates one

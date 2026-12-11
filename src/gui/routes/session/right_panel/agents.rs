@@ -154,6 +154,7 @@ pub(in crate::routes::session) fn details(
 ) -> Stateful<Div> {
     let label = pane.name(cx).to_owned();
     let zoomed = inline_height.is_none();
+    let managing = chat.coworkers.pane_manager_active(pane.id().as_u64());
     div()
         .id(("agent-pane-details", pane.id()))
         .track_focus(&chat.right_panel.agent_focus)
@@ -189,6 +190,7 @@ pub(in crate::routes::session) fn details(
                             draggable(logo, DragSource::SidebarPane(pane.id()), &label, cx)
                         }),
                 )
+                .children(managing.then(|| div().text_color(theme.muted).child("Manager")))
                 .child(
                     button(
                         theme,

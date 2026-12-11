@@ -5,7 +5,9 @@
 //! conversation data model belongs to the library, not to an interface
 //! layer.
 
+pub mod execution;
 pub mod export;
+pub mod external;
 pub mod history;
 pub mod reply;
 pub mod snapshots;

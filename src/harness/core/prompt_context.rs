@@ -29,14 +29,8 @@ impl Harness {
         // (rendered between the corrections and the TODO block). Rebuilt
         // per request: a coworker bind/unbind changes only the tail, never the
         // system prompt - the exact-prefix cache of the whole conversation
-        // stays valid. The MAIN loop mirrors the full listing (the
-        // addressable coworker set - it owns coordination). A PANE loop mirrors
-        // the reduced peer view instead: WHICH siblings share its
-        // workspace, without the `agents_call` vocabulary (the replication
-        // bug `with_own_coworker_id` documents) - a coworker knows its peers but
-        // never coordinates them. ACP coworkers never run this harness: their
-        // awareness rides a prompt preamble (`agent_coworkers::take_preamble`) at
-        // dispatch time instead.
+        // stays valid. The primary chat and promoted Managers see the panes
+        // they can coordinate. Workers see the workspace's peer summary.
         self.context_manager
             .set_coworkers_block(self.external_agent_cards.clone().or_else(|| {
                 match &self.own_coworker_id {
@@ -44,6 +38,12 @@ impl Harness {
                         !self.disabled_tools.contains("agents_call"),
                         !self.disabled_tools.contains("agents_worktree"),
                     ),
+                    Some(_) if super::agent_coworkers::current_pane_can_delegate() => {
+                        super::agent_coworkers::context_block_for_tools(
+                            !self.disabled_tools.contains("agents_call"),
+                            false,
+                        )
+                    }
                     Some(own_id) => super::agent_coworkers::peer_block(own_id),
                 }
             }));

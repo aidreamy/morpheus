@@ -2,6 +2,7 @@ mod agent_config;
 mod checkup;
 mod confidence;
 mod confirm;
+pub(super) use agent_config::ManagerScopeEdit;
 pub(super) use confidence::ConfidenceEdit;
 mod message_actions;
 mod model;

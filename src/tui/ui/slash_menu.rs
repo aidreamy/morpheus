@@ -164,7 +164,12 @@ impl SlashMenu {
             .copied()
             // `/confidence` and `/cwd` belong to the PANES' menus: they rate
             // and move an agent pane, and the main agent is not a pane.
-            .filter(|command| !matches!(command, Command::Confidence | Command::Cwd))
+            .filter(|command| {
+                !matches!(
+                    command,
+                    Command::Confidence | Command::Cwd | Command::Manager
+                )
+            })
             .map(SlashCommand::from)
             .collect()
     }
@@ -202,7 +207,7 @@ impl SlashMenu {
     pub fn takes_args(name: &str) -> bool {
         matches!(
             name,
-            "agents" | "worktree" | "wallpaper" | "confidence" | "cwd"
+            "agents" | "worktree" | "wallpaper" | "confidence" | "cwd" | "manager" | "harness"
         )
     }
 
@@ -238,10 +243,17 @@ impl SlashMenu {
         if !Self::takes_args(cmd_name) {
             return None;
         }
-        let rest = input.strip_prefix('/')?;
-        let (_, tail) = rest.split_once(' ')?;
+        Self::typed_arg_tail(input, cmd_name).map(str::to_owned)
+    }
+
+    pub fn typed_arg_tail<'a>(input: &'a str, cmd_name: &str) -> Option<&'a str> {
+        let rest = input.trim_start().strip_prefix('/')?;
+        let (name, tail) = rest.split_once(char::is_whitespace)?;
+        if !name.eq_ignore_ascii_case(cmd_name) {
+            return None;
+        }
         let tail = tail.trim();
-        (!tail.is_empty()).then(|| tail.to_string())
+        (!tail.is_empty()).then_some(tail)
     }
 
     pub fn update(&mut self, input: &str) {
@@ -562,7 +574,7 @@ mod tests {
             .collect();
         // `/confidence` and `/cwd` belong to the panes' menus, not the main
         // agent's.
-        for pane_only in ["confidence", "cwd"] {
+        for pane_only in ["confidence", "cwd", "manager"] {
             assert!(
                 !menu_names.iter().any(|name| name == pane_only),
                 "`/{pane_only}` must not be served by the main agent's menu"
@@ -571,7 +583,7 @@ mod tests {
         let expected: Vec<&str> = inventory_names
             .iter()
             .copied()
-            .filter(|name| !matches!(*name, "confidence" | "cwd"))
+            .filter(|name| !matches!(*name, "confidence" | "cwd" | "manager"))
             .collect();
         for name in &menu_names {
             assert!(

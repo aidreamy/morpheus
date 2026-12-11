@@ -11,6 +11,9 @@ mod util;
 use gpui::{Application, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 
 fn main() {
+    if morpheus::mcp_server::run_stdio_subcommand() {
+        return;
+    }
     morpheus::github::oauth::capture_launch_configuration();
     dotenvy::dotenv().ok();
     #[cfg(debug_assertions)]

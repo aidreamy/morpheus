@@ -51,6 +51,8 @@ fn unavailable(command: Command) -> Option<&'static str> {
         Command::Background | Command::Wallpaper | Command::Bell | Command::Spinner => {
             Some("This command controls the terminal interface.")
         }
+        Command::Manager => None,
+        Command::Harness => None,
         Command::Themes
         | Command::New
         | Command::Agents
@@ -105,6 +107,17 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let chat = self.chats[self.active].clone();
+        if pane.is_none()
+            && matches!(command, Command::Compact | Command::Undo)
+            && *chat.read(cx).primary_harness()
+                != morpheus::session::execution::PrimaryHarness::Morpheus
+        {
+            self.toast_active(
+                Toast::new("This command requires the Morpheus harness. Use the external harness's own controls for its context and model.", ToastVariant::Warning).title("Primary harness"),
+                cx,
+            );
+            return;
+        }
         if let Some(message) = unavailable(command) {
             chat.update(cx, |chat, cx| {
                 chat.toast(
@@ -118,6 +131,85 @@ impl Desktop {
         }
 
         match (command, args) {
+            (Command::Manager, "") if let Some(pane) = pane => {
+                if let Err(message) =
+                    chat.update(cx, |chat, cx| chat.update_manager(pane, None, cx))
+                {
+                    self.toast_active(
+                        Toast::new(message, ToastVariant::Warning).title("Manager"),
+                        cx,
+                    );
+                }
+            }
+            (Command::Manager, variant @ ("add" | "edit")) if let Some(pane) = pane => {
+                match chat
+                    .read(cx)
+                    .manager_scope_options(pane, variant == "edit", cx)
+                {
+                    Ok(options) => {
+                        self.show_dialog(window, cx, |cx| {
+                            CommandDialog::manager_scope(pane, options, cx)
+                        });
+                    }
+                    Err(message) => self.toast_active(
+                        Toast::new(message, ToastVariant::Warning).title("Manager"),
+                        cx,
+                    ),
+                }
+            }
+            (Command::Harness, "") if pane.is_none() => {
+                let current = chat.read(cx).primary_harness().clone();
+                self.show_dialog(window, cx, |cx| {
+                    CommandDialog::primary_harness(&current, cx)
+                });
+            }
+            (Command::Harness, _) => {
+                let message = if pane.is_some() {
+                    "Focus the primary chat to select its harness."
+                } else {
+                    "Use /harness on its own."
+                };
+                self.toast_active(
+                    Toast::new(message, ToastVariant::Warning).title("Primary harness"),
+                    cx,
+                );
+            }
+            (Command::Manager, _) => {
+                let message = if pane.is_none() {
+                    "Focus an agent pane to change its Manager role."
+                } else {
+                    "Usage: /manager, /manager add, or /manager edit"
+                };
+                self.toast_active(
+                    Toast::new(message, ToastVariant::Warning).title("Manager"),
+                    cx,
+                );
+            }
+            (Command::Models, args)
+                if pane.is_none()
+                    && *chat.read(cx).primary_harness()
+                        != morpheus::session::execution::PrimaryHarness::Morpheus =>
+            {
+                if let Some(option) = chat.read(cx).primary_model_option() {
+                    if args.is_empty() {
+                        self.show_dialog(window, cx, |cx| {
+                            CommandDialog::external_models(None, option, cx)
+                        });
+                    } else if let Err(error) = chat.update(cx, |chat, cx| {
+                        chat.select_primary_model(&option.id, args, cx)
+                    }) {
+                        self.toast_active(
+                            Toast::new(error, ToastVariant::Warning).title("Agent model"),
+                            cx,
+                        );
+                    }
+                } else {
+                    self.toast_active(Toast::new(
+                        "The external harness has not advertised model choices. Use its own controls if it does not offer them here.",
+                        ToastVariant::Warning,
+                    ).title("Agent model"), cx);
+                }
+            }
             (Command::Models, "") => {
                 if let Some(chat) = self.morpheus_target(pane, cx) {
                     chat.update(cx, |chat, cx| chat.open_models(window, cx));
@@ -125,7 +217,7 @@ impl Desktop {
                     && let Some(option) = chat.read(cx).external_model_option(pane, cx)
                 {
                     self.show_dialog(window, cx, |cx| {
-                        CommandDialog::external_models(pane, option, cx)
+                        CommandDialog::external_models(Some(pane), option, cx)
                     });
                 }
             }
@@ -149,6 +241,16 @@ impl Desktop {
                 chat.update(cx, |chat, cx| chat.set_focused_pane_cwd(pane, args, cx))
             }
             (Command::Confidence, args) => self.run_confidence(args, pane, window, cx),
+            (Command::Agents, args) if args.split_whitespace().next() == Some("manager") => {
+                self.toast_active(
+                    Toast::new(
+                        "Focus an agent pane and use /manager.",
+                        ToastVariant::Warning,
+                    )
+                    .title("Agents"),
+                    cx,
+                );
+            }
             (Command::Agents, args) => {
                 chat.update(cx, |chat, cx| chat.open_agents(args, window, cx))
             }
@@ -257,8 +359,10 @@ impl Desktop {
     ) {
         let chat = &self.chats[self.active];
         if chat.entity_id() == action.0 && chat.read(cx).has_checkpoint(&action.1) {
+            let can_revert = *chat.read(cx).primary_harness()
+                == morpheus::session::execution::PrimaryHarness::Morpheus;
             self.show_dialog(window, cx, |cx| {
-                CommandDialog::history_actions(action.1.clone(), cx)
+                CommandDialog::history_actions(action.1.clone(), can_revert, cx)
             });
         }
     }
@@ -622,13 +726,31 @@ impl Desktop {
                 }
             }
             Confirmed::ExternalModel(pane, option, value) => {
-                if let Err(error) = chat.update(cx, |chat, cx| {
-                    chat.select_external_model(*pane, option, value, cx)
+                if let Err(error) = chat.update(cx, |chat, cx| match pane {
+                    Some(pane) => chat.select_external_model(*pane, option, value, cx),
+                    None => chat.select_primary_model(option, value, cx),
                 }) {
                     view.update(cx, |view, cx| view.feedback(&error, cx));
                     return;
                 }
             }
+            Confirmed::PrimaryHarness(harness) => {
+                if let Err(error) = chat.update(cx, |chat, cx| {
+                    chat.select_primary_harness(harness.clone(), cx)
+                }) {
+                    view.update(cx, |view, cx| view.feedback(error, cx));
+                    return;
+                }
+            }
+            Confirmed::ManagerScope(pane, workers) => {
+                if let Err(error) =
+                    chat.update(cx, |chat, cx| chat.update_manager(*pane, Some(workers), cx))
+                {
+                    view.update(cx, |view, cx| view.feedback(&error, cx));
+                    return;
+                }
+            }
+            Confirmed::ScopeWorker(_) | Confirmed::ScopeApply => return,
             Confirmed::ToolCall(mode) => {
                 let mut setup = Setup::load();
                 if !save_tool_call_mode(&mut setup, *mode) {

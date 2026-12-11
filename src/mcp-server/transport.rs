@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::{ManagerTools, SERVER_NAME};
+use super::{ManagerHistory, ManagerTools, SERVER_NAME};
 use crate::harness::agent_coworkers::CoworkerRegistry;
 
 pub const STDIO_COMMAND: &str = "__manager_mcp_stdio";
@@ -45,13 +45,31 @@ impl std::fmt::Debug for ManagerEndpoint {
 
 impl ManagerEndpoint {
     pub fn bind(runtime: &Handle, registry: CoworkerRegistry, manager_id: u64) -> io::Result<Self> {
+        Self::bind_with_history(runtime, registry, manager_id, None)
+    }
+
+    pub fn bind_for_session(
+        runtime: &Handle,
+        registry: CoworkerRegistry,
+        manager_id: u64,
+        history: ManagerHistory,
+    ) -> io::Result<Self> {
+        Self::bind_with_history(runtime, registry, manager_id, Some(history))
+    }
+
+    fn bind_with_history(
+        runtime: &Handle,
+        registry: CoworkerRegistry,
+        manager_id: u64,
+        history: Option<ManagerHistory>,
+    ) -> io::Result<Self> {
         let _runtime = runtime.enter();
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let listener = TcpListener::from_std(listener)?;
         let (token, active_token) = watch::channel(None);
-        let tools = ManagerTools::new(registry, manager_id);
+        let tools = ManagerTools::new(registry, manager_id, history);
         let listener = runtime.spawn(serve_loopback(listener, active_token, tools.clone()));
         Ok(Self {
             port,
@@ -63,6 +81,12 @@ impl ManagerEndpoint {
 
     /// Configure a new ACP connection and retire the previous connection's grant.
     pub fn registration(&self) -> io::Result<McpServer> {
+        if !self.is_active() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "The Manager grant has been revoked.",
+            ));
+        }
         let executable = std::env::current_exe()?;
         let mut secret = [0u8; TOKEN_LENGTH / 2];
         getrandom::fill(&mut secret).map_err(|error| {
@@ -84,12 +108,28 @@ impl ManagerEndpoint {
                 ]),
         ))
     }
+
+    pub fn is_active(&self) -> bool {
+        self.tools.is_active() && !self.listener.is_finished()
+    }
+
+    pub fn tools_discovered(&self) -> bool {
+        self.token
+            .borrow()
+            .as_ref()
+            .is_some_and(|token| self.tools.discovered(token))
+    }
+
+    pub fn revoke(&self) {
+        self.tools.revoke();
+        self.token.send_replace(None);
+        self.listener.abort();
+    }
 }
 
 impl Drop for ManagerEndpoint {
     fn drop(&mut self) {
-        self.tools.revoke();
-        self.listener.abort();
+        self.revoke();
     }
 }
 
@@ -110,6 +150,7 @@ async fn serve_loopback(
         let Some(token) = token else {
             continue;
         };
+        let connection_tools = tools.for_connection(active_token.clone(), token.clone());
         // Opening another ACP connection revokes the previous credential,
         // including a connection still unwinding after a pane restart.
         tokio::select! {
@@ -119,12 +160,12 @@ async fn serve_loopback(
                     return;
                 }
             }
-            () = serve_connection(stream, &token, &tools) => {}
+            () = serve_connection(stream, &token, connection_tools) => {}
         }
     }
 }
 
-async fn serve_connection(mut stream: TcpStream, token: &str, tools: &ManagerTools) {
+async fn serve_connection(mut stream: TcpStream, token: &str, tools: ManagerTools) {
     let mut presented = [0; TOKEN_LENGTH];
     if !matches!(
         timeout(AUTH_TIMEOUT, stream.read_exact(&mut presented)).await,
@@ -133,7 +174,7 @@ async fn serve_connection(mut stream: TcpStream, token: &str, tools: &ManagerToo
     {
         return;
     }
-    match timeout(INITIALIZE_TIMEOUT, tools.clone().serve(stream)).await {
+    match timeout(INITIALIZE_TIMEOUT, tools.serve(stream)).await {
         Ok(Ok(service)) => {
             let _ = service.waiting().await;
         }

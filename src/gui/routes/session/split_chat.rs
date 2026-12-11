@@ -4,6 +4,7 @@ use gpui::{
     AnyElement, App, Context, CursorStyle, Div, EmptyView, EntityId, FocusHandle, Pixels,
     ScrollHandle, Stateful, Subscription, Window, div, prelude::*, px,
 };
+use morpheus::harness::Mode;
 
 use super::{Chat, agents_split::AgentPane};
 use crate::{
@@ -270,13 +271,27 @@ impl Chat {
         let pane = self.focused_chat_agent(cx);
         let commands = pane
             .map(|pane| pane.native_commands(cx))
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                self.primary_metadata()
+                    .map_or_else(Vec::new, |metadata| metadata.commands.clone())
+            });
         let models = pane
             .and_then(|pane| pane.external_model_option(cx))
             .is_some();
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_native_commands(commands, models, cx)
         });
+    }
+
+    pub(super) fn primary_metadata(
+        &self,
+    ) -> Option<std::sync::Arc<morpheus::session::external::ExternalMetadata>> {
+        let connection = self.external_primary.as_ref()?;
+        // Prompt rendering calls back into the chat while the prompt is
+        // being updated. The session owns this harness mode.
+        (self.session.execution.primary_mode != Some(Mode::Command)
+            && connection.works_in(std::path::Path::new(&self.config.cwd)))
+        .then(|| connection.metadata())
     }
 
     pub(super) fn focus_chat_pane(
@@ -571,11 +586,21 @@ impl Chat {
         let focused = owner == agent;
         let pane = agent.and_then(|id| self.agents.panes.iter().find(|pane| pane.id() == id));
         let expandable = matches!(pane, Some(AgentPane::External(_)));
-        let name = pane.map_or("Morpheus", |pane| pane.name(cx));
-        let logo = pane.map_or_else(
-            || div().child(name.to_owned()),
-            |_| agent_logo::display(theme, name, px(16.)),
-        );
+        let main_mode = self.prompt.read(cx).main_mode();
+        let primary = self.primary_agent_name(main_mode);
+        let name = pane.map(|pane| pane.name(cx)).or(primary).unwrap_or("Morpheus");
+        let logo = if pane.is_some() || primary.is_some() {
+            agent_logo::display(theme, name, px(16.))
+        } else {
+            div().child(name.to_owned())
+        };
+        let managing = agent.map_or(main_mode == Mode::Manager, |id| {
+            self.coworkers.pane_manager_active(id.as_u64())
+        });
+        let usage = agent
+            .is_none()
+            .then(|| self.primary_metadata().and_then(|metadata| metadata.usage))
+            .flatten();
         let tab = cx.entity_id();
         let drop_hover = theme.focus.opacity(0.12);
         let focus = slot.focus.clone();
@@ -656,7 +681,15 @@ impl Chat {
                         DragSource::ChatPane(agent),
                         name,
                         cx,
-                    )),
+                    ))
+                    .children(managing.then(|| div().text_color(theme.muted).child("Manager")))
+                    .children(usage.map(|(tokens, limit)| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.muted)
+                            .child(format!("{tokens} / {limit} tokens"))
+                    })),
             )
             .child(body)
             .children(cwd_button.map(|button| {
@@ -671,6 +704,7 @@ impl Chat {
     }
 
     pub(super) fn prompt_model_label(&self, agent: Option<EntityId>, cx: &App) -> String {
+        let external = self.primary_metadata();
         let (provider, model) = match agent {
             Some(id) => (
                 None,
@@ -680,6 +714,21 @@ impl Chat {
                     .find(|pane| pane.id() == id)
                     .and_then(|pane| pane.model_details(cx).0),
             ),
+            None if let Some(metadata) = &external => (
+                metadata
+                    .provider_label
+                    .as_deref()
+                    .or(metadata.provider.as_deref()),
+                metadata
+                    .model_label
+                    .as_deref()
+                    .or(metadata.model.as_deref()),
+            ),
+            None if *self.primary_harness()
+                != morpheus::session::execution::PrimaryHarness::Morpheus =>
+            {
+                (None, None)
+            }
             None => (
                 Some(self.config.provider.as_str()),
                 self.config.model.as_deref(),
@@ -694,8 +743,15 @@ impl Chat {
     }
 
     pub(super) fn render_reasoning(&self, theme: &Theme, cx: &App) -> Div {
+        let external = self.primary_metadata();
         let reasoning = match self.focused_chat_agent(cx) {
             Some(pane) => pane.model_details(cx).1,
+            None if let Some(metadata) = &external => metadata.reasoning.as_deref(),
+            None if *self.primary_harness()
+                != morpheus::session::execution::PrimaryHarness::Morpheus =>
+            {
+                None
+            }
             None => self.config.reasoning.as_deref(),
         };
         div()

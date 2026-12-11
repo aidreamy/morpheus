@@ -49,6 +49,9 @@ pub(super) fn sync_slash_source(app: &mut App) {
         .is_some_and(|split| split.focused.is_some());
     let mut words = app.prompt_view.input.split_whitespace();
     let local_command = match words.next() {
+        Some(name) if pane_focused && name.eq_ignore_ascii_case("/manager") => {
+            Some(morpheus::commands::Command::Manager.into())
+        }
         Some(name) if pane_focused && name.eq_ignore_ascii_case("/confidence") => {
             Some(crate::ui::slash_menu::confidence_command_entry())
         }
@@ -77,8 +80,20 @@ pub(super) fn sync_slash_source(app: &mut App) {
             app.slash_menu.set_loading(loading);
         }
         None => {
-            let morpheus = crate::ui::slash_menu::SlashMenu::morpheus_commands();
-            if !slash_lists_equal(&morpheus, &app.slash_menu.commands) {
+            let mut commands = crate::ui::slash_menu::SlashMenu::morpheus_commands();
+            if let Some(metadata) = app.external_primary_metadata() {
+                commands.extend(metadata.commands.iter().map(|command| {
+                    crate::ui::slash_menu::SlashCommand {
+                        name: command.name.clone(),
+                        desc: crate::routes::session::agent_command_map::menu_description(
+                            &command.description,
+                        ),
+                    }
+                }));
+                if !slash_lists_equal(&commands, &app.slash_menu.commands) {
+                    app.slash_menu.set_agent_commands(commands);
+                }
+            } else if !slash_lists_equal(&commands, &app.slash_menu.commands) {
                 app.slash_menu.set_morpheus_commands();
             }
             app.slash_menu.set_loading(false);
@@ -1756,9 +1771,7 @@ impl App {
         // reads THIS, so a pane never runs under a mode set for another.
         let own_mode = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.panes.get(pane))
-            .map_or(self.state.mode, |pane| {
-                pane.effective_mode(self.state.mode)
-            });
+            .map_or(self.state.mode, |pane| pane.effective_mode(self.state.mode));
         let mapped_mode = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.panes.get(pane))
             .and_then(|p| p.agent_modes.as_ref())
@@ -1778,7 +1791,12 @@ impl App {
         let external_manager = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.panes.get(pane))
             .is_some_and(|pane| pane.manager_mcp.is_some());
-        if from_agent && external_manager {
+        if from_agent
+            && external_manager
+            && !pane_registry_id
+                .as_deref()
+                .is_some_and(morpheus::harness::agent_coworkers::serving_manager_request)
+        {
             if let Some(label) = &pane_registry_id {
                 morpheus::harness::agent_coworkers::fail_serving(
                     label,
@@ -2370,6 +2388,10 @@ impl App {
             || self.manual_compaction_active
             || self.state.mode == morpheus::harness::Mode::Command
             || self.state.current_session_id.is_none()
+            || self.state.current_session().is_some_and(|session| {
+                session.execution.primary_harness
+                    != morpheus::session::execution::PrimaryHarness::Morpheus
+            })
             || self
                 .active_loop_session_id
                 .as_ref()
@@ -2723,6 +2745,22 @@ impl App {
     /// dispatch marks the pane running, so the rest of its queue drains on
     /// the following passes, FIFO.
     pub(super) fn serve_agents_pane_queues(&mut self) {
+        use morpheus::harness::agent_coworkers::{
+            PRIMARY_MANAGER_QUEUE, fail_serving, pop_next_request,
+        };
+        if self.state.status == crate::types::SessionStatus::Idle
+            && self.state.mode == morpheus::harness::Mode::Manager
+            && !self.manual_compaction_active
+            && let Some(request) = pop_next_request(PRIMARY_MANAGER_QUEUE)
+        {
+            self.start_agent_loop(request.text);
+            if self.state.status == crate::types::SessionStatus::Idle {
+                fail_serving(
+                    PRIMARY_MANAGER_QUEUE,
+                    "The primary Manager could not start the task.".into(),
+                );
+            }
+        }
         let targets: Vec<(usize, String)> = {
             let Some(split) = either_split(&self.agents_split, &self.parked_agents_split) else {
                 return;
@@ -3184,6 +3222,7 @@ impl App {
             input_history: Vec::new(),
             ctx_ids: std::collections::HashMap::new(),
             main_agent_worktree: None,
+            execution: Default::default(),
         });
         if let Some(pane) = either_split_mut(&mut self.agents_split, &mut self.parked_agents_split)
             .and_then(|split| split.panes.get_mut(pane))
@@ -3620,7 +3659,8 @@ fn run_manager_turn(
         // loop, and transports spawned on a per-turn runtime would be
         // killed (kill_on_drop) the moment the turn ends.
         let rt = morpheus::assembly::agent_runtime();
-        rt.block_on(async move {
+        let registry = morpheus::harness::agent_coworkers::CoworkerRegistry::current();
+        rt.block_on(registry.run_pane(pane_id, async move {
             let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
             // The manager loop's permission channel: with a TUI-connected
             // receiver the answers forwarded below reach the loop's
@@ -3905,7 +3945,7 @@ fn run_manager_turn(
                 // fully persisted in the store.
                 session: Some(session_id),
             });
-        });
+        }));
     }));
     if outcome.is_err() {
         // The panic path binds too (issue 6's contract): capture the fact
@@ -4225,6 +4265,7 @@ pub(in crate::app) fn persist_manager_session(
             input_history: Vec::new(),
             ctx_ids: std::collections::HashMap::new(),
             main_agent_worktree: None,
+            execution: Default::default(),
         });
     // The projection is already grouped one-message-per-context-group (see
     // `manager_context_display`), so the ids are purely positional.

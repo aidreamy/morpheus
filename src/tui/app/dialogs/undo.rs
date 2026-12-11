@@ -33,6 +33,12 @@ impl App {
             self.open_pane_undo_dialog(pane);
             return;
         }
+        if self.external_primary_focused() {
+            self.primary_harness_notice(
+                "Use the external harness's own controls to rewind its context.",
+            );
+            return;
+        }
         let Some(session_id) = self.state.current_session_id.clone() else {
             self.toast_state.show(ToastOptions {
                 title: Some("Undo".into()),

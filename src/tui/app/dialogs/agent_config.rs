@@ -17,13 +17,263 @@
 
 use super::super::App;
 use crossterm::event::KeyCode;
+use std::collections::BTreeSet;
 
 use crate::component::list_dialog::FilterState;
 use crate::routes::session::agent_command_map::ConfigTarget;
 use crate::ui::dialogs::{DialogType, filter_matches};
 use morpheus_agents::events::AgentConfigOption;
 
+const APPLY_SCOPE: &str = "apply-scope";
+
+pub(in crate::app) struct ManagerScopeEdit {
+    pane_id: u64,
+    workers: BTreeSet<u64>,
+}
+
 impl App {
+    pub(in crate::app) fn open_primary_model_picker(&mut self) {
+        let Some(option) = self
+            .external_primary_metadata()
+            .and_then(|metadata| metadata.model_option())
+        else {
+            self.primary_harness_notice("The external harness has not advertised model choices. Use its own controls if it does not offer them here.");
+            return;
+        };
+        if self.state.status == crate::types::SessionStatus::Working {
+            self.primary_harness_notice("Finish the turn before changing the external model.");
+            return;
+        }
+        let workspace = self.state.main_agent_cwd();
+        let current = self
+            .state
+            .current_session()
+            .and_then(|session| {
+                session
+                    .execution
+                    .primary_config_picks(&workspace)
+                    .into_iter()
+                    .find(|(id, _)| id == &option.id)
+                    .map(|(_, value)| value)
+            })
+            .unwrap_or(option.current);
+        let mut filter = FilterState::new();
+        filter.selected = option
+            .values
+            .iter()
+            .position(|value| value.value == current)
+            .unwrap_or_default();
+        let options = option
+            .values
+            .into_iter()
+            .map(|item| {
+                let label = if item.name.is_empty() {
+                    item.value.clone()
+                } else {
+                    item.name
+                };
+                (item.value, label)
+            })
+            .collect();
+        self.primary_config_edit = Some(option.id);
+        self.primary_harness_choices = None;
+        self.dialog.replace(DialogType::AgentConfigList {
+            title: "Primary harness model".into(),
+            options,
+            current,
+            search: true,
+            filter,
+        });
+    }
+
+    pub(in crate::app) fn open_primary_harness_picker(&mut self) {
+        if self
+            .agents_split
+            .as_ref()
+            .and_then(|split| split.focused_pane())
+            .is_some()
+        {
+            return;
+        }
+        let catalog = morpheus::session::external::harness_catalog();
+        let selection = self
+            .state
+            .current_session()
+            .map(|session| &session.execution.primary_harness);
+        let current = catalog
+            .iter()
+            .position(|(harness, _)| selection == Some(harness))
+            .unwrap_or(0);
+        let options = catalog
+            .iter()
+            .enumerate()
+            .map(|(index, (_, label))| (index.to_string(), label.clone()))
+            .collect();
+        self.primary_harness_choices =
+            Some(catalog.into_iter().map(|(harness, _)| harness).collect());
+        self.agent_config_edit = None;
+        self.confidence_edit = None;
+        self.primary_config_edit = None;
+        let mut filter = FilterState::new();
+        filter.selected = current;
+        self.dialog.replace(DialogType::AgentConfigList {
+            title: "Primary harness".into(),
+            options,
+            current: current.to_string(),
+            search: true,
+            filter,
+        });
+    }
+
+    pub(in crate::app) fn open_manager_scope_picker(&mut self, edit: bool) -> Result<(), String> {
+        let split = self
+            .agents_split
+            .as_ref()
+            .ok_or("Focus an agent pane first.")?;
+        let pane = split.focused_pane().ok_or("Focus an agent pane first.")?;
+        let default = morpheus::session::execution::SessionExecution::default();
+        let execution = self
+            .state
+            .current_session()
+            .map_or(&default, |session| &session.execution);
+        let managing = pane
+            .instance_id
+            .as_deref()
+            .is_some_and(|id| execution.is_pane_manager(id));
+        if edit != managing {
+            return Err(if edit {
+                "Use /manager add to set an initial scope."
+            } else {
+                "Use /manager edit to change this manager's scope."
+            }
+            .into());
+        }
+        let assigned = pane
+            .instance_id
+            .as_deref()
+            .and_then(|id| execution.manager_workers(id));
+        let mut workers = BTreeSet::new();
+        let mut options = vec![(APPLY_SCOPE.into(), "Apply scope".into())];
+        for (index, candidate) in split.panes.iter().enumerate() {
+            let instance = candidate.instance_id.as_deref();
+            if candidate.id == pane.id || instance.is_some_and(|id| execution.is_pane_manager(id)) {
+                continue;
+            }
+            let Some(label) = split.pane_registry_id(index) else {
+                continue;
+            };
+            let selected = instance.is_some_and(|id| assigned.is_some_and(|ids| ids.contains(id)));
+            if selected {
+                workers.insert(candidate.id);
+            }
+            let mark = if selected { "[x]" } else { "[ ]" };
+            let owner = instance
+                .and_then(|id| execution.worker_owner(id))
+                .and_then(|owner| {
+                    let index = split
+                        .panes
+                        .iter()
+                        .position(|p| p.instance_id.as_deref() == Some(owner))?;
+                    split.pane_registry_id(index)
+                });
+            let cwd = super::super::agents_dispatch::pane_effective_cwd(
+                candidate,
+                &self.state.working_directory,
+            );
+            let label = morpheus::session::execution::scope_worker_label(
+                &candidate.agent,
+                &label,
+                &cwd,
+                owner.as_deref().filter(|_| !selected),
+            );
+            options.push((candidate.id.to_string(), format!("{mark} {label}")));
+        }
+        if options.len() == 1 {
+            return Err("There are no worker panes available for this manager.".into());
+        }
+        self.manager_scope_edit = Some(ManagerScopeEdit {
+            pane_id: pane.id,
+            workers,
+        });
+        self.agent_config_edit = None;
+        self.confidence_edit = None;
+        self.dialog.replace(DialogType::AgentConfigList {
+            title: "Manager scope (Space selects, Enter applies)".into(),
+            options,
+            current: String::new(),
+            search: true,
+            filter: FilterState::new(),
+        });
+        Ok(())
+    }
+
+    fn toggle_scope_worker(&mut self) {
+        let Some(scope) = &mut self.manager_scope_edit else {
+            return;
+        };
+        let Some(dialog) = self.dialog.current_mut() else {
+            return;
+        };
+        let DialogType::AgentConfigList {
+            options, filter, ..
+        } = &mut dialog.dialog_type
+        else {
+            return;
+        };
+        let rows = filter_matches(options, &filter.filter);
+        let Some((value, _)) = rows.get(filter.clamped(rows.len())) else {
+            return;
+        };
+        let Ok(id) = value.parse::<u64>() else {
+            return;
+        };
+        let Some((_, label)) = options.iter_mut().find(|(key, _)| key == value) else {
+            return;
+        };
+        let mark = if scope.workers.remove(&id) {
+            "[ ]"
+        } else {
+            scope.workers.insert(id);
+            "[x]"
+        };
+        label.replace_range(..3, mark);
+    }
+
+    fn apply_manager_scope(&mut self) {
+        let Some(scope) = self.manager_scope_edit.take() else {
+            return;
+        };
+        let focused = self
+            .agents_split
+            .as_ref()
+            .and_then(|split| split.focused_pane())
+            .map(|pane| pane.id);
+        let result = if focused == Some(scope.pane_id) {
+            self.update_focused_manager(Some(&scope.workers))
+        } else {
+            Err("The focused pane changed. Reopen the manager scope picker.".into())
+        };
+        let (message, variant) = match result {
+            Ok(()) => {
+                self.dialog.pop();
+                (
+                    "Manager scope updated.".into(),
+                    crate::ui::toast::ToastVariant::Info,
+                )
+            }
+            Err(error) => {
+                self.manager_scope_edit = Some(scope);
+                (error, crate::ui::toast::ToastVariant::Warning)
+            }
+        };
+        self.toast_state.show(crate::ui::toast::ToastOptions {
+            title: Some("Manager".into()),
+            message,
+            variant,
+            duration_ms: 4000,
+        });
+    }
+
     /// Open the standardized config box for the FOCUSED pane, bound to the
     /// option `target` selects. Requires the pane's cached config options -
     /// populated by the focus-time snapshot probe, or a harness-initiated
@@ -160,13 +410,24 @@ impl App {
                 true
             }
             KeyCode::Enter => {
-                self.confirm_agent_config_selection();
+                if self.manager_scope_edit.is_some() {
+                    self.apply_manager_scope();
+                } else {
+                    self.confirm_agent_config_selection();
+                }
                 true
             }
             KeyCode::Esc => {
                 self.agent_config_edit = None;
                 self.confidence_edit = None;
+                self.manager_scope_edit = None;
+                self.primary_harness_choices = None;
+                self.primary_config_edit = None;
                 self.dialog.pop();
+                true
+            }
+            KeyCode::Char(' ') if self.manager_scope_edit.is_some() => {
+                self.toggle_scope_worker();
                 true
             }
             KeyCode::Backspace => {
@@ -220,6 +481,50 @@ impl App {
                 _ => None,
             })
             .filter(|value| !value.is_empty());
+        if self.manager_scope_edit.is_some() {
+            if selection.as_deref() == Some(APPLY_SCOPE) {
+                self.apply_manager_scope();
+            } else {
+                self.toggle_scope_worker();
+            }
+            return;
+        }
+        if let Some(choices) = self.primary_harness_choices.take() {
+            self.dialog.pop();
+            if let Some(harness) = selection
+                .and_then(|index| index.parse::<usize>().ok())
+                .and_then(|index| choices.into_iter().nth(index))
+            {
+                self.select_primary_harness(harness);
+            }
+            return;
+        }
+        if let Some(id) = self.primary_config_edit.take() {
+            self.dialog.pop();
+            let Some(value) = selection else {
+                return;
+            };
+            if self.state.status == crate::types::SessionStatus::Working
+                || !self
+                    .external_primary_metadata()
+                    .and_then(|metadata| metadata.model_option())
+                    .is_some_and(|option| {
+                        option.id == id && option.values.iter().any(|item| item.value == value)
+                    })
+            {
+                self.primary_harness_notice("The external model choices changed. Reopen /models.");
+                return;
+            }
+            let workspace = self.state.main_agent_cwd();
+            if let Some(session) = self.state.current_session_mut()
+                && session
+                    .execution
+                    .select_primary_config(&workspace, id, value)
+            {
+                self.session_store.save_session(session);
+            }
+            return;
+        }
         self.dialog.pop();
         let Some(selection) = selection else {
             // No row to apply (empty filtered list): close the box without

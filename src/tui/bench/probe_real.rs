@@ -118,6 +118,7 @@ async fn probe_real_session() {
         input_history: Vec::new(),
         ctx_ids: Default::default(),
         main_agent_worktree: None,
+        execution: Default::default(),
         messages,
     });
     app.state.current_session_id = Some(id);

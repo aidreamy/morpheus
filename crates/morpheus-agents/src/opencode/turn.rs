@@ -292,6 +292,7 @@ async fn consume_events(
     mut permission_rx: Option<UnboundedReceiver<PanePermissionAnswer>>,
 ) -> Result<(), String> {
     let mut windows_cache = None;
+    let mut last_model = None;
     while let Some(signals) = events.next().await? {
         for signal in signals {
             match signal {
@@ -320,6 +321,16 @@ async fn consume_events(
                         windows_cache = Some(fetch_context_windows(http).await);
                     }
                     let key = format!("{}/{}", usage.provider, usage.model);
+                    if last_model.as_ref() != Some(&key) {
+                        let _ = events.chunks.send(SubagentEvent::SessionModel {
+                            model: Some(key.clone()),
+                            model_label: Some(usage.model.clone()),
+                            provider: Some(usage.provider.clone()),
+                            provider_label: None,
+                            reasoning: None,
+                        });
+                        last_model = Some(key.clone());
+                    }
                     if let Some(&window) = windows_cache
                         .as_ref()
                         .and_then(|windows| windows.get(&key))

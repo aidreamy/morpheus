@@ -1378,17 +1378,39 @@ impl TurnOutcome {
 
 /// One turn requested on a live session.
 struct TurnRequest {
-    input: String,
-    /// Encoded PNGs attached to the prompt. They travel as ACP
-    /// `image` content blocks next to the text.
-    images: Vec<Vec<u8>>,
-    picks: Vec<(String, String)>,
-    mode: Option<String>,
+    prompt: LivePrompt,
+    mode: TurnMode,
     permission_rx:
         Option<tokio::sync::mpsc::UnboundedReceiver<super::events::PanePermissionAnswer>>,
     stop_signal: Arc<AtomicBool>,
     chunk_tx: tokio::sync::mpsc::UnboundedSender<SubagentEvent>,
     reply: tokio::sync::oneshot::Sender<TurnOutcome>,
+}
+
+type ModeSelector = Box<dyn FnOnce(&[super::events::AgentSessionMode]) -> Option<String> + Send>;
+
+enum TurnMode {
+    Fixed(Option<String>),
+    Select(ModeSelector),
+}
+
+/// The provider-neutral payload for a live external prompt.
+pub struct LivePrompt {
+    pub text: String,
+    /// Encoded PNGs attached to the prompt.
+    pub images: Vec<Vec<u8>>,
+    pub picks: Vec<(String, String)>,
+    /// A retained context the caller expects to resume before sending input.
+    pub expected_session: Option<String>,
+}
+
+impl TurnMode {
+    fn resolve(self, modes: &[super::events::AgentSessionMode]) -> Option<String> {
+        match self {
+            Self::Fixed(mode) => mode,
+            Self::Select(select) => select(modes),
+        }
+    }
 }
 
 /// The content blocks for one prompt: the user's text (when there is any)
@@ -1664,6 +1686,10 @@ impl SessionHandle {
     /// Turns are serialized by the supervisor (the pane dispatch gate already
     /// guarantees one at a time); a cancelled turn still waits for the agent's
     /// own stop reason, per the ACP contract.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the fixed-mode API used by the existing pane and WhatsApp callers"
+    )]
     pub async fn run_turn(
         &self,
         input: String,
@@ -1676,12 +1702,56 @@ impl SessionHandle {
         stop_signal: Arc<AtomicBool>,
         chunk_tx: tokio::sync::mpsc::UnboundedSender<SubagentEvent>,
     ) -> TurnOutcome {
+        self.run_turn_inner(
+            LivePrompt {
+                text: input,
+                images,
+                picks: picks.to_vec(),
+                expected_session: None,
+            },
+            TurnMode::Fixed(mode.map(str::to_string)),
+            permission_rx,
+            stop_signal,
+            chunk_tx,
+        )
+        .await
+    }
+
+    /// Choose a mode from the current connection's catalog before prompting.
+    pub async fn run_turn_selecting_mode(
+        &self,
+        prompt: LivePrompt,
+        select_mode: impl FnOnce(&[super::events::AgentSessionMode]) -> Option<String> + Send + 'static,
+        permission_rx: Option<
+            tokio::sync::mpsc::UnboundedReceiver<super::events::PanePermissionAnswer>,
+        >,
+        stop_signal: Arc<AtomicBool>,
+        chunk_tx: tokio::sync::mpsc::UnboundedSender<SubagentEvent>,
+    ) -> TurnOutcome {
+        self.run_turn_inner(
+            prompt,
+            TurnMode::Select(Box::new(select_mode)),
+            permission_rx,
+            stop_signal,
+            chunk_tx,
+        )
+        .await
+    }
+
+    async fn run_turn_inner(
+        &self,
+        prompt: LivePrompt,
+        mode: TurnMode,
+        permission_rx: Option<
+            tokio::sync::mpsc::UnboundedReceiver<super::events::PanePermissionAnswer>,
+        >,
+        stop_signal: Arc<AtomicBool>,
+        chunk_tx: tokio::sync::mpsc::UnboundedSender<SubagentEvent>,
+    ) -> TurnOutcome {
         let (reply, answer) = tokio::sync::oneshot::channel();
         let request = TurnRequest {
-            input,
-            images,
-            picks: picks.to_vec(),
-            mode: mode.map(str::to_string),
+            prompt,
+            mode,
             permission_rx,
             stop_signal,
             chunk_tx,
@@ -1699,9 +1769,7 @@ impl SessionHandle {
                 // command channel; the native path calls the session
                 // directly with its inputs.
                 let TurnRequest {
-                    input,
-                    images,
-                    picks,
+                    prompt,
                     mode,
                     permission_rx,
                     stop_signal,
@@ -1709,11 +1777,16 @@ impl SessionHandle {
                     reply,
                 } = request;
                 drop(reply);
+                let mode = match mode {
+                    TurnMode::Fixed(mode) => mode,
+                    TurnMode::Select(select) => match session.modes(&stop_signal).await {
+                        Ok(modes) => select(modes.as_deref().unwrap_or_default()),
+                        Err(error) => return failed_outcome(error),
+                    },
+                };
                 session
                     .run_turn(
-                        input,
-                        images,
-                        &picks,
+                        prompt,
                         mode.as_deref(),
                         permission_rx,
                         stop_signal,
@@ -1773,16 +1846,26 @@ pub fn open_session(
 
 /// Open a persistent session with client-provided MCP servers. The same
 /// servers are offered when opening, loading, or resuming the session.
-/// A nonempty server list selects ACP even for agents with a native transport.
+/// The selected transport registers the tools before prompting the session.
 pub fn open_session_with_mcp(
     agent: &str,
     resume: Option<String>,
     cwd: PathBuf,
     mcp_servers: Vec<McpServer>,
 ) -> Result<SessionHandle, String> {
-    if mcp_servers.is_empty() && super::opencode::is_native(agent) {
-        return super::opencode::open_session(agent, resume, cwd);
+    if super::opencode::is_native(agent) {
+        return super::opencode::open_session_with_mcp(agent, resume, cwd, mcp_servers);
     }
+    open_acp_session(agent, resume, cwd, mcp_servers)
+}
+
+/// Open ACP explicitly even when the agent also has a native server.
+pub fn open_acp_session(
+    agent: &str,
+    resume: Option<String>,
+    cwd: PathBuf,
+    mcp_servers: Vec<McpServer>,
+) -> Result<SessionHandle, String> {
     validate_agent(agent)?;
     let entry = find_agent(agent).ok_or_else(|| format!("unknown agent '{agent}'"))?;
     let cwd = prepare_session_cwd(&cwd, CwdStrictness::Strict);
@@ -2239,7 +2322,7 @@ async fn run_host_session<T>(
             // The connection's applied state, so picks/mode are only re-sent
             // when the user actually changed them (N19).
             let mut applied_picks: Option<Vec<(String, String)>> = None;
-            let mut applied_mode: Option<String> = None;
+            let mut applied_mode = open_modes.as_ref().map(|(current, _)| current.clone());
 
             loop {
                 let Some(command) = cmd_rx.recv().await else {
@@ -2254,15 +2337,18 @@ async fn run_host_session<T>(
                     break;
                 }
                 let TurnRequest {
-                    input,
-                    images,
-                    picks,
+                    prompt,
                     mode,
                     permission_rx,
                     stop_signal,
                     chunk_tx,
                     reply,
                 } = request;
+                let LivePrompt { text: input, images, picks, expected_session } = prompt;
+                if let Some(outcome) = replaced_context(expected_session.as_deref(), &session_id.0) {
+                    let _ = reply.send(outcome);
+                    continue;
+                }
 
                 // Effective picks: the caller's order, plus the registry
                 // default model when nobody picked one (same contract as
@@ -2327,6 +2413,7 @@ async fn run_host_session<T>(
                         }
                     }
                 }
+                let mode = mode.resolve(open_modes.as_ref().map(|(_, modes)| modes.as_slice()).unwrap_or_default());
                 if let Some(mode_id) = mode.as_deref()
                     && open_modes
                         .as_ref()
@@ -2375,6 +2462,11 @@ async fn run_host_session<T>(
                     .unwrap_or("");
                 let _ = chunk_tx
                     .send(session_model_info(config_options.as_deref(), preferred_model));
+                if let Some(options) = &config_options {
+                    let _ = chunk_tx.send(SubagentEvent::ConfigOptions {
+                        options: options.iter().map(super::events::mirror_config_option).collect(),
+                    });
+                }
                 let _ = chunk_tx.send(SubagentEvent::Modes {
                     modes: open_modes
                         .as_ref()
@@ -2581,6 +2673,17 @@ pub(crate) fn failed_outcome(error: String) -> TurnOutcome {
         session_id: None,
         failed: true,
     }
+}
+
+pub(crate) fn replaced_context(expected: Option<&str>, opened: &str) -> Option<TurnOutcome> {
+    expected
+        .is_some_and(|id| !id.is_empty() && id != opened)
+        .then(|| TurnOutcome {
+            output: "The previous harness context could not be resumed. A fresh context is ready. Resend the prompt to continue.".into(),
+            stop_reason: "error".into(),
+            session_id: Some(opened.to_owned()),
+            failed: true,
+        })
 }
 
 /// Rehydrate one stored ACP session: reconnect, `session/load` the stored

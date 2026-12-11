@@ -184,6 +184,7 @@ mod tests {
             input_history: Vec::new(),
             ctx_ids: Default::default(),
             main_agent_worktree: None,
+            execution: Default::default(),
             messages: vec![],
         });
         state.current_session_id = Some("test-session".into());
@@ -320,6 +321,7 @@ mod tests {
                 name: "feature-x".into(),
                 assigned_by: morpheus::git::worktree::AssignedBy::User,
             }),
+            execution: Default::default(),
             messages: vec![],
         });
         state.current_session_id = Some("test-session".into());

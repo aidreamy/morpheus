@@ -27,7 +27,9 @@ pub enum HarnessEvent {
         compaction: bool,
     },
     /// A text token streamed from the LLM.
-    Token { text: String },
+    Token {
+        text: String,
+    },
     /// A NEW streaming attempt is about to start. The SDK's retry middleware
     /// re-streams failed attempts from the beginning; this event scopes what
     /// the TUI may later discard on [`HarnessEvent::ClearAssistant`]: only
@@ -67,7 +69,9 @@ pub enum HarnessEvent {
         call_ref: Option<String>,
     },
     /// A reasoning block from the LLM.
-    Reasoning { text: String },
+    Reasoning {
+        text: String,
+    },
     /// Snapshot of the language-server status for the TUI's prompt footer.
     /// Emitted from the agent loop as LSP state changes. Rendered as colored
     /// language tags (one per active server); `available` tells the TUI
@@ -104,6 +108,16 @@ pub enum HarnessEvent {
         /// Context manager state for persistence (the JSONL session log).
         context: ContextManagerState,
     },
+    ExternalPrimaryDone {
+        session_id: String,
+        harness: crate::session::execution::PrimaryHarness,
+        workspace: std::path::PathBuf,
+        binding: Option<String>,
+        output: String,
+        stop_reason: String,
+        model: Option<String>,
+    },
+    ExternalPrimaryMetadata,
     /// Intermediate output from a running tool (e.g. bash streaming).
     ToolOutput {
         /// The tool name that produced this output.
@@ -267,7 +281,9 @@ pub enum HarnessEvent {
     },
     /// The agent wants to ask the user questions. The TUI should show a dialog
     /// and send answers back via the answer channel.
-    QuestionRequest { questions: Vec<QuestionItem> },
+    QuestionRequest {
+        questions: Vec<QuestionItem>,
+    },
     /// The harness needs user permission before dispatching a tool.
     /// The TUI should show the permission dialog and send the response
     /// back via the permission channel.
@@ -288,7 +304,9 @@ pub enum HarnessEvent {
     ///
     /// `false` is emitted as soon as the wait ends, whatever ended it, so the
     /// flag can never outlive the condition it describes.
-    AwaitingCoworkerReports { awaiting: bool },
+    AwaitingCoworkerReports {
+        awaiting: bool,
+    },
     /// Context manager budget info for the TUI header bar.
     /// Sent after each [`ContextManager::run`] cycle during the agent loop.
     ContextInfo {

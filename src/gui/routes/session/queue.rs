@@ -47,6 +47,10 @@ impl Queue {
         self.deferred
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.turns.is_empty() && self.requests.is_empty()
+    }
+
     fn get(&self, id: usize) -> Option<&Entry> {
         self.turns
             .iter()

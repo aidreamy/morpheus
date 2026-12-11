@@ -73,6 +73,8 @@ impl Menu {
             Command::Cwd => self.pane,
             Command::Worktree => true,
             Command::Confidence => self.confidence,
+            Command::Manager => self.pane || self.local_pane,
+            Command::Harness => !self.pane && !self.local_pane,
             Command::Models => !self.confidence || self.native_models,
             Command::Compact | Command::Export => !self.confidence,
             _ => {
@@ -134,8 +136,10 @@ impl Menu {
                 self.native
                     .iter()
                     .filter(|command| {
-                        command.name.to_ascii_lowercase().contains(&query)
-                            && !Command::from_name(&command.name.to_ascii_lowercase())
+                        let name = command.name.to_ascii_lowercase();
+                        name.contains(&query)
+                            && !matches!(name.as_str(), "manager" | "harness")
+                            && !Command::from_name(&name)
                                 .is_some_and(|builtin| self.offers(builtin))
                     })
                     .cloned()
@@ -145,6 +149,11 @@ impl Menu {
     }
 
     fn exact(&self, name: &str) -> Option<Entry> {
+        if matches!(name.to_ascii_lowercase().as_str(), "manager" | "harness") {
+            return Command::from_name(&name.to_ascii_lowercase())
+                .filter(|command| self.offers(*command))
+                .map(Entry::Builtin);
+        }
         Command::from_name(&name.to_ascii_lowercase())
             .filter(|command| self.offers(*command))
             .map(Entry::Builtin)
@@ -171,10 +180,12 @@ impl Menu {
                 .and_then(|(name, args)| {
                     self.exact(name)
                         .or_else(|| {
-                            if self.pane {
-                                return None;
-                            }
-                            Command::from_name(&name.to_ascii_lowercase()).map(Entry::Builtin)
+                            Command::from_name(&name.to_ascii_lowercase())
+                                .filter(|command| {
+                                    !self.pane
+                                        || matches!(command, Command::Manager | Command::Harness)
+                                })
+                                .map(Entry::Builtin)
                         })
                         .map(|entry| (entry, args))
                 })

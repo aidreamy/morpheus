@@ -9,28 +9,6 @@ use crate::ui::agents_picker::AgentPick;
 use crate::ui::dialogs::DialogType;
 
 impl App {
-    /// The Command mode is HIDDEN while the /agents split owns the screen:
-    /// there the shared prompt is intercepted (the focused pane, or the
-    /// main-agent manager loop when unfocused - `dispatch_to_agents_split`),
-    /// so the plain-terminal shell mode would never run and its prompt
-    /// indicator would only mislead. Only the Command mode is hidden; Build,
-    /// Ask and Yolo keep cycling (they map onto real agent-loop behaviors
-    /// that also apply to the manager loop).
-    ///
-    /// Called from EVERY entry point that puts a split on the screen
-    /// (`open_agents_split` and `attach_parked_agents_split`): a session
-    /// persisted in Command mode can only re-enter the split through one of
-    /// them, so the invariant "no Command mode while a split is open" holds
-    /// without per-site checks. The demotion also updates the persisted
-    /// preference (same write the Tab cycle does) so an app restart inside
-    /// the split does not restore the hidden mode.
-    pub(super) fn hide_command_mode_for_split(&mut self) {
-        if self.state.mode == morpheus::harness::Mode::Command {
-            self.state.mode = morpheus::harness::Mode::Build;
-            self.setup.set_mode_selection(self.state.mode);
-        }
-    }
-
     /// Enter the `/agents` split-pane mode with the agents the picker
     /// confirmed, in the order they were marked. Each pick carries its own
     /// instance count: the pane list receives `instances` copies of the
@@ -87,9 +65,12 @@ impl App {
                 let bound = persisted_occurrence
                     .get(&(name.clone(), *k))
                     .and_then(|entry| {
-                        entry.session_id().map(|session_id| {
-                            entry.bound_to(session_id.to_string(), entry.worktree().cloned())
-                        })
+                        entry
+                            .session_id()
+                            .map(|session_id| {
+                                entry.bound_to(session_id.to_string(), entry.worktree().cloned())
+                            })
+                            .or_else(|| entry.instance_id().map(|_| (*entry).clone()))
                     });
                 *k += 1;
                 if let Some(bound) = bound {
@@ -98,7 +79,6 @@ impl App {
             }
         }
         self.set_agents_split(Some(panes));
-        self.hide_command_mode_for_split();
         self.prompt_view.focus();
     }
 
@@ -196,7 +176,6 @@ impl App {
             // otherwise, and a fresh probe seed when the cache is empty.
             super::agents_dispatch::ensure_pane_snapshot(self, 0);
             super::agents_dispatch::sync_slash_source(self);
-            self.hide_command_mode_for_split();
             self.prompt_view.focus();
             return true;
         }
@@ -230,6 +209,38 @@ impl App {
     /// closed). `set_coworkers` fails queued/orphaned requests of panes that
     /// left the set, so a removed pane never strands a waiter.
     pub(super) fn sync_agents_pane_registry(&mut self) {
+        if self
+            .state
+            .current_session()
+            .is_some_and(|session| session.execution.primary_mode.is_some())
+        {
+            let mut upgraded = false;
+            for pane in self
+                .agents_split
+                .iter_mut()
+                .chain(self.parked_agents_split.iter_mut())
+                .flat_map(|split| &mut split.panes)
+            {
+                if pane.instance_id.is_none() {
+                    pane.instance_id = Some(pane.stable_instance_id());
+                    upgraded = true;
+                }
+            }
+            if upgraded {
+                super::agents_dispatch::persist_pane_refs(self);
+            }
+        }
+        morpheus::harness::agent_coworkers::CoworkerRegistry::current().set_coordination_history(
+            self.state
+                .current_session_id
+                .as_deref()
+                .map(|id| (&self.session_store, id)),
+        );
+        if self.state.mode != morpheus::harness::Mode::Manager
+            && let Some(connection) = &self.external_primary
+        {
+            connection.revoke_manager();
+        }
         // The manager (morpheus) pane is the main agent itself: its bridge never
         // emits an ACP `SessionModel` report, so `session_info` stays `None`
         // for it no matter how many turns it ran - the model its turns run
@@ -328,7 +339,36 @@ impl App {
         if !cfg!(test) {
             morpheus::agent_profiles::discover(&probe, &self.tokio_handle);
         }
-        morpheus::harness::agent_coworkers::set_coworkers(panes);
+        let access = self.state.current_session().and_then(|session| {
+            let execution = &session.execution;
+            execution.primary_mode?;
+            let panes = either_split(&self.agents_split, &self.parked_agents_split)
+                .map(|split| split.panes.as_slice())
+                .unwrap_or_default();
+            let targets = |manager| {
+                panes
+                    .iter()
+                    .filter_map(|pane| {
+                        let worker = pane.instance_id.as_deref().unwrap_or_default();
+                        execution.may_delegate(manager, worker).then_some(pane.id)
+                    })
+                    .collect()
+            };
+            Some(morpheus::harness::agent_coworkers::CoordinationAccess {
+                primary_enabled: execution.primary_mode == Some(morpheus::harness::Mode::Manager),
+                primary: targets(None),
+                panels: panes
+                    .iter()
+                    .filter_map(|pane| {
+                        let id = pane.instance_id.as_deref()?;
+                        execution
+                            .is_pane_manager(id)
+                            .then(|| (pane.id, targets(Some(id))))
+                    })
+                    .collect(),
+            })
+        });
+        morpheus::harness::agent_coworkers::set_coworkers_with_access(panes, access);
         self.wake_main_agent_with_reports(None);
     }
 
@@ -443,7 +483,13 @@ impl App {
 
     /// Settle the outgoing session's waits and clear its inbox before the
     /// next session registers panes that may use the same labels.
-    fn fail_whole_outgoing_pane_set(&self) {
+    fn fail_whole_outgoing_pane_set(&mut self) {
+        self.external_primary = None;
+        use morpheus::harness::agent_coworkers::{PRIMARY_MANAGER_QUEUE, fail_coworker};
+        fail_coworker(
+            PRIMARY_MANAGER_QUEUE,
+            "The session changed before the primary Manager returned a report.".into(),
+        );
         let ids: Vec<String> = either_split(&self.agents_split, &self.parked_agents_split)
             .map(|split| {
                 split
@@ -534,11 +580,12 @@ impl App {
         // The harness-side registry follows the pane set on EVERY change
         // (open, replace, close) - the `agents_call` tool's addressable ids
         // and the context block are rebuilt from it.
-        self.sync_agents_pane_registry();
         // A fresh confirm or a teardown REDEFINES the pane set, so any
         // previously hidden panes are superseded: the hidden stack clears
         // with it (park/attach keep the stack - they only toggle the mode).
         self.save_agents_metadata(panes, mode_open, Vec::new());
+        self.restore_manager_endpoints();
+        self.sync_agents_pane_registry();
         // A fresh pane set mirrors into the shared subagent list (the sync
         // also prunes mirrors of panes the new set no longer has). `None`
         // closes the mode: `close_agents_split` owns the mirror drop.
@@ -598,8 +645,23 @@ impl App {
         session.agents_panes = panes;
         session.agents_mode_open = mode_open;
         session.agents_hidden = hidden;
+        let previous_mode = session.execution.primary_mode;
+        session.execution.retain_panes(
+            session
+                .agents_panes
+                .iter()
+                .flatten()
+                .filter_map(|pane| pane.instance_id()),
+        );
+        let mode = session
+            .execution
+            .primary_mode
+            .filter(|mode| Some(*mode) != previous_mode);
         let session = session.clone();
         self.session_store.save_session(&session);
+        if let Some(mode) = mode {
+            self.state.mode = mode;
+        }
     }
 
     /// Hide the FOCUSED `/agents` pane (Ctrl+D on the focused pane): move
@@ -662,6 +724,21 @@ impl App {
             session.agents_mode_open = false;
             session.agents_panes = None;
         }
+        let previous_mode = session.execution.primary_mode;
+        session.execution.retain_panes(
+            session
+                .agents_panes
+                .iter()
+                .flatten()
+                .filter_map(|pane| pane.instance_id()),
+        );
+        if let Some(mode) = session
+            .execution
+            .primary_mode
+            .filter(|mode| Some(*mode) != previous_mode)
+        {
+            self.state.mode = mode;
+        }
         self.save_current_agents_metadata();
         // The registry drops the pane (its `agents_call` id no longer
         // resolves) and the mirror follows it out of the shared list.
@@ -709,7 +786,6 @@ impl App {
                 session.agents_mode_open = true;
                 session.agents_panes = Some(Vec::new());
             }
-            self.hide_command_mode_for_split();
             self.prompt_view.focus();
         }
         let ready = self
@@ -988,6 +1064,16 @@ impl App {
             return false;
         }
         self.state.right_panel = crate::routes::session::right_panel::types::RightPanelState::new();
+        self.state.mode = self
+            .state
+            .current_session()
+            .and_then(|session| session.execution.primary_mode)
+            .or_else(|| self.setup.persisted_mode())
+            .unwrap_or(morpheus::harness::Mode::Build);
+        let mode = self.state.mode;
+        if let Some(session) = self.state.current_session_mut() {
+            self.state.mode = session.execution.restore_primary_mode(mode);
+        }
         self.rehydrate_right_panel();
         self.session_view.hovered_msg_idx = None;
         self.title_generated = true;
@@ -1081,6 +1167,7 @@ impl App {
             }
             _ => {}
         }
+        self.restore_manager_endpoints();
         // The registry follows the NEW session's rebuilt slots (the missing
         // half of the fix above): the whole-set failure emptied it, so a
         // session restored WITH panes re-registers them and a session with
@@ -1364,74 +1451,164 @@ impl App {
         });
     }
 
-    fn select_external_manager(&mut self, args: &str) -> Result<String, String> {
-        use crate::routes::session::agents_split::MANAGER_LABEL;
+    pub(in crate::app) fn update_focused_manager(
+        &mut self,
+        scoped_workers: Option<&std::collections::BTreeSet<u64>>,
+    ) -> Result<(), String> {
         use morpheus::harness::agent_coworkers::CoworkerRegistry;
         use morpheus::mcp_server::ManagerEndpoint;
 
-        let usage = "Usage: /agents manager <pane> or /agents manager off";
-        let mut args = args.split_whitespace();
-        let (Some("manager"), Some(label), None) = (args.next(), args.next(), args.next()) else {
-            return Err(usage.into());
-        };
-        let split = self.agents_split.as_mut().ok_or("Open /agents first.")?;
-        let current = split
+        if self
+            .agents_split
+            .as_ref()
+            .and_then(|split| split.focused_pane())
+            .is_none()
+        {
+            return Err("Focus an agent pane first.".into());
+        }
+        self.ensure_harness_session()?;
+        let session = self
+            .state
+            .current_session()
+            .ok_or("Open a session first.")?;
+        let previous = &session.execution;
+        let mut execution = previous.clone();
+        let session_id = session.id.clone();
+        let split = self
+            .agents_split
+            .as_mut()
+            .ok_or("Focus an agent pane first.")?;
+        let index = split.focused.ok_or("Focus an agent pane first.")?;
+        let pane = &split.panes[index];
+        let ids = split
             .panes
             .iter()
-            .position(|pane| pane.manager_mcp.is_some());
-        let target = if label == "off" {
-            None
+            .map(|pane| pane.stable_instance_id())
+            .collect::<Vec<_>>();
+        execution.primary_mode.get_or_insert(self.state.mode);
+        if let Some(workers) = scoped_workers {
+            let resolved: std::collections::BTreeSet<_> = split
+                .panes
+                .iter()
+                .zip(&ids)
+                .filter(|(pane, _)| workers.contains(&pane.id))
+                .map(|(_, id)| id.clone())
+                .collect();
+            if resolved.len() != workers.len() {
+                return Err(
+                    "A selected worker left the split. Reopen the manager scope picker.".into(),
+                );
+            }
+            execution.set_manager_workers(&ids[index], resolved)?;
         } else {
-            let index = (0..split.panes.len())
-                .find(|&index| split.pane_registry_id(index).as_deref() == Some(label))
-                .ok_or_else(|| format!("Unknown agent pane '{label}'."))?;
-            if split.panes[index].agent == MANAGER_LABEL {
-                return Err("Select an external agent pane, or use 'off'.".into());
-            }
-            Some(index)
+            execution.toggle_pane_manager(&ids[index]);
+        }
+        if execution.primary_mode != Some(self.state.mode)
+            && self.state.status == crate::types::SessionStatus::Working
+        {
+            return Err("Finish or stop the primary turn before changing its Manager role.".into());
+        }
+        if split.panes.iter().zip(&ids).any(|(pane, id)| {
+            (pane.running || pane.rehydrating)
+                && (pane.manager_mcp.is_some() || previous.is_pane_manager(id))
+                    != execution.is_pane_manager(id)
+        }) {
+            return Err("Wait for the affected panes to finish or stop their turns before changing the manager.".into());
+        }
+        let endpoint = if pane.agent != crate::routes::session::agents_split::MANAGER_LABEL
+            && execution.is_pane_manager(&ids[index])
+            && pane.manager_mcp.is_none()
+        {
+            Some(std::sync::Arc::new(
+                ManagerEndpoint::bind_for_session(
+                    &self.tokio_handle,
+                    CoworkerRegistry::current(),
+                    pane.id,
+                    morpheus::mcp_server::ManagerHistory::new(
+                        self.session_store.clone(),
+                        session_id,
+                        ids[index].clone(),
+                    ),
+                )
+                .map_err(|error| format!("Could not start manager MCP: {error}"))?,
+            ))
+        } else {
+            None
         };
-        if current != target {
-            for index in current.into_iter().chain(target) {
-                let pane = &split.panes[index];
-                if pane.running || pane.rehydrating {
-                    return Err(
-                        "Wait for the pane to finish or stop its turn before changing the manager."
-                            .into(),
-                    );
-                }
-            }
-            let endpoint = target
-                .map(|index| {
-                    ManagerEndpoint::bind(
-                        &self.tokio_handle,
-                        CoworkerRegistry::current(),
-                        split.panes[index].id,
-                    )
-                    .map(std::sync::Arc::new)
-                })
-                .transpose()
-                .map_err(|error| format!("Could not start manager MCP: {error}"))?;
-
-            for index in current.into_iter().chain(target) {
-                let pane = &mut split.panes[index];
-                if let Some(session) = pane.acp_session.take() {
-                    session.shutdown();
-                }
+        for (pane, id) in split.panes.iter_mut().zip(ids) {
+            pane.instance_id = Some(id.clone());
+            if pane.manager_mcp.is_some() && !execution.is_pane_manager(&id) {
                 pane.manager_mcp = None;
-            }
-            if let Some(index) = target {
-                split.panes[index].manager_mcp = endpoint;
+                if let Some(handle) = pane.acp_session.take() {
+                    handle.shutdown();
+                }
             }
         }
-        Ok(if let Some(index) = target {
-            if split.focused != Some(index) {
-                split.maximized = None;
+        if let Some(endpoint) = endpoint {
+            let pane = &mut split.panes[index];
+            if let Some(handle) = pane.acp_session.take() {
+                handle.shutdown();
             }
-            split.focused = Some(index);
-            format!("{label} is the external manager for this split.")
-        } else {
-            "External manager disabled.".into()
-        })
+            pane.manager_mcp = Some(endpoint);
+        }
+        let refs = split.panes.iter().map(|pane| pane.to_ref()).collect();
+        self.state.mode = execution.primary_mode.unwrap_or(self.state.mode);
+        let session = self
+            .state
+            .current_session_mut()
+            .expect("the current session was checked");
+        session.execution = execution;
+        session.agents_panes = Some(refs);
+        self.session_store.save_session(session);
+        self.sync_agents_pane_registry();
+        Ok(())
+    }
+
+    fn restore_manager_endpoints(&mut self) {
+        use morpheus::harness::agent_coworkers::CoworkerRegistry;
+        use morpheus::mcp_server::ManagerEndpoint;
+
+        let Some(session) = self.state.current_session() else {
+            return;
+        };
+        for split in self
+            .agents_split
+            .iter_mut()
+            .chain(self.parked_agents_split.iter_mut())
+        {
+            for pane in &mut split.panes {
+                let Some(owner) = pane
+                    .instance_id
+                    .as_ref()
+                    .filter(|id| session.execution.is_pane_manager(id))
+                else {
+                    continue;
+                };
+                if pane.agent == crate::routes::session::agents_split::MANAGER_LABEL
+                    || pane.manager_mcp.is_some()
+                {
+                    continue;
+                }
+                match ManagerEndpoint::bind_for_session(
+                    &self.tokio_handle,
+                    CoworkerRegistry::current(),
+                    pane.id,
+                    morpheus::mcp_server::ManagerHistory::new(
+                        self.session_store.clone(),
+                        session.id.clone(),
+                        owner.clone(),
+                    ),
+                ) {
+                    Ok(endpoint) => pane.manager_mcp = Some(std::sync::Arc::new(endpoint)),
+                    Err(error) => self.toast_state.show(crate::ui::toast::ToastOptions {
+                        title: Some("Manager unavailable".into()),
+                        message: error.to_string(),
+                        variant: crate::ui::toast::ToastVariant::Warning,
+                        duration_ms: 4000,
+                    }),
+                }
+            }
+        }
     }
 
     /// Execute one slash command from the menu, routed by the command's
@@ -1451,6 +1628,92 @@ impl App {
     /// says which list the user was LOOKING at, while the scope says who the
     /// command belongs to.
     pub(super) fn run_slash_command(&mut self, cmd: &crate::ui::slash_menu::SlashCommand) {
+        if morpheus::commands::Command::from_name(&cmd.name.to_ascii_lowercase()).is_none()
+            && self.external_primary_focused()
+            && let Some(metadata) = self.external_primary_metadata()
+            && let Some(command) = metadata
+                .commands
+                .iter()
+                .find(|command| command.name == cmd.name)
+        {
+            let args = crate::ui::slash_menu::SlashMenu::typed_arg_tail(
+                &self.prompt_view.input,
+                &cmd.name,
+            );
+            let text = args.map_or_else(
+                || format!("/{}", cmd.name),
+                |args| format!("/{} {args}", cmd.name),
+            );
+            self.slash_menu.visible = false;
+            self.prompt_view.clear_all();
+            if command.input_hint.is_some() && !text.contains(' ') {
+                self.prompt_view.set_draft(format!("{text} "));
+            } else if self.state.status == crate::types::SessionStatus::Working {
+                self.prompt_view.set_draft(text);
+            } else {
+                self.submit_prompt_message(text);
+            }
+            return;
+        }
+        if cmd.name == "harness" {
+            use crate::ui::toast::{ToastOptions, ToastVariant};
+
+            let args = crate::ui::slash_menu::SlashMenu::command_arg_tail(
+                &self.prompt_view.input,
+                "harness",
+            );
+            let pane_focused = self
+                .agents_split
+                .as_ref()
+                .and_then(|split| split.focused_pane())
+                .is_some();
+            match (pane_focused, args) {
+                (false, None) => self.open_primary_harness_picker(),
+                (pane, _) => {
+                    let message = if pane {
+                        "Focus the primary chat to select its harness."
+                    } else {
+                        "Use /harness on its own."
+                    };
+                    self.toast_state.show(ToastOptions {
+                        title: Some("Primary harness".into()),
+                        message: message.into(),
+                        variant: ToastVariant::Warning,
+                        duration_ms: 4000,
+                    });
+                }
+            }
+            self.slash_menu.visible = false;
+            self.prompt_view.clear_all();
+            return;
+        }
+        if cmd.name == "manager" {
+            use crate::ui::toast::{ToastOptions, ToastVariant};
+            let tail = crate::ui::slash_menu::SlashMenu::command_arg_tail(
+                &self.prompt_view.input,
+                "manager",
+            );
+            let result = match tail.as_deref() {
+                None => self.update_focused_manager(None).map(|()| true),
+                Some("add") => self.open_manager_scope_picker(false).map(|()| false),
+                Some("edit") => self.open_manager_scope_picker(true).map(|()| false),
+                Some(_) => Err("Usage: /manager, /manager add, or /manager edit".into()),
+            };
+            self.slash_menu.visible = false;
+            self.prompt_view.clear_all();
+            let (message, variant) = match result {
+                Ok(false) => return,
+                Ok(true) => ("Manager selection updated.".into(), ToastVariant::Info),
+                Err(error) => (error, ToastVariant::Warning),
+            };
+            self.toast_state.show(ToastOptions {
+                title: Some("Manager".into()),
+                message,
+                variant,
+                duration_ms: 4000,
+            });
+            return;
+        }
         if cmd.name == "confidence" {
             let tail = crate::ui::slash_menu::SlashMenu::command_arg_tail(
                 &self.prompt_view.input,
@@ -1505,16 +1768,16 @@ impl App {
                 "agents",
             );
             if let Some(tail) = tail.as_deref().filter(|tail| !tail.trim().is_empty()) {
-                let result = self.select_external_manager(tail);
                 use crate::ui::toast::{ToastOptions, ToastVariant};
-                let (message, variant) = match result {
-                    Ok(message) => (message, ToastVariant::Info),
-                    Err(message) => (message, ToastVariant::Warning),
+                let message = if tail.split_whitespace().next() == Some("manager") {
+                    "Focus an agent pane and use /manager."
+                } else {
+                    "Use /agents on its own to open the agent picker."
                 };
                 self.toast_state.show(ToastOptions {
-                    title: Some("External manager".into()),
-                    message,
-                    variant,
+                    title: Some("Agents".into()),
+                    message: message.into(),
+                    variant: ToastVariant::Warning,
                     duration_ms: 4000,
                 });
                 self.slash_menu.visible = false;
@@ -1680,6 +1943,12 @@ impl App {
     /// while a loop runs its context manager is untouchable, so both cases
     /// refuse.
     pub(super) fn start_manual_compaction(&mut self) {
+        if self.external_primary_focused() {
+            self.primary_harness_notice(
+                "Use the external harness's own controls to compact its context.",
+            );
+            return;
+        }
         use crate::ui::toast::{ToastOptions, ToastVariant};
         fn refuse(app: &mut App, message: String) {
             app.toast_state.show(ToastOptions {

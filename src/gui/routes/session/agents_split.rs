@@ -96,7 +96,21 @@ pub(super) enum AgentPane {
     External(Entity<ExternalPane>),
 }
 
+pub(super) fn pane_instance_id(entity: EntityId) -> String {
+    format!(
+        "gui-{}-{}-{entity}",
+        morpheus::types::now_ms(),
+        std::process::id(),
+    )
+}
+
 impl AgentPane {
+    pub(super) fn instance_id<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).pane_instance_id.as_deref(),
+            Self::External(pane) => pane.read(cx).instance_id.as_deref(),
+        }
+    }
     fn set_expanded(&self, expanded: bool, cx: &mut App) {
         let prompt = self.prompt(cx).clone();
         prompt.update(cx, |prompt, cx| prompt.set_agent_expanded(expanded, cx));
@@ -191,7 +205,7 @@ impl AgentPane {
     }
 
     pub(super) fn reference(&self, mode: Mode, cx: &App) -> AgentPaneRef {
-        let (session_id, worktree, cwd, instance_id) = match self {
+        let (session_id, worktree, cwd) = match self {
             Self::Morpheus(chat) => {
                 let chat = chat.read(cx);
                 (
@@ -201,7 +215,6 @@ impl AgentPane {
                         .or_else(|| chat.pending_pane_session.clone()),
                     chat.worktree().cloned(),
                     chat.cwd_override.clone(),
-                    None,
                 )
             }
             Self::External(pane) => {
@@ -210,7 +223,6 @@ impl AgentPane {
                     pane.session_id.clone(),
                     pane.worktree.clone(),
                     pane.cwd_override.clone(),
-                    pane.instance_id.clone(),
                 )
             }
         };
@@ -219,7 +231,7 @@ impl AgentPane {
             session_id,
             worktree,
             mode,
-            instance_id,
+            instance_id: self.instance_id(cx).map(str::to_owned),
         }
         .with_cwd(cwd)
     }
@@ -271,9 +283,9 @@ impl AgentPane {
             Self::Morpheus(chat) => chat.update(cx, |chat, cx| {
                 chat.submit_turn(text.to_owned(), images, mode, delivery, coworker, cx)
             }),
-            Self::External(pane) => {
-                pane.update(cx, |pane, cx| pane.submit(text, images, delivery, coworker, cx))
-            }
+            Self::External(pane) => pane.update(cx, |pane, cx| {
+                pane.submit(text, images, delivery, coworker, cx)
+            }),
         }
     }
 
@@ -420,6 +432,7 @@ pub(super) struct ExternalPane {
     _submitted: Subscription,
     shared_prompt: Option<Entity<Prompt>>,
     session: Option<Arc<LiveSession>>,
+    manager: Option<Arc<morpheus::mcp_server::ManagerEndpoint>>,
     session_id: Option<String>,
     activity: Activity,
     scroll: ScrollHandle,
@@ -468,12 +481,7 @@ impl ExternalPane {
         });
         Self {
             agent,
-            instance_id: Some(format!(
-                "gui-{}-{}-{}",
-                morpheus::types::now_ms(),
-                std::process::id(),
-                cx.entity_id()
-            )),
+            instance_id: Some(pane_instance_id(cx.entity_id())),
             cwd,
             workspace,
             cwd_override: None,
@@ -484,6 +492,7 @@ impl ExternalPane {
             _submitted: submitted,
             shared_prompt: None,
             session: None,
+            manager: None,
             session_id: None,
             activity: Activity::default(),
             scroll: ScrollHandle::new(),
@@ -512,6 +521,7 @@ impl ExternalPane {
             Some(_) => "Running",
             None if self.restoring => "Restoring history…",
             None if self.changing_worktree => "Opening worktree…",
+            None if self.manager.is_some() => "Manager",
             None => "Ready",
         }
     }
@@ -526,7 +536,9 @@ impl ExternalPane {
     }
 
     fn restore(&mut self, reference: &AgentPaneRef, cx: &mut Context<Self>) {
-        self.instance_id = reference.instance_id().map(str::to_owned);
+        if let Some(id) = reference.instance_id() {
+            self.instance_id = Some(id.into());
+        }
         self.worktree = reference.worktree().cloned();
         self.cwd_override = reference.cwd().map(PathBuf::from);
         self.refresh_cwd();
@@ -766,8 +778,7 @@ impl ExternalPane {
             } else {
                 Delivery::Turn
             };
-            self.queue
-                .enqueue(text.to_owned(), images, mode, delivery);
+            self.queue.enqueue(text.to_owned(), images, mode, delivery);
             cx.notify();
             return;
         }
@@ -781,6 +792,8 @@ impl ExternalPane {
         let cwd = self.cwd.clone();
         let resume = self.session_id.clone();
         let existing = self.session.clone();
+        let manager = self.manager.clone();
+        let requires_approval = mode != Mode::Yolo || manager.is_some();
         let modes = self.modes.clone();
         let config_options = self.config_options.clone();
         let picked_config_ids = self.picked_config_ids.clone();
@@ -830,10 +843,16 @@ impl ExternalPane {
                         if let Some(old) = other {
                             old.0.shutdown();
                         }
-                        Arc::new(LiveSession(acp::open_session(
+                        let server = manager
+                            .as_ref()
+                            .map(|endpoint| endpoint.registration())
+                            .transpose()
+                            .map_err(|error| error.to_string())?;
+                        Arc::new(LiveSession(acp::open_session_with_mcp(
                             &open_agent,
                             open_resume,
                             open_cwd,
+                            server.into_iter().collect(),
                         )?))
                     }
                 };
@@ -876,7 +895,7 @@ impl ExternalPane {
                     images,
                     &picks,
                     mapped.as_deref(),
-                    (mode != Mode::Yolo).then_some(permission_rx),
+                    requires_approval.then_some(permission_rx),
                     stop,
                     events,
                 )
@@ -1339,7 +1358,8 @@ impl Chat {
         let pane = if agent.eq_ignore_ascii_case(MORPHEUS) {
             let mut config = self.config.clone();
             Arc::make_mut(&mut config).cwd = self.workspace_cwd.to_string_lossy().into_owned();
-            AgentPane::Morpheus(cx.new(|cx| Chat::new_agent_pane(config, cx)))
+            let coworkers = self.coworkers.clone();
+            AgentPane::Morpheus(cx.new(|cx| Chat::new_agent_pane(config, coworkers, cx)))
         } else {
             let known = acp::all_agent_names()
                 .into_iter()
@@ -1488,6 +1508,213 @@ impl Chat {
         for reference in references.iter().take(MAX_PANES) {
             self.insert_agent(reference.agent(), Some(reference), cx);
         }
+        for pane in &self.agents.panes {
+            let AgentPane::External(pane) = pane else {
+                continue;
+            };
+            if let Some(owner) = pane
+                .read(cx)
+                .instance_id
+                .as_ref()
+                .filter(|id| self.session.execution.is_pane_manager(id))
+                && let Some(store) = &self.session_store
+            {
+                let id = pane.entity_id().as_u64();
+                let endpoint = morpheus::mcp_server::ManagerEndpoint::bind_for_session(
+                    agent_runtime().handle(),
+                    self.coworkers.clone(),
+                    id,
+                    morpheus::mcp_server::ManagerHistory::new(
+                        store.clone(),
+                        self.session.id.clone(),
+                        owner.clone(),
+                    ),
+                );
+                if let Ok(endpoint) = endpoint {
+                    pane.update(cx, |pane, cx| {
+                        pane.manager = Some(Arc::new(endpoint));
+                        cx.notify();
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn update_manager(
+        &mut self,
+        target: EntityId,
+        workers: Option<&[EntityId]>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        use morpheus::mcp_server::ManagerEndpoint;
+        let pane = self
+            .agents
+            .panes
+            .iter()
+            .find(|pane| pane.id() == target)
+            .ok_or("Focus an agent pane.")?;
+        let id = pane
+            .instance_id(cx)
+            .ok_or("The pane is missing its session identity.")?;
+        let mut execution = self.session.execution.clone();
+        execution
+            .primary_mode
+            .get_or_insert(self.prompt.read(cx).main_mode());
+        if let Some(workers) = workers {
+            let selected = self
+                .agents
+                .panes
+                .iter()
+                .filter(|pane| workers.contains(&pane.id()))
+                .filter_map(|pane| pane.instance_id(cx).map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>();
+            if selected.len() != workers.len() {
+                return Err(
+                    "A selected worker left the split. Reopen the manager scope picker.".into(),
+                );
+            }
+            execution.set_manager_workers(id, selected)?;
+        } else {
+            execution.toggle_pane_manager(id);
+        }
+        if execution.primary_mode != Some(self.prompt.read(cx).main_mode()) && self.is_busy() {
+            return Err("Finish or stop the primary turn before changing its Manager role.".into());
+        }
+        for pane in &self.agents.panes {
+            let Some(instance) = pane.instance_id(cx) else {
+                continue;
+            };
+            if self.session.execution.is_pane_manager(instance)
+                != execution.is_pane_manager(instance)
+                && (pane.is_busy(cx)
+                    || matches!(pane, AgentPane::External(pane) if pane.read(cx).queue_busy()))
+            {
+                return Err("Wait for the affected panes to finish or stop their turns before changing the manager.".into());
+            }
+        }
+        let endpoint = if let AgentPane::External(pane) = pane
+            && execution.is_pane_manager(id)
+            && pane.read(cx).manager.is_none()
+        {
+            Some(Arc::new(
+                ManagerEndpoint::bind_for_session(
+                    agent_runtime().handle(),
+                    self.coworkers.clone(),
+                    target.as_u64(),
+                    morpheus::mcp_server::ManagerHistory::new(
+                        self.session_store
+                            .clone()
+                            .ok_or("The chat session is unavailable.")?,
+                        self.session.id.clone(),
+                        id.to_owned(),
+                    ),
+                )
+                .map_err(|error| format!("Could not start manager MCP: {error}"))?,
+            ))
+        } else {
+            None
+        };
+        self.session.execution = execution;
+        for pane in &self.agents.panes {
+            let AgentPane::External(pane) = pane else {
+                continue;
+            };
+            let enable = if pane.entity_id() == target {
+                endpoint.clone()
+            } else {
+                None
+            };
+            pane.update(cx, |pane, cx| {
+                let managing = pane
+                    .instance_id
+                    .as_deref()
+                    .is_some_and(|id| self.session.execution.is_pane_manager(id));
+                if let Some(endpoint) = enable {
+                    pane.manager = Some(endpoint);
+                } else if pane.manager.is_some() && !managing {
+                    pane.manager = None;
+                } else {
+                    return;
+                }
+                pane.session = None;
+                cx.notify();
+            });
+        }
+        let mode = self.session.execution.primary_mode;
+        let manager_available = self.session.execution.allows_primary_manager();
+        self.prompt.update(cx, |prompt, _| {
+            if let Some(mode) = mode {
+                prompt.set_initial_mode(mode);
+            }
+            prompt.set_primary_manager_available(manager_available);
+        });
+        self.persist_panes(cx);
+        self.persist(None);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn manager_scope_options(
+        &self,
+        target: EntityId,
+        edit: bool,
+        cx: &App,
+    ) -> Result<Vec<(EntityId, String, bool)>, &'static str> {
+        let pane = self
+            .agents
+            .panes
+            .iter()
+            .find(|pane| pane.id() == target)
+            .ok_or("Focus an agent pane.")?;
+        let state = &self.session.execution;
+        let id = pane
+            .instance_id(cx)
+            .ok_or("The pane is missing its session identity.")?;
+        if edit != state.is_pane_manager(id) {
+            return Err(if edit {
+                "Use /manager add to set an initial scope."
+            } else {
+                "Use /manager edit to change this manager's scope."
+            });
+        }
+        let roster = self
+            .coworkers
+            .scope(morpheus::harness::agent_coworkers::list_coworkers);
+        let assigned = state.manager_workers(id);
+        let options = roster
+            .iter()
+            .filter_map(|pane| {
+                let entity = EntityId::from(pane.coworker_id);
+                let worker = pane.profile.as_ref()?.instance_id.as_deref()?;
+                if entity == target || state.is_pane_manager(worker) {
+                    return None;
+                }
+                let selected = assigned.is_some_and(|ids| ids.contains(worker));
+                let previous = state
+                    .worker_owner(worker)
+                    .filter(|_| !selected)
+                    .and_then(|owner| {
+                        roster.iter().find(|candidate| {
+                            candidate
+                                .profile
+                                .as_ref()
+                                .and_then(|profile| profile.instance_id.as_deref())
+                                == Some(owner)
+                        })
+                    });
+                let label = morpheus::session::execution::scope_worker_label(
+                    &pane.agent,
+                    &pane.id,
+                    &pane.cwd,
+                    previous.map(|owner| owner.id.as_str()),
+                );
+                Some((entity, label, selected))
+            })
+            .collect::<Vec<_>>();
+        if options.is_empty() {
+            return Err("There are no worker panes available for this manager.");
+        }
+        Ok(options)
     }
 
     pub(super) fn pane_mode(&self, pane: &AgentPane, cx: &App) -> Mode {
@@ -1502,7 +1729,6 @@ impl Chat {
         if self.is_agent_pane {
             return;
         }
-        self.sync_coworkers(cx);
         let panes = (!self.agents.panes.is_empty()).then(|| {
             self.agents
                 .panes
@@ -1511,10 +1737,32 @@ impl Chat {
                 .collect()
         });
         if self.session.agents_panes == panes {
+            self.sync_coworkers(cx);
             return;
         }
         self.session.agents_panes = panes;
         self.session.agents_mode_open = self.session.agents_panes.is_some();
+        let old_mode = self.session.execution.primary_mode;
+        self.session.execution.retain_panes(
+            self.session
+                .agents_panes
+                .iter()
+                .flatten()
+                .filter_map(|pane| pane.instance_id()),
+        );
+        let mode = self
+            .session
+            .execution
+            .primary_mode
+            .filter(|mode| Some(*mode) != old_mode);
+        let manager_available = self.session.execution.allows_primary_manager();
+        self.prompt.update(cx, |prompt, _| {
+            if let Some(mode) = mode {
+                prompt.set_initial_mode(mode);
+            }
+            prompt.set_primary_manager_available(manager_available);
+        });
+        self.sync_coworkers(cx);
         if self.turn.is_none()
             && self.claim_session(cx)
             && let Some(store) = &self.session_store
@@ -1570,10 +1818,6 @@ impl Chat {
         self.agents.pane_subscriptions.remove(&id);
         self.update_pane_attention(id, None, cx);
         self.agents.panes.remove(index).stop(cx);
-        if self.agents.panes.is_empty() {
-            self.prompt
-                .update(cx, |prompt, cx| prompt.set_has_panes(false, cx));
-        }
         self.persist_panes(cx);
         if self.agents.selected == Some(id) {
             self.agents.selected = None;

@@ -49,7 +49,7 @@ use crate::harness::events::{HarnessEvent, ToastVariant};
 
 use crate::session::history::{
     BranchMetadata, BranchProjection, ContextBoundary, ContextDelta, Delta, HistoryEvent,
-    HistoryProjection, MessageDelta, MetadataDelta, Reference, context_groups,
+    HistoryProjection, MessageDelta, MetadataDelta, Reference, Selection, context_groups,
 };
 use crate::types::{MessageRole, Part, Session};
 
@@ -87,6 +87,10 @@ struct SaveJob {
 }
 
 enum StoreJob {
+    RecordCoordination {
+        session_id: String,
+        change: Box<MetadataDelta>,
+    },
     Save(Box<SaveJob>),
     Title {
         session_id: String,
@@ -226,6 +230,38 @@ impl SessionStore {
 
     // --- Public API ---
 
+    pub(crate) fn record_coordination(
+        &self,
+        session_id: &str,
+        receipt: super::execution::CoordinationReceipt,
+    ) -> bool {
+        self.enqueue_job(
+            StoreJob::RecordCoordination {
+                session_id: session_id.to_owned(),
+                change: Box::new(MetadataDelta::CoordinationReceipt { receipt }),
+            },
+            true,
+        )
+    }
+
+    pub(crate) fn record_coordination_update(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        update: crate::harness::agent_coworkers::PeerUpdate,
+    ) -> bool {
+        self.enqueue_job(
+            StoreJob::RecordCoordination {
+                session_id: session_id.to_owned(),
+                change: Box::new(MetadataDelta::CoordinationUpdate {
+                    request_id: request_id.to_owned(),
+                    update,
+                }),
+            },
+            true,
+        )
+    }
+
     /// Synchronize a display projection through the FIFO append writer and
     /// wait for its deltas to land. Context state is left untouched.
     pub fn save_session(&self, session: &Session) {
@@ -356,6 +392,44 @@ impl SessionStore {
                 }
             };
         match job {
+            StoreJob::RecordCoordination { session_id, change } => {
+                let change = *change;
+                let Some((path, contents, projection)) = self.load_history_for_branch(&session_id)
+                else {
+                    return false;
+                };
+                let Some(branch) = projection
+                    .branches
+                    .get(&session_id)
+                    .filter(|branch| !branch.deleted)
+                else {
+                    return false;
+                };
+                if let MetadataDelta::CoordinationUpdate { request_id, update } = &change {
+                    let Some(receipt) = branch.session.execution.receipts.get(request_id) else {
+                        return false;
+                    };
+                    if receipt.updates.contains(update) {
+                        return true;
+                    }
+                }
+                if let MetadataDelta::CoordinationReceipt { receipt } = &change
+                    && receipt.report.is_none()
+                    && branch
+                        .session
+                        .execution
+                        .receipts
+                        .contains_key(&receipt.request_id)
+                {
+                    return false;
+                }
+                let event = HistoryEvent::new(
+                    projection.last_event_id.saturating_add(1),
+                    &session_id,
+                    Delta::Metadata { change },
+                );
+                append_events(&path, &contents, &[event]).is_ok()
+            }
             StoreJob::Save(job) => self.persist(&job.session, job.context.as_ref()),
             StoreJob::Title { session_id, title } => self.append_title(&session_id, &title),
             StoreJob::Tombstone { session_id } => self.append_tombstone(&session_id),
@@ -492,6 +566,12 @@ impl SessionStore {
                     hidden: requested.agents_hidden.clone(),
                     main_worktree: requested.main_agent_worktree.clone(),
                 },
+            });
+        }
+        let execution = requested.execution.choices();
+        if current.session.execution.choices() != execution {
+            deltas.push(Delta::Metadata {
+                change: MetadataDelta::Execution { state: execution },
             });
         }
         // The durable input history. It only ever GROWS during normal use,
@@ -814,6 +894,12 @@ impl SessionStore {
         }
         let selection = match parent.context_selection(message_id, true) {
             Ok(selection) => selection,
+            Err(super::history::ReplayError::MissingContextBoundary(_))
+                if parent.session.execution.primary_harness
+                    != super::execution::PrimaryHarness::Morpheus =>
+            {
+                Selection::ThroughMessage(message_id.to_owned())
+            }
             Err(error) => {
                 log::warn!("cannot resolve context view for fork: {error:?}");
                 return false;
@@ -941,7 +1027,11 @@ impl SessionStore {
             let newest = projection
                 .branches
                 .into_values()
-                .filter(|branch| !branch.deleted && !branch.session.messages.is_empty())
+                .filter(|branch| {
+                    !branch.deleted
+                        && (!branch.session.messages.is_empty()
+                            || branch.session.execution != Default::default())
+                })
                 .max_by(|a, b| a.session.id.cmp(&b.session.id));
             if let Some(branch) = newest {
                 return Some(summarize_branch(&branch));
@@ -1998,7 +2088,67 @@ mod tests {
             input_history: Vec::new(),
             ctx_ids: HashMap::new(),
             main_agent_worktree: None,
+            execution: Default::default(),
         }
+    }
+
+    #[test]
+    fn manager_and_primary_harness_choices_round_trip_without_a_conversation_turn() {
+        use crate::harness::Mode;
+        use crate::session::execution::{AgentTransport, PrimaryHarness};
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_dir(temp.path().to_owned(), "execution".into());
+        let mut session = make_test_session("6001", "Harness selection", Vec::new());
+        let harness = PrimaryHarness::External {
+            agent: "opencode".into(),
+            transport: AgentTransport::Acp,
+        };
+        session.execution.primary_harness = harness.clone();
+        session
+            .execution
+            .bind_external(harness, "/workspace".into(), "external-session".into());
+        session.execution.primary_mode = Some(Mode::Manager);
+        session
+            .execution
+            .set_manager_workers(
+                "manager",
+                std::collections::BTreeSet::from(["worker".into()]),
+            )
+            .unwrap();
+        store.save_session(&session);
+        let reopened = SessionStore::with_dir(temp.path().to_owned(), "execution".into())
+            .load_session(&session.id)
+            .unwrap();
+        assert_eq!(reopened.execution, session.execution);
+        assert!(reopened.messages.is_empty());
+        assert!(
+            store
+                .list_sessions()
+                .iter()
+                .any(|entry| entry.session_id == session.id)
+        );
+
+        let receipt = super::super::execution::CoordinationReceipt {
+            request_id: "stable-receipt".into(),
+            owner: "manager".into(),
+            target: "worker".into(),
+            task: "Review the guide".into(),
+            report: Some(serde_json::json!({ "status": "end_turn", "output": "Reviewed." })),
+            workflow: None,
+            updates: Vec::new(),
+        };
+        assert!(store.record_coordination(&session.id, receipt.clone()));
+        session.execution.primary_mode = Some(Mode::Yolo);
+        store.save_session(&session);
+        let reopened = SessionStore::with_dir(temp.path().to_owned(), "execution".into())
+            .load_session(&session.id)
+            .unwrap();
+        assert_eq!(
+            reopened.execution.receipts.get(&receipt.request_id),
+            Some(&receipt)
+        );
+        assert_eq!(reopened.execution.primary_mode, Some(Mode::Yolo));
     }
 
     fn make_user_msg(id: &str, text: &str) -> Message {

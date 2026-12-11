@@ -11,6 +11,10 @@ use morpheus::harness::{
     events::ToastVariant as HarnessToastVariant, queued_input::QueuedInput,
 };
 use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
+use morpheus::session::{
+    execution::PrimaryHarness,
+    external::{ExternalPrimary, ExternalPrompt},
+};
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{MessageRole, Part, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
@@ -36,7 +40,42 @@ pub(super) struct Turn {
     config: Arc<morpheus::assembly::config::AgentConfig>,
     reply: ReplyAttempt,
     coworker: Option<super::coworkers::DelegatedTurn>,
-    _serve_coworkers: Option<gpui::Task<()>>,
+    external_start: Option<usize>,
+}
+
+pub(super) struct PrimaryExternalConnection {
+    harness: PrimaryHarness,
+    workspace: std::path::PathBuf,
+    manager: Option<morpheus::mcp_server::ManagerEndpoint>,
+    live: ExternalPrimary,
+}
+
+impl Drop for PrimaryExternalConnection {
+    fn drop(&mut self) {
+        self.live.shutdown();
+    }
+}
+
+impl PrimaryExternalConnection {
+    pub(super) fn metadata(&self) -> Arc<morpheus::session::external::ExternalMetadata> {
+        self.live.metadata()
+    }
+
+    pub(super) fn works_in(&self, cwd: &std::path::Path) -> bool {
+        self.workspace == cwd
+    }
+
+    pub(super) fn manager_discovery(&self) -> Option<bool> {
+        self.manager
+            .as_ref()
+            .map(morpheus::mcp_server::ManagerEndpoint::tools_discovered)
+    }
+
+    pub(super) fn revoke_manager(&self) {
+        if let Some(manager) = &self.manager {
+            manager.revoke();
+        }
+    }
 }
 
 pub(super) struct Approval {
@@ -70,6 +109,71 @@ pub(super) enum TurnInput {
 }
 
 impl Chat {
+    fn prepare_external(
+        &mut self,
+        mode: Mode,
+    ) -> Result<(ExternalPrimary, PrimaryHarness, std::path::PathBuf), String> {
+        use morpheus::harness::agent_coworkers::PRIMARY_MANAGER_ID;
+        use morpheus::mcp_server::ManagerEndpoint;
+
+        if mode == Mode::Ask {
+            return Err("Select Build, Yolo, or Manager to use the external harness.".into());
+        }
+        let harness = self.primary_harness().clone();
+        let workspace = std::path::PathBuf::from(&self.config.cwd);
+        let managing = mode == Mode::Manager;
+        if let Some(connection) = &self.external_primary
+            && connection.harness == harness
+            && connection.workspace == workspace
+            && connection.manager.is_some() == managing
+            && connection
+                .manager
+                .as_ref()
+                .is_none_or(morpheus::mcp_server::ManagerEndpoint::is_active)
+            && connection.live.is_alive()
+        {
+            return Ok((connection.live.clone(), harness, workspace));
+        }
+        self.external_primary = None;
+        let manager = managing
+            .then(|| {
+                let store = self
+                    .session_store
+                    .clone()
+                    .ok_or_else(|| std::io::Error::other("The chat session is unavailable."))?;
+                ManagerEndpoint::bind_for_session(
+                    agent_runtime().handle(),
+                    self.coworkers.clone(),
+                    PRIMARY_MANAGER_ID,
+                    morpheus::mcp_server::ManagerHistory::new(
+                        store,
+                        self.session.id.clone(),
+                        "primary".into(),
+                    ),
+                )
+            })
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let registration = manager
+            .as_ref()
+            .map(ManagerEndpoint::registration)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let resume = self
+            .session
+            .execution
+            .primary_binding(&workspace)
+            .map(str::to_owned);
+        let live = ExternalPrimary::open(&harness, resume, workspace.clone(), registration)?;
+        self.external_primary = Some(PrimaryExternalConnection {
+            harness: harness.clone(),
+            workspace: workspace.clone(),
+            manager,
+            live: live.clone(),
+        });
+        Ok((live, harness, workspace))
+    }
+
     pub(super) fn run_turn(&mut self, mut input: TurnInput, cx: &mut Context<Self>) {
         let config = self.config.clone();
         let context = self.context.clone();
@@ -87,21 +191,42 @@ impl Chat {
         let (registry, coworker_id, coworker_label) = if let Some(coworker) = &coworker {
             let (registry, id, label) = coworker.workspace();
             (registry, Some(id), Some(label))
+        } else if is_agent_pane {
+            let id = cx.entity_id().as_u64();
+            (
+                self.coworkers.clone(),
+                Some(id),
+                self.coworkers.coworker_label(id),
+            )
         } else {
             (self.coworkers.clone(), None, None)
         };
-        let serve_coworkers = if is_agent_pane {
-            None
-        } else {
+        if !is_agent_pane {
             self.sync_coworkers(cx);
-            Some(self.watch_coworkers(cx))
-        };
+        }
+        let external = (!is_agent_pane
+            && selected_mode != Mode::Command
+            && matches!(input, TurnInput::Composer { .. })
+            && *self.primary_harness() != PrimaryHarness::Morpheus)
+            .then(|| self.prepare_external(selected_mode));
+        let external_start = external
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|_| self.session.messages.len());
+        let external_picks = external
+            .as_ref()
+            .and_then(|prepared| prepared.as_ref().ok())
+            .map(|(_, _, workspace)| self.session.execution.primary_config_picks(workspace))
+            .unwrap_or_default();
         let dispatching_report = matches!(input, TurnInput::GitHub(_));
         let has_report =
             dispatching_report || context.as_ref().is_some_and(issues::has_report_context);
         let (prepare_report, prepared_report) = oneshot::channel();
-        let queued_input = (!has_report && selected_mode != Mode::Command && coworker.is_none())
-            .then(QueuedInput::default);
+        let queued_input = (!has_report
+            && selected_mode != Mode::Command
+            && coworker.is_none()
+            && external.is_none())
+        .then(QueuedInput::default);
         let session_lease = self.session_store.clone();
 
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
@@ -123,7 +248,7 @@ impl Chat {
             config: config.clone(),
             reply: ReplyAttempt::new(),
             coworker,
-            _serve_coworkers: serve_coworkers,
+            external_start,
         });
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_busy(true, cx);
@@ -132,6 +257,45 @@ impl Chat {
         self.pump_queue(cx);
 
         let worker = async move {
+            if let Some(external) = external {
+                match external {
+                    Ok((connection, harness, workspace)) => {
+                        let TurnInput::Composer { text, images, .. } = input else {
+                            return;
+                        };
+                        let outcome = connection
+                            .run(
+                                ExternalPrompt {
+                                    text,
+                                    images,
+                                    picks: external_picks,
+                                    mode: selected_mode,
+                                },
+                                perm_rx,
+                                stop,
+                                event_tx.clone(),
+                            )
+                            .await;
+                        let _ = event_tx.send(HarnessEvent::ExternalPrimaryDone {
+                            session_id,
+                            harness,
+                            workspace,
+                            binding: outcome.session_id,
+                            output: outcome.output,
+                            stop_reason: outcome.stop_reason,
+                            model: connection.metadata().model.clone(),
+                        });
+                    }
+                    Err(message) => {
+                        let _ = event_tx.send(HarnessEvent::Error {
+                            message,
+                            context: None,
+                            checkup_verdict: None,
+                        });
+                    }
+                }
+                return;
+            }
             if selected_mode == morpheus::harness::Mode::Command
                 && let TurnInput::Composer { text, .. } = input
             {
@@ -152,6 +316,7 @@ impl Chat {
                 assembly.summarization_models.clear();
             }
             if is_agent_pane {
+                assembly.as_manager = true;
                 assembly.own_coworker_id = coworker_label;
                 assembly.disabled_tools =
                     morpheus::coordinator::policy::pane_disabled_tools(&assembly.disabled_tools);
@@ -466,6 +631,90 @@ impl Chat {
                 self.persist(Some(context));
                 return false;
             }
+            HarnessEvent::ExternalPrimaryMetadata => {
+                self.refresh_native_commands(cx);
+            }
+            HarnessEvent::ExternalPrimaryDone {
+                session_id,
+                harness,
+                workspace,
+                binding,
+                output,
+                stop_reason,
+                model,
+            } => {
+                if session_id != self.session.id {
+                    return false;
+                }
+                let Some(start) = turn.external_start else {
+                    return false;
+                };
+                let turn_mode = turn.mode;
+                turn.reply.finish(&mut self.session);
+                let coworker = turn.coworker.take();
+                if let PrimaryHarness::External { agent, .. } = &harness {
+                    if stop_reason != "error"
+                        && !output.trim().is_empty()
+                        && !self.session.messages.iter().skip(start).any(|message| {
+                            message.role == MessageRole::Assistant
+                                && message
+                                    .parts
+                                    .iter()
+                                    .any(|part| matches!(part, Part::Text(_)))
+                        })
+                    {
+                        self.push_text(MessageRole::Assistant, output.clone());
+                    }
+                    for message in self.session.messages.iter_mut().skip(start) {
+                        if message.role == MessageRole::Assistant {
+                            message.agent = Some(agent.clone());
+                            message.model.clone_from(&model);
+                        }
+                    }
+                }
+                if let Some(binding) = binding {
+                    self.session
+                        .execution
+                        .bind_external(harness, workspace, binding);
+                }
+                if let Some(coworker) = coworker {
+                    use morpheus::harness::agent_coworkers::{
+                        AgentCoworkerReport, AgentCoworkerTurnEnd,
+                    };
+                    coworker.complete(AgentCoworkerReport::new(
+                        if stop_reason == "error" {
+                            Err(output.clone())
+                        } else {
+                            Ok(output.clone())
+                        },
+                        AgentCoworkerTurnEnd::parse(&stop_reason),
+                    ));
+                }
+                if !matches!(stop_reason.as_str(), "error" | "cancelled")
+                    && turn_mode == Mode::Manager
+                    && self.prompt.read(cx).main_mode() == Mode::Manager
+                    && self
+                        .external_primary
+                        .as_ref()
+                        .and_then(PrimaryExternalConnection::manager_discovery)
+                        == Some(false)
+                {
+                    cx.emit(ToastRequested(
+                        Toast::new(
+                            "The harness did not discover the Manager tools during this turn.",
+                            toast::ToastVariant::Warning,
+                        )
+                        .title("Primary harness"),
+                    ));
+                }
+                self.finish_turn(
+                    None,
+                    (stop_reason == "error").then_some(output),
+                    stop_reason != "error",
+                    cx,
+                );
+                return true;
+            }
             HarnessEvent::Done {
                 context,
                 checkup_verdict,
@@ -679,6 +928,9 @@ impl Chat {
             prompt.set_queueable(false, None, cx);
         });
         self.end_queue_turn(resume_queue && !stopping, cx);
+        if !self.is_agent_pane {
+            self.coworkers.wake_dispatch();
+        }
         cx.notify();
     }
 }

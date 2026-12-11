@@ -299,6 +299,11 @@ pub struct App {
     /// config id into a rebuilt pane that merely shares the index.
     agent_config_edit: Option<(u64, usize, String, String)>,
     confidence_edit: Option<dialogs::ConfidenceEdit>,
+    manager_scope_edit: Option<dialogs::ManagerScopeEdit>,
+    primary_harness_choices: Option<Vec<morpheus::session::execution::PrimaryHarness>>,
+    primary_config_edit: Option<String>,
+    external_primary: Option<agent_loop::PrimaryExternalConnection>,
+    external_primary_turn_start: Option<usize>,
     /// Multi-select dialog behind `/agents`: picks which agent CLIs receive
     /// delegated work. Owns its own visibility (`visible` flag) and mark
     /// state; `None` fields below mean the picker is not on screen.
@@ -952,6 +957,11 @@ impl App {
             slash_menu: crate::ui::slash_menu::SlashMenu::new(),
             agent_config_edit: None,
             confidence_edit: None,
+            manager_scope_edit: None,
+            primary_harness_choices: None,
+            primary_config_edit: None,
+            external_primary: None,
+            external_primary_turn_start: None,
             agents_picker: crate::ui::agents_picker::AgentsPicker::new(),
             agents_split: None,
             parked_agents_split: None,
@@ -1990,13 +2000,11 @@ impl App {
         if !self.right_panel_visible(terminal_size.width) {
             return false;
         }
-        let right_panel_x = terminal_size
-            .width
-            .saturating_sub(
-                self.right_panel_width()
-                    .min(terminal_size.width.saturating_sub(40))
-                    .max(20),
-            );
+        let right_panel_x = terminal_size.width.saturating_sub(
+            self.right_panel_width()
+                .min(terminal_size.width.saturating_sub(40))
+                .max(20),
+        );
         x >= right_panel_x
     }
 

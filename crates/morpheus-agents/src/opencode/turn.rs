@@ -177,7 +177,9 @@ pub(super) async fn run(
                 Ok(TurnOutcome {
                     output,
                     stop_reason: "error".to_string(),
-                    session_id: None,
+                    // The session survives the failed turn on the server, so
+                    // hand the id back to keep the pane resumable.
+                    session_id: Some(session.to_string()),
                     failed: true,
                 })
             }

@@ -672,11 +672,15 @@ impl App {
                         // saw end (the closed receiver answers `Cancelled`
                         // per the spec) - the box must not outlive it.
                         split.clear_permission(pane);
-                        // A failed turn (`session = None`) leaves the session
-                        // unusable: drop the handle so the next dispatch opens
-                        // a fresh one. The last known id stays in `session_id`
-                        // and is still offered as the resume attempt, exactly
-                        // like the per-turn path's degradation.
+                        // A failed ACP turn (`session = None`) leaves the
+                        // session unusable: drop the handle so the next
+                        // dispatch opens a fresh one. The last known id stays
+                        // in `session_id` and is still offered as the resume
+                        // attempt, exactly like the per-turn path's
+                        // degradation. The native OpenCode transport reports
+                        // the id even on failure (its server persists the
+                        // session), so that path keeps the binding and the
+                        // next dispatch rebuilds the dead handle from it.
                         if binding.is_none()
                             && let Some(handle) =
                                 split.panes.get_mut(pane).and_then(|p| p.acp_session.take())

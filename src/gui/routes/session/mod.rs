@@ -5,6 +5,7 @@ mod coworkers;
 mod github;
 mod history;
 mod permission;
+mod prompt_correction;
 mod question;
 mod queue;
 mod right_panel;
@@ -34,7 +35,7 @@ use morpheus::{
 
 use crate::{
     component::mini_explorer::{ExplorerEvent, MiniExplorer},
-    component::prompt::{Delivery, ModeChanged, Prompt, Submitted},
+    component::prompt::{CorrectRequested, Delivery, ModeChanged, Prompt, Submitted},
     component::toast::{Toast, ToastVariant},
     keymap::{
         Cancel, CycleSubagentQueue, ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom,
@@ -97,6 +98,10 @@ pub(crate) struct Chat {
     prompt: Entity<Prompt>,
     _prompt_submission: Subscription,
     _prompt_mode: Subscription,
+    _prompt_correction: Subscription,
+    /// The in-flight one-shot correction of the composer's draft, if any.
+    /// Held here so it means "running", and so dropping the chat drops it.
+    prompt_correction: Option<gpui::Task<()>>,
     shared_prompt: Option<Entity<Prompt>>,
     /// The folder picker opened by the pane footer's `/cwd` button.
     cwd_explorer: Option<(Entity<MiniExplorer>, Subscription)>,
@@ -195,10 +200,15 @@ impl Chat {
         let prompt_mode = cx.subscribe(&prompt, |chat, _, _: &ModeChanged, cx| {
             chat.persist_panes(cx);
         });
+        let prompt_correction = cx.subscribe(&prompt, |chat, _, _: &CorrectRequested, cx| {
+            chat.correct_prompt(cx);
+        });
         Self {
             prompt,
             _prompt_submission: prompt_submission,
             _prompt_mode: prompt_mode,
+            _prompt_correction: prompt_correction,
+            prompt_correction: None,
             shared_prompt: None,
             cwd_explorer: None,
             workspace_cwd: std::path::PathBuf::from(&config.cwd),

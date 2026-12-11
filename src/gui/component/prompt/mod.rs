@@ -128,9 +128,14 @@ pub(crate) enum Delivery {
 
 pub(crate) struct Submitted(pub(crate) String, pub(crate) Delivery);
 pub(crate) struct ModeChanged;
+/// The band's correction control asked for the whole draft to be corrected.
+/// The chat owns the model route, so the request leaves the composer as an
+/// event instead of being run here.
+pub(crate) struct CorrectRequested;
 
 impl EventEmitter<Submitted> for Prompt {}
 impl EventEmitter<ModeChanged> for Prompt {}
+impl EventEmitter<CorrectRequested> for Prompt {}
 
 impl Prompt {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
@@ -887,16 +892,62 @@ impl Prompt {
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(theme.muted)
-                    .text_align(gpui::TextAlign::Right)
-                    .children(label.map(|label| {
-                        // Clip at the final width instead of truncating during text measurement.
+                    .flex()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(self.render_band_controls(theme, cx))
+                    .child(
                         div()
-                            .w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(label)
-                    })),
+                            .flex_1()
+                            .min_w_0()
+                            .text_align(gpui::TextAlign::Right)
+                            .children(label.map(|label| {
+                                // Clip at the final width instead of truncating during text measurement.
+                                div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label)
+                            })),
+                    ),
             )
+    }
+
+    /// The band's controls, left to right on the strip above the input: the
+    /// `/models` command's own spelling, which runs that command's dispatch
+    /// so it lands where typing it would, and the whole-draft correction.
+    /// Plain labels that brighten while hovered, so the strip keeps its
+    /// muted resting look.
+    fn render_band_controls(
+        &self,
+        theme: &theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (muted, text) = (theme.muted, theme.text);
+        let control = move |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .text_color(muted)
+                .hover(move |style| style.text_color(text))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_shrink_0()
+            .gap(px(12.))
+            .child(control("band-models", "/models").on_click(cx.listener(
+                |prompt, _, window, cx| {
+                    prompt.focus(window);
+                    prompt.pick(Command::Models, String::new(), window, cx);
+                },
+            )))
+            .child(control("band-correct", "correct").on_click(cx.listener(
+                |prompt, _, window, cx| {
+                    prompt.focus(window);
+                    cx.emit(CorrectRequested);
+                },
+            )))
     }
 }
 

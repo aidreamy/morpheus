@@ -46,9 +46,9 @@ This document catalogs **substantial functional differences** — features in th
 ## 2. Prompt & Input Features
 
 ### 2.1 Prompt Correction (AI-Powered)
-- **Files**: `src/tui/app/prompt_correction.rs` (107 lines), `mod.rs:280-292`, `keys.rs:328-329`
+- **Files**: `src/tui/app/prompt_correction.rs`, `src/gui/routes/session/prompt_correction.rs`, runner in `src/prompt_correction.rs`
 - **Capability**: One-off correction task spawned on shortcut; draft **never mutated**; spinner shown in shared row above prompt (yields to agent spinner); cancellable via Esc (cooperative cancel flag shared with nested blocking runtime); original draft remains editable while active.
-- **GUI status**: Absent.
+- **GUI status**: Present via the composer band's `correct` control, through the same shared runner (`morpheus::prompt_correction`). No shortcut and no cancel path, and a failure only toasts.
 
 ### 2.2 Paste Burst Coalescer (Windows)
 - **Files**: `src/tui/app/paste_burst.rs` + `mod.rs:460-464`

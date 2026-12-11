@@ -17,6 +17,7 @@ pub mod mcp_server;
 pub mod models;
 pub mod notification;
 pub mod project;
+pub mod prompt_correction;
 pub mod prompt_eye;
 pub mod providers;
 pub mod session;

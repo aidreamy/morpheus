@@ -2342,8 +2342,11 @@ impl App {
                 // - a pane force-closed by Ctrl+X or hidden mid-turn - and
                 // with it the binding; the App's absorb pass still finds the
                 // fact here and promotes the pane (live, parked OR hidden).
-                // Preserves the deliberate no-propagate-on-error contract: a
-                // failed turn carries `session = None` and records nothing.
+                // Preserves the deliberate no-propagate-on-error contract for
+                // ACP: a failed turn carries `session = None` and records
+                // nothing. The native OpenCode transport reports its id even
+                // when the turn fails, because the server session survives
+                // and the pane must resume it rather than start over.
                 if let Some(id) = &outcome.session_id {
                     morpheus::harness::agent_coworkers::record_session_binding(pane_id, id.clone());
                 }

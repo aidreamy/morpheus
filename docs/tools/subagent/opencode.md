@@ -97,7 +97,12 @@ updates the pane title.
 - A pane keeps one server and one session id between turns
   (`open_session`), through the same `SessionHandle::run_turn` the ACP
   supervisor implements.
-- Only a turn that ended cleanly stores its id, exactly like the ACP path.
+- Unlike ACP, a failed native turn still reports its session id: the server
+  persists the session across a broken turn, so the pane can resume it
+  instead of opening a new one (and losing the task).
+- The HTTP client keeps no idle connections. Bun closes idle keep-alive
+  sockets after about 5 seconds, and reusing one for a POST fails before the
+  request is sent (reqwest does not retry non-idempotent requests).
 - A resumed turn first seeds its plan from `GET /session/:id/todo`, so the
   pane shows work planned in earlier turns.
 

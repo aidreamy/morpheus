@@ -203,13 +203,39 @@ impl Session {
         );
         match outcome {
             Ok(outcome) => outcome,
-            Err(error) => crate::acp::failed_outcome(error),
+            // The server persists a session independently of the turn, so a
+            // failed turn still has a resumable id. Keep it: dropping it made
+            // the pane open a brand-new session (and forget the task) after a
+            // transient failure such as a broken permission-reply request.
+            Err(error) => failed_turn(session, error),
         }
+    }
+}
+
+fn failed_turn(session: String, error: String) -> TurnOutcome {
+    TurnOutcome {
+        output: error,
+        stop_reason: "error".to_string(),
+        session_id: Some(session),
+        failed: true,
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_turn_keeps_the_session_id_for_resume() {
+        let outcome = failed_turn("ses_123".to_string(), "network lost".to_string());
+        assert!(outcome.failed);
+        assert_eq!(outcome.stop_reason, "error");
+        assert_eq!(outcome.session_id.as_deref(), Some("ses_123"));
     }
 }

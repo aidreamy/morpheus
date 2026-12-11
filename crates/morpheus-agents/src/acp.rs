@@ -1356,9 +1356,12 @@ pub struct TurnOutcome {
     pub output: String,
     /// The ACP stop reason (`"end_turn"`, `"cancelled"`, `"error"`, …).
     pub stop_reason: String,
-    /// The session id, present only when the turn ended protocol-clean. The
-    /// caller binds it to the pane; an errored turn leaves the previous
-    /// binding in place, exactly like the per-turn `call`.
+    /// The session id, when the turn had one. ACP only reports it for a
+    /// protocol-clean turn, so an errored ACP turn leaves the previous
+    /// binding in place, exactly like the per-turn `call`. The native
+    /// OpenCode transport also reports it for a failed turn: its server
+    /// persists the session, and the pane must resume it instead of starting
+    /// a new conversation.
     pub session_id: Option<String>,
     /// The turn failed at the protocol level: the caller drops the handle so
     /// the next dispatch opens a fresh session (a named rebuild reason).

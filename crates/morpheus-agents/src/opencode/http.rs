@@ -41,6 +41,12 @@ impl Http {
     ) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
+            // OpenCode's Bun server enforces a short keep-alive timeout
+            // (5s) and then drops idle sockets. Reusing one of those sockets
+            // for a POST fails before the request is sent, and POSTs are not
+            // retried by reqwest - the server never sees the permission
+            // reply. A loopback connection is cheap, so keep none idle.
+            .pool_max_idle_per_host(0)
             .build()
             .unwrap_or_else(|error| {
                 log::error!("opencode: failed to build the HTTP client: {error}");
@@ -378,5 +384,52 @@ mod tests {
         let events = decoder.push(b"data: not json\n\ndata: {\"type\":\"session.idle\"}\n\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "session.idle");
+    }
+
+    /// A POST after an idle gap must not ride a socket the server has already
+    /// dropped. The server here answers the first request and then keeps that
+    /// connection open without reading it, so a pooled reuse would hang (and
+    /// time out) instead of reaching the second accept.
+    #[tokio::test]
+    async fn requests_do_not_reuse_idle_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let http = Http::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        );
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 1024];
+            let _ = first.read(&mut buffer).await.unwrap();
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            let accepted = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                listener.accept(),
+            )
+            .await
+            .expect("the client reused the idle connection");
+            let (mut second, _) = accepted.unwrap();
+            let _ = second.read(&mut buffer).await.unwrap();
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            // The first socket stays alive until here: its FIN must not be
+            // what makes the client open a new connection.
+            drop(first);
+        });
+
+        http.get::<serde_json::Value>("/health").await.unwrap();
+        http.post_ack("/reply", &serde_json::json!({ "reply": "once" }))
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 }

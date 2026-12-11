@@ -630,6 +630,10 @@ pub struct App {
     /// sees the click (the pill is gone by then - the jump re-attached the
     /// bottom and the next frame cleared its hit rect).
     scroll_pill_pressed: bool,
+    /// A left press that began on one of the prompt's control-band buttons:
+    /// the matching release is swallowed (the button already fired on the
+    /// press) so it can neither click nor blur the prompt.
+    control_band_pressed: bool,
     /// Visual highlight: anchor (sx,sy) and focus (x,y) - stored without normalisation
     /// so the renderer can apply flow-based selection highlighting (top line from `start_x`
     /// to end, bottom line from start to `end_x`, middle lines fully highlighted).
@@ -1042,6 +1046,7 @@ impl App {
             #[cfg(test)]
             last_prompt_copy: None,
             scroll_pill_pressed: false,
+            control_band_pressed: false,
             drag_selection: None,
             live_requested: false,
             last_frame_time: std::time::Instant::now(),
@@ -1893,31 +1898,18 @@ impl App {
         }
     }
 
-    /// The rows the control band can occupy while the cursor hovers it: the
-    /// band's own inset span anchored on the prompt box's top edge, tall
-    /// enough for the FOCUSED height. Testing the focused footprint rather
-    /// than the drawn one keeps the band from dropping out from under the
-    /// cursor as it shrinks back to its resting height.
-    fn prompt_band_hover_area(&self) -> Option<Rect> {
-        use crate::component::prompt::{CONTROL_BAND_FOCUS_H, CONTROL_BAND_INSET};
-        let area = self.compute_prompt_area()?;
-        let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
-        if area.height == 0 || width < 8 {
-            return None;
-        }
-        Some(Rect::new(
-            area.x + CONTROL_BAND_INSET,
-            area.y.checked_sub(CONTROL_BAND_FOCUS_H)?,
-            width,
-            CONTROL_BAND_FOCUS_H,
-        ))
-    }
-
     /// Whether the cursor rests on the prompt's control band - its only
-    /// focus, and what lifts it to its full height.
+    /// focus, and what lifts it to its full height. The band's footprint
+    /// comes from the prompt module so the layout reserved here and the
+    /// chrome painted there can never disagree.
     pub(super) fn prompt_band_hovered(&self) -> bool {
-        self.prompt_band_hover_area()
-            .is_some_and(|area| area.contains((self.last_mouse_x, self.last_mouse_y).into()))
+        self.compute_prompt_area().is_some_and(|area| {
+            crate::component::prompt::control_band_contains(
+                area,
+                self.last_mouse_x,
+                self.last_mouse_y,
+            )
+        })
     }
 
     /// Height of the prompt's control band (`0` while the prompt is

@@ -286,19 +286,137 @@ fn control_band_fill(theme: &Theme) -> RGBA {
     RGBA::from_ints(shade(r), shade(g), shade(b), a)
 }
 
-/// Draw the empty control band above the prompt box: the box's own wall
-/// chrome (`│` rails on both sides, `background_element` fill between
-/// them), inset [`CONTROL_BAND_INSET`] columns on each side and
-/// [`control_band_height`] rows tall. The band ends exactly where the box
-/// starts, so the two read as one stack while the box geometry itself is
-/// untouched.
+/// One clickable control in the band above the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlBandButton {
+    /// Opens the model picker through the `/models` command's own dispatch,
+    /// so it lands exactly where typing the command would.
+    Models,
+    /// Corrects the whole prompt - the right-button gesture's second
+    /// entrance.
+    Correct,
+}
+
+impl ControlBandButton {
+    /// The control's own text: the slash command's spelling for `/models`.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Models => "/models",
+            Self::Correct => "correct",
+        }
+    }
+}
+
+/// The band's controls, left to right.
+const CONTROL_BAND_BUTTONS: [ControlBandButton; 2] =
+    [ControlBandButton::Models, ControlBandButton::Correct];
+/// Padding a control keeps on each side of its label.
+const CONTROL_BAND_BUTTON_PAD: u16 = 1;
+/// Blank columns between two controls.
+const CONTROL_BAND_BUTTON_GAP: u16 = 2;
+
+/// The controls' rects, left to right along the band's BOTTOM row - the row
+/// sitting on the prompt box, so the buttons keep their place while the
+/// band grows upward on hover. A control that would cross the band's right
+/// rail is dropped rather than drawn clipped.
+fn control_band_button_rects(area: Rect) -> [Option<(ControlBandButton, Rect)>; 2] {
+    let mut slots = [None; CONTROL_BAND_BUTTONS.len()];
+    let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
+    // Same guards as the band itself: no box, or a span too narrow to be
+    // chrome, carries no controls either - and a box with no room above it
+    // draws no band, so it has nothing to click.
+    if area.height == 0 || width < 8 || area.y < CONTROL_BAND_H {
+        return slots;
+    }
+    let row = area.y.saturating_sub(1);
+    // One gutter between the band's left rail and its first control; the
+    // rightmost control leaves the same gutter before the right rail.
+    let left = area.x + CONTROL_BAND_INSET;
+    let right_rail = left + width - 1;
+    let mut x = left + 1 + CONTROL_BAND_BUTTON_PAD;
+    for (slot, control) in slots.iter_mut().zip(CONTROL_BAND_BUTTONS) {
+        let button_w = control.label().chars().count() as u16 + CONTROL_BAND_BUTTON_PAD * 2;
+        if x + button_w >= right_rail {
+            break;
+        }
+        *slot = Some((control, Rect::new(x, row, button_w, 1)));
+        x += button_w + CONTROL_BAND_BUTTON_GAP;
+    }
+    slots
+}
+
+/// Whether a cell lies on the band's footprint: the band's own inset span
+/// anchored on the prompt box's top edge, tall enough for the FOCUSED
+/// height. Testing the focused footprint rather than the drawn one keeps
+/// the band from dropping out from under the cursor as it shrinks back to
+/// its resting height. One source of truth for the band's render and for
+/// the app's geometry (`App::prompt_band_h`).
+pub(crate) fn control_band_contains(area: Rect, x: u16, y: u16) -> bool {
+    let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
+    if area.height == 0 || width < 8 {
+        return false;
+    }
+    area.y.checked_sub(CONTROL_BAND_FOCUS_H).is_some_and(|top| {
+        Rect::new(
+            area.x + CONTROL_BAND_INSET,
+            top,
+            width,
+            CONTROL_BAND_FOCUS_H,
+        )
+        .contains((x, y).into())
+    })
+}
+
+/// The band control under a cell, if any. The single source of the
+/// controls' placement: the renderer draws from the rects this hit-tests.
+pub(crate) fn control_band_button_at(area: Rect, x: u16, y: u16) -> Option<ControlBandButton> {
+    control_band_button_rects(area)
+        .into_iter()
+        .flatten()
+        .find(|(_, rect)| rect.contains((x, y).into()))
+        .map(|(control, _)| control)
+}
+
+/// Draw the band's controls along its bottom row: a plain label per button,
+/// the body text's muted ink, brightened to the body ink while the pointer
+/// rests on that control (the band itself already carries the hover).
+fn render_control_band_buttons(
+    buf: &mut Buffer,
+    area: Rect,
+    hovered: Option<ControlBandButton>,
+    theme: &Theme,
+) {
+    for (control, rect) in control_band_button_rects(area).into_iter().flatten() {
+        let style = if hovered == Some(control) {
+            Style::default().fg(rgba_color(theme.text))
+        } else {
+            Style::default().fg(rgba_color(theme.text_muted))
+        };
+        draw_text_line(
+            buf,
+            control.label(),
+            rect.x + CONTROL_BAND_BUTTON_PAD,
+            rect.y,
+            rect.width,
+            style,
+        );
+    }
+}
+
+/// Draw the control band above the prompt box: the box's own wall chrome
+/// (`│` rails on both sides, `background_element` fill between them), inset
+/// [`CONTROL_BAND_INSET`] columns on each side and
+/// [`control_band_height`] rows tall, with its controls on the bottom row.
+/// The band ends exactly where the box starts, so the two read as one stack
+/// while the box geometry itself is untouched.
 fn render_control_band(
     buf: &mut Buffer,
     area: Rect,
-    focused: bool,
+    cursor: Option<(u16, u16)>,
     rail_color: RGBA,
     theme: &Theme,
 ) {
+    let focused = cursor.is_some_and(|(x, y)| control_band_contains(area, x, y));
     let height = control_band_height(focused);
     let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
     // No prompt box (a dialog owns the spot, or the session hides it) means
@@ -309,6 +427,12 @@ fn render_control_band(
     }
     let band = Rect::new(area.x + CONTROL_BAND_INSET, area.y - height, width, height);
     wall::render(buf, band, rail_color, control_band_fill(theme));
+    // The controls belong to the focused band only: at rest the band is a
+    // bare strip again, and its labels appear as it grows under the cursor.
+    if focused {
+        let hovered = cursor.and_then(|(x, y)| control_band_button_at(area, x, y));
+        render_control_band_buttons(buf, area, hovered, theme);
+    }
 }
 
 pub struct PromptView {
@@ -1341,7 +1465,7 @@ impl PromptView {
         model_name: &str,
         reasoning: Option<&str>,
         agent_slash_menu: bool,
-        control_band_focused: bool,
+        control_band_cursor: Option<(u16, u16)>,
         pane: Option<PanePromptInfo<'_>>,
     ) {
         // 6 columns of horizontal chrome: border + 2 padding on each side.
@@ -1426,9 +1550,9 @@ impl PromptView {
         // The control band is prompt chrome: the same `│` rails and
         // `background_element` fill as the box below, stacked directly on
         // top of it - no border characters of its own, only fewer rows and
-        // a narrower span. Empty for now; the controls move in later. It
-        // rests at its shorter height and grows while the cursor is on it.
-        render_control_band(buf, area, control_band_focused, agent_color, theme);
+        // a narrower span, with its controls on the bottom row. It rests at
+        // its shorter height and grows while the cursor is on it.
+        render_control_band(buf, area, control_band_cursor, agent_color, theme);
 
         let x_off = input_area.x + 3;
         let text_start = input_area.y + 1;
@@ -2458,7 +2582,7 @@ mod tests {
             "",
             None,
             false,
-            false,
+            None,
             None,
         );
 
@@ -2514,7 +2638,7 @@ mod tests {
             "",
             None,
             false,
-            false,
+            None,
             None,
         );
 
@@ -2572,7 +2696,7 @@ mod tests {
             "",
             None,
             false,
-            false,
+            None,
             None,
         );
 
@@ -2697,7 +2821,7 @@ mod tests {
             "",
             None,
             false,
-            false,
+            None,
             None,
         );
         for x in 1..area.right() - 1 {
@@ -2727,7 +2851,7 @@ mod tests {
             "",
             None,
             false,
-            false,
+            None,
             None,
         );
         for x in 1..area.right() - 1 {
@@ -2764,7 +2888,7 @@ mod tests {
             "",
             None,
             false,
-            true,
+            Some((area.x + CONTROL_BAND_INSET, area.y - 1)),
             None,
         );
 
@@ -2805,6 +2929,40 @@ mod tests {
         assert_eq!(buf[(area.x + 1, area.y - 1)].symbol(), " ");
         assert_eq!(buf[(area.right() - 2, area.y - 1)].symbol(), " ");
 
+        // The controls ride the band's bottom row: `/models` reads as the
+        // command it runs, and `correct` is the right-button gesture's
+        // single-press twin.
+        let controls_row = row_text(&buf, area.y - 1, area.width);
+        // One gutter after the left rail, then the control's own padding.
+        let models_x = (band_left + 1 + CONTROL_BAND_BUTTON_PAD * 2) as usize;
+        assert!(
+            controls_row.contains("/models"),
+            "the band draws the /models control ({controls_row:?})"
+        );
+        assert!(
+            controls_row.contains("correct"),
+            "the band draws the correction control ({controls_row:?})"
+        );
+        let models_drawn: String = controls_row
+            .chars()
+            .skip(models_x)
+            .take("/models".len())
+            .collect();
+        assert_eq!(
+            models_drawn, "/models",
+            "the control starts one gutter inside the band's left rail"
+        );
+        assert_eq!(
+            control_band_button_at(area, band_left + 2, area.y - 1),
+            Some(ControlBandButton::Models),
+            "the first control is /models"
+        );
+        assert_eq!(
+            control_band_button_at(area, band_left + 2, area.y - 2),
+            None,
+            "the band's extra hover row belongs to no control"
+        );
+
         // Resting (the cursor is elsewhere), it is one row shorter.
         let resting_y = CONTROL_BAND_FOCUS_H;
         let resting_area = Rect::new(0, resting_y, 80, 10);
@@ -2822,7 +2980,7 @@ mod tests {
             "",
             None,
             false,
-            false,
+            None,
             None,
         );
         for y in resting_area.y - CONTROL_BAND_H..resting_area.y {
@@ -2832,6 +2990,12 @@ mod tests {
             resting[(band_left, resting_area.y - CONTROL_BAND_H - 1)].symbol(),
             " ",
             "the resting band must stop one row above the focused one"
+        );
+        // At rest the band carries no controls at all.
+        let resting_row = row_text(&resting, resting_area.y - CONTROL_BAND_H, resting_area.width);
+        assert!(
+            !resting_row.contains("/models") && !resting_row.contains("correct"),
+            "the resting band must draw no controls ({resting_row:?})"
         );
 
         // The box keeps its own geometry: its rails still sit on its edges.
@@ -2937,7 +3101,7 @@ mod tests {
             "deepseek-ai/deepseek-v4",
             Some("high"),
             false,
-            false,
+            None,
             Some(PanePromptInfo {
                 name: "Kilo",
                 name_styles: &name_styles,
@@ -3009,7 +3173,7 @@ mod tests {
             "deepseek-ai/deepseek-v4",
             Some("high"),
             false,
-            false,
+            None,
             Some(PanePromptInfo {
                 name: "Kilo",
                 name_styles: &name_styles,
@@ -3062,7 +3226,7 @@ mod tests {
             "deepseek-ai/deepseek-v4",
             Some("high"),
             false,
-            false,
+            None,
             None,
         );
         let plain = row_text(&buf, footer_y, area.width);
@@ -3085,7 +3249,7 @@ mod tests {
             "deepseek-ai/deepseek-v4",
             Some("high"),
             true,
-            false,
+            None,
             None,
         );
         let hint = row_text(&buf, footer_y, area.width);

@@ -11,6 +11,7 @@ use morpheus_tui::core::types::{MouseButton, MouseEventType, MouseModifiers};
 use ratatui::layout::Rect;
 
 use super::{App, AppMode, MIN_PROMPT_RESERVE_ROWS, PendingSessionDelete};
+use crate::component::prompt::ControlBandButton;
 use crate::fallback;
 use crate::left_panel::sessions::SessionsAction;
 use crate::left_panel::{LEFT_PANEL_WIDTH, MIN_WIDTH_FOR_LEFT_PANEL, Mode};
@@ -520,6 +521,48 @@ impl App {
             }
         }
 
+        // The control band's buttons are real controls: a press runs its
+        // action ON THE SPOT (the band sits above the box, so the prompt's
+        // own press/anchor bookkeeping below must never see this click), and
+        // the matching release is swallowed by the left-Up arm so it cannot
+        // blur the prompt the press just focused.
+        if event_type == MouseEventType::Down
+            && button == MouseButton::Left
+            && matches!(self.mode(), AppMode::Session)
+            && !dialog_box_open
+            && !self.slash_menu.visible
+            && let Some(prompt_area) = self.compute_prompt_area()
+            && let Some(control) =
+                crate::component::prompt::control_band_button_at(prompt_area, x, y)
+        {
+            self.control_band_pressed = true;
+            self.prompt_view.focus();
+            self.prompt_view.note_activity();
+            match control {
+                ControlBandButton::Models => {
+                    // The same dispatch a picked `/models` goes through, so a
+                    // focused agent pane still gets its own picker.
+                    let cmd = crate::ui::slash_menu::SlashCommand::from(
+                        morpheus::commands::Command::Models,
+                    );
+                    self.run_slash_command(&cmd);
+                }
+                ControlBandButton::Correct => {
+                    if self.prompt_view.input.is_empty() {
+                        self.toast_state.show(ToastOptions {
+                            title: Some("Prompt correction".into()),
+                            message: "Write a prompt before correcting it.".into(),
+                            variant: ToastVariant::Warning,
+                            duration_ms: 3000,
+                        });
+                    } else {
+                        self.start_prompt_correction();
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
         // Selection / drag tracking
         // We must handle Down and Drag events for the prompt area INSIDE this match
         // because they return early below and never reach the component dispatch section.
@@ -528,6 +571,7 @@ impl App {
                 // A missed Up (terminal quirk) must never let a stale press
                 // flag swallow an unrelated future release.
                 self.scroll_pill_pressed = false;
+                self.control_band_pressed = false;
                 // Scroll-to-bottom pill: a press on the `↓` button jumps back
                 // to the latest content and re-engages the sticky auto-follow.
                 // Checked before any selection/prompt bookkeeping - the pill
@@ -902,6 +946,14 @@ impl App {
                 // meaningful only between Down and Up.
                 let started_in_prompt = self.press_started_in_prompt;
                 self.press_started_in_prompt = false;
+                // Release of a control-band press: the action already ran on
+                // the press, so the release is swallowed here - it is not a
+                // click on the prompt row behind the band, and it must not
+                // blur the prompt the press focused.
+                if self.control_band_pressed {
+                    self.control_band_pressed = false;
+                    return Ok(true);
+                }
                 // Release of a scroll-to-bottom pill press: swallow it so the
                 // chat content underneath the pill's old row never sees the
                 // click (the pill is gone by now - the jump re-attached the

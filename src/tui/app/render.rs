@@ -1019,9 +1019,11 @@ impl App {
                                 .agents_split
                                 .as_ref()
                                 .is_some_and(|split| split.focused.is_some());
-                        // The band's focus is hover (see
-                        // `App::prompt_band_hovered`).
-                        let control_band_focused = self.prompt_band_hovered();
+                        // The band's focus is hover: the prompt derives both
+                        // its height and its per-control highlight from the
+                        // pointer cell, the same footprint
+                        // `App::prompt_band_hovered` reserves rows for.
+                        let control_band_cursor = Some((self.last_mouse_x, self.last_mouse_y));
                         self.prompt_view.render(
                             buf,
                             prompt_area,
@@ -1035,7 +1037,7 @@ impl App {
                             model_name,
                             reasoning,
                             agent_slash_menu,
-                            control_band_focused,
+                            control_band_cursor,
                             pane_badge,
                         );
                         if avatar_space > 0 && !hide_prompt_and_spinner {

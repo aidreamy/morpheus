@@ -21,13 +21,22 @@ use crate::util::edit_history::{EditHistory, EditKind, RedoOutcome, UndoOutcome}
 use crate::util::image_attach::try_load_image;
 
 const BASE_H: u16 = 2;
-/// Height of the control band drawn directly above the prompt box: the
-/// future home of the TUI's control panel (the GUI panel's counterpart).
-/// Shorter than the box on purpose - it is a mini band, not a second input.
-pub(crate) const CONTROL_BAND_H: u16 = 2;
+/// Resting height of the control band drawn directly above the prompt box:
+/// the future home of the TUI's control panel (the GUI panel's
+/// counterpart). Shorter than the box on purpose - it is a mini band, not a
+/// second input.
+pub(crate) const CONTROL_BAND_H: u16 = 1;
+/// Height the band grows to while the cursor rests on it: hover is the
+/// band's only focus, so the cursor is what lifts it to its full size.
+pub(crate) const CONTROL_BAND_FOCUS_H: u16 = 2;
 /// Columns the control band is inset from the prompt box on each side: it
 /// is narrower than the box, its rails lining up with the box's text gutter.
-const CONTROL_BAND_INSET: u16 = 3;
+pub(crate) const CONTROL_BAND_INSET: u16 = 3;
+/// How far the band's fill steps below the prompt box's `background_element`
+/// per channel, on the 0-255 scale. Calibrated like `AGENTS_PANE_LIFT`: a
+/// whisper of separation between the two stacked bands, never a second
+/// surface.
+const CONTROL_BAND_DARKEN: u8 = 2;
 const AGENT_H: u16 = 1;
 const CAP_H: u16 = 1;
 const FOOTER_H: u16 = 1;
@@ -254,27 +263,52 @@ pub struct PanePromptInfo<'a> {
     pub reasoning: Option<&'a str>,
 }
 
+/// Height the control band occupies for the current hover: its full size
+/// while the cursor rests on it, the shorter resting height otherwise.
+pub(crate) const fn control_band_height(focused: bool) -> u16 {
+    if focused {
+        CONTROL_BAND_FOCUS_H
+    } else {
+        CONTROL_BAND_H
+    }
+}
+
+/// Fill of the control band: the prompt box's own element surface, one
+/// whisper darker so the two stacked bands read apart. Transparent themes
+/// (alpha 0, painted as `Color::Reset`) stay transparent rather than
+/// punching an opaque hole in the wallpaper.
+fn control_band_fill(theme: &Theme) -> RGBA {
+    let (r, g, b, a) = theme.background_element.to_ints();
+    if a == 0 {
+        return theme.background_element;
+    }
+    let shade = |c: u8| c.saturating_sub(CONTROL_BAND_DARKEN);
+    RGBA::from_ints(shade(r), shade(g), shade(b), a)
+}
+
 /// Draw the empty control band above the prompt box: the box's own wall
 /// chrome (`│` rails on both sides, `background_element` fill between
 /// them), inset [`CONTROL_BAND_INSET`] columns on each side and
-/// [`CONTROL_BAND_H`] rows tall. The band ends exactly where the box
+/// [`control_band_height`] rows tall. The band ends exactly where the box
 /// starts, so the two read as one stack while the box geometry itself is
 /// untouched.
-fn render_control_band(buf: &mut Buffer, area: Rect, rail_color: RGBA, theme: &Theme) {
+fn render_control_band(
+    buf: &mut Buffer,
+    area: Rect,
+    focused: bool,
+    rail_color: RGBA,
+    theme: &Theme,
+) {
+    let height = control_band_height(focused);
     let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
     // No prompt box (a dialog owns the spot, or the session hides it) means
     // no chrome either; a band narrower than its rails would be noise; and
     // the band never rises above row 0.
-    if area.height == 0 || width < 8 || area.y < CONTROL_BAND_H {
+    if area.height == 0 || width < 8 || area.y < height {
         return;
     }
-    let band = Rect::new(
-        area.x + CONTROL_BAND_INSET,
-        area.y - CONTROL_BAND_H,
-        width,
-        CONTROL_BAND_H,
-    );
-    wall::render(buf, band, rail_color, theme.background_element);
+    let band = Rect::new(area.x + CONTROL_BAND_INSET, area.y - height, width, height);
+    wall::render(buf, band, rail_color, control_band_fill(theme));
 }
 
 pub struct PromptView {
@@ -1307,6 +1341,7 @@ impl PromptView {
         model_name: &str,
         reasoning: Option<&str>,
         agent_slash_menu: bool,
+        control_band_focused: bool,
         pane: Option<PanePromptInfo<'_>>,
     ) {
         // 6 columns of horizontal chrome: border + 2 padding on each side.
@@ -1391,8 +1426,9 @@ impl PromptView {
         // The control band is prompt chrome: the same `│` rails and
         // `background_element` fill as the box below, stacked directly on
         // top of it - no border characters of its own, only fewer rows and
-        // a narrower span. Empty for now; the controls move in later.
-        render_control_band(buf, area, agent_color, theme);
+        // a narrower span. Empty for now; the controls move in later. It
+        // rests at its shorter height and grows while the cursor is on it.
+        render_control_band(buf, area, control_band_focused, agent_color, theme);
 
         let x_off = input_area.x + 3;
         let text_start = input_area.y + 1;
@@ -2422,6 +2458,7 @@ mod tests {
             "",
             None,
             false,
+            false,
             None,
         );
 
@@ -2476,6 +2513,7 @@ mod tests {
             "",
             "",
             None,
+            false,
             false,
             None,
         );
@@ -2533,6 +2571,7 @@ mod tests {
             "",
             "",
             None,
+            false,
             false,
             None,
         );
@@ -2658,6 +2697,7 @@ mod tests {
             "",
             None,
             false,
+            false,
             None,
         );
         for x in 1..area.right() - 1 {
@@ -2687,6 +2727,7 @@ mod tests {
             "",
             None,
             false,
+            false,
             None,
         );
         for x in 1..area.right() - 1 {
@@ -2707,9 +2748,9 @@ mod tests {
         let state = AppState::new();
         let mut view = PromptView::new();
 
-        // One row of headroom above the band so it can be drawn.
-        let area = Rect::new(0, CONTROL_BAND_H, 80, 10);
-        let mut buf = Buffer::empty(Rect::new(0, 0, 80, CONTROL_BAND_H + 10));
+        // Headroom for the band's FOCUSED height so it can be drawn.
+        let area = Rect::new(0, CONTROL_BAND_FOCUS_H, 80, 10);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, CONTROL_BAND_FOCUS_H + 10));
         view.render(
             &mut buf,
             area,
@@ -2723,6 +2764,7 @@ mod tests {
             "",
             None,
             false,
+            true,
             None,
         );
 
@@ -2734,10 +2776,17 @@ mod tests {
             band_left > area.x && band_right < area.right() - 1,
             "the band must be narrower than the prompt box"
         );
-        // It is only as tall as `CONTROL_BAND_H`, ending where the box begins.
-        for y in area.y - CONTROL_BAND_H..area.y {
+        // Focused, it is as tall as `CONTROL_BAND_FOCUS_H`, ending where the
+        // box begins, and its fill is the box's, one whisper darker.
+        let box_fill = buf[(area.x + 1, area.y)].bg;
+        for y in area.y - CONTROL_BAND_FOCUS_H..area.y {
             assert_eq!(buf[(band_left, y)].symbol(), "│", "left rail at y={y}");
             assert_eq!(buf[(band_right, y)].symbol(), "│", "right rail at y={y}");
+            assert_eq!(
+                buf[(band_left + 1, y)].bg,
+                rgba_color(control_band_fill(&theme)),
+                "band fill at y={y}"
+            );
             // No border CHARACTERS of its own: the box's wall chrome only.
             for x in band_left..=band_right {
                 let glyph = buf[(x, y)].symbol();
@@ -2747,9 +2796,43 @@ mod tests {
                 );
             }
         }
+        assert_ne!(
+            buf[(band_left + 1, area.y - 1)].bg,
+            box_fill,
+            "the band's fill must separate from the box's"
+        );
         // Columns outside the band are untouched (the box below spans wider).
         assert_eq!(buf[(area.x + 1, area.y - 1)].symbol(), " ");
         assert_eq!(buf[(area.right() - 2, area.y - 1)].symbol(), " ");
+
+        // Resting (the cursor is elsewhere), it is one row shorter.
+        let resting_y = CONTROL_BAND_FOCUS_H;
+        let resting_area = Rect::new(0, resting_y, 80, 10);
+        let mut resting = Buffer::empty(Rect::new(0, 0, 80, resting_y + 10));
+        view.render(
+            &mut resting,
+            resting_area,
+            &state,
+            state.mode,
+            &theme,
+            &AgentColors::from_theme(&theme),
+            &[],
+            SystemTime::now(),
+            "",
+            "",
+            None,
+            false,
+            false,
+            None,
+        );
+        for y in resting_area.y - CONTROL_BAND_H..resting_area.y {
+            assert_eq!(resting[(band_left, y)].symbol(), "│", "resting rail y={y}");
+        }
+        assert_eq!(
+            resting[(band_left, resting_area.y - CONTROL_BAND_H - 1)].symbol(),
+            " ",
+            "the resting band must stop one row above the focused one"
+        );
 
         // The box keeps its own geometry: its rails still sit on its edges.
         for y in area.y..area.y + 2 {
@@ -2854,6 +2937,7 @@ mod tests {
             "deepseek-ai/deepseek-v4",
             Some("high"),
             false,
+            false,
             Some(PanePromptInfo {
                 name: "Kilo",
                 name_styles: &name_styles,
@@ -2925,6 +3009,7 @@ mod tests {
             "deepseek-ai/deepseek-v4",
             Some("high"),
             false,
+            false,
             Some(PanePromptInfo {
                 name: "Kilo",
                 name_styles: &name_styles,
@@ -2977,6 +3062,7 @@ mod tests {
             "deepseek-ai/deepseek-v4",
             Some("high"),
             false,
+            false,
             None,
         );
         let plain = row_text(&buf, footer_y, area.width);
@@ -2999,6 +3085,7 @@ mod tests {
             "deepseek-ai/deepseek-v4",
             Some("high"),
             true,
+            false,
             None,
         );
         let hint = row_text(&buf, footer_y, area.width);

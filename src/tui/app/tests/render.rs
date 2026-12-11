@@ -885,3 +885,61 @@ async fn panes_created_in_workspace_modes_start_in_yolo() {
         assert_eq!(profile.mode, "Yolo", "the card reports the pane's mode");
     }
 }
+
+/// The control band's only focus is hover: it rests at its shorter height
+/// and grows to its full height while the cursor is on it.
+#[tokio::test]
+async fn control_band_rests_short_and_grows_while_hovered() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use crate::component::prompt::{CONTROL_BAND_FOCUS_H, CONTROL_BAND_H, CONTROL_BAND_INSET};
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("band".into(), "band".into(), 0);
+    app.state.current_session_id = Some("band".into());
+    app.set_test_size(100, 30);
+
+    let prompt_area = app.compute_prompt_area().unwrap();
+    let band_left = prompt_area.x + CONTROL_BAND_INSET;
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    // Cursor parked away from the band: the resting height.
+    app.last_mouse_x = 0;
+    app.last_mouse_y = 0;
+    assert_eq!(
+        app.prompt_band_h(),
+        CONTROL_BAND_H,
+        "the band rests short without the cursor"
+    );
+
+    // Cursor on the band's own row: the full height, drawn above the box.
+    app.last_mouse_x = band_left;
+    app.last_mouse_y = prompt_area.y - 1;
+    assert_eq!(
+        app.prompt_band_h(),
+        CONTROL_BAND_FOCUS_H,
+        "hovering the band lifts it to its full height"
+    );
+    terminal.draw(|frame| app.render(frame, 0.016)).unwrap();
+    for y in prompt_area.y - CONTROL_BAND_FOCUS_H..prompt_area.y {
+        assert_eq!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((band_left, y))
+                .map(|cell| cell.symbol()),
+            Some("│"),
+            "focused band rail at y={y}"
+        );
+    }
+
+    // One column outside the band's inset span: back to the resting height.
+    app.last_mouse_x = prompt_area.x + 1;
+    assert_eq!(
+        app.prompt_band_h(),
+        CONTROL_BAND_H,
+        "the box's own rail is not the band"
+    );
+}

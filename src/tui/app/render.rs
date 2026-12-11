@@ -1019,6 +1019,9 @@ impl App {
                                 .agents_split
                                 .as_ref()
                                 .is_some_and(|split| split.focused.is_some());
+                        // The band's focus is hover (see
+                        // `App::prompt_band_hovered`).
+                        let control_band_focused = self.prompt_band_hovered();
                         self.prompt_view.render(
                             buf,
                             prompt_area,
@@ -1032,6 +1035,7 @@ impl App {
                             model_name,
                             reasoning,
                             agent_slash_menu,
+                            control_band_focused,
                             pane_badge,
                         );
                         if avatar_space > 0 && !hide_prompt_and_spinner {

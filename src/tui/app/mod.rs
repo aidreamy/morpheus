@@ -1893,17 +1893,45 @@ impl App {
         }
     }
 
+    /// The rows the control band can occupy while the cursor hovers it: the
+    /// band's own inset span anchored on the prompt box's top edge, tall
+    /// enough for the FOCUSED height. Testing the focused footprint rather
+    /// than the drawn one keeps the band from dropping out from under the
+    /// cursor as it shrinks back to its resting height.
+    fn prompt_band_hover_area(&self) -> Option<Rect> {
+        use crate::component::prompt::{CONTROL_BAND_FOCUS_H, CONTROL_BAND_INSET};
+        let area = self.compute_prompt_area()?;
+        let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
+        if area.height == 0 || width < 8 {
+            return None;
+        }
+        Some(Rect::new(
+            area.x + CONTROL_BAND_INSET,
+            area.y.checked_sub(CONTROL_BAND_FOCUS_H)?,
+            width,
+            CONTROL_BAND_FOCUS_H,
+        ))
+    }
+
+    /// Whether the cursor rests on the prompt's control band - its only
+    /// focus, and what lifts it to its full height.
+    pub(super) fn prompt_band_hovered(&self) -> bool {
+        self.prompt_band_hover_area()
+            .is_some_and(|area| area.contains((self.last_mouse_x, self.last_mouse_y).into()))
+    }
+
     /// Height of the prompt's control band (`0` while the prompt is
-    /// hidden). The band is chrome of the prompt, so every geometry helper
-    /// that anchors rows ABOVE the prompt (transcript end, spinner, pending
-    /// strip, pill) must step over it; the prompt box itself never moves.
+    /// hidden): short at rest, full height while the cursor is on it. The
+    /// band is chrome of the prompt, so every geometry helper that anchors
+    /// rows ABOVE the prompt (transcript end, spinner, pending strip, pill)
+    /// must step over it; the prompt box itself never moves.
     pub(super) fn prompt_band_h(&self) -> u16 {
         let hidden = self.question_dialog.visible
             || self.permission_dialog.visible
             || self.queue_choice_dialog.visible
             || self.free_gateway_dialog.visible;
         if matches!(self.mode(), AppMode::Session) && !hidden {
-            crate::component::prompt::CONTROL_BAND_H
+            crate::component::prompt::control_band_height(self.prompt_band_hovered())
         } else {
             0
         }

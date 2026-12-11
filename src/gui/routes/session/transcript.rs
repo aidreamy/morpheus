@@ -1,17 +1,34 @@
+use std::{collections::HashMap, sync::Arc};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
-    Div, FontWeight, MouseButton, ScrollHandle, SharedString, Stateful, div, prelude::*, px,
-    relative,
+    Div, FontWeight, Image, ImageFormat, MouseButton, ObjectFit, ScrollHandle, SharedString,
+    Stateful, StyledImage as _, div, img, prelude::*, px, relative,
 };
 use morpheus::types::{Message, MessageRole, Part};
 
 use super::{CONTENT_PADDING, CONTENT_WIDTH, tool_render};
 use crate::{theme::Theme, util::markdown};
 
+pub(super) struct Cache {
+    tools: tool_render::Cache,
+    images: HashMap<String, Vec<Arc<Image>>>,
+}
+
+impl Cache {
+    pub(super) fn new() -> Self {
+        Self {
+            tools: tool_render::Cache::new(),
+            images: HashMap::new(),
+        }
+    }
+}
+
 pub(super) fn render(
     theme: &Theme,
     messages: &[Message],
     scroll: &ScrollHandle,
-    cache: &mut tool_render::Cache,
+    cache: &mut Cache,
     #[cfg(feature = "speak")] speech: &super::speech::Speech,
     chat: &gpui::WeakEntity<super::Chat>,
     history_actions: bool,
@@ -41,25 +58,29 @@ pub(super) fn frame(
 ) -> Stateful<Div> {
     div()
         .id("transcript")
+        // A single grid column resolves the width before measuring wrapped rows.
+        .grid()
+        .grid_cols(1)
+        .content_start()
         .flex_1()
         .min_h_0()
         .min_w_0()
         .overflow_y_scroll()
         .track_scroll(scroll)
         .child(
-            div().flex().justify_center().p(px(CONTENT_PADDING)).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(20.))
-                    .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .min_w_0()
-                    .text_size(px(15.))
-                    .line_height(px(23.))
-                    .text_color(theme.text)
-                    .children(entries),
-            ),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(20.))
+                .w_full()
+                .max_w(px(CONTENT_WIDTH + 2. * CONTENT_PADDING))
+                .mx_auto()
+                .min_w_0()
+                .p(px(CONTENT_PADDING))
+                .text_size(px(15.))
+                .line_height(px(23.))
+                .text_color(theme.text)
+                .children(entries),
         )
 }
 
@@ -67,7 +88,7 @@ fn message(
     theme: &Theme,
     message: &Message,
     chat: &gpui::WeakEntity<super::Chat>,
-    cache: &mut tool_render::Cache,
+    cache: &mut Cache,
     history_actions: bool,
 ) -> Option<Stateful<Div>> {
     let mut blocks = Vec::new();
@@ -124,7 +145,9 @@ fn message(
                 blocks.push(thought.into_any_element());
             }
             Part::Tool(part) => {
-                if let Some(tool) = tool_render::render(theme, part, &message.id, index, cache) {
+                if let Some(tool) =
+                    tool_render::render(theme, part, &message.id, index, &mut cache.tools)
+                {
                     if !text.is_empty() {
                         blocks.push(text_block(theme, message, std::mem::take(&mut text)));
                     }
@@ -139,7 +162,24 @@ fn message(
             _ => {}
         }
     }
-    if !text.is_empty() {
+    if message.role == MessageRole::User
+        && message
+            .parts
+            .iter()
+            .any(|part| matches!(part, Part::File(file) if file.image_data.is_some()))
+    {
+        let images = cache.images.entry(message.id.clone()).or_insert_with(|| {
+            message
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::File(file) => preview(&file.mime, file.image_data.as_deref()?),
+                    _ => None,
+                })
+                .collect()
+        });
+        blocks.push(sent(theme, text, images).into_any_element());
+    } else if !text.is_empty() {
         blocks.push(text_block(theme, message, text));
     }
     (!blocks.is_empty()).then(|| {
@@ -189,7 +229,7 @@ fn message(
 
 fn text_block(theme: &Theme, message: &Message, text: String) -> gpui::AnyElement {
     match message.role {
-        MessageRole::User => sent(theme, text).into_any_element(),
+        MessageRole::User => sent(theme, text, &[]).into_any_element(),
         // Stored sessions represent errors as assistant messages with this ID prefix.
         MessageRole::Assistant if message.id.starts_with("msg-err-") => {
             error(theme, text).into_any_element()
@@ -198,9 +238,41 @@ fn text_block(theme: &Theme, message: &Message, text: String) -> gpui::AnyElemen
     }
 }
 
-pub(super) fn sent(theme: &Theme, text: String) -> Div {
-    div().flex().justify_end().child(
+pub(super) fn preview(mime: &str, data: &str) -> Option<Arc<Image>> {
+    let format = ImageFormat::from_mime_type(mime)?;
+    let bytes = STANDARD.decode(data).ok()?;
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+pub(super) fn image_row(theme: &Theme, images: &[Arc<Image>]) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .children(images.iter().map(|image| {
+            div()
+                .w(px(208.))
+                .max_w_full()
+                .h(px(136.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .overflow_hidden()
+                .child(
+                    img(image.clone())
+                        .object_fit(ObjectFit::Contain)
+                        .w_full()
+                        .h_full(),
+                )
+        }))
+}
+
+pub(super) fn sent(theme: &Theme, text: String, images: &[Arc<Image>]) -> Div {
+    div().flex().flex_col().items_end().w_full().child(
         div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
             .min_w_0()
             .max_w(relative(0.84))
             .px(px(14.))
@@ -209,7 +281,10 @@ pub(super) fn sent(theme: &Theme, text: String) -> Div {
             .border_1()
             .border_color(theme.border)
             .bg(theme.surface)
-            .child(text),
+            .when(!text.is_empty(), |bubble| bubble.child(text))
+            .when(!images.is_empty(), |bubble| {
+                bubble.child(image_row(theme, images))
+            }),
     )
 }
 

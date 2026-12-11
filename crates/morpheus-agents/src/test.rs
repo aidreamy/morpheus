@@ -1714,13 +1714,20 @@ async fn drive_replay(
 async fn replay_loads_the_session_and_streams_the_history_without_prompting() {
     use agent_client_protocol::schema::v1 as acp1;
     use agent_client_protocol::schema::v1::{
-        AgentCapabilities, Content, ContentBlock, ToolCallContent, ToolCallUpdateFields,
+        AgentCapabilities, Content, ContentBlock, ImageContent, ToolCallContent,
+        ToolCallUpdateFields,
     };
 
     let replay = vec![
         // The user's retained prompt - a `user_message_chunk`.
         SessionUpdate::UserMessageChunk(acp1::ContentChunk::new(ContentBlock::Text(
             TextContent::new("hello agent"),
+        ))),
+        SessionUpdate::UserMessageChunk(acp1::ContentChunk::new(ContentBlock::Image(
+            ImageContent::new("AQID", "image/png"),
+        ))),
+        SessionUpdate::UserMessageChunk(acp1::ContentChunk::new(ContentBlock::Text(
+            TextContent::new("[@image](data:image/png;base64,BAUG)"),
         ))),
         // An agent reply, then a tool call with its completing update -
         // replay carries the SAME variants a live turn streams.
@@ -1768,6 +1775,14 @@ async fn replay_loads_the_session_and_streams_the_history_without_prompting() {
         vec![
             SubagentEvent::UserMessage {
                 text: "hello agent".to_string(),
+            },
+            SubagentEvent::UserImage {
+                mime_type: "image/png".to_string(),
+                data: "AQID".to_string(),
+            },
+            SubagentEvent::UserImage {
+                mime_type: "image/png".to_string(),
+                data: "BAUG".to_string(),
             },
             SubagentEvent::Message {
                 text: "working on it".to_string(),
@@ -2734,6 +2749,7 @@ async fn capture_real_opencode_stream_multi_tool() {
             SubagentEvent::UserMessage { text } => serde_json::json!({
                 "kind": "UserMessage", "text": text,
             }),
+            SubagentEvent::UserImage { .. } => continue,
             SubagentEvent::AgentMessage { text } => serde_json::json!({
                 "kind": "AgentMessage", "text": text,
             }),
@@ -2904,6 +2920,7 @@ async fn capture_real_opencode_stream() {
             SubagentEvent::UserMessage { text } => serde_json::json!({
                 "kind": "UserMessage", "text": text,
             }),
+            SubagentEvent::UserImage { .. } => continue,
             SubagentEvent::AgentMessage { text } => serde_json::json!({
                 "kind": "AgentMessage", "text": text,
             }),

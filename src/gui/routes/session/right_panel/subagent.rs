@@ -1,4 +1,6 @@
-use gpui::{Context, Div, FontWeight, div, prelude::*, px};
+use std::sync::Arc;
+
+use gpui::{Context, Div, FontWeight, Image, div, prelude::*, px};
 use morpheus::types::ToolStatus;
 use morpheus_agents::{
     SubAgentCallOutput,
@@ -8,7 +10,7 @@ use serde_json::Value;
 
 use crate::{component::agent_logo, theme::Theme, ui::button};
 
-use super::{super::Chat, super::tool_render};
+use super::super::{Chat, tool_render, transcript};
 
 #[derive(Default)]
 pub(in crate::routes::session) struct Subagents {
@@ -33,7 +35,10 @@ pub(in crate::routes::session) struct Activity {
 }
 
 enum Line {
-    Prompt(String),
+    Prompt {
+        text: String,
+        images: Vec<Arc<Image>>,
+    },
     Text {
         thought: bool,
         text: String,
@@ -321,6 +326,14 @@ impl Subagents {
 }
 
 impl Activity {
+    pub(in crate::routes::session) fn push_prompt(
+        &mut self,
+        text: String,
+        images: Vec<Arc<Image>>,
+    ) {
+        self.lines.push(Line::Prompt { text, images });
+    }
+
     pub(in crate::routes::session) fn push_text(&mut self, thought: bool, text: &str) {
         if let Some(Line::Text {
             thought: last,
@@ -340,7 +353,17 @@ impl Activity {
     pub(in crate::routes::session) fn apply(&mut self, event: SubagentEvent) -> bool {
         match event {
             SubagentEvent::UserMessage { text } | SubagentEvent::AgentMessage { text } => {
-                self.lines.push(Line::Prompt(text))
+                self.push_prompt(text, Vec::new());
+            }
+            SubagentEvent::UserImage { mime_type, data } => {
+                let Some(image) = transcript::preview(&mime_type, &data) else {
+                    return false;
+                };
+                if let Some(Line::Prompt { images, .. }) = self.lines.last_mut() {
+                    images.push(image);
+                } else {
+                    self.push_prompt(String::new(), vec![image]);
+                }
             }
             SubagentEvent::Message { text } => self.push_text(false, &text),
             SubagentEvent::Thought { text } => self.push_text(true, &text),
@@ -375,7 +398,7 @@ impl Activity {
         status: Option<ToolCallStatus>,
     ) -> bool {
         for line in self.lines.iter_mut().rev() {
-            if matches!(line, Line::Prompt(_)) {
+            if matches!(line, Line::Prompt { .. }) {
                 break;
             }
             if let Line::Tool {
@@ -415,8 +438,8 @@ impl Activity {
     ) -> impl Iterator<Item = gpui::AnyElement> + '_ {
         let theme = *theme;
         self.lines.iter().map(move |line| match line {
-            Line::Prompt(text) => {
-                super::super::transcript::sent(&theme, text.clone()).into_any_element()
+            Line::Prompt { text, images } => {
+                transcript::sent(&theme, text.clone(), images).into_any_element()
             }
             Line::Text {
                 thought: false,
@@ -475,12 +498,15 @@ impl Entry {
 impl Line {
     fn render(&self, theme: &Theme) -> Div {
         match self {
-            Self::Prompt(text) => div()
+            Self::Prompt { text, images } => div()
                 .border_l_1()
                 .border_color(theme.border)
                 .pl(px(8.))
                 .font_weight(FontWeight::MEDIUM)
-                .child(text.clone()),
+                .when(!text.is_empty(), |line| line.child(text.clone()))
+                .when(!images.is_empty(), |line| {
+                    line.child(transcript::image_row(theme, images))
+                }),
             Self::Text { thought, text } => div()
                 .text_color(if *thought { theme.muted } else { theme.text })
                 .child(text.clone()),

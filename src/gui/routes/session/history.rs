@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Context, EntityId};
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig, generate_session_title},
@@ -69,6 +70,7 @@ impl Chat {
             }
         }
         self.session = session;
+        self.transcript_cache = super::transcript::Cache::new();
         self.session_store = Some(Self::watch_store(store, cx));
         self.pending_pane_session = None;
         self.context = context;
@@ -265,19 +267,31 @@ impl Chat {
         if !self.has_checkpoint(message) {
             return Err("The message is unavailable while the session is working.");
         }
-        let draft = self
+        let entry = self
             .session
             .messages
             .iter()
             .find(|entry| entry.id == message)
-            .into_iter()
-            .flat_map(|entry| &entry.parts)
+            .ok_or("The message is unavailable.")?;
+        let draft = entry
+            .parts
+            .iter()
             .filter_map(|part| match part {
                 Part::Text(part) if !part.synthetic => Some(part.text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let images = entry
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::File(file) if file.mime == "image/png" => {
+                    STANDARD.decode(file.image_data.as_deref()?).ok()
+                }
+                _ => None,
+            })
+            .collect();
         let store = self.session_store.as_ref().ok_or("No open session.")?;
         store.save_session(&self.session);
         if !store.revert_session(&self.session.id, message) {
@@ -285,9 +299,10 @@ impl Chat {
         }
         self.reload_projection(cx)?;
         self.focus_agent_slot(0, window, cx);
-        if self.prompt.read(cx).value().is_empty() {
-            self.prompt
-                .update(cx, |prompt, cx| prompt.set_text(draft, cx));
+        if self.prompt.read(cx).value().is_empty() && !self.prompt.read(cx).has_images() {
+            self.prompt.update(cx, |prompt, cx| {
+                prompt.restore_submission(draft, images, cx)
+            });
         }
         Ok(())
     }
@@ -326,7 +341,7 @@ impl Chat {
         self.session = session;
         self.context = context;
         cx.emit(super::TitleChanged);
-        self.tool_cache = super::tool_render::Cache::new();
+        self.transcript_cache = super::transcript::Cache::new();
         self.subagents = super::right_panel::Subagents::default();
         #[cfg(feature = "speak")]
         self.restore_audio();

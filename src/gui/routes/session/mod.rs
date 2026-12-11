@@ -17,12 +17,12 @@ mod usage;
 
 use std::{collections::HashMap, sync::Arc};
 
-use aiface::connector::ToolCallMode;
+use aiface::connector::{ImageBlock, ToolCallMode};
 use gpui::{
     App, Div, Entity, EntityId, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window,
     deferred, div, prelude::*, px, relative,
 };
-use morpheus::types::{Message, MessageRole, Part, Session, TextPart, now_ms};
+use morpheus::types::{FilePart, Message, MessageRole, Part, Session, TextPart, now_ms};
 use morpheus::{
     ModelEntry,
     assembly::config::AgentConfig,
@@ -108,7 +108,7 @@ pub(crate) struct Chat {
     title_task: Option<gpui::Task<()>>,
     context: Option<ContextManagerState>,
     transcript_scroll: ScrollHandle,
-    tool_cache: tool_render::Cache,
+    transcript_cache: transcript::Cache,
     right_panel: right_panel::RightPanelState,
     subagents: right_panel::Subagents,
     agents: agents_split::AgentsSplit,
@@ -211,7 +211,7 @@ impl Chat {
             title_task: None,
             context: None,
             transcript_scroll: ScrollHandle::new(),
-            tool_cache: tool_render::Cache::new(),
+            transcript_cache: transcript::Cache::new(),
             right_panel: right_panel::RightPanelState::new(cx),
             subagents: right_panel::Subagents::default(),
             agents: agents_split::AgentsSplit::default(),
@@ -481,7 +481,8 @@ impl Chat {
             }
             return;
         }
-        self.record_submission(&text, cx);
+        let images: Vec<_> = images.iter().map(|png| ImageBlock::png(png)).collect();
+        self.record_submission(&text, &images, cx);
         self.run_turn(
             TurnInput::Composer {
                 text,
@@ -493,7 +494,7 @@ impl Chat {
         );
     }
 
-    fn record_submission(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn record_submission(&mut self, text: &str, images: &[ImageBlock], cx: &mut Context<Self>) {
         if self.session.title.is_empty() && !self.session.title_generated {
             self.session.title = text
                 .split_whitespace()
@@ -507,14 +508,29 @@ impl Chat {
             }
         }
         self.notice = None;
-        let label = if text.trim().is_empty() {
-            // Match the harness placeholder for an image-only turn.
-            "[image]".to_owned()
-        } else {
+        let mut parts = Vec::new();
+        if !text.trim().is_empty() {
             self.session.input_history.push(text.to_owned());
-            text.to_owned()
-        };
-        self.push_text(MessageRole::User, label);
+            parts.push(Part::Text(TextPart {
+                text: text.to_owned(),
+                synthetic: false,
+            }));
+        }
+        parts.extend(images.iter().map(|image| {
+            Part::File(FilePart {
+                filename: "image.png".to_owned(),
+                mime: image.media_type.clone(),
+                image_data: Some(Arc::from(image.data.as_str())),
+            })
+        }));
+        self.session.messages.push(Message {
+            id: format!("msg-gui-{}", self.session.messages.len()),
+            role: MessageRole::User,
+            parts,
+            created_at: now_ms(),
+            agent: None,
+            model: None,
+        });
         self.transcript_scroll.scroll_to_bottom();
     }
 
@@ -1080,7 +1096,7 @@ impl Render for Chat {
             &theme,
             &self.session.messages,
             &self.transcript_scroll,
-            &mut self.tool_cache,
+            &mut self.transcript_cache,
             #[cfg(feature = "speak")]
             &self.speech,
             &cx.entity().downgrade(),

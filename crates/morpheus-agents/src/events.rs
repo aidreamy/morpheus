@@ -302,6 +302,8 @@ pub enum SubagentEvent {
         /// The streamed text chunk.
         text: String,
     },
+    /// An inline image from the user's prompt during session replay.
+    UserImage { mime_type: String, data: String },
     /// A chunk of an AGENT's input to the pane - a message another agent
     /// sent through `agents_call` (the main agent's harness or the manager
     /// pane), not the human user. Live-only: the TUI applies it when it
@@ -559,6 +561,7 @@ impl SubagentEvent {
         matches!(
             self,
             Self::UserMessage { .. }
+                | Self::UserImage { .. }
                 | Self::AgentMessage { .. }
                 | Self::Message { .. }
                 | Self::Thought { .. }
@@ -628,6 +631,39 @@ impl SubagentEvent {
             // No display representation (yet).
             _ => None,
         }
+    }
+
+    pub(crate) fn from_replay_update(update: schema::SessionUpdate) -> Option<Self> {
+        let schema::SessionUpdate::UserMessageChunk(chunk) = update else {
+            return Self::from_session_update(update);
+        };
+        match chunk.content {
+            schema::ContentBlock::Image(image) => Some(Self::UserImage {
+                mime_type: image.mime_type,
+                data: image.data,
+            }),
+            schema::ContentBlock::Text(text) => {
+                // Codex ACP can replay inline attachments as Markdown links to data URLs.
+                let image = text
+                    .text
+                    .strip_prefix("[@image](")
+                    .and_then(|text| text.strip_suffix(')'))
+                    .and_then(Self::user_image_data_url);
+                Some(image.unwrap_or(Self::UserMessage { text: text.text }))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn user_image_data_url(url: &str) -> Option<Self> {
+        let (mime_type, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+        if !mime_type.starts_with("image/") || data.is_empty() {
+            return None;
+        }
+        Some(Self::UserImage {
+            mime_type: mime_type.to_owned(),
+            data: data.to_owned(),
+        })
     }
 
     fn from_tool_call(call: schema::ToolCall) -> Self {

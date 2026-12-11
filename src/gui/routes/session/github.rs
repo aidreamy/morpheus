@@ -115,7 +115,7 @@ impl Chat {
         {
             return Err("The chat changed before the report could be sent. Review it again.");
         }
-        self.record_submission(title, cx);
+        self.record_submission(title, &[], cx);
         cx.notify();
         Ok(())
     }

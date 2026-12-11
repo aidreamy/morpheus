@@ -2632,7 +2632,7 @@ where
                 // (the same variants a live turn streams), so the same
                 // mapping reconstructs the timeline. Message chunks feed
                 // NO closure here - a rehydrate pass returns no report.
-                if let Some(event) = SubagentEvent::from_session_update(notification.update) {
+                if let Some(event) = SubagentEvent::from_replay_update(notification.update) {
                     let _ = chunk_tx.send(event);
                 }
                 Ok(())

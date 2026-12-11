@@ -788,14 +788,13 @@ impl ExternalPane {
             prompt.set_busy(true, cx);
             prompt.set_queueable(true, Some(mode), cx);
         });
-        self.activity.apply(SubagentEvent::UserMessage {
-            text: if text.trim().is_empty() {
-                // Match the main chat's placeholder for an image-only turn.
-                "[image]".to_owned()
-            } else {
-                text.to_owned()
-            },
-        });
+        self.activity.push_prompt(
+            text.to_owned(),
+            images
+                .iter()
+                .map(|png| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone())))
+                .collect(),
+        );
         self.result = None;
         self.scroll.scroll_to_bottom();
         self.generation += 1;

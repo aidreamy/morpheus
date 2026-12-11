@@ -356,7 +356,18 @@ impl Mapper {
                     },
                 }]
             }
-            Part::Other => Vec::new(),
+            Part::File(file)
+                if self.emit_user
+                    && self
+                        .roles
+                        .get(&file.message_id)
+                        .is_some_and(|role| role == "user") =>
+            {
+                SubagentEvent::user_image_data_url(&file.url)
+                    .into_iter()
+                    .collect()
+            }
+            Part::File(_) | Part::Other => Vec::new(),
         }
     }
 
@@ -723,6 +734,18 @@ mod tests {
             events,
             vec![SubagentEvent::UserMessage {
                 text: "do the thing".to_string()
+            }]
+        );
+        let part = json!({
+            "type": "file", "sessionID": "ses_1", "messageID": "msg_u",
+            "url": "data:image/png;base64,AQID"
+        });
+        let (events, _) = mapper.map(&update(part), "ses_1");
+        assert_eq!(
+            events,
+            vec![SubagentEvent::UserImage {
+                mime_type: "image/png".to_string(),
+                data: "AQID".to_string(),
             }]
         );
     }

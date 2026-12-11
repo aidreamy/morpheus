@@ -500,6 +500,9 @@ pub struct ReasoningPart {
 pub struct FilePart {
     pub filename: String,
     pub mime: String,
+    /// Base64 payload for inline images kept in the display history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data: Option<std::sync::Arc<str>>,
 }
 
 /// A context-compaction status line in the chat: the LLM "Summarizing" box.

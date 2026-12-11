@@ -62,7 +62,7 @@ impl Turn {
 pub(super) enum TurnInput {
     Composer {
         text: String,
-        images: Vec<Vec<u8>>,
+        images: Vec<aiface::connector::ImageBlock>,
         mode: Mode,
         coworker: Option<super::coworkers::DelegatedTurn>,
     },
@@ -142,11 +142,8 @@ impl Chat {
             let mut assembly = config.assembly(selected_mode, context, Some(session_id.clone()));
             // Attached images ride the user turn (transport-only); the harness
             // moves them onto the context manager at loop start.
-            if let TurnInput::Composer { images, .. } = &input {
-                assembly.user_images = images
-                    .iter()
-                    .map(|png| aiface::connector::ImageBlock::png(png))
-                    .collect();
+            if let TurnInput::Composer { images, .. } = &mut input {
+                assembly.user_images = std::mem::take(images);
             }
             assembly
                 .disabled_tools

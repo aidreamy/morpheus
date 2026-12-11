@@ -2383,6 +2383,32 @@ mod tests {
     }
 
     #[test]
+    fn image_only_message_survives_session_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let mut user = make_user_msg("msg-0", "");
+        user.parts = vec![Part::File(crate::types::FilePart {
+            filename: "image.png".into(),
+            mime: "image/png".into(),
+            image_data: Some("AQID".into()),
+        })];
+        let session = make_test_session(
+            "attached-image",
+            "Test Session",
+            vec![user, make_assistant_msg("msg-1", "Hi there!")],
+        );
+
+        store.save_session(&session);
+
+        let loaded = store.load_session(&session.id).unwrap();
+        assert!(matches!(
+            loaded.messages[0].parts.as_slice(),
+            [Part::File(file)]
+                if file.mime == "image/png" && file.image_data.as_deref() == Some("AQID")
+        ));
+    }
+
+    #[test]
     fn every_session_mutation_preserves_the_existing_byte_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(&dir);

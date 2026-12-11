@@ -163,7 +163,7 @@ impl Chat {
                 self.queue.actions = None;
             }
         }
-        self.record_submission(text, cx);
+        self.record_submission(text, &[], cx);
         self.pump_queue(cx);
     }
 

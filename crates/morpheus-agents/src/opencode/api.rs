@@ -167,6 +167,8 @@ pub enum Part {
     Reasoning(ReasoningPart),
     /// A tool call, with its lifecycle state.
     Tool(Box<ToolPart>),
+    /// An attachment carried with a message.
+    File(FilePart),
     /// Anything this client does not model yet.
     #[serde(other)]
     Other,
@@ -180,6 +182,7 @@ impl Part {
             Self::Text(part) => &part.session_id,
             Self::Reasoning(part) => &part.session_id,
             Self::Tool(part) => &part.session_id,
+            Self::File(part) => &part.session_id,
             Self::Other => "",
         }
     }
@@ -191,9 +194,20 @@ impl Part {
             Self::Text(part) => &part.message_id,
             Self::Reasoning(part) => &part.message_id,
             Self::Tool(part) => &part.message_id,
+            Self::File(part) => &part.message_id,
             Self::Other => "",
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FilePart {
+    #[serde(default, rename = "sessionID")]
+    pub session_id: String,
+    #[serde(default, rename = "messageID")]
+    pub message_id: String,
+    #[serde(default)]
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

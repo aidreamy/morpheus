@@ -1257,6 +1257,11 @@ impl PromptView {
     /// or the focused `/agents` pane's own mode while one holds the focus -
     /// the prompt targets that pane, so it must show the mode the pane's
     /// next turn runs under.
+    ///
+    /// `agent_slash_menu` is set when the slash menu is open while a pane
+    /// holds the focus: the footer then carries the way back to the main
+    /// agent's own menu, which is otherwise undiscoverable from the pane's
+    /// command list.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn render(
         &mut self,
@@ -1271,6 +1276,7 @@ impl PromptView {
         provider: &str,
         model_name: &str,
         reasoning: Option<&str>,
+        agent_slash_menu: bool,
         pane: Option<PanePromptInfo<'_>>,
     ) {
         // 6 columns of horizontal chrome: border + 2 padding on each side.
@@ -1554,6 +1560,8 @@ impl PromptView {
         let has_images = !self.attached_images.is_empty();
         let footer_text = if has_images {
             ""
+        } else if agent_slash_menu {
+            "alt+0 main agent"
         } else if pane.is_some() {
             "esc park  ctrl+x stop pane"
         } else if has_conversation {
@@ -2377,6 +2385,7 @@ mod tests {
             "",
             "",
             None,
+            false,
             None,
         );
 
@@ -2431,6 +2440,7 @@ mod tests {
             "",
             "",
             None,
+            false,
             None,
         );
 
@@ -2487,6 +2497,7 @@ mod tests {
             "",
             "",
             None,
+            false,
             None,
         );
 
@@ -2610,6 +2621,7 @@ mod tests {
             "",
             "",
             None,
+            false,
             None,
         );
         for x in 1..area.right() - 1 {
@@ -2638,6 +2650,7 @@ mod tests {
             "",
             "",
             None,
+            false,
             None,
         );
         for x in 1..area.right() - 1 {
@@ -2745,6 +2758,7 @@ mod tests {
             "openrouter",
             "deepseek-ai/deepseek-v4",
             Some("high"),
+            false,
             Some(PanePromptInfo {
                 name: "Kilo",
                 name_styles: &name_styles,
@@ -2815,6 +2829,7 @@ mod tests {
             "openrouter",
             "deepseek-ai/deepseek-v4",
             Some("high"),
+            false,
             Some(PanePromptInfo {
                 name: "Kilo",
                 name_styles: &name_styles,
@@ -2835,6 +2850,66 @@ mod tests {
         assert!(
             !row.contains("openrouter") && !row.contains("deepseek") && !row.contains("high"),
             "nothing served yet, nothing shown: {row:?}"
+        );
+    }
+
+    /// With a pane's slash menu open the footer points back to the main
+    /// agent's menu; without it the footer keeps its normal hint.
+    #[test]
+    fn agent_slash_menu_footer_points_back_to_the_main_agent() {
+        use crate::theme::ThemeRegistry;
+
+        let theme = ThemeRegistry::new().default_theme().clone();
+        let state = AppState::new();
+        let mut view = PromptView::new();
+        view.input = "/".into();
+        view.cursor_pos = 1;
+
+        let area = Rect::new(0, 0, 80, 10);
+        let footer_y = BASE_H + 1 + AGENT_H + CAP_H;
+
+        let mut buf = Buffer::empty(area);
+        view.render(
+            &mut buf,
+            area,
+            &state,
+            state.mode,
+            &theme,
+            &AgentColors::from_theme(&theme),
+            &[],
+            SystemTime::now(),
+            "openrouter",
+            "deepseek-ai/deepseek-v4",
+            Some("high"),
+            false,
+            None,
+        );
+        let plain = row_text(&buf, footer_y, area.width);
+        assert!(
+            !plain.contains("alt+0"),
+            "no pane menu hint without a focused pane's menu: {plain:?}"
+        );
+
+        let mut buf = Buffer::empty(area);
+        view.render(
+            &mut buf,
+            area,
+            &state,
+            state.mode,
+            &theme,
+            &AgentColors::from_theme(&theme),
+            &[],
+            SystemTime::now(),
+            "openrouter",
+            "deepseek-ai/deepseek-v4",
+            Some("high"),
+            true,
+            None,
+        );
+        let hint = row_text(&buf, footer_y, area.width);
+        assert!(
+            hint.contains("alt+0 main agent"),
+            "the pane menu advertises the way back: {hint:?}"
         );
     }
 }

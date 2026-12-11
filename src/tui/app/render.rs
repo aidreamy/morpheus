@@ -1001,6 +1001,18 @@ impl App {
                                 reasoning: info.and_then(|i| i.reasoning.as_deref()),
                             }
                         });
+                        // The menu is serving a focused pane's own command
+                        // list: the prompt footer then tells the user how to
+                        // get back to the main agent's menu (`alt+0`
+                        // unfocuses every pane and restores the morpheus
+                        // set), a switch the pane's list gives no hint of.
+                        let agent_slash_menu = self.slash_menu.visible
+                            && self.slash_menu.source
+                                == crate::ui::slash_menu::Source::Agent
+                            && self
+                                .agents_split
+                                .as_ref()
+                                .is_some_and(|split| split.focused.is_some());
                         self.prompt_view.render(
                             buf,
                             prompt_area,
@@ -1013,6 +1025,7 @@ impl App {
                             provider,
                             model_name,
                             reasoning,
+                            agent_slash_menu,
                             pane_badge,
                         );
                         if avatar_space > 0 && !hide_prompt_and_spinner {

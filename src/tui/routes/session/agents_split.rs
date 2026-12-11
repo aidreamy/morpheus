@@ -173,6 +173,8 @@ pub struct AgentPane {
     /// death, pane hidden/closed, app restart). `None` for a fresh pane and
     /// for the manager pane (which runs morpheus's own loop).
     pub acp_session: Option<morpheus_agents::acp::SessionHandle>,
+    /// Coordination grant for this pane while it is the external manager.
+    pub manager_mcp: Option<Arc<morpheus::mcp_server::ManagerEndpoint>>,
     /// What serves this pane's session, from the ACP config options: the
     /// prompt badge's `(model, reasoning)` pair. Empty until the first
     /// turn (or replay pass) reports it; every report replaces it, so a
@@ -400,6 +402,7 @@ impl AgentPane {
             stop_signal: None,
             session_id: None,
             acp_session: None,
+            manager_mcp: None,
             session_info: None,
             observed_tools: Default::default(),
             model_selection: None,
@@ -724,6 +727,7 @@ impl AgentsSplitState {
         // The pane leaves the screen, so its live session leaves with it: a
         // session never outlives the pane that owns it (the next restore
         // reopens from the persisted binding).
+        pane.manager_mcp = None;
         if let Some(handle) = pane.acp_session.take() {
             handle.shutdown();
         }

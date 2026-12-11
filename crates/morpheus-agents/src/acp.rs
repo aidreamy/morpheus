@@ -80,6 +80,7 @@ use agent_client_protocol::schema::v1::{
     SessionConfigValueId, SessionId, SessionNotification, SetSessionConfigOptionRequest,
     SetSessionModeRequest, StopReason, TextContent, WriteTextFileRequest, WriteTextFileResponse,
 };
+pub use agent_client_protocol::schema::v1::{EnvVariable, McpServer, McpServerStdio};
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, ConnectionTo, Error as AcpError, ErrorCode,
     LineDirection, on_receive_notification, on_receive_request,
@@ -1767,7 +1768,19 @@ pub fn open_session(
     resume: Option<String>,
     cwd: PathBuf,
 ) -> Result<SessionHandle, String> {
-    if super::opencode::is_native(agent) {
+    open_session_with_mcp(agent, resume, cwd, Vec::new())
+}
+
+/// Open a persistent session with client-provided MCP servers. The same
+/// servers are offered when opening, loading, or resuming the session.
+/// A nonempty server list selects ACP even for agents with a native transport.
+pub fn open_session_with_mcp(
+    agent: &str,
+    resume: Option<String>,
+    cwd: PathBuf,
+    mcp_servers: Vec<McpServer>,
+) -> Result<SessionHandle, String> {
+    if mcp_servers.is_empty() && super::opencode::is_native(agent) {
         return super::opencode::open_session(agent, resume, cwd);
     }
     validate_agent(agent)?;
@@ -1787,7 +1800,11 @@ pub fn open_session(
         shutdown: shutdown.clone(),
         closed_reason: closed_reason.clone(),
     };
-    let thread_cwd = cwd.clone();
+    let options = SessionOptions {
+        resume,
+        cwd,
+        mcp_servers,
+    };
     std::thread::Builder::new()
         .name(format!("acp-session-{agent}"))
         .spawn(move || {
@@ -1808,8 +1825,7 @@ pub fn open_session(
             runtime.block_on(run_host_session(
                 launcher,
                 entry,
-                resume,
-                thread_cwd,
+                options,
                 rx,
                 shutdown,
                 closed_reason,
@@ -1828,6 +1844,20 @@ pub(crate) fn open_session_with_transport<T>(
     agent: &str,
     resume: Option<String>,
     cwd: PathBuf,
+) -> SessionHandle
+where
+    T: agent_client_protocol::ConnectTo<agent_client_protocol::Client> + Send + 'static,
+{
+    open_session_with_transport_and_mcp(transport, agent, resume, cwd, Vec::new())
+}
+
+#[cfg(test)]
+pub(crate) fn open_session_with_transport_and_mcp<T>(
+    transport: T,
+    agent: &str,
+    resume: Option<String>,
+    cwd: PathBuf,
+    mcp_servers: Vec<McpServer>,
 ) -> SessionHandle
 where
     T: agent_client_protocol::ConnectTo<agent_client_protocol::Client> + Send + 'static,
@@ -1851,8 +1881,11 @@ where
         runtime.block_on(run_host_session(
             transport,
             entry,
-            resume,
-            cwd,
+            SessionOptions {
+                resume,
+                cwd,
+                mcp_servers,
+            },
             rx,
             shutdown,
             closed_reason,
@@ -1861,19 +1894,29 @@ where
     handle
 }
 
+struct SessionOptions {
+    resume: Option<String>,
+    cwd: PathBuf,
+    mcp_servers: Vec<McpServer>,
+}
+
 /// The supervisor loop: one connection, one session, many turns.
 #[allow(clippy::unwrap_used)]
 async fn run_host_session<T>(
     transport: T,
     entry: Agent,
-    resume: Option<String>,
-    cwd: PathBuf,
+    options: SessionOptions,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HostCommand>,
     shutdown: Arc<AtomicBool>,
     closed_reason: Arc<Mutex<Option<String>>>,
 ) where
     T: agent_client_protocol::ConnectTo<agent_client_protocol::Client> + 'static,
 {
+    let SessionOptions {
+        resume,
+        cwd,
+        mcp_servers,
+    } = options;
     // G22: a missing workspace fails loudly. It cannot fail at `open_session`
     // time (the pin lives in this thread), so record the reason for the first
     // turn instead of leaving it to the generic "session closed" message.
@@ -2159,7 +2202,7 @@ async fn run_host_session<T>(
                 let support = session_resume_support(&init.agent_capabilities);
                 match handshake_step(
                     "session open",
-                    open_or_resume_session(&connection, resume.clone(), &cwd, support),
+                    open_or_resume_session(&connection, resume.clone(), &cwd, support, &mcp_servers),
                 )
                 .await
                 {
@@ -2173,7 +2216,7 @@ async fn run_host_session<T>(
                         .await?;
                         handshake_step(
                             "session open",
-                            open_or_resume_session(&connection, resume, &cwd, support),
+                            open_or_resume_session(&connection, resume, &cwd, support, &mcp_servers),
                         )
                         .await?
                     }
@@ -2920,7 +2963,7 @@ where
             // config options (when the response carries them) fill the
             // config slot without waiting for a notification.
             let support = session_resume_support(&init.agent_capabilities);
-            let open = open_or_resume_session(&connection, session_id, &cwd, support).await?;
+            let open = open_or_resume_session(&connection, session_id, &cwd, support, &[]).await?;
             if let Some(options) = open.config_options {
                 collector
                     .lock()
@@ -3085,16 +3128,17 @@ async fn open_or_resume_session(
     resume: Option<String>,
     cwd: &Path,
     support: SessionResumeSupport,
+    mcp_servers: &[McpServer],
 ) -> Result<SessionOpen, AcpError> {
     // Exhaustive over (resume, support): no `unreachable!()` arm - the
     // `None`-support and no-id cases fall through to `session/new` below.
     match (resume, support) {
         (Some(id), SessionResumeSupport::Resume) => {
             let response = connection
-                .send_request(ResumeSessionRequest::new(
-                    SessionId::new(id.as_str()),
-                    cwd.to_path_buf(),
-                ))
+                .send_request(
+                    ResumeSessionRequest::new(SessionId::new(id.as_str()), cwd.to_path_buf())
+                        .mcp_servers(mcp_servers.to_vec()),
+                )
                 .block_task()
                 .await;
             match response.map(|r: ResumeSessionResponse| (r.config_options, r.modes)) {
@@ -3119,10 +3163,10 @@ async fn open_or_resume_session(
         }
         (Some(id), SessionResumeSupport::Load) => {
             let response = connection
-                .send_request(LoadSessionRequest::new(
-                    SessionId::new(id.as_str()),
-                    cwd.to_path_buf(),
-                ))
+                .send_request(
+                    LoadSessionRequest::new(SessionId::new(id.as_str()), cwd.to_path_buf())
+                        .mcp_servers(mcp_servers.to_vec()),
+                )
                 .block_task()
                 .await;
             match response.map(|r: LoadSessionResponse| (r.config_options, r.modes)) {
@@ -3152,7 +3196,7 @@ async fn open_or_resume_session(
     }
 
     let session = connection
-        .send_request(NewSessionRequest::new(cwd.to_path_buf()))
+        .send_request(NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers.to_vec()))
         .block_task()
         .await
         .map_err(|e| wrap_acp_failure("ACP session/new failed", e))?;
@@ -3853,6 +3897,7 @@ where
                         resume.clone(),
                         &cwd,
                         session_resume_support(&init.agent_capabilities),
+                        &[],
                     ),
                 )
                 .await
@@ -3872,6 +3917,7 @@ where
                                 resume,
                                 &cwd,
                                 session_resume_support(&init.agent_capabilities),
+                                &[],
                             ),
                         )
                         .await?

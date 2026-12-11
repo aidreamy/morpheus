@@ -2146,6 +2146,14 @@ fn spawn_resume_fixture(
     capabilities: agent_client_protocol::schema::v1::AgentCapabilities,
     log: RequestLog,
 ) -> (agent_client_protocol::Channel, tokio::task::JoinHandle<()>) {
+    spawn_resume_fixture_with_mcp(capabilities, log, Vec::new())
+}
+
+fn spawn_resume_fixture_with_mcp(
+    capabilities: agent_client_protocol::schema::v1::AgentCapabilities,
+    log: RequestLog,
+    expected_servers: Vec<super::acp::McpServer>,
+) -> (agent_client_protocol::Channel, tokio::task::JoinHandle<()>) {
     use agent_client_protocol::schema::v1::{
         InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
         NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
@@ -2157,6 +2165,8 @@ fn spawn_resume_fixture(
     let new_log = log.clone();
     let resume_log = log.clone();
     let load_log = log.clone();
+    let new_servers = expected_servers.clone();
+    let resume_servers = expected_servers.clone();
     let agent_task = tokio::spawn(async move {
         let _ = AgentRole
             .builder()
@@ -2175,9 +2185,10 @@ fn spawn_resume_fixture(
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |_request: NewSessionRequest,
+                async move |request: NewSessionRequest,
                             responder: Responder<NewSessionResponse>,
                             _cx| {
+                    assert_eq!(request.mcp_servers, new_servers);
                     new_log.lock().unwrap().push("new".to_string());
                     responder.respond(NewSessionResponse::new(SessionId::new("fresh-1")))
                 },
@@ -2187,6 +2198,7 @@ fn spawn_resume_fixture(
                 async move |request: ResumeSessionRequest,
                             responder: Responder<ResumeSessionResponse>,
                             _cx| {
+                    assert_eq!(request.mcp_servers, resume_servers);
                     resume_log
                         .lock()
                         .unwrap()
@@ -2199,6 +2211,7 @@ fn spawn_resume_fixture(
                 async move |request: LoadSessionRequest,
                             responder: Responder<LoadSessionResponse>,
                             _cx| {
+                    assert_eq!(request.mcp_servers, expected_servers);
                     load_log
                         .lock()
                         .unwrap()
@@ -2219,6 +2232,61 @@ fn spawn_resume_fixture(
             .await;
     });
     (client_side, agent_task)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn manager_mcp_registration_survives_open_load_and_resume() {
+    use super::acp::{McpServer, McpServerStdio, open_session_with_transport_and_mcp};
+    use agent_client_protocol::schema::v1::{
+        AgentCapabilities, SessionCapabilities, SessionResumeCapabilities,
+    };
+    let cwd = std::env::temp_dir();
+    let servers = vec![McpServer::Stdio(
+        McpServerStdio::new("coordination", std::env::current_exe().unwrap())
+            .args(vec!["stdio-fixture".into()]),
+    )];
+    for (caps, resume, expected) in [
+        (AgentCapabilities::new(), None, "new"),
+        (
+            AgentCapabilities::new().load_session(true),
+            Some("saved"),
+            "load:saved",
+        ),
+        (
+            AgentCapabilities::new().session_capabilities(
+                SessionCapabilities::new().resume(SessionResumeCapabilities::new()),
+            ),
+            Some("saved"),
+            "resume:saved",
+        ),
+    ] {
+        let log = RequestLog::default();
+        let (transport, fixture) =
+            spawn_resume_fixture_with_mcp(caps, log.clone(), servers.clone());
+        let live = open_session_with_transport_and_mcp(
+            transport,
+            "gemini",
+            resume.map(str::to_owned),
+            cwd.clone(),
+            servers.clone(),
+        );
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = live
+            .run_turn(
+                "probe".into(),
+                Vec::new(),
+                &[],
+                None,
+                None,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                events,
+            )
+            .await;
+        assert!(!outcome.failed, "{outcome:?}");
+        assert_eq!(log.lock().unwrap().as_slice(), [expected]);
+        live.shutdown();
+        fixture.await.unwrap();
+    }
 }
 
 /// Drive one `run_session` turn against a fixture channel, returning

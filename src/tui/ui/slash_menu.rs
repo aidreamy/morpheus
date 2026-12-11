@@ -200,7 +200,10 @@ impl SlashMenu {
     /// the raw input submits as a plain prompt, exactly as before.
     #[must_use]
     pub fn takes_args(name: &str) -> bool {
-        matches!(name, "worktree" | "wallpaper" | "confidence" | "cwd")
+        matches!(
+            name,
+            "agents" | "worktree" | "wallpaper" | "confidence" | "cwd"
+        )
     }
 
     pub fn check_state(input: &str) -> (bool, String) {

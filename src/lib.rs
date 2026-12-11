@@ -12,6 +12,8 @@ pub mod git;
 pub mod github;
 pub mod harness;
 pub mod mcp;
+#[path = "mcp-server/mod.rs"]
+pub mod mcp_server;
 pub mod models;
 pub mod notification;
 pub mod project;

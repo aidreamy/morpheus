@@ -41,22 +41,24 @@ use crossterm::event::KeyCode;
 /// source keeps the menu's selection, so this is safe to call on every
 /// focus change and probe arrival.
 pub(super) fn sync_slash_source(app: &mut App) {
-    // While a focused pane is still discovering its command list there is
-    // nothing to filter, so `/confidence` is served from the pane itself; the
-    // main agent (no focus) never serves it.
+    // These Morpheus commands are available before the focused pane's ACP
+    // command discovery finishes.
     let pane_focused = app
         .agents_split
         .as_ref()
         .is_some_and(|split| split.focused.is_some());
-    if pane_focused
-        && app
-            .prompt_view
-            .input
-            .split_whitespace()
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("/confidence"))
-    {
-        let commands = [crate::ui::slash_menu::confidence_command_entry()];
+    let mut words = app.prompt_view.input.split_whitespace();
+    let local_command = match words.next() {
+        Some(name) if pane_focused && name.eq_ignore_ascii_case("/confidence") => {
+            Some(crate::ui::slash_menu::confidence_command_entry())
+        }
+        Some("/agents") if words.next() == Some("manager") => {
+            Some(morpheus::commands::Command::Agents.into())
+        }
+        _ => None,
+    };
+    if let Some(command) = local_command {
+        let commands = [command];
         if !slash_lists_equal(&commands, &app.slash_menu.commands) {
             app.slash_menu.set_agent_commands(commands.into());
         }
@@ -1773,6 +1775,19 @@ impl App {
         // by it), so it is computed for EVERY pane, not just the manager.
         let pane_registry_id = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.pane_registry_id(pane));
+        let external_manager = either_split(&self.agents_split, &self.parked_agents_split)
+            .and_then(|split| split.panes.get(pane))
+            .is_some_and(|pane| pane.manager_mcp.is_some());
+        if from_agent && external_manager {
+            if let Some(label) = &pane_registry_id {
+                morpheus::harness::agent_coworkers::fail_serving(
+                    label,
+                    "The external manager takes instructions from the user.".into(),
+                );
+                self.wake_main_agent_with_reports(None);
+            }
+            return;
+        }
         let own_registry_id = if is_manager_pane {
             pane_registry_id.clone()
         } else {
@@ -2165,22 +2180,19 @@ impl App {
             };
             let input = assemble_turn_input(
                 carried_block,
-                morpheus::harness::agent_coworkers::take_preamble(coworker_identity),
+                (!external_manager)
+                    .then(|| morpheus::harness::agent_coworkers::take_preamble(coworker_identity))
+                    .flatten(),
                 msg,
             );
-            // The permission channel rides the MODE (the split's Yolo
-            // contract): a non-Yolo mode makes this turn's
-            // `session/request_permission` requests surface on the pane's
-            // permission box and await the user's pick; Yolo keeps the
-            // headless auto-approve. Manager counts as Yolo here too: its
-            // guardrails auto-allow everything beyond its own deny-lists,
-            // so no request can ever be emitted. The pane state holds the
-            // ONLY sender (the box's answer reaches the turn through it);
-            // the receiver goes into the turn.
-            let permission_rx = if !matches!(
-                own_mode,
-                morpheus::harness::Mode::Yolo | morpheus::harness::Mode::Manager
-            ) {
+            // External managers always forward ACP permission requests to
+            // the pane dialog. Worker turns keep the pane mode's existing
+            // approval behavior.
+            let permission_rx = if external_manager
+                || !matches!(
+                    own_mode,
+                    morpheus::harness::Mode::Yolo | morpheus::harness::Mode::Manager
+                ) {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 if let Some(split) =
                     either_split_mut(&mut self.agents_split, &mut self.parked_agents_split)
@@ -2223,7 +2235,22 @@ impl App {
                 {
                     stale.shutdown();
                 }
-                match morpheus_agents::acp::open_session(&agent, resume.clone(), cwd.clone()) {
+                let registration = either_split(&self.agents_split, &self.parked_agents_split)
+                    .and_then(|split| split.panes.get(pane))
+                    .and_then(|pane| pane.manager_mcp.as_ref())
+                    .map(|endpoint| endpoint.registration())
+                    .transpose();
+                let opened = registration
+                    .map_err(|error| format!("Could not configure manager MCP: {error}"))
+                    .and_then(|server| {
+                        morpheus_agents::acp::open_session_with_mcp(
+                            &agent,
+                            resume.clone(),
+                            cwd.clone(),
+                            server.into_iter().collect(),
+                        )
+                    });
+                match opened {
                     Ok(handle) => {
                         if let Some(p) =
                             either_split_mut(&mut self.agents_split, &mut self.parked_agents_split)

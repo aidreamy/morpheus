@@ -1364,6 +1364,76 @@ impl App {
         });
     }
 
+    fn select_external_manager(&mut self, args: &str) -> Result<String, String> {
+        use crate::routes::session::agents_split::MANAGER_LABEL;
+        use morpheus::harness::agent_coworkers::CoworkerRegistry;
+        use morpheus::mcp_server::ManagerEndpoint;
+
+        let usage = "Usage: /agents manager <pane> or /agents manager off";
+        let mut args = args.split_whitespace();
+        let (Some("manager"), Some(label), None) = (args.next(), args.next(), args.next()) else {
+            return Err(usage.into());
+        };
+        let split = self.agents_split.as_mut().ok_or("Open /agents first.")?;
+        let current = split
+            .panes
+            .iter()
+            .position(|pane| pane.manager_mcp.is_some());
+        let target = if label == "off" {
+            None
+        } else {
+            let index = (0..split.panes.len())
+                .find(|&index| split.pane_registry_id(index).as_deref() == Some(label))
+                .ok_or_else(|| format!("Unknown agent pane '{label}'."))?;
+            if split.panes[index].agent == MANAGER_LABEL {
+                return Err("Select an external agent pane, or use 'off'.".into());
+            }
+            Some(index)
+        };
+        if current != target {
+            for index in current.into_iter().chain(target) {
+                let pane = &split.panes[index];
+                if pane.running || pane.rehydrating {
+                    return Err(
+                        "Wait for the pane to finish or stop its turn before changing the manager."
+                            .into(),
+                    );
+                }
+            }
+            let endpoint = target
+                .map(|index| {
+                    ManagerEndpoint::bind(
+                        &self.tokio_handle,
+                        CoworkerRegistry::current(),
+                        split.panes[index].id,
+                    )
+                    .map(std::sync::Arc::new)
+                })
+                .transpose()
+                .map_err(|error| format!("Could not start manager MCP: {error}"))?;
+
+            for index in current.into_iter().chain(target) {
+                let pane = &mut split.panes[index];
+                if let Some(session) = pane.acp_session.take() {
+                    session.shutdown();
+                }
+                pane.manager_mcp = None;
+            }
+            if let Some(index) = target {
+                split.panes[index].manager_mcp = endpoint;
+            }
+        }
+        Ok(if let Some(index) = target {
+            if split.focused != Some(index) {
+                split.maximized = None;
+            }
+            split.focused = Some(index);
+            format!("{label} is the external manager for this split.")
+        } else {
+            "External manager disabled.".into()
+        })
+    }
+
     /// Execute one slash command from the menu, routed by the command's
     /// DECLARED SCOPE (`morpheus::commands`) and, for an
     /// Agent-scoped one, by the focused `/agents` pane:
@@ -1430,6 +1500,27 @@ impl App {
         } else if cmd.name == "models" {
             self.open_model_dialog();
         } else if cmd.name == "agents" {
+            let tail = crate::ui::slash_menu::SlashMenu::command_arg_tail(
+                &self.prompt_view.input,
+                "agents",
+            );
+            if let Some(tail) = tail.as_deref().filter(|tail| !tail.trim().is_empty()) {
+                let result = self.select_external_manager(tail);
+                use crate::ui::toast::{ToastOptions, ToastVariant};
+                let (message, variant) = match result {
+                    Ok(message) => (message, ToastVariant::Info),
+                    Err(message) => (message, ToastVariant::Warning),
+                };
+                self.toast_state.show(ToastOptions {
+                    title: Some("External manager".into()),
+                    message,
+                    variant,
+                    duration_ms: 4000,
+                });
+                self.slash_menu.visible = false;
+                self.prompt_view.clear_all();
+                return;
+            }
             // Openable ANY time - including while the main loop streams:
             // the split is an overlay of the SAME session, the loop keeps
             // running behind it (its spinner, queues and stop wiring are

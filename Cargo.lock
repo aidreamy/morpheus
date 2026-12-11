@@ -7193,6 +7193,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sherpa-onnx",
+ "subtle",
  "tar",
  "tempfile",
  "thiserror 2.0.21",

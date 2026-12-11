@@ -216,16 +216,17 @@ features = [
 version = "1"
 features = ["derive", "rc"]
 
-# `server` is intentionally absent: Morpheus only *consumes* MCP servers, so
-# the server half of rmcp (schemars, uuid, pastey, async-rw transport) is only
-# needed by the fake servers in `src/mcp/test/`. It is re-enabled from
-# dev-dependencies below, which keeps it out of the release binary.
+[dependencies.subtle]
+version = "2.6"
+
 [dependencies.rmcp]
 version = "3.2.0"
 features = [
   "client",
+  "server",
   "transport-child-process",
   "transport-streamable-http-client-reqwest",
+  "transport-io",
 ]
 default-features = false
 
@@ -273,11 +274,6 @@ version = "0.18"
 # ---
 [dev-dependencies]
 parking_lot = "0.12"
-
-# The MCP integration tests stand up in-process rmcp servers
-# (`src/mcp/test/manager_support.rs`), so only test builds need `server`.
-# Features unify with the client-only normal dependency above.
-rmcp = { version = "3.2.0", default-features = false, features = ["server"] }
 
 # In-process loopback TLS fixture for the telemetry transport tests (no
 # external process, no Python, no openssl CLI).

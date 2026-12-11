@@ -35,7 +35,7 @@ Type `/` to open the command menu and keep typing to filter it.
 | `/issues` | Issue and review metrics dashboard for the current project. |
 | `/tools` | Enable or disable internal tools. |
 | `/toolcall` | How tool calls are sent: native structured calls, or inline JSON text. |
-| `/agents` | Split the chat into agent panes. |
+| `/agents` | Split the chat into agent panes. Use `/agents manager <pane>` to give an external pane coordination tools. |
 | `/worktree` | Bind the current agent to a git worktree: `add <branch>`, `add <path> <branch>`, `list`, `exit`. |
 | `/cwd` | Panes only: move the focused agent pane to any directory: `/cwd <path>`, `/cwd reset`, or bare `/cwd` to report. Relative paths resolve from the pane's current directory and it outranks the worktree pin. |
 | `/compact` | Compact the context now instead of waiting for the automatic threshold. |
@@ -53,6 +53,22 @@ Type `/` to open the command menu and keep typing to filter it.
 With an `/agents` split open, the focused pane serves its own command list (the
 external agent's native commands); the Morpheus commands above apply to the main
 agent and to app-wide state.
+
+## External coordination preview
+
+Open `/agents` and select an external agent and at least one worker. Enter
+`/agents manager <pane>` using the pane label, such as `opencode` or `devin#2`,
+then send the task to that pane. It opens through ACP and receives three MCP
+tools to list workers, delegate work, and read reports by receipt. Give the
+manager its instructions directly. ACP passes its permission requests to the
+usual pane dialog. Pending receipts and unread reports stay available.
+Completed receipts can expire after the manager reads the report and accepts
+more work.
+
+The selection applies to the live split. Use `/agents manager off` to revoke
+access and return the pane to its normal backend. Worker turns that already
+started can finish. Closing the split or removing the manager pane also
+revokes access. A new application process starts without an external manager.
 
 ## Issues dashboard
 

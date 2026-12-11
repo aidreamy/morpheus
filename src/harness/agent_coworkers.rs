@@ -59,6 +59,8 @@ pub const MAIN: &str = "main";
 /// coworker, at any split position) as a requester tag.
 pub const MANAGER: &str = "manager";
 
+const EXTERNAL_MANAGER: &str = "external_manager";
+
 /// One addressable coworker of the `/agents` split, as the harness sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCoworkerDescriptor {
@@ -442,6 +444,13 @@ tokio::task_local! {
 }
 
 impl CoworkerRegistry {
+    pub fn current() -> Self {
+        static REGISTRY: OnceLock<CoworkerRegistry> = OnceLock::new();
+        CHAT_REGISTRY
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| REGISTRY.get_or_init(Self::default).clone())
+    }
+
     pub fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
         CHAT_REGISTRY.sync_scope(self.clone(), f)
     }
@@ -462,6 +471,25 @@ impl CoworkerRegistry {
         self.dispatch.notify_one();
     }
 
+    pub(crate) fn delegate_from_external_manager(
+        &self,
+        manager_id: u64,
+        pane_id: u64,
+        input: &str,
+    ) -> Result<EnqueueHandle, String> {
+        self.scope(|| {
+            enqueue_request(
+                RequestTarget::External {
+                    manager_id,
+                    pane_id,
+                },
+                input,
+                EXTERNAL_MANAGER,
+                ReplyMode::Wait,
+            )
+        })
+    }
+
     /// Labels can change while a sibling pane starts or closes. Resolve the
     /// serving request by the identity of the pane that actually ran it.
     pub fn complete(&self, coworker_id: u64, report: AgentCoworkerReport) {
@@ -479,15 +507,7 @@ impl CoworkerRegistry {
 }
 
 fn registry() -> Arc<Mutex<RegistryState>> {
-    static REGISTRY: OnceLock<CoworkerRegistry> = OnceLock::new();
-    CHAT_REGISTRY
-        .try_with(|registry| registry.state.clone())
-        .unwrap_or_else(|_| {
-            REGISTRY
-                .get_or_init(CoworkerRegistry::default)
-                .state
-                .clone()
-        })
+    CoworkerRegistry::current().state
 }
 
 /// The actionable failure a requester receives when the coworker it addressed
@@ -741,19 +761,58 @@ pub fn enqueue(
     requester: &'static str,
     mode: ReplyMode,
 ) -> Result<EnqueueHandle, String> {
+    enqueue_request(RequestTarget::Label(coworker), text, requester, mode)
+}
+
+enum RequestTarget<'a> {
+    Label(&'a str),
+    External { manager_id: u64, pane_id: u64 },
+}
+
+fn enqueue_request(
+    target: RequestTarget<'_>,
+    text: &str,
+    requester: &'static str,
+    mode: ReplyMode,
+) -> Result<EnqueueHandle, String> {
     let registry = registry();
     let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let target = state
-        .coworkers
-        .iter()
-        .find(|p| p.id == coworker)
-        .map(|p| (p.coworker_id, p.is_manager));
-    let Some((target_coworker_id, target_is_manager)) = target else {
-        let known: Vec<&str> = state.coworkers.iter().map(|p| p.id.as_str()).collect();
-        return Err(format!(
-            "no pane '{coworker}' in this session's /agents split; known panes: {known:?}"
-        ));
+    let target = match target {
+        RequestTarget::Label(label) => state
+            .coworkers
+            .iter()
+            .find(|pane| pane.id == label)
+            .ok_or_else(|| {
+                let known: Vec<&str> = state.coworkers.iter().map(|p| p.id.as_str()).collect();
+                format!("no pane '{label}' in this session's /agents split; known panes: {known:?}")
+            })?,
+        RequestTarget::External {
+            manager_id,
+            pane_id,
+        } => {
+            if !state
+                .coworkers
+                .iter()
+                .any(|pane| pane.coworker_id == manager_id)
+            {
+                return Err("The manager pane is no longer in this workspace.".into());
+            }
+            if pane_id == manager_id {
+                return Err("A manager cannot delegate to its own pane.".into());
+            }
+            state
+                .coworkers
+                .iter()
+                .find(|pane| pane.coworker_id == pane_id)
+                .ok_or_else(|| {
+                    "The target pane is no longer in this workspace. Refresh agents_list."
+                        .to_string()
+                })?
+        }
     };
+    let coworker = target.id.clone();
+    let target_coworker_id = target.coworker_id;
+    let target_is_manager = target.is_manager;
     // Mutual-deadlock guard: a morpheus coworker runs a MANAGER loop, and a manager
     // turn cannot end while it waits on another coworker. A `Wait` call between
     // morpheus coworkers can therefore deadlock (self on the same id, or two managers
@@ -775,9 +834,10 @@ pub fn enqueue(
         ));
     }
     state.next_id += 1;
+    let request_id = format!("pane-{}", state.next_id);
     let request = AgentCoworkerRequest {
-        id: format!("pane-{}", state.next_id),
-        coworker: coworker.to_string(),
+        id: request_id.clone(),
+        coworker: coworker.clone(),
         coworker_id: target_coworker_id,
         text: text.to_string(),
         requester,
@@ -795,17 +855,12 @@ pub fn enqueue(
     }
     state
         .queues
-        .entry(coworker.to_string())
+        .entry(coworker)
         .or_default()
         .push_back(request);
     let _ = CHAT_REGISTRY.try_with(CoworkerRegistry::wake_dispatch);
     Ok(EnqueueHandle {
-        request_id: state
-            .queues
-            .get(coworker)
-            .and_then(|q| q.back())
-            .map(|r| r.id.clone())
-            .unwrap_or_default(),
+        request_id,
         // The target's identity, for callers that must qualify a later
         // report by identity (the wait-mode inline `report_block`).
         coworker_id: target_coworker_id,
@@ -914,6 +969,9 @@ fn resolve_request(
     } else {
         report
     };
+    if request.requester == EXTERNAL_MANAGER {
+        return;
+    }
     state.deliveries.push(AgentCoworkerDelivery {
         coworker: coworker.to_string(),
         coworker_id: request.coworker_id,

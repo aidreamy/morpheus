@@ -31,8 +31,31 @@ use app::App;
 use cli::style::Palette;
 use dotenvy::dotenv;
 
+fn main() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(morpheus::mcp_server::STDIO_COMMAND))
+    {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .and_then(|runtime| {
+                let result = runtime.block_on(morpheus::mcp_server::forward_stdio());
+                // Tokio's stdin reader can still be blocked after the host
+                // revokes the MCP connection.
+                runtime.shutdown_background();
+                result
+            });
+        if let Err(error) = result {
+            eprintln!("morpheus: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let invocation = match cli::parse(std::env::args_os().skip(1)) {
         Ok(invocation) => invocation,
         Err(error) => {

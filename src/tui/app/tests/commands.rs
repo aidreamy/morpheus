@@ -10,6 +10,39 @@ fn slash_cmd(name: &str) -> crate::ui::slash_menu::SlashCommand {
 }
 
 #[tokio::test]
+async fn manager_mcp_slash_command_selects_and_revokes_one_pane() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: "claude".into(),
+        instances: 2,
+    }]);
+
+    for (command, manager) in [
+        ("/agents manager claude#2", Some(1)),
+        ("/agents manager claude#1", Some(0)),
+        ("/agents manager off", None),
+    ] {
+        app.prompt_view.input = command.into();
+        app.slash_menu_refresh();
+        let command = app.slash_menu.get_selected_command().unwrap().clone();
+        assert_eq!(command.name, "agents");
+        app.run_slash_command(&command);
+        let managers: Vec<_> = app
+            .agents_split
+            .as_ref()
+            .unwrap()
+            .panes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pane)| pane.manager_mcp.is_some().then_some(index))
+            .collect();
+        assert_eq!(managers, manager.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[tokio::test]
 async fn confidence_picker_updates_the_focused_external_model() {
     use morpheus::agent_profiles::Confidence;
     let _guard = HOME_LOCK.lock();

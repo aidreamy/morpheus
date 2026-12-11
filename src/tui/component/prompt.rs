@@ -345,23 +345,27 @@ fn control_band_button_rects(area: Rect) -> [Option<(ControlBandButton, Rect)>; 
     slots
 }
 
-/// Whether a cell lies on the band's footprint: the band's own inset span
-/// anchored on the prompt box's top edge, tall enough for the FOCUSED
-/// height. Testing the focused footprint rather than the drawn one keeps
-/// the band from dropping out from under the cursor as it shrinks back to
-/// its resting height. One source of truth for the band's render and for
-/// the app's geometry (`App::prompt_band_h`).
+/// Whether a cell lies on the band's hover trigger: the band's own inset
+/// span anchored on the prompt box's top edge, but only its RESTING row.
+///
+/// The band grows upward to [`CONTROL_BAND_FOCUS_H`] while hovered, but its
+/// hover trigger stays on the single resting row so it can never reach into
+/// the row above it - that row is owned by the scroll-to-bottom pill (and
+/// other layers stacked above the prompt) and claiming it here made the band
+/// swallow the pill's hover, expand, and push the pill away in an endless
+/// loop that made the pill unclickable. One source of truth for the band's
+/// render and for the app's geometry (`App::prompt_band_h`).
 pub(crate) fn control_band_contains(area: Rect, x: u16, y: u16) -> bool {
     let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
     if area.height == 0 || width < 8 {
         return false;
     }
-    area.y.checked_sub(CONTROL_BAND_FOCUS_H).is_some_and(|top| {
+    area.y.checked_sub(CONTROL_BAND_H).is_some_and(|top| {
         Rect::new(
             area.x + CONTROL_BAND_INSET,
             top,
             width,
-            CONTROL_BAND_FOCUS_H,
+            CONTROL_BAND_H,
         )
         .contains((x, y).into())
     })

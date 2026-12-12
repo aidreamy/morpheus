@@ -1230,7 +1230,11 @@ impl Tools for MorpheusTools {
                 // log (see `truncate`). The TUI already received the full
                 // output as a live stream above, so the user is unaffected.
                 let truncated = truncate_tool_output(&output);
-                Ok(truncated.text)
+                if truncated.text.trim().is_empty() {
+                    Ok("Command finished with no output.".to_string())
+                } else {
+                    Ok(truncated.text)
+                }
             }
 
             "fs_read" => {

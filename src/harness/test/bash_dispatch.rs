@@ -80,6 +80,23 @@ async fn bash_run_exit_code_zero_not_included() {
 }
 
 #[tokio::test]
+async fn bash_run_empty_output_is_annotated() {
+    let tools = make_tools();
+    let result = tools
+        .dispatch("bash_run", json!({"command": "exit 0"}))
+        .await
+        .unwrap();
+    assert!(
+        !result.trim().is_empty(),
+        "empty bash output must never reach the model as a zero-byte result"
+    );
+    assert!(
+        result.contains("no output"),
+        "expected an explicit no-output note, got: {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn bash_run_command_not_found() {
     let tools = make_tools();
     let result = tools

@@ -80,6 +80,28 @@ fn tool_call_and_result_render_native_chain() {
 }
 
 #[test]
+fn empty_tool_results_never_render_as_zero_byte_messages() {
+    let mut cm = cm(10_000);
+    cm.add_user("run it");
+    cm.add_tool_call("call-1", "bash_run", r#"{"command":"exit 0"}"#);
+    cm.add_tool_result("call-1", "  \n");
+    let msgs = cm.build_messages("");
+    let tool = msgs
+        .iter()
+        .find(|message| message.role == "tool")
+        .expect("the tool result must be rendered");
+    let content = tool.content.as_deref().unwrap_or_default();
+    assert!(
+        !content.trim().is_empty(),
+        "empty tool results must never reach the model as zero-byte messages"
+    );
+    assert!(
+        content.contains("no output"),
+        "expected an explicit no-output note, got: {content:?}"
+    );
+}
+
+#[test]
 fn tool_call_thinking_blocks_round_trip_through_messages() {
     use aiface::connector::ClaudeThinkingBlock;
     let mut cm = cm(10_000);

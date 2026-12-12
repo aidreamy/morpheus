@@ -640,6 +640,14 @@ fn masked_tool_result(id: u64) -> String {
     )
 }
 
+fn tool_result_text(content: &str) -> &str {
+    if content.trim().is_empty() {
+        "(no output was produced)"
+    } else {
+        content
+    }
+}
+
 /// Append a Markdown section to the transcript buffer: heading, blank line,
 /// body, blank line. Adjacent sections stay visually separated.
 fn push_section(out: &mut String, heading: &str, body: &str) {
@@ -2083,7 +2091,7 @@ impl ContextManager {
                     if self.masked.contains(id) {
                         messages.push(tool_result_message(call_id, &masked_tool_result(*id)));
                     } else if images.is_empty() {
-                        messages.push(tool_result_message(call_id, content));
+                        messages.push(tool_result_message(call_id, tool_result_text(content)));
                     } else if !self.vision_enabled {
                         // Text-only model: its own capability gate omitted the
                         // capture tool, but history can still hold an earlier

@@ -125,8 +125,9 @@ fn render(list: &TodoList) -> Option<String> {
     }
     let mut out = String::from(
         "## Tool TODOs\n\
-         This protected block always shows the current plan. Update it with \
-         plan_todo_write (send the full list with the updated statuses).\n",
+         This protected block mirrors the current plan automatically. It is NOT a \
+         request to call plan_todo_write: do that only when the plan actually \
+         changes (a task starts, completes or is cancelled).\n",
     );
     for item in &list.items {
         let mut line = format!("- [{}] {}", status_marker(item.status), item.description);

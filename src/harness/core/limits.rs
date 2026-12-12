@@ -125,6 +125,22 @@ pub(super) const LOOP_DETECTION_MAX_REPEATS: usize = 5;
 /// detector or `MAX_ITERATIONS`.
 pub(super) const REPETITION_MAX_IDENTICAL: usize = 2;
 
+/// No-op plan churn: how many CONSECUTIVE identical `plan_*` writes (same
+/// tool, same arguments) are tolerated before the harness steers the model.
+/// A model stuck rewriting the same plan without acting (observed in the
+/// field: dozens of identical `plan_todo_write` calls with no reads or
+/// edits in between) would otherwise burn the whole iteration budget, since
+/// the exact tool-interaction window is diluted by the occasional real call.
+/// Two identical rewrites can be legitimate bookkeeping; the third is churn.
+pub(super) const PLAN_CHURN_NUDGE_AFTER: usize = 2;
+
+/// No-op plan churn stop bound: after this many consecutive identical plan
+/// writes the loop stops visibly (Toast + Done) instead of looping to
+/// `MAX_ITERATIONS`. One steering nudge is granted first
+/// ([`PLAN_CHURN_NUDGE_AFTER`]); a model that ignores it has provably failed
+/// to break the attractor.
+pub(super) const PLAN_CHURN_STOP_AFTER: usize = 5;
+
 /// Minimum length of normalized text eligible for repetition detection.
 /// Short texts are skipped: a tiny generic reply ("ok", "done.") carries too
 /// little signal to prove the model is stuck and is cheap to re-send anyway.

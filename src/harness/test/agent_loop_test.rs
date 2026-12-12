@@ -220,6 +220,83 @@ async fn loop_detection_stops_repeated_identical_tool_calls() {
     );
 }
 
+// ── No-op plan churn ──────────────────────────────────────────────────────
+//
+// A model can get stuck rewriting the SAME plan instead of acting: dozens of
+// byte-identical `plan_todo_write` calls with no work in between. The
+// exact-signature loop detector eventually catches it, but only after the
+// interleaved real calls dilute its window. The dedicated plan-churn guard
+// steers once, then stops visibly, well before the 10-iteration window.
+#[tokio::test]
+async fn repeated_identical_plan_writes_are_steered_then_stopped() {
+    let plan_call = r#"{"name": "plan_todo_write", "arguments": {"todos": [{"description": "do it", "status": "in_progress"}]}}"#;
+    let streams: Vec<Result<Vec<&str>, &str>> = (0..12).map(|_| Ok(vec![plan_call])).collect();
+    let mut h = Harness::new_test()
+        .with_test_tool(
+            "plan_todo_write",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "todos": { "type": "array" } },
+                "required": ["todos"]
+            }),
+        )
+        .with_mock_streams(streams);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+    let stop_signal = Arc::new(AtomicBool::new(false));
+
+    let handle = tokio::spawn(async move {
+        h.run_agent_loop("write the plan over and over", tx, answer_rx, perm_rx, stop_signal)
+            .await;
+    });
+
+    let mut events = Vec::new();
+    let timeout = tokio::time::Duration::from_secs(8);
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        match tokio::time::timeout(tokio::time::Duration::from_millis(100), rx.recv()).await {
+            Ok(Some(event)) => {
+                let is_done = matches!(
+                    event,
+                    HarnessEvent::Done { .. }
+                        | HarnessEvent::Stopped { .. }
+                        | HarnessEvent::Error { .. }
+                );
+                events.push(event);
+                if is_done {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+    handle.abort();
+
+    let tool_calls = events
+        .iter()
+        .filter(|e| matches!(e, HarnessEvent::ToolCall { .. }))
+        .count();
+    assert!(
+        tool_calls <= 7,
+        "plan churn must stop well before the 10-iteration loop window, got {tool_calls} calls"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::Toast { message, .. } if message.contains("same plan")
+        )),
+        "plan churn must surface a Toast explaining the steering/stop"
+    );
+    assert!(
+        matches!(events.last(), Some(HarnessEvent::Done { .. })),
+        "plan churn must end with Done, got {:?}",
+        events.last()
+    );
+}
+
 // ── Guardrail denials are VISIBLE conversation turns ──────────────────────
 //
 // A Build-mode denial (e.g. computer_control with pixel coordinates) skips

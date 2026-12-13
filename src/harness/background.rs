@@ -1,22 +1,9 @@
-//! Registry of BACKGROUND sub-agent tasks spawned by `subagent_call`
-//! (background is the default; nested/pane loops stay foreground).
-//!
-//! The registry lives for the process so tasks can survive a turn. Each
-//! task belongs to the session that registered it. The frontends build a fresh
-//! [`Harness`](super::core::Harness) for every turn, while a background
-//! sub-agent outlives the turn that spawned it - a per-harness registry
-//! would lose every task the moment the spawning loop ends. Completion
-//! records are written by the sub-agent's own thread/task (never by a
-//! watcher awaited on the spawning runtime, which may be gone by the time a
-//! task finishes), and delivery to the model is split in two halves:
-//!
-//! - **Push**: the top-level agent loop drains undelivered completion
-//!   notifications at the start of every iteration and injects each as an
-//!   explicitly-marked automated turn ([`take_ready_notifications`]).
-//! - **Poll**: the `subagent_status` harness tool reads the registry
-//!   directly ([`status_report`]).
+//! Background sub-agent tasks live across turns. A session owns top-level
+//! calls, and each internal task owns the calls made by its own harness.
+//! Only the immediate owner can poll or receive a task's report.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Status of a background task.
@@ -41,13 +28,50 @@ impl BackgroundStatus {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    Unscoped,
+    Loop(u64),
+    Session(String),
+    Task(String),
+}
+
+impl Owner {
+    pub(crate) fn new_loop() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self::Loop(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+pub(crate) struct RegisteredTask {
+    pub(crate) id: String,
+    pub(crate) stop: Arc<AtomicBool>,
+}
+
+impl RegisteredTask {
+    pub(crate) fn receipt(&self, agent: &str) -> String {
+        serde_json::json!({
+            "output": format!(
+                "Background sub-agent '{agent}' spawned (task_id: {}). Its final report \
+                 will arrive as an [automated notification]. Use subagent_status to check progress.",
+                self.id
+            ),
+            "stop_reason": "spawned",
+            "task_id": self.id,
+        })
+        .to_string()
+    }
+}
+
+static COMPLETED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// One background task's lifecycle record.
 #[derive(Debug)]
 struct BackgroundTask {
     id: String,
     agent: String,
-    /// Stable chat ID across turns, or the default session for unscoped callers.
-    session: Option<String>,
+    owner: Owner,
+    stop: Arc<AtomicBool>,
     /// Routing identity of the `subagent_call` that spawned this task (the
     /// per-call ref the TUI bound the window with at `ToolCall` time). The
     /// completion notification carries it back so the report lands in ITS
@@ -110,55 +134,93 @@ fn now_ms() -> u64 {
 /// monotonic per process). Called at spawn time, so the task is visible as
 /// `running` from the moment the `subagent_call` acknowledgment returns.
 ///
-/// Prunes the oldest FINISHED tasks past [`MAX_TASKS`]. Three tasks are
-/// never pruned: RUNNING ones (their completion has not happened yet) and
-/// finished ones whose notification is still undelivered (pruning would
-/// silently drop the push). Only fully-delivered finished tasks are reclaim
-/// candidates.
+/// Only finished tasks with a delivered report are eligible for pruning.
 pub fn register(agent: &str, input_preview: &str, call_ref: Option<String>) -> String {
-    register_for_session(None, agent, input_preview, call_ref)
+    register_for_owner(&Owner::Unscoped, agent, input_preview, call_ref).id
 }
 
-pub(crate) fn register_for_session(
-    session: Option<&str>,
+pub(crate) fn register_for_owner(
+    owner: &Owner,
     agent: &str,
     input_preview: &str,
     call_ref: Option<String>,
-) -> String {
+) -> RegisteredTask {
+    registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .register(owner, agent, input_preview, call_ref)
+}
+
+pub(crate) fn register_external(
+    owner: &Owner,
+    agent: &str,
+    input_preview: &str,
+    call_ref: Option<String>,
+    continue_session: bool,
+) -> Result<RegisteredTask, String> {
     let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
-    state.next_id += 1;
-    let id = format!("bg-{}", state.next_id);
-    state.tasks.push(BackgroundTask {
-        id: id.clone(),
-        agent: agent.to_string(),
-        session: session.map(str::to_owned),
-        call_ref,
-        input_preview: truncate_head(input_preview, INPUT_PREVIEW_CHARS),
-        status: BackgroundStatus::Running,
-        started_ms: now_ms(),
-        finished_ms: None,
-        output: None,
-        error: None,
-        notified: false,
-    });
-    if state.tasks.len() > MAX_TASKS {
-        // Oldest finished first. `excess` is at most 1 per registration and
-        // the scan stops at it, so this stays O(n) and only touches
-        // reclaimable (finished + already-notified) tasks.
-        let excess = state.tasks.len() - MAX_TASKS;
-        let mut pruned = 0usize;
-        state.tasks.retain(|t| {
-            if pruned >= excess {
-                return true;
-            }
-            if t.status != BackgroundStatus::Running && t.notified {
-                pruned += 1;
-                return false;
-            }
-            true
-        });
+    if continue_session && let Some(task) = state.running_task(owner, agent) {
+        return Err(format!(
+            "agent '{agent}' already has a background task running ({}). \
+             Wait for it to finish (subagent_status), or spawn with \
+             continue_session: false for an independent session.",
+            task.id,
+        ));
     }
-    id
+    Ok(state.register(owner, agent, input_preview, call_ref))
+}
+
+impl RegistryState {
+    fn register(
+        &mut self,
+        owner: &Owner,
+        agent: &str,
+        input_preview: &str,
+        call_ref: Option<String>,
+    ) -> RegisteredTask {
+        self.next_id += 1;
+        let id = format!("bg-{}", self.next_id);
+        let cancelled = matches!(owner, Owner::Task(parent) if self.tasks.iter().any(|task| {
+            task.id == *parent && task.stop.load(Ordering::Relaxed)
+        }));
+        let stop = Arc::new(AtomicBool::new(cancelled));
+        self.tasks.push(BackgroundTask {
+            id: id.clone(),
+            agent: agent.to_string(),
+            owner: owner.clone(),
+            stop: stop.clone(),
+            call_ref,
+            input_preview: truncate_head(input_preview, INPUT_PREVIEW_CHARS),
+            status: BackgroundStatus::Running,
+            started_ms: now_ms(),
+            finished_ms: None,
+            output: None,
+            error: None,
+            notified: false,
+        });
+        if self.tasks.len() > MAX_TASKS {
+            // Reclaim the oldest reports already delivered to their owner.
+            let excess = self.tasks.len() - MAX_TASKS;
+            let mut pruned = 0usize;
+            self.tasks.retain(|t| {
+                if pruned >= excess {
+                    return true;
+                }
+                if t.status != BackgroundStatus::Running && t.notified {
+                    pruned += 1;
+                    return false;
+                }
+                true
+            });
+        }
+        RegisteredTask { id, stop }
+    }
+
+    fn running_task(&self, owner: &Owner, agent: &str) -> Option<&BackgroundTask> {
+        self.tasks.iter().find(|task| {
+            &task.owner == owner && task.agent == agent && task.status == BackgroundStatus::Running
+        })
+    }
 }
 
 /// The id of a RUNNING background task for `agent`, when one exists.
@@ -167,36 +229,97 @@ pub(crate) fn register_for_session(
 /// second spawn for the same agent while one is running must not resume the
 /// SAME remote session (two interleaved turns in one session).
 pub fn running_task_for(agent: &str) -> Option<String> {
-    running_task_for_session(None, agent)
+    running_task_for_owner(&Owner::Unscoped, agent)
 }
 
-pub(crate) fn running_task_for_session(session: Option<&str>, agent: &str) -> Option<String> {
-    let state = registry().lock().unwrap_or_else(|p| p.into_inner());
-    state
-        .tasks
-        .iter()
-        .find(|t| {
-            t.session.as_deref() == session
-                && t.agent == agent
-                && t.status == BackgroundStatus::Running
-        })
-        .map(|t| t.id.clone())
+pub(crate) fn running_task_for_owner(owner: &Owner, agent: &str) -> Option<String> {
+    registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .running_task(owner, agent)
+        .map(|task| task.id.clone())
 }
 
-/// Whether the session has a running background task.
-///
-/// Read by the top-level agent loop at its natural-completion point: the
-/// turn does not end while work it spawned is still outstanding.
+/// Whether an unscoped background task is still running.
 pub fn has_running_tasks() -> bool {
-    has_running_tasks_for_session(None)
+    has_running_tasks_for_owner(&Owner::Unscoped)
 }
 
-pub(crate) fn has_running_tasks_for_session(session: Option<&str>) -> bool {
+pub(crate) fn has_running_tasks_for_owner(owner: &Owner) -> bool {
     let state = registry().lock().unwrap_or_else(|p| p.into_inner());
     state
         .tasks
         .iter()
-        .any(|t| t.session.as_deref() == session && t.status == BackgroundStatus::Running)
+        .any(|t| &t.owner == owner && t.status == BackgroundStatus::Running)
+}
+
+/// True while the owner has work in flight and no report to act on yet.
+pub(crate) fn waiting_for_report(owner: &Owner) -> bool {
+    let state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let mut running = false;
+    for task in state.tasks.iter().filter(|task| &task.owner == owner) {
+        if task.status == BackgroundStatus::Running {
+            running = true;
+        } else if !task.notified {
+            return false;
+        }
+    }
+    running
+}
+
+pub(crate) fn cancel_children(owner: &Owner) {
+    let state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    // Registrations are in parent-before-child order. A single pass also
+    // reaches descendants whose parent is still inside an interruptible tool.
+    let mut cancelled = std::collections::HashSet::new();
+    for task in &state.tasks {
+        let descendant = matches!(&task.owner, Owner::Task(parent) if cancelled.contains(parent));
+        if task.status == BackgroundStatus::Running && (&task.owner == owner || descendant) {
+            task.stop.store(true, Ordering::Relaxed);
+            cancelled.insert(&task.id);
+        }
+    }
+}
+
+/// Requests cancellation if the owning loop is dropped before joining.
+pub(crate) struct ChildScope(Option<Owner>);
+
+impl ChildScope {
+    pub(crate) fn new(owner: Owner) -> Self {
+        Self(Some(owner))
+    }
+
+    pub(crate) async fn close(mut self) {
+        if let Some(owner) = &self.0 {
+            cancel_and_join(owner).await;
+        }
+        self.0 = None;
+    }
+}
+
+impl Drop for ChildScope {
+    fn drop(&mut self) {
+        if let Some(owner) = &self.0 {
+            cancel_children(owner);
+        }
+    }
+}
+
+pub(crate) async fn cancel_and_join(owner: &Owner) {
+    cancel_children(owner);
+    loop {
+        let completed = COMPLETED.notified();
+        if !has_running_tasks_for_owner(owner) {
+            break;
+        }
+        completed.await;
+    }
+}
+
+pub(crate) fn forget_task_children(owner: &Owner) {
+    debug_assert!(matches!(owner, Owner::Task(_)));
+    let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
+    state.tasks.retain(|task| &task.owner != owner);
 }
 
 /// Record the outcome of a background task. Called by the sub-agent's own
@@ -206,7 +329,11 @@ pub(crate) fn has_running_tasks_for_session(session: Option<&str>) -> bool {
 /// marks the task failed.
 pub fn complete(task_id: &str, output: Option<String>, error: Option<String>) {
     let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(task) = state.tasks.iter_mut().find(|t| t.id == task_id) {
+    if let Some(task) = state
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == task_id && t.status == BackgroundStatus::Running)
+    {
         task.status = if error.is_some() {
             BackgroundStatus::Failed
         } else {
@@ -215,24 +342,18 @@ pub fn complete(task_id: &str, output: Option<String>, error: Option<String>) {
         task.finished_ms = Some(now_ms());
         task.output = output.map(|o| truncate_tail(&o, OUTPUT_MAX_CHARS));
         task.error = error;
+        COMPLETED.notify_waiters();
     }
 }
 
-/// The `subagent_status` tool result. With a `task_id`: that task's JSON
-/// record, or an error listing the session's known IDs. Without an ID, returns
-/// the session's tasks oldest first.
+/// Status in the unscoped registry. Without an ID, returns its tasks oldest first.
 pub fn status_report(task_id: Option<&str>) -> String {
-    status_report_for_session(None, task_id)
+    status_report_for_owner(&Owner::Unscoped, task_id)
 }
 
-pub(crate) fn status_report_for_session(session: Option<&str>, task_id: Option<&str>) -> String {
+pub(crate) fn status_report_for_owner(owner: &Owner, task_id: Option<&str>) -> String {
     let state = registry().lock().unwrap_or_else(|p| p.into_inner());
-    let tasks = || {
-        state
-            .tasks
-            .iter()
-            .filter(|task| task.session.as_deref() == session)
-    };
+    let tasks = || state.tasks.iter().filter(|task| &task.owner == owner);
     match task_id {
         Some(id) => match tasks().find(|t| t.id == id) {
             Some(task) => entry_json(task).to_string(),
@@ -279,19 +400,14 @@ fn entry_json(task: &BackgroundTask) -> serde_json::Value {
 /// Drain the default session's finished-but-undelivered tasks, marking
 /// them delivered. Each note keeps the spawning tool call's routing reference.
 pub fn take_ready_notifications() -> Vec<(String, Option<String>)> {
-    take_ready_notifications_for_session(None)
+    take_ready_notifications_for_owner(&Owner::Unscoped)
 }
 
-pub(crate) fn take_ready_notifications_for_session(
-    session: Option<&str>,
-) -> Vec<(String, Option<String>)> {
+pub(crate) fn take_ready_notifications_for_owner(owner: &Owner) -> Vec<(String, Option<String>)> {
     let mut state = registry().lock().unwrap_or_else(|p| p.into_inner());
     let mut notes = Vec::new();
     for task in &mut state.tasks {
-        if task.session.as_deref() != session
-            || task.status == BackgroundStatus::Running
-            || task.notified
-        {
+        if &task.owner != owner || task.status == BackgroundStatus::Running || task.notified {
             continue;
         }
         task.notified = true;
@@ -390,18 +506,21 @@ fn truncate_tail(text: &str, max: usize) -> String {
 /// dedicated global runtime owns detached tasks for the process lifetime
 /// instead (the internal nested-harness path does not need this - its
 /// completion is recorded on the sub-agent's own std::thread).
-pub fn spawn_detached<F>(future: F)
+pub(crate) fn spawn_detached<F>(future: F) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    let rt = RUNTIME.get_or_init(|| {
+    static RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("build the process-wide background runtime")
     });
-    rt.spawn(future);
+    let runtime = runtime
+        .as_ref()
+        .map_err(|error| format!("could not start background runtime: {error}"))?;
+    runtime.spawn(future);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -441,6 +560,343 @@ mod tests {
         fn drop(&mut self) {
             *registry().lock().unwrap_or_else(|p| p.into_inner()) = RegistryState::default();
         }
+    }
+
+    async fn read_request(
+        socket: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+    ) -> serde_json::Value {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut request = vec![0; length];
+        socket.read_exact(&mut request).await.unwrap();
+        serde_json::from_slice(&request).unwrap()
+    }
+
+    #[test]
+    fn nested_background_calls_join_and_report_to_their_immediate_parent() {
+        run_nested_tree(false);
+    }
+
+    #[test]
+    fn pane_stop_cancels_and_joins_a_nested_tree_before_reporting() {
+        run_nested_tree(true);
+    }
+
+    fn run_nested_tree(cancel: bool) {
+        let _guard = registry_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use crate::harness::{Harness, HarnessEvent, Mode};
+                use aiface::connector::{Connector, ToolCallMode};
+                use serde_json::json;
+                use std::time::Duration;
+                use tokio::io::{AsyncWriteExt, BufReader};
+
+                const LEAF: usize = 3;
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+                let release_leaf = Arc::new(tokio::sync::Semaphore::new(0));
+                let server_release = release_leaf.clone();
+                let (advance_tx, mut advance_rx) = tokio::sync::mpsc::unbounded_channel();
+
+                let server = tokio::spawn(async move {
+                    let mut requests = tokio::task::JoinSet::new();
+                    loop {
+                        let (socket, _) = tokio::select! {
+                            result = requests.join_next(), if !requests.is_empty() => {
+                                result.unwrap().unwrap();
+                                continue;
+                            }
+                            accepted = listener.accept() => accepted.unwrap(),
+                        };
+                        let release = server_release.clone();
+                        let advance = advance_tx.clone();
+                        requests.spawn(async move {
+                            let mut socket = BufReader::new(socket);
+                            let request = read_request(&mut socket).await;
+                            let messages = request["messages"].as_array().unwrap();
+                            let depth: usize = messages
+                                .iter()
+                                .find_map(|message| {
+                                    let input = message["content"].as_str()?.strip_prefix("scope-level-")?;
+                                    input.parse().ok()
+                                })
+                                .unwrap();
+                            let reports: Vec<_> = messages
+                                .iter()
+                                .filter_map(|message| message["content"].as_str())
+                                .filter(|content| content.starts_with("[automated notification] Background sub-agent"))
+                                .collect();
+                            let content = if depth == LEAF {
+                                advance.send(depth).unwrap();
+                                release.acquire().await.unwrap().forget();
+                                format!("scope-report-{depth}")
+                            } else if !reports.is_empty() {
+                                assert_eq!(reports.len(), 1, "level {depth}: {reports:?}");
+                                assert!(reports[0].ends_with(&format!("scope-report-{}", depth + 1)));
+                                format!("scope-report-{depth}")
+                            } else if messages.iter().any(|message| {
+                                message["content"].to_string().contains("spawned (task_id:")
+                            }) {
+                                advance.send(depth).unwrap();
+                                format!("provisional answer at level {depth}")
+                            } else {
+                                json!({
+                                    "name": "subagent_call",
+                                    "arguments": {
+                                        "input": format!("scope-level-{}", depth + 1),
+                                        "description": "work for the next level",
+                                    }
+                                })
+                                .to_string()
+                            };
+                            let frame = json!({
+                                "choices": [{"delta": {"content": content}, "finish_reason": "stop"}]
+                            });
+                            let body = format!("data: {frame}\n\ndata: [DONE]\n\n");
+                            let response = format!(
+                                concat!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
+                                    "Content-Length: {}\r\nConnection: close\r\n\r\n{}"),
+                                body.len(), body,
+                            );
+                            socket.write_all(response.as_bytes()).await.unwrap();
+                        });
+                    }
+                });
+
+                let connector = Connector::new("openrouter")
+                    .unwrap()
+                    .with_base_url(base_url)
+                    .with_api_key("test-only")
+                    .with_model("glm-5.3-flash")
+                    .with_tool_call_mode(ToolCallMode::Inline)
+                    .with_retry(false);
+                let mut pane = Harness::new(connector, ".", Default::default())
+                    .with_mode(Mode::Yolo)
+                    .as_pane()
+                    .with_background_session("scope-test-pane".into());
+                pane.format_header_context();
+                let stop = Arc::new(AtomicBool::new(false));
+                let advance = async {
+                    let mut levels = std::collections::BTreeSet::new();
+                    while levels.len() <= LEAF {
+                        levels.insert(advance_rx.recv().await.unwrap());
+                    }
+                    // Every parent made another request while the leaf was blocked.
+                    if cancel {
+                        stop.store(true, Ordering::Relaxed);
+                    } else {
+                        release_leaf.add_permits(1);
+                    }
+                };
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let (_answer, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (_permission, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(
+                        pane.run_agent_loop("scope-level-0", tx, answer_rx, perm_rx, stop.clone()),
+                        advance,
+                    );
+                })
+                .await
+                .expect("the tree should finish after the leaf is released");
+                server.abort();
+
+                let terminal = std::iter::from_fn(|| rx.try_recv().ok())
+                    .find(|event| matches!(event, HarnessEvent::Done { .. } | HarnessEvent::Stopped { .. }));
+                let state = registry().lock().unwrap();
+                let tasks: Vec<_> = state.tasks.iter().filter(|task| {
+                    task.owner == Owner::Session("scope-test-pane".into())
+                        || matches!(task.owner, Owner::Task(_))
+                }).collect();
+                assert_eq!(tasks.len(), 1, "completed worker scopes should be released");
+                if cancel {
+                    assert!(matches!(terminal, Some(HarnessEvent::Stopped { .. })));
+                    assert_eq!(tasks[0].status, BackgroundStatus::Failed);
+                    assert!(tasks[0].error.as_deref().unwrap().contains("cancelled"));
+                } else {
+                    assert!(matches!(terminal, Some(HarnessEvent::Done { .. })));
+                    assert_eq!(pane.context_manager.final_answer().as_deref(), Some("scope-report-0"));
+                    assert_eq!(tasks[0].output.as_deref(), Some("scope-report-1"));
+                    assert!(tasks[0].notified);
+                }
+            });
+    }
+
+    #[test]
+    fn cancelling_a_scope_waits_for_the_child_and_leaves_siblings_alone() {
+        let _guard = registry_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let owner = Owner::Task("parent".into());
+                let sibling_owner = Owner::Task("sibling".into());
+                let child = register_for_owner(&owner, "internal", "child", None);
+                let grandchild = register_for_owner(
+                    &Owner::Task(child.id.clone()),
+                    "internal",
+                    "grandchild",
+                    None,
+                );
+                let sibling = register_for_owner(&sibling_owner, "internal", "sibling", None);
+                let mut joined = std::pin::pin!(cancel_and_join(&owner));
+                std::future::poll_fn(|cx| {
+                    use std::future::Future;
+                    assert!(joined.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert!(child.stop.load(Ordering::Relaxed));
+                assert!(grandchild.stop.load(Ordering::Relaxed));
+                assert!(!sibling.stop.load(Ordering::Relaxed));
+                complete(&grandchild.id, None, Some("cancelled".into()));
+                complete(&child.id, None, Some("cancelled".into()));
+                joined.await;
+                assert!(has_running_tasks_for_owner(&sibling_owner));
+            });
+    }
+
+    #[test]
+    fn chat_can_end_before_a_child_and_consumes_its_report_on_a_later_turn() {
+        let _guard = registry_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use crate::harness::{Harness, HarnessEvent};
+                use aiface::connector::Connector;
+                use std::time::Duration;
+
+                let session_id = "chat-that-can-end";
+                let owner = Owner::Session(session_id.into());
+                let task = register_for_owner(&owner, "internal", "child", Some("call".into()));
+                for (reply, report_pending) in [("first answer", false), ("second answer", true)] {
+                    let mut chat =
+                        Harness::new(Connector::new("openai").unwrap(), ".", Default::default())
+                            .with_background_session(session_id.into())
+                            .with_mock_stream(Ok(vec![reply]));
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (_answer, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (_permission, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+                    tokio::time::timeout(
+                        Duration::from_secs(4),
+                        chat.run_agent_loop(reply, tx, answer_rx, perm_rx, Arc::default()),
+                    )
+                    .await
+                    .expect("the chat should not wait for its background child");
+                    let mut delivered = false;
+                    while let Ok(event) = rx.try_recv() {
+                        match event {
+                            HarnessEvent::ToolOutput {
+                                tool,
+                                output,
+                                call_ref,
+                                ..
+                            } if tool == "subagent_status" => {
+                                assert!(!delivered);
+                                assert!(output.contains("child report"));
+                                assert_eq!(call_ref.as_deref(), Some("call"));
+                                delivered = true;
+                            }
+                            HarnessEvent::Done { .. } => break,
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(delivered, report_pending);
+                    if !report_pending {
+                        assert!(has_running_tasks_for_owner(&owner));
+                        assert!(!task.stop.load(Ordering::Relaxed));
+                        complete(&task.id, Some("child report".into()), None);
+                    }
+                }
+                assert!(take_ready_notifications_for_owner(&owner).is_empty());
+            });
+    }
+
+    #[test]
+    fn handles_report_completed_during_the_last_model_response() {
+        let _guard = registry_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use crate::harness::{Harness, HarnessEvent};
+                use aiface::connector::Connector;
+                use std::time::Duration;
+
+                let owner = Owner::Session("report-mid-stream".into());
+                let task = register_for_owner(&owner, "internal", "child", None);
+                let mut pane =
+                    Harness::new(Connector::new("openai").unwrap(), ".", Default::default())
+                        .with_background_session("report-mid-stream".into())
+                        .as_pane()
+                        .with_mock_reasonings(vec![vec!["The response has started."]])
+                        .with_mock_stream_delay_ms(25)
+                        .with_mock_streams(vec![
+                            Ok(vec!["provisional reply"]),
+                            Ok(vec!["final answer"]),
+                        ]);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let (_answer, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (_permission, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+                let finish_child = async {
+                    while let Some(event) = rx.recv().await {
+                        if matches!(event, HarnessEvent::Reasoning { .. }) {
+                            complete(&task.id, Some("finished mid-response".into()), None);
+                            return;
+                        }
+                    }
+                    panic!("model response never started");
+                };
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    tokio::join!(
+                        pane.run_agent_loop("work", tx, answer_rx, perm_rx, Arc::default()),
+                        finish_child,
+                    );
+                })
+                .await
+                .expect("the pane should process the report before ending");
+                assert_eq!(
+                    pane.context_manager.final_answer().as_deref(),
+                    Some("final answer")
+                );
+                assert!(take_ready_notifications_for_owner(&owner).is_empty());
+            });
+    }
+
+    #[test]
+    fn acp_resume_reserves_only_the_callers_scope() {
+        let _guard = registry_lock();
+        let left = Owner::new_loop();
+        let right = Owner::new_loop();
+        let first = register_external(&left, "agent", "first", None, true).unwrap();
+        assert!(register_external(&left, "agent", "resume", None, true).is_err());
+        assert!(register_external(&right, "agent", "other loop", None, true).is_ok());
+        let independent = register_external(&left, "agent", "independent", None, false).unwrap();
+        complete(&first.id, Some("done".into()), None);
+        assert!(register_external(&left, "agent", "resume", None, true).is_err());
+        complete(&independent.id, Some("also done".into()), None);
+        assert!(register_external(&left, "agent", "resume", None, true).is_ok());
     }
 
     #[test]
@@ -574,44 +1030,45 @@ mod tests {
     #[test]
     fn background_reports_stay_with_the_originating_chat_across_turns() {
         let _guard = registry_lock();
-        let left = Some("left-chat");
-        let right = Some("right-chat");
+        let left = &Owner::Session("left-chat".into());
+        let right = &Owner::Session("right-chat".into());
         let left_task =
-            register_for_session(left, "same-agent", "left prompt", Some("left-call".into()));
+            register_for_owner(left, "same-agent", "left prompt", Some("left-call".into())).id;
 
-        assert!(has_running_tasks_for_session(left));
-        assert!(!has_running_tasks_for_session(right));
-        assert_eq!(running_task_for_session(right, "same-agent"), None);
+        assert!(has_running_tasks_for_owner(left));
+        assert!(!has_running_tasks_for_owner(right));
+        assert_eq!(running_task_for_owner(right, "same-agent"), None);
 
-        let right_task = register_for_session(
+        let right_task = register_for_owner(
             right,
             "same-agent",
             "right prompt",
             Some("right-call".into()),
-        );
+        )
+        .id;
         complete(&left_task, Some("left report".into()), None);
         complete(&right_task, Some("right report".into()), None);
 
-        let list = status_report_for_session(right, None);
+        let list = status_report_for_owner(right, None);
         assert!(list.contains("right report"));
         assert!(!list.contains("left report"));
-        let unknown = status_report_for_session(right, Some(&left_task));
+        let unknown = status_report_for_owner(right, Some(&left_task));
         assert!(unknown.contains("no background task"));
         assert!(!unknown.contains("left report"));
 
-        let other_notes = take_ready_notifications_for_session(right);
+        let other_notes = take_ready_notifications_for_owner(right);
         assert_eq!(other_notes.len(), 1);
         assert!(other_notes[0].0.contains("right report"));
         assert_eq!(other_notes[0].1.as_deref(), Some("right-call"));
-        assert!(take_ready_notifications_for_session(None).is_empty());
+        assert!(take_ready_notifications_for_owner(&Owner::Unscoped).is_empty());
 
         // A later turn uses the same stable chat ID.
-        let later_turn = String::from("left-chat");
-        let notes = take_ready_notifications_for_session(Some(later_turn.as_str()));
+        let later_turn = Owner::Session("left-chat".into());
+        let notes = take_ready_notifications_for_owner(&later_turn);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].0.contains("left report"));
         assert_eq!(notes[0].1.as_deref(), Some("left-call"));
-        assert!(take_ready_notifications_for_session(left).is_empty());
+        assert!(take_ready_notifications_for_owner(left).is_empty());
     }
 
     #[test]

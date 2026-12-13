@@ -370,57 +370,60 @@ impl Harness {
         self
     }
 
-    /// Route background reports to the same chat across successive harnesses.
+    /// Route background reports to the same session across successive harnesses.
     #[must_use]
-    pub fn with_background_session(mut self, session_id: String) -> Self {
+    pub fn with_background_session(self, session_id: String) -> Self {
+        self.with_background_owner(super::background::Owner::Session(session_id))
+    }
+
+    pub(super) fn with_background_owner(mut self, owner: super::background::Owner) -> Self {
         if let Some(tools) = &mut self.morpheus_tools {
-            tools.background_session = Some(session_id);
+            tools.background_owner = owner;
         }
         self
     }
 
-    pub(super) fn background_session(&self) -> Option<&str> {
-        self.morpheus_tools.as_ref()?.background_session.as_deref()
+    pub(super) fn background_owner(&self) -> &super::background::Owner {
+        self.morpheus_tools
+            .as_ref()
+            .map_or(&super::background::Owner::Unscoped, |tools| {
+                &tools.background_owner
+            })
     }
 
-    /// Mark this harness as an INTERNAL SUB-AGENT (a nested harness).
-    ///
-    /// Set by [`Self::run_internal_subagent`] on the nested harness. A
-    /// nested loop (a) rejects background `subagent_call` spawns - matching
-    /// Claude Code's non-interactive nesting rule, where a headless sub-agent
-    /// cannot outlive its parent to deliver a notification - and (b) never
-    /// drains background completion notifications, so a notification meant
-    /// for the top-level agent's context is never swallowed by a sub-agent.
+    /// Mark this harness as an internal worker. Its children use the same
+    /// background dispatch as the chat, under this task's own identity.
     #[must_use]
     pub fn as_nested(mut self) -> Self {
         self.nested = true;
-        // The model-facing `run_in_background` argument is gone; background
-        // is the default. A nested loop cannot receive the completion
-        // notification, so its sub-agent calls stay synchronous.
-        if let Some(tools) = &mut self.morpheus_tools {
-            tools.subagent_background_allowed = false;
-        }
+        self.harness_tools
+            .retain(|tool| !Self::is_coworker_tool(&tool.name));
         self
     }
 
-    /// Mark this harness as the PANE loop (the `/agents` split's `morpheus`
-    /// coworker, at any position):
-    /// its `agents_call` requests are tagged [`super::agent_coworkers::PANE`] so a
-    /// background coworker report is drained only by this loop - the main
-    /// chat loop must never inject a report the pane asked for, and
-    /// vice versa. Default is [`super::agent_coworkers::MAIN`] (the normal loop).
+    pub(super) fn is_coworker_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "agents_call"
+                | "agents_worktree"
+                | "agents_compact"
+                | "agents_task_create"
+                | "agents_task_list"
+                | "agents_task_claim"
+                | "agents_task_update"
+                | "agents_peer_update"
+        )
+    }
+
+    /// Mark this harness as the Morpheus pane for the coworker bridge.
     #[must_use]
     pub fn as_pane(mut self) -> Self {
         self.coworkers_requester = super::agent_coworkers::PANE;
-        // The model-facing `run_in_background` argument is gone; background
-        // is the default. A pane loop owns its own notification stream and
-        // must not drain the top-level one, so its sub-agent calls stay
-        // synchronous (same rule the dispatch gate applies to the internal
-        // path).
-        if let Some(tools) = &mut self.morpheus_tools {
-            tools.subagent_background_allowed = false;
-        }
         self
+    }
+
+    pub(super) fn joins_background_children(&self) -> bool {
+        self.nested || self.coworkers_requester == super::agent_coworkers::PANE
     }
 
     /// Bind this harness to the `/agents` coworker it runs in (the coworker's

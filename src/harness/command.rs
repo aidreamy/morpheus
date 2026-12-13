@@ -42,7 +42,6 @@ pub async fn run(
     });
     let mut tools = MorpheusTools::new(&cwd);
     tools.set_event_tx(events.clone());
-    tools.set_stop_signal(stop.clone());
     let interrupted = async {
         while !stop.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(50)).await;

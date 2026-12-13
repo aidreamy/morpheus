@@ -2101,9 +2101,7 @@ impl App {
                     ),
                     // The MODE's normal prompt minus the self-review loop:
                     // a pane does delegated work whose deliverable is the
-                    // task report - it does not run the review sub-agent
-                    // (`subagent_call` is foreground-only here and a pane
-                    // must not nest reviews over its delegator's head).
+                    // task report. Self-review remains at the delegating loop.
                     // Build/Yolo/Command map to the Build BASE (the full
                     // Build prompt minus `INSTRUCTIONS_BUILD_SELF_REVIEW`),
                     // with Yolo interpolated by the cwd-containment block
@@ -3816,6 +3814,14 @@ fn run_morpheus_turn(
                         }
                         HarnessEvent::ToolResult { output, .. } => {
                             internal.tool_result(&output).into_iter().collect()
+                        }
+                        HarnessEvent::ToolOutput {
+                            tool,
+                            output,
+                            finished: true,
+                            ..
+                        } if tool == "subagent_status" => {
+                            vec![SubagentEvent::UserMessage { text: output }]
                         }
                         HarnessEvent::ToolError { error, .. } => {
                             internal.tool_error(&error).into_iter().collect()

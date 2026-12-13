@@ -54,6 +54,13 @@ impl Harness {
             return Err(format!("tool '{tool_name}' is disabled"));
         }
 
+        if self.nested && Self::is_coworker_tool(&tool_name) {
+            self.tool_issuer.pop_front();
+            return Err(format!(
+                "`{tool_name}` is unavailable to an internal sub-agent. Use `subagent_call` to delegate."
+            ));
+        }
+
         // A Build approval is for an already resolved plan and cannot be reused
         // to load a different catalog revision or queue entry.
         if tool_name == "computer_routine" {
@@ -71,37 +78,9 @@ impl Harness {
         // arm below); `agent` omitted or empty → INTERNAL sub-agent (a nested
         // harness that reuses this connector, starts with an empty context,
         // runs in Yolo mode, persists nothing, and reports only its final
-        // answer). The internal path needs this harness's connector and stop
-        // signal, so it is routed here, at harness level, before Tier 1.
+        // answer). The internal path needs this harness's connector, so it
+        // is routed here, at harness level, before Tier 1.
         if tool_name == "subagent_call" {
-            // Background sub-agent calls are now the DEFAULT: the
-            // `run_in_background` argument was removed from the model-facing
-            // schema, so a call is non-blocking unless the loop cannot receive
-            // the completion notification. Nested harnesses and non-main
-            // (manager) loops stay FOREGROUND-ONLY (Claude Code's
-            // non-interactive nesting rule): a background task spawned there
-            // could outlive the loop that requested it, and its completion
-            // notification has nowhere coherent to land. The removed
-            // argument-handling code is kept commented for easy restore.
-            //
-            // let run_in_background = args_map
-            //     .get("run_in_background")
-            //     .and_then(|v| v.as_bool())
-            //     .unwrap_or(false);
-            // if run_in_background
-            //     && (self.nested || self.coworkers_requester != super::agent_coworkers::MAIN)
-            // {
-            //     self.tool_issuer.pop_front();
-            //     return Err(
-            //         "run_in_background is not available in this loop: background \
-            //          sub-agent spawns are disabled here - the completion \
-            //          notification would have nowhere coherent to land. Run the \
-            //          task in the foreground (omit run_in_background) instead."
-            //             .to_string(),
-            //     );
-            // }
-            let background_allowed =
-                !self.nested && self.coworkers_requester == super::agent_coworkers::MAIN;
             let agent_empty = args_map
                 .get("agent")
                 .and_then(|v| v.as_str())
@@ -148,30 +127,14 @@ impl Harness {
                     &call_input,
                     input.code_review,
                 );
-                // Background is now the default for the main loop: register
-                // the task BEFORE the spawn so `subagent_status` already
-                // reports it as `running` when the acknowledgment below
-                // reaches the model, then return the spawn receipt
-                // immediately. Nested/pane loops stay foreground
-                // (task_id = None). The removed `run_in_background` gate is
-                // kept commented for easy restore.
-                // let task_id = input.run_in_background.then(|| {
-                let task_id = background_allowed.then(|| {
-                    background::register_for_session(
-                        self.background_session(),
-                        "internal",
-                        &call_input,
-                        self.active_call_ref.clone(),
-                    )
-                });
-                return self
-                    .run_internal_subagent(
-                        call_input,
-                        is_review,
-                        task_id,
-                        self.active_call_ref.clone(),
-                    )
-                    .await;
+                let call_ref = self.active_call_ref.clone();
+                let task = background::register_for_owner(
+                    self.background_owner(),
+                    "internal",
+                    &call_input,
+                    call_ref.clone(),
+                );
+                return Ok(self.run_internal_subagent(call_input, is_review, task, call_ref));
             }
         }
 

@@ -266,6 +266,9 @@ pub async fn assemble(
         .with_skills(a.skills_config.to_skills())
         .with_mcp_config(a.mcp_config)
         .with_effective_context(a.effective_context);
+    if let Some(session_id) = a.cache_key {
+        harness = harness.with_background_session(session_id);
+    }
     harness.user_images = std::mem::take(&mut a.user_images);
     if let Some(instructions) = a.instructions {
         harness = harness.with_instructions(instructions);

@@ -165,7 +165,7 @@ pub(crate) const SUBAGENT_BLOCKED_TOOLS: &[&str] = &["ask_questions", "stop_agen
 /// internal agent instead of an external CLI.
 pub(super) const SUBAGENT_INTERNAL_NOTE: &str = "When the `agent` argument is omitted or empty, an internal agent runs \
      the task instead - it starts with an empty context, runs in auto-approve \
-     mode, persists nothing, and returns only its final report.";
+     mode, and reports its final answer to the loop that spawned it.";
 
 /// Loop-level retries granted to a request the connector reported as a
 /// TRANSIENT failure - rate limits, HTTP 5xx, transport failures and streams

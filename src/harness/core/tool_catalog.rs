@@ -83,13 +83,12 @@ pub(super) fn default_harness_tools() -> Vec<HarnessTool> {
         },
         // Polling half of the background sub-agent feature: reads the
         // process-wide registry spawned tasks report through (`push` is the
-        // automated completion notification the loop injects). Cheap,
-        // read-only, and available to nested agents too.
+        // automated completion notification the owning loop injects).
         HarnessTool {
             name: "subagent_status".into(),
             description: "Check the status of background sub-agent tasks spawned by \
                 subagent_call. Pass task_id to query one task \
-                (status + final report when completed); omit it to list ALL background tasks \
+                (status + final report when completed); omit it to list this loop's background tasks \
                 with their ids, agents, and statuses. A completed task's report is included \
                 in the result; completed tasks are ALSO pushed to you automatically as an \
                 [automated notification] in a later turn, so polling is only needed when you \

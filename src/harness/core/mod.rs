@@ -173,12 +173,7 @@ pub struct Harness {
     /// - the queue belongs to the LOOP, not the harness, and a harness
     /// reused across loops must never read a previous loop's queue.
     loop_queued_input: Option<queued_input::QueuedInput>,
-    /// True when this harness is an INTERNAL SUB-AGENT (a nested harness
-    /// built by [`Self::run_internal_subagent`]). Gates the two behaviors a
-    /// nested loop must not have (Claude Code non-interactive nesting rules):
-    /// background sub-agent spawns are rejected, and completion
-    /// notifications are never drained - a sub-agent must not swallow a
-    /// notification meant for the top-level agent's context.
+    /// Internal worker with its own background scope and no coworker access.
     nested: bool,
     /// Which loop this harness drives for the /agents coworker bridge
     /// ([`super::agent_coworkers::MAIN`] for the normal chat loop,

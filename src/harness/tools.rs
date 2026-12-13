@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fmt::Write;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,10 +31,7 @@ use morpheus_tools::{
     web::{Web, WebFetch, WebSearchInput},
 };
 
-use morpheus_agents::{
-    SubAgent,
-    types::{SubAgentCallInput, SubAgentCallOutput},
-};
+use morpheus_agents::{SubAgent, types::SubAgentCallInput};
 
 #[cfg(feature = "embed")]
 use morpheus_tools::recall::Recall;
@@ -167,20 +163,7 @@ pub struct MorpheusTools {
     /// spawns of the same agent CLI share the agent name but never this
     /// ref (the input1↔output1 cross-pairing bug).
     active_call_ref: std::sync::Mutex<Option<String>>,
-    pub(super) background_session: Option<String>,
-    /// Whether an external `subagent_call` may spawn in the BACKGROUND (now
-    /// the default). Nested harnesses and non-main (manager) loops cannot
-    /// receive the completion notification, so `Harness::as_nested` /
-    /// `Harness::as_pane` clear this and the call stays synchronous. This
-    /// replaces the removed model-facing `run_in_background` argument.
-    pub(super) subagent_background_allowed: bool,
-    /// Shared stop flag for interruptible tools (Phase 5): the agent loop's
-    /// `stop_signal` reaches a running `subagent_call` through this, turning
-    /// an ESC into a spec-conformant ACP `session/cancel` - the only way a
-    /// turn ends early (there is no time limit). `None` → turns run to
-    /// completion.
-    stop_signal: Option<Arc<AtomicBool>>,
-    /// Configured base URLs for local providers (used by the cloud embedder).
+    pub(super) background_owner: super::background::Owner,
     #[cfg(feature = "embed")]
     local_base_urls: std::collections::HashMap<String, String>,
 }
@@ -250,9 +233,7 @@ impl MorpheusTools {
             pending_images: Mutex::new(None),
             event_tx: None,
             active_call_ref: std::sync::Mutex::new(None),
-            background_session: None,
-            subagent_background_allowed: true,
-            stop_signal: None,
+            background_owner: super::background::Owner::new_loop(),
             #[cfg(feature = "embed")]
             local_base_urls: std::collections::HashMap::new(),
         }
@@ -338,13 +319,6 @@ impl MorpheusTools {
 
     pub fn set_event_tx(&mut self, tx: tokio::sync::mpsc::UnboundedSender<HarnessEvent>) {
         self.event_tx = Some(tx);
-    }
-
-    /// Share the agent loop's stop flag with interruptible tools (Phase 5).
-    /// Called wherever `set_event_tx` is called, so a running
-    /// `subagent_call` honours ESC via an ACP `session/cancel` notification.
-    pub fn set_stop_signal(&mut self, stop_signal: Arc<AtomicBool>) {
-        self.stop_signal = Some(stop_signal);
     }
 
     /// Forward passive LSP findings from an fs operation to the TUI as a
@@ -1643,14 +1617,6 @@ impl Tools for MorpheusTools {
                 // when `input` is omitted, reuse the last message sent to a
                 // sub-agent in this session (stored on `self.subagent`).
                 let call_input = self.subagent.resolve_input(input.input)?;
-                // Session resume (Phase 4): consecutive calls to the same
-                // agent share the ACP session by default (the sub-agent
-                // keeps its context); `continue_session: false` opts out.
-                // `resume_id` maps the flag to the stored id (or `None`),
-                // and the acp layer still falls back to a fresh session
-                // when the harness lost it. Safe by the sequential-dispatch
-                // invariant documented on `SubAgent::last_session`.
-                let resume = self.subagent.resume_id(&agent, input.continue_session);
                 // Review tasks carry the severity contract: the sub-agent's
                 // FINAL REPORT (its last message, post-tool-calls - see
                 // `subagent::closure`) must start with
@@ -1673,322 +1639,135 @@ impl Tools for MorpheusTools {
                     input.code_review,
                 );
 
-                // Background is now the default for the main loop (the
-                // `run_in_background` argument was removed from the schema):
-                // register the task, spawn the ACP turn DETACHED on the
-                // process-wide runtime, and return the receipt immediately.
-                // Nested harnesses and non-main (manager) loops clear
-                // `subagent_background_allowed`, so they fall through to the
-                // synchronous path below. The removed `run_in_background`
-                // gate is kept commented for easy restore.
-                // if input.run_in_background {
-                if self.subagent_background_allowed {
-                    // Busy guard: a second background spawn for the SAME
-                    // agent with `continue_session` (the default) would
-                    // resume the same remote ACP session concurrently with
-                    // the running task - two interleaved turns in one
-                    // session. Rejected with an actionable message instead;
-                    // `continue_session: false` opens an independent session
-                    // and skips the guard.
-                    if input.continue_session
-                        && let Some(running) = super::background::running_task_for_session(
-                            self.background_session.as_deref(),
-                            &agent,
-                        )
-                    {
-                        return Err(format!(
-                            "agent '{agent}' already has a background task running ({running}). \
-                             Wait for it to finish (subagent_status), or spawn with \
-                             continue_session: false for an independent session."
-                        ));
-                    }
-                    let task_id = super::background::register_for_session(
-                        self.background_session.as_deref(),
-                        &agent,
-                        &call_input,
-                        call_ref.clone(),
-                    );
-                    let recorder = self.subagent.session_recorder();
-                    let event_tx_bg = self.event_tx.clone();
-                    let cwd = self.project_root().clone();
-                    let stop_signal = self
-                        .stop_signal
-                        .clone()
-                        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<
-                        morpheus_agents::events::SubagentEvent,
-                    >();
-                    // Clones for the detached task: the originals stay with
-                    // the caller, which returns the spawn receipt below.
-                    let bg_agent = agent.clone();
-                    let bg_task_id = task_id.clone();
-                    let bg_call_ref = call_ref.clone();
-                    super::background::spawn_detached(async move {
-                        // Panic safety net: a panic (or runtime cancellation)
-                        // inside the turn body must not leave the task
-                        // eternally Running - it would never notify AND,
-                        // with the busy guard, would block every later
-                        // `continue_session` spawn for this agent. The body
-                        // runs in an inner task; a JoinError (panic) marks
-                        // the task failed, exactly like the internal path's
-                        // `catch_unwind` does for its thread.
-                        // Clones for the INNER spawned task: made here, in
-                        // the outer block, so the inner `async move` never
-                        // captures (and moves) the originals - the match
-                        // arms below still use them for bookkeeping.
-                        let body_tx = event_tx_bg.clone();
-                        let body_agent = bg_agent.clone();
-                        let body_call_ref = bg_call_ref.clone();
-                        let turn_body = tokio::spawn(async move {
-                            // Forward typed events while the turn runs; the
-                            // loop ends when `acp::call` returns and drops
-                            // `chunk_tx`.
-                            let forward = tokio::spawn(async move {
-                                while let Some(event) = chunk_rx.recv().await {
-                                    if let Some(ref tx) = body_tx {
-                                        let _ = tx.send(HarnessEvent::SubagentEvent {
-                                            tool: "subagent_call".to_string(),
-                                            call_ref: body_call_ref.clone(),
-                                            event,
-                                        });
-                                    }
-                                }
-                            });
-                            let turn = morpheus_agents::acp::call(
-                                &body_agent,
-                                &call_input,
-                                resume,
-                                // The subagent_call tool carries no user
-                                // config picks, mode binding or permission
-                                // channel: the registry defaults apply and
-                                // permissions stay headless-auto-approved.
-                                &[],
-                                None,
-                                None,
-                                cwd,
-                                stop_signal,
-                                chunk_tx,
-                            )
-                            .await;
-                            let _ = forward.await;
-                            turn
-                        });
-                        match turn_body.await {
-                            Ok(Ok((output, stop_reason, session_id))) => {
-                                // Same bookkeeping as the synchronous path:
-                                // only a successful turn's session id is
-                                // stored (an errored turn returns None).
-                                if let Some(session_id) = session_id {
-                                    recorder
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .insert(bg_agent.clone(), session_id);
-                                }
-                                // Same severity enforcement as the
-                                // synchronous path: only a COMPLETED review
-                                // turn gets the header injected.
-                                let completed = stop_reason == "end_turn";
-                                let output = if is_review && completed && !output.trim().is_empty()
-                                {
-                                    morpheus_agents::severity::enforce_severity_header(
-                                        &output, true,
-                                    )
-                                } else {
-                                    output
-                                };
-                                // Close the TUI sub-agent box with the final
-                                // report (same mirror the synchronous path
-                                // uses), then record completion for push/poll.
-                                // The agent hint routes the report to THIS
-                                // agent's window - with parallel background
-                                // spawns the last-Running window may be a
-                                // sibling's.
-                                if let Some(ref tx) = event_tx_bg {
-                                    let _ = tx.send(HarnessEvent::ToolOutput {
-                                        tool: "subagent_call".to_string(),
-                                        output: output.clone(),
-                                        finished: true,
-                                        agent: Some(bg_agent.clone()),
-                                        call_ref: bg_call_ref.clone(),
-                                    });
-                                }
-                                super::background::complete(&bg_task_id, Some(output), None);
-                            }
-                            Ok(Err(error)) => {
-                                // Total failure (no partial output): the
-                                // registry records the error, and the failed
-                                // task's notification says so.
-                                super::background::complete(&bg_task_id, None, Some(error));
-                            }
-                            Err(join_error) => {
-                                // The turn body panicked: surface it as a
-                                // task failure (never a silent zombie).
-                                super::background::complete(
-                                    &bg_task_id,
-                                    None,
-                                    Some(format!(
-                                        "background sub-agent task panicked: {join_error}"
-                                    )),
-                                );
-                            }
-                        }
-                    });
-                    // The receipt is enveloped as a `SubAgentCallOutput`
-                    // (the shape the TUI unwraps for the sub-agent box)
-                    // with a HUMAN-READABLE summary: a bare
-                    // `{"task_id": ...}` object would leak as raw JSON in
-                    // the panel (the TUI's parser falls back to the raw
-                    // string on unknown shapes). The task_id stays verbatim
-                    // in the text for the model.
-                    return serde_json::to_string(&SubAgentCallOutput {
-                        output: format!(
-                            "Background sub-agent '{agent}' spawned (task_id: {task_id}). \
-                             Its final report will arrive automatically as an [automated \
-                             notification]; poll subagent_status for progress in the meantime."
-                        ),
-                        stop_reason: "spawned".to_string(),
-                    })
-                    .map_err(|e| e.to_string());
-                }
-
-                let event_tx_during = self.event_tx.clone();
-                // The ACP session is rooted at the workspace directory.
+                // Reserve the slot before reading the resumable session.
+                let task = super::background::register_external(
+                    &self.background_owner,
+                    &agent,
+                    &call_input,
+                    call_ref.clone(),
+                    input.continue_session,
+                )?;
+                let resume = self.subagent.resume_id(&agent, input.continue_session);
+                let recorder = self.subagent.session_recorder();
+                let event_tx_bg = self.event_tx.clone();
                 let cwd = self.project_root().clone();
-                // Busy guard (foreground twin of the background-spawn guard
-                // above): a synchronous turn for an agent with a RUNNING
-                // background task would resume the SAME remote ACP session
-                // concurrently with that task (dispatch is sequential here,
-                // but the detached background turn is not). Same opt-out:
-                // `continue_session: false` opens an independent session.
-                if input.continue_session
-                    && let Some(running) = super::background::running_task_for_session(
-                        self.background_session.as_deref(),
-                        &agent,
-                    )
-                {
-                    return Err(format!(
-                        "agent '{agent}' has a background task still running ({running}). \
-                         Wait for it to finish (subagent_status), or pass \
-                         continue_session: false for an independent session."
-                    ));
-                }
-                // Cancellation (Phase 5): share the agent loop's stop flag so
-                // ESC interrupts the remote turn via `session/cancel`. Tools
-                // dispatched outside an agent loop (or before the flag is
-                // wired) run to completion - a fresh flag can never fire.
-                let stop_signal = self
-                    .stop_signal
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-
+                let stop_signal = task.stop.clone();
+                let receipt = task.receipt(&agent);
                 let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<
                     morpheus_agents::events::SubagentEvent,
                 >();
-
-                // `agent` is moved into the spawned turn below; the clone
-                // records the successful session id under the same name
-                // afterwards.
-                let stored_agent = agent.clone();
-
-                let mut call_handle = tokio::task::spawn(async move {
-                    morpheus_agents::acp::call(
-                        &agent,
-                        &call_input,
-                        resume,
-                        // The subagent_call tool carries no user
-                        // config picks, mode binding or permission
-                        // channel: the registry defaults apply and
-                        // permissions stay headless-auto-approved.
-                        &[],
-                        None,
-                        None,
-                        cwd,
-                        stop_signal,
-                        chunk_tx,
-                    )
-                    .await
-                });
-
-                // Stream typed sub-agent events while waiting for the ACP
-                // turn to complete. ALL events go to the typed variant for
-                // the TUI's sub-agent box - message text is part of the
-                // box's chronological mini-chat timeline (Phase 3b.4), so
-                // there is no per-chunk `ToolOutput` mirror (it would
-                // render the text twice). One final `ToolOutput { finished:
-                // true }` below still seeds the persisted report.
-                let call_result = loop {
-                    tokio::select! {
-                        result = &mut call_handle => {
-                            break result;
-                        }
-                        event = chunk_rx.recv() => {
-                            if let Some(event) = event
-                                && let Some(ref tx) = event_tx_during {
-                                    // Message text renders INSIDE the sub-agent
-                                    // box (the chronological mini-chat timeline,
-                                    // Phase 3b.4) - the legacy `ToolOutput`
-                                    // mirror that used to stream it into the
-                                    // markdown body is gone, or the text would
-                                    // appear twice.
+                // Clones for the detached task: the originals stay with
+                // the caller, which returns the spawn receipt below.
+                let bg_agent = agent.clone();
+                let bg_task_id = task.id.clone();
+                let bg_call_ref = call_ref.clone();
+                let started = super::background::spawn_detached(async move {
+                    // Panic safety net: a panic (or runtime cancellation)
+                    // inside the turn body must not leave the task
+                    // eternally Running - it would never notify AND,
+                    // with the busy guard, would block every later
+                    // `continue_session` spawn for this agent. The body
+                    // runs in an inner task; a JoinError (panic) marks
+                    // the task failed, exactly like the internal path's
+                    // `catch_unwind` does for its thread.
+                    // Clones for the INNER spawned task: made here, in
+                    // the outer block, so the inner `async move` never
+                    // captures (and moves) the originals - the match
+                    // arms below still use them for bookkeeping.
+                    let body_tx = event_tx_bg.clone();
+                    let body_agent = bg_agent.clone();
+                    let body_call_ref = bg_call_ref.clone();
+                    let turn_body = tokio::spawn(async move {
+                        // Forward typed events while the turn runs; the
+                        // loop ends when `acp::call` returns and drops
+                        // `chunk_tx`.
+                        let forward = tokio::spawn(async move {
+                            while let Some(event) = chunk_rx.recv().await {
+                                if let Some(ref tx) = body_tx {
                                     let _ = tx.send(HarnessEvent::SubagentEvent {
                                         tool: "subagent_call".to_string(),
-                                        call_ref: call_ref.clone(),
+                                        call_ref: body_call_ref.clone(),
                                         event,
                                     });
                                 }
+                            }
+                        });
+                        let turn = morpheus_agents::acp::call(
+                            &body_agent,
+                            &call_input,
+                            resume,
+                            // The subagent_call tool carries no user
+                            // config picks, mode binding or permission
+                            // channel: the registry defaults apply and
+                            // permissions stay headless-auto-approved.
+                            &[],
+                            None,
+                            None,
+                            cwd,
+                            stop_signal,
+                            chunk_tx,
+                        )
+                        .await;
+                        let _ = forward.await;
+                        turn
+                    });
+                    match turn_body.await {
+                        Ok(Ok((output, stop_reason, session_id))) => {
+                            // Failed turns return no session id to resume.
+                            if let Some(session_id) = session_id {
+                                recorder
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(bg_agent.clone(), session_id);
+                            }
+                            // Only a completed review gets a severity header.
+                            let completed = stop_reason == "end_turn";
+                            let output = if is_review && completed && !output.trim().is_empty() {
+                                morpheus_agents::severity::enforce_severity_header(&output, true)
+                            } else {
+                                output
+                            };
+                            // Close the TUI sub-agent box with the final
+                            // report, then record completion for push/poll.
+                            // The agent hint routes the report to THIS
+                            // agent's window - with parallel background
+                            // spawns the last-Running window may be a
+                            // sibling's.
+                            if let Some(ref tx) = event_tx_bg {
+                                let _ = tx.send(HarnessEvent::ToolOutput {
+                                    tool: "subagent_call".to_string(),
+                                    output: output.clone(),
+                                    finished: true,
+                                    agent: Some(bg_agent.clone()),
+                                    call_ref: bg_call_ref.clone(),
+                                });
+                            }
+                            let error = (stop_reason == "cancelled")
+                                .then(|| "Sub-agent was cancelled".to_string());
+                            super::background::complete(&bg_task_id, Some(output), error);
+                        }
+                        Ok(Err(error)) => {
+                            // Total failure (no partial output): the
+                            // registry records the error, and the failed
+                            // task's notification says so.
+                            super::background::complete(&bg_task_id, None, Some(error));
+                        }
+                        Err(join_error) => {
+                            // The turn body panicked: surface it as a
+                            // task failure (never a silent zombie).
+                            super::background::complete(
+                                &bg_task_id,
+                                None,
+                                Some(format!("background sub-agent task panicked: {join_error}")),
+                            );
                         }
                     }
-                };
-
-                let (accumulated, stop_reason, session_id) =
-                    call_result.map_err(|e| e.to_string())??;
-                // A successful turn's session is the one the next
-                // `continue_session` call resumes (Phase 4). A failed turn
-                // returns `None` here, so nothing stale is stored.
-                if let Some(session_id) = session_id {
-                    self.subagent.store_session(&stored_agent, session_id);
+                });
+                if let Err(error) = started {
+                    super::background::complete(&task.id, None, Some(error));
                 }
-
-                // The severity header is MANDATORY on a completed review
-                // turn: prompt-only contracts are not enforcement, so a
-                // report that arrived without one gets the header injected
-                // (inferred from its own findings). The guard is
-                // deliberately narrow: `end_turn` only. Cancelled/errored
-                // turns keep their partial output, and so do the remaining
-                // stop reasons (`max_tokens`, `max_turn_requests`,
-                // `refusal` in acp.rs) - tinting a truncated or refused
-                // turn would misreport it. A headerless TRUNCATED review
-                // stays untinted; that is the accepted trade (a report that
-                // already carries a header still tints, via extraction).
-                // The same enforced text goes to the ToolOutput mirror and
-                // the returned envelope, so the live box and the persisted
-                // transcript agree. NOTE: if a new stop reason is ever added
-                // to `stop_reason_str`, decide here whether it counts as
-                // completed - this match will silently exclude it.
-                let completed = matches!(stop_reason.as_str(), "end_turn");
-                let accumulated = if is_review && completed && !accumulated.trim().is_empty() {
-                    morpheus_agents::severity::enforce_severity_header(&accumulated, true)
-                } else {
-                    accumulated
-                };
-
-                if let Some(ref tx) = self.event_tx {
-                    let _ = tx.send(HarnessEvent::ToolOutput {
-                        tool: "subagent_call".to_string(),
-                        output: accumulated.clone(),
-                        finished: true,
-                        agent: Some(stored_agent.clone()),
-                        call_ref: call_ref.clone(),
-                    });
-                }
-
-                let result = SubAgentCallOutput {
-                    output: accumulated,
-                    stop_reason,
-                };
-                serde_json::to_string(&result).map_err(|e| e.to_string())
+                Ok(receipt)
             }
-
             "ask_questions" => {
                 let input: QuestionInput =
                     serde_json::from_value(args).map_err(|e| e.to_string())?;

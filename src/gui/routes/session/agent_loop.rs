@@ -328,7 +328,7 @@ impl Chat {
                 result = assemble(assembly, &event_tx) => result,
             };
             let mut harness = match assembled {
-                Ok(harness) => harness.with_background_session(session_id).with_hooks(
+                Ok(harness) => harness.with_hooks(
                     &enabled_hooks(&config.hooks, PRE_TOOL_USE_EVENT),
                     &enabled_hooks(&config.hooks, POST_TOOL_USE_EVENT),
                     &config.cwd,

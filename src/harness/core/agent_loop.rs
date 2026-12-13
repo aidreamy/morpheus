@@ -68,7 +68,7 @@ impl Harness {
     ) {
         // Legacy entry point (used by tests and callers that never queue
         // mid-loop messages): an empty shared queue that nothing pushes into.
-        self.run_agent_loop_inner(
+        self.run_agent_loop_with_queued_input(
             input,
             tx,
             answer_rx,
@@ -77,7 +77,6 @@ impl Harness {
             super::queued_input::QueuedInput::default(),
         )
         .await;
-        self.drain_mcp().await;
     }
 
     /// Like [`run_agent_loop`](Self::run_agent_loop) but with an additional
@@ -100,8 +99,72 @@ impl Harness {
         stop_signal: Arc<AtomicBool>,
         queued_input: super::queued_input::QueuedInput,
     ) {
-        self.run_agent_loop_inner(input, tx, answer_rx, perm_rx, stop_signal, queued_input)
-            .await;
+        if !self.joins_background_children() {
+            self.run_agent_loop_inner(input, tx, answer_rx, perm_rx, stop_signal, queued_input)
+                .await;
+            self.drain_mcp().await;
+            return;
+        }
+
+        let scope = background::ChildScope::new(self.background_owner().clone());
+        let (loop_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut terminal = None;
+        let mut forward = |event| match event {
+            super::events::HarnessEvent::Done { .. }
+            | super::events::HarnessEvent::Stopped { .. }
+            | super::events::HarnessEvent::Error { .. } => terminal = Some(event),
+            other => {
+                let _ = tx.send(other);
+            }
+        };
+
+        // Frontends may publish a report or drop the turn on its terminal
+        // event. Settle the background scope before exposing that event.
+        let turn = async {
+            use std::future::{Future, poll_fn};
+            use std::panic::{AssertUnwindSafe, catch_unwind};
+            use std::task::Poll;
+
+            let outcome = {
+                let mut inner = std::pin::pin!(self.run_agent_loop_inner(
+                    input,
+                    loop_tx,
+                    answer_rx,
+                    perm_rx,
+                    stop_signal,
+                    queued_input,
+                ));
+                poll_fn(
+                    |cx| match catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll(cx))) {
+                        Ok(poll) => poll.map(Ok),
+                        Err(panic) => Poll::Ready(Err(panic)),
+                    },
+                )
+                .await
+            };
+            // Natural completion already joined its work. Other exits
+            // cancel unfinished children and wait for them to settle.
+            scope.close().await;
+            outcome
+        };
+        {
+            tokio::pin!(turn);
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut turn => break outcome,
+                    Some(event) = events.recv() => forward(event),
+                }
+            };
+            while let Ok(event) = events.try_recv() {
+                forward(event);
+            }
+            if let Err(panic) = outcome {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        if let Some(event) = terminal {
+            let _ = tx.send(event);
+        }
         self.drain_mcp().await;
     }
 
@@ -181,6 +244,17 @@ impl Harness {
             self.context_manager.add_user(&output);
         }
         true
+    }
+
+    fn inject_background_reports(
+        &mut self,
+        tx: &tokio::sync::mpsc::UnboundedSender<super::events::HarnessEvent>,
+    ) -> bool {
+        let notes = background::take_ready_notifications_for_owner(self.background_owner())
+            .into_iter()
+            .map(|(note, call_ref)| ("subagent_status".to_string(), note, call_ref))
+            .collect();
+        self.inject_completion_notes(tx, notes)
     }
 
     async fn run_agent_loop_inner(
@@ -293,12 +367,8 @@ impl Harness {
         // Route reasoning/thinking tokens to the TUI as they stream in.
         self.reasoning_tx = Some(tx.clone());
 
-        // Pass the event tx to MorpheusTools for streaming tool output (e.g. bash)
-        if let Some(ref mut morpheus) = self.morpheus_tools {
-            morpheus.set_event_tx(tx.clone());
-            // Phase 5: share the stop flag so a running `subagent_call`
-            // honours ESC via an ACP `session/cancel` notification.
-            morpheus.set_stop_signal(stop_signal.clone());
+        if let Some(tools) = &mut self.morpheus_tools {
+            tools.set_event_tx(tx.clone());
         }
 
         log::debug!("run_agent_loop ENTER input_len={}", input.len());
@@ -372,6 +442,7 @@ impl Harness {
         // images cannot leak onto this turn.
         self.context_manager.user_images = std::mem::take(&mut self.user_images);
         if stop_signal.load(Ordering::Relaxed) {
+            background::cancel_children(self.background_owner());
             let _ = tx.send(HarnessEvent::Stopped {
                 context: self.context_manager.save_state(),
             });
@@ -444,7 +515,12 @@ impl Harness {
                     // coworker finishes its turn normally and the delivery
                     // parks for this requester's tag (a later turn of the
                     // same loop drains it - the report is not lost).
-                    super::agent_coworkers::cancel_requester(self.coworkers_requester);
+                    if !self.nested {
+                        super::agent_coworkers::cancel_requester(self.coworkers_requester);
+                    }
+                    if stop_signal.load(Ordering::Relaxed) {
+                        background::cancel_children(self.background_owner());
+                    }
                     self.context_manager.close_loop();
                     let context = self.context_manager.save_state();
                     let _ = tx.send(HarnessEvent::Stopped { context });
@@ -498,7 +574,7 @@ impl Harness {
 
             // /agents coworker reports (background `agents_call` calls): drain
             // THIS requester's finished deliveries next to the background
-            // sub-agent notes above - same contract, same shape. A delivery
+            // sub-agent notes - same contract, same shape. A delivery
             // tagged for the OTHER requester stays parked: the pane loop
             // must never inject a report the main loop asked for, and vice
             // versa (the requester tag on each delivery routes it home).
@@ -528,50 +604,7 @@ impl Harness {
                 current_input.clear();
             }
 
-            // Background sub-agent completions (push half of the feature):
-            // drain the process-wide registry ONCE per iteration, at the top
-            // of the turn-building phase, so a task that finished since the
-            // last request reaches the model as an explicitly-marked
-            // automated turn - never mistaken for user input. Nested agents
-            // never drain: a notification belongs to the top-level agent's
-            // context (see `as_nested`).
-            //
-            // Only the chat that registered a task can drain its report, even
-            // when another chat is running or the originating turn has ended.
-            // The pane loop (the /agents split's morpheus coworker) must not drain
-            // the TOP-LEVEL background registry either: those notifications
-            // belong to the main chat loop's context (the same rule a
-            // nested loop obeys - the requester tag keeps the streams
-            // separated).
-            let background_notes =
-                if self.nested || self.coworkers_requester != super::agent_coworkers::MAIN {
-                    Vec::new()
-                } else {
-                    background::take_ready_notifications_for_session(self.background_session())
-                };
-            if !background_notes.is_empty() {
-                for (note, note_call_ref) in background_notes {
-                    // The notification rides the EXISTING event variant the
-                    // TUI already renders as a chat line (its match is
-                    // exhaustive over the enum, so a new variant would
-                    // break the TUI build) - the model-facing injection is
-                    // the `add_user` below, marked `[automated
-                    // notification]` Claude-Code-style. The note's spawn
-                    // `call_ref` routes the completion to the EXACT window
-                    // that call opened (parallel same-CLI spawns).
-                    let _ = tx.send(HarnessEvent::ToolOutput {
-                        tool: "subagent_status".to_string(),
-                        output: note.clone(),
-                        finished: true,
-                        agent: None,
-                        call_ref: note_call_ref,
-                    });
-                    self.context_manager.add_user(&note);
-                }
-                // An injected completion is new instruction material: the
-                // next request must carry it even when the per-iteration
-                // steering message is empty (same contract as the queued
-                // user messages above).
+            if self.inject_background_reports(&tx) {
                 current_input.clear();
             }
 
@@ -770,6 +803,7 @@ impl Harness {
                     // running tools the user just cancelled.
                     self.tool_issuer.clear();
                     self.context_manager.close_loop();
+                    background::cancel_children(self.background_owner());
                     let _ = tx.send(HarnessEvent::Stopped {
                         context: self.context_manager.save_state(),
                     });
@@ -1931,6 +1965,7 @@ impl Harness {
                                 );
                             }
                             self.context_manager.close_loop();
+                            background::cancel_children(self.background_owner());
                             let _ = tx.send(HarnessEvent::Stopped {
                                 context: self.context_manager.save_state(),
                             });
@@ -2447,57 +2482,26 @@ impl Harness {
                         }
                     }
                 }
-                // Background tasks still outstanding: the turn does NOT end
-                // while work it spawned is running (Claude Code's nesting
-                // rule - an interactive loop waits for its background
-                // sub-agents before finishing). Wait for the completions,
-                // inject the notifications, and CONTINUE the loop so the
-                // model responds to them; Esc interrupts the wait and ends
-                // the turn normally (undelivered notifications survive in
-                // the registry and drain on the next turn).
-                let background_session = self.background_session();
-                if !self.nested && background::has_running_tasks_for_session(background_session) {
-                    log::debug!(
-                        "run_agent_loop WAITING for background sub-agent tasks before Done"
-                    );
-                    let exit = Self::wait_for_outstanding(&stop_signal, &queued_input, || {
-                        background::has_running_tasks_for_session(background_session)
+                // Structured scopes wait for the next report. Chat sessions
+                // can finish while tasks run and receive their reports later.
+                let exit = if self.joins_background_children() {
+                    Self::wait_for_outstanding(&stop_signal, &queued_input, || {
+                        background::waiting_for_report(self.background_owner())
                     })
-                    .await;
-                    // Esc during the wait ends the turn normally: no
-                    // injection, fall through to the standard Done path
-                    // below (never break without emitting Done - the TUI
-                    // would stay in a "running" state).
-                    //
-                    // A waiting user message means the same thing here as in
-                    // the coworker guard above: take it now rather than sleeping
-                    // out the background tasks - `inject_completion_notes`
-                    // finds nothing to inject, so the loop re-enters and the
-                    // next iteration drains the message.
-                    let notes: Vec<(String, String, Option<String>)> = if exit != WaitExit::Resolved
-                    {
-                        Vec::new()
-                    } else {
-                        background::take_ready_notifications_for_session(background_session)
-                            .into_iter()
-                            .map(|(note, call_ref)| ("subagent_status".to_string(), note, call_ref))
-                            .collect()
-                    };
-                    // `MessagePending` also continues, even though there is
-                    // nothing to inject: the point is to reach the next
-                    // iteration's drain, which is where the waiting message
-                    // is actually handed to the model. `Resolved` continues
-                    // only when it really produced notes (a task can finish
-                    // with nothing to report).
-                    if exit == WaitExit::MessagePending
-                        || (exit == WaitExit::Resolved && self.inject_completion_notes(&tx, notes))
-                    {
-                        // The injected completions (or the waiting message)
-                        // are the new input; the stale steering text must not
-                        // shadow them.
-                        current_input.clear();
-                        continue;
-                    }
+                    .await
+                } else {
+                    WaitExit::Resolved
+                };
+                if check_stop!() {
+                    break;
+                }
+                // A completion may have arrived during the last response.
+                // Drain regardless of whether there were running tasks.
+                if exit == WaitExit::MessagePending
+                    || (exit == WaitExit::Resolved && self.inject_background_reports(&tx))
+                {
+                    current_input.clear();
+                    continue;
                 }
                 self.context_manager.close_loop();
                 // Final LSP snapshot: this break skips the per-cycle emission

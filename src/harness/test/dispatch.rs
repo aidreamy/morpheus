@@ -1088,6 +1088,33 @@ fn handoff_notice_lists_each_stale_tool_once() {
     );
 }
 
+#[tokio::test]
+async fn nested_workers_cannot_use_coworker_tools() {
+    let mut harness = Harness::new_test().as_nested();
+    for name in [
+        "agents_call",
+        "agents_worktree",
+        "agents_compact",
+        "agents_task_create",
+        "agents_task_list",
+        "agents_task_claim",
+        "agents_task_update",
+        "agents_peer_update",
+    ] {
+        harness.push_tool_call(ToolCallData {
+            id: String::new(),
+            name: name.into(),
+            arguments: json!({}),
+            thought_signature: String::new(),
+        });
+        let error = harness.dispatch_next().await.unwrap_err();
+        assert!(
+            error.contains("unavailable to an internal sub-agent"),
+            "{name}: {error}"
+        );
+    }
+}
+
 /// A pane loop (any harness with its own pane id bound) NEVER coordinates
 /// unless it holds a Manager grant: `with_own_coworker_id` strips the
 /// `agents_call` tool at build time, and the dispatch arm refuses

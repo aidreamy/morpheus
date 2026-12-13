@@ -220,13 +220,11 @@ impl ChatSession {
             cards.push_str("These are this chat's selected agents. Recommend a suitable agent if useful. The user can send @agent or @agent#number to address it.\n");
             cards
         });
+        let session_id = format!("whatsapp:{}", self.chat_key);
         let mut assembly = self.config.assembly(
             mode,
             context,
-            Some(crate::assembly::session_affinity_id(&format!(
-                "whatsapp:{}",
-                self.chat_key
-            ))),
+            Some(crate::assembly::session_affinity_id(&session_id)),
         );
         // Attached pictures ride the user turn, exactly like the TUI and GUI
         // main loop: the harness moves them onto the context at loop start.
@@ -236,7 +234,9 @@ impl ChatSession {
             .collect();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let mut harness = match crate::assembly::assemble(assembly, &event_tx).await {
-            Ok(harness) => harness.with_external_agent_cards(cards),
+            Ok(harness) => harness
+                .with_background_session(session_id)
+                .with_external_agent_cards(cards),
             Err(error) => {
                 self.control.lock().await.end_turn();
                 return format!("Could not start the agent for this chat: {error}");

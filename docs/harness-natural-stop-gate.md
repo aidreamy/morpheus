@@ -83,7 +83,7 @@ Codex implements precisely this: `while (turnInput.length > 0)` re-sends only th
   - update the changelog
   ```
 
-**Why:** this is the "intermediate narration stop" case (§1 case 3) that reasoning detection cannot see. The rule mirrors what the loop *already* does for other pending work - `/agents` pane requests (`has_outstanding_requests`, `core.rs` wait-for-outstanding block) and background sub-agents (`background::has_running_tasks`) both hold the turn open. The plan was the one pending-work source the gate ignored. The TODO block is a protected tail block re-mirrored from the tools' authoritative `Plan` state (`sync_todo_context`, `core.rs:3610`, called at loop start and after every `plan_*` dispatch), so the check reads ground truth, not the model's claim.
+**Why:** this is the "intermediate narration stop" case (§1 case 3) that reasoning detection cannot see. `/agents` pane requests hold the requesting turn open. Background sub-agents hold Morpheus panes and internal workers open until their children report. The chat session can receive its own background reports on a later turn. The TODO block is a protected tail block re-mirrored from the tools' authoritative `Plan` state (`sync_todo_context`, called at loop start and after every `plan_*` dispatch), so the check reads the plan directly.
 
 **Why deterministic:** the checkup is optional by design (a local decision model costs >1 GB of RAM and not every user wants it). This layer needs no model at all - it is a state comparison, the same engineering as opencode's `needsContinuation` (derived from observable message parts, not model intent; `packages/core/src/session/runner/publish-llm-event.ts` in `anomalyco/opencode`).
 

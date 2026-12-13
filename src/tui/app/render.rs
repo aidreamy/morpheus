@@ -964,7 +964,7 @@ impl App {
                         && !self.queue_choice_dialog.visible
                     {
                         if agent_spinner_active && let Some(spinner) = &self.agent_spinner {
-                            spinner.render(buf, spinner_area.x + 1, spinner_area.y);
+                            spinner.render(buf, spinner_area.x + 4, spinner_area.y);
                         } else if correction_spinner_active
                             && let Some(spinner) = &self.prompt_correction_spinner
                         {

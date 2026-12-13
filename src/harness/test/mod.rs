@@ -1,3 +1,4 @@
+pub(crate) mod ab_harness;
 pub(crate) mod agent_loop_test;
 pub(crate) mod bash_dispatch;
 pub(crate) mod bug_hunt;

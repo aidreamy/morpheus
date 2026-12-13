@@ -108,38 +108,9 @@ dependencies = [
 
 [[package]]
 name = "aiface"
-version = "0.2.6"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce7e801a55fadec50f2e96fec32fd2f5c442b06384a80bf4adbda2779137cba6"
-dependencies = [
- "async-stream",
- "base64 0.22.1",
- "directories",
- "getrandom 0.3.4",
- "github-copilot-sdk",
- "http-body-util",
- "hyper",
- "hyper-util",
- "keyring",
- "log",
- "regex",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "url",
- "webbrowser",
- "zeroize",
-]
-
-[[package]]
-name = "aiface"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b00945616984b0e13ceca6545f16e5954f92c97ee04e08e27608b13debfa581"
+checksum = "eda33acf83253261df7fd0dba689291fa0b33c48729f404562aab340df1e4727"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -7152,7 +7123,7 @@ dependencies = [
 name = "morpheus"
 version = "1.0.3"
 dependencies = [
- "aiface 0.3.1",
+ "aiface",
  "arboard",
  "base64 0.22.1",
  "bzip2 0.6.1",
@@ -7249,7 +7220,7 @@ dependencies = [
 name = "morpheus-recall"
 version = "0.1.5"
 dependencies = [
- "aiface 0.2.6",
+ "aiface",
  "arrow-array",
  "arrow-schema",
  "directories",
@@ -7358,7 +7329,7 @@ dependencies = [
 name = "morpheus-tools"
 version = "0.1.6"
 dependencies = [
- "aiface 0.3.1",
+ "aiface",
  "ast-grep-core",
  "async-stream",
  "criterion",

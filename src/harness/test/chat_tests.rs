@@ -1,3 +1,4 @@
+use super::super::context::ContextItem;
 use super::super::core::{Harness, StreamEvent};
 use aiface::NativeToolCall;
 use serde_json::json;
@@ -294,14 +295,34 @@ async fn stream_chat_native_call_invalid_schema_feeds_correction_memory() {
         .await;
 
     assert!(
-        texts.iter().any(|t| t.contains("Tool call failure")),
-        "failed native call streams the failure warning"
+        texts.iter().any(|t| t.contains("Tool call rejected")),
+        "failed native call streams the rejection notice"
     );
     assert!(!h.has_pending_tools(), "invalid call must not be queued");
-    // The failure is counted inside the extractor (`take_tool_failures`)
-    // and the raw envelope lands in `last_failed_raw` - both feed the
-    // correction memory on the next loop iteration, exactly like a failed
-    // inline-JSON call (unit-tested in the extractor).
+    // A rejected NATIVE call keeps its place in the conversation: the model
+    // must see the call it made plus a failed tool result bound to that id,
+    // not a prose warning with no correlating call (which made the model
+    // re-issue the same call). The failure is also counted inside the
+    // extractor (`take_tool_failures`), so the correction memory still learns
+    // from it exactly like an inline-JSON failure.
+    let items = &h.context_manager.save_state().items;
+    let call = items.iter().find_map(|item| match item {
+        ContextItem::ToolCall { call_id, name, .. } => Some((call_id.clone(), name.clone())),
+        _ => None,
+    });
+    let (call_id, name) = call.expect("the rejected call is recorded as a tool call");
+    assert_eq!(name, "fetch");
+    let result = items.iter().find_map(|item| match item {
+        ContextItem::ToolResult { call_id: id, content, .. } if *id == call_id => {
+            Some(content.clone())
+        }
+        _ => None,
+    });
+    let result = result.expect("the rejected call carries a tool result");
+    assert!(
+        result.contains("Rejected call") || result.contains("missing"),
+        "the tool result explains the rejection: {result}"
+    );
 }
 
 #[tokio::test]

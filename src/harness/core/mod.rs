@@ -99,7 +99,7 @@ pub(crate) use limits::{
 // reads it from `limits::` directly), so the re-export must not exist in a
 // production build - there it is an unused import.
 #[cfg(test)]
-pub(crate) use limits::CHECKUP_VETO_BUDGET;
+pub(crate) use limits::{CHECKUP_VETO_BUDGET, TOOL_LOOP_RECOVERY_PROMPT};
 use limits::{LOOP_DETECTION_WINDOW_SIZE, MAX_TOOL_RETRIES, SUBAGENT_INTERNAL_NOTE};
 pub use prompts::{
     INSTRUCTIONS_ASK, INSTRUCTIONS_BUILD, INSTRUCTIONS_BUILD_BASE, INSTRUCTIONS_BUILD_SELF_REVIEW,
@@ -274,8 +274,8 @@ pub struct Harness {
     /// owes a REPORT (a `/agents` morpheus coworker, or the internal sub-agent). See
     /// [`super::limits::COWORKER_RESUME_BUDGET`] for why such a loop continues
     /// where a chat turn does not, and why the bound is what makes the
-    /// continuation safe. Consumed only by [`Self::resume_pane_turn`]; a loop
-    /// that owes no report never reaches it (the helper refuses).
+    /// continuation safe. Pane resumes and tool-loop recovery share this
+    /// budget when the turn owes a report.
     coworker_resumes_left: u32,
 
     /// Whether the tool-interaction loop detector's ONE bounded recovery
@@ -399,7 +399,7 @@ pub struct Harness {
     /// Test-only queue of NATIVE (structured) tool calls, consumed one list
     /// per stream right after its string tokens. Lets a test drive a real
     /// provider-delivered `tool_calls`/`tool_use`/`functionCall` through the
-    /// same `register_native_call` → `route_tool_call` funnel the
+    /// same validation and dispatch path the
     /// real-stream branch uses.
     #[cfg(test)]
     pub(crate) mock_native_stream_queue: VecDeque<Vec<NativeToolCall>>,

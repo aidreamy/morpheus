@@ -34,10 +34,8 @@ pub struct ToolCallData {
 /// `tool_use` / `functionCall` parts), handed to the extractor for the SAME
 /// schema validation the inline-JSON text path performs.
 ///
-/// The provider already split the call into structured fields, so no text
-/// parsing happens - but the envelope is still validated against the
-/// registered schemas, failures are counted, and `last_failed_raw` is
-/// recorded for the correction memory, exactly like a failed inline call.
+/// The provider already split the call into structured fields. The
+/// extractor checks those fields against the registered tool schema.
 #[derive(Debug, Clone)]
 pub struct NativeToolCall {
     /// Tool call ID from the API's native mechanism.
@@ -440,6 +438,30 @@ impl ExtractAction {
     /// registered schema, [`StreamAction::Text`] (the tool-failure message)
     /// when it does not, or [`StreamAction::Pending`] when nothing applies.
     pub fn register_native_call(&mut self, call: &NativeToolCall) -> StreamAction {
+        let envelope = Self::native_envelope(call);
+        match validate_tool_call(&envelope, &self.tools) {
+            Ok(tc) => StreamAction::ToolCall(tc),
+            Err(reason) => {
+                self.tool_failure_count += 1;
+                self.last_failed_raw = envelope.to_string();
+                StreamAction::Text(self.failure_message(&reason, &self.last_failed_raw))
+            }
+        }
+    }
+
+    /// Validate a native call whose rejection will be returned as a tool
+    /// result. The result needs the diagnostic and schema hint because the
+    /// request already includes the original call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic when the call fails validation.
+    pub fn validate_native_call(&self, call: &NativeToolCall) -> Result<ToolCallData, String> {
+        validate_tool_call(&Self::native_envelope(call), &self.tools)
+            .map_err(|reason| format!("{}\n{}", reason.describe(), self.schema_hint_line(&reason)))
+    }
+
+    fn native_envelope(call: &NativeToolCall) -> JsonValue {
         let mut obj = serde_json::Map::new();
         obj.insert("name".to_string(), JsonValue::String(call.name.clone()));
         // The provider's accumulated `arguments` JSON text, verbatim. Empty
@@ -460,15 +482,7 @@ impl ExtractAction {
                 JsonValue::String(call.thought_signature.clone()),
             );
         }
-        let envelope = JsonValue::Object(obj);
-        match validate_tool_call(&envelope, &self.tools) {
-            Ok(tc) => StreamAction::ToolCall(tc),
-            Err(reason) => {
-                self.tool_failure_count += 1;
-                self.last_failed_raw = envelope.to_string();
-                StreamAction::Text(self.failure_message(&reason, &self.last_failed_raw))
-            }
-        }
+        JsonValue::Object(obj)
     }
 
     /// Process a single token in streaming mode.

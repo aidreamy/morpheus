@@ -38,12 +38,9 @@ pub(super) enum RepetitionVerdict {
 pub(super) enum LoopGuardVerdict {
     /// Below the threshold or the window not yet full: proceed normally.
     Clear,
-    /// The detector fired on a report-owing turn and the recovery was
-    /// granted. Carries the steering message for the next request.
+    /// The detector granted one recovery attempt.
     Recovery(String),
-    /// The detector fired and the stop STANDS (a chat turn, a user stop, the
-    /// recovery budget spent, or a second firing in the same window). The
-    /// terminal `Done` was already emitted.
+    /// The detector stopped the loop. The terminal `Done` was already emitted.
     Stopped,
 }
 
@@ -74,14 +71,8 @@ impl Harness {
     ///
     /// Pushes the current interaction signature into `loop_window` and, when
     /// the same signature shows up more than [`LOOP_DETECTION_MAX_REPEATS`]
-    /// times within a full [`LOOP_DETECTION_WINDOW_SIZE`] window, decides the
-    /// loop is stuck. The decision is a LADDER, not a sentence (OpenClaw
-    /// #118647's bounded recovery): a report-owing turn's FIRST firing whose
-    /// recovery is unspent and which nobody asked to stop becomes a
-    /// [`LoopGuardVerdict::Recovery`] - one steering continuation naming the
-    /// evidence - while a chat turn, a user stop, a spent recovery, or a
-    /// SECOND firing in the same window (the window is never reset) stops
-    /// the loop: Toast + `Done`, return `Stopped`.
+    /// times within a full [`LOOP_DETECTION_WINDOW_SIZE`] window, gives
+    /// the model one opportunity to change course before ending the turn.
     ///
     /// Called BOTH mid-iteration (the guardrail/hook denial arms, whose
     /// `continue` skips the end-of-iteration checks - without this a stuck
@@ -109,64 +100,28 @@ impl Harness {
         }
         let repeats = loop_window.iter().filter(|s| **s == sig).count();
         if loop_window.len() == LOOP_DETECTION_WINDOW_SIZE && repeats > LOOP_DETECTION_MAX_REPEATS {
-            // Bounded recovery FIRST: a report-owing turn (a pane whose
-            // requester is blocked on its report) gets ONE steering
-            // continuation naming the evidence before the stop stands -
-            // the model may recognize the pattern and change approach or
-            // deliver the report it owes. Every refusal condition is exact:
-            // a chat turn's stop is the user's to read, a user stop is
-            // always honored, the recovery is one-shot, and the window's
-            // persistence makes the NEXT firing a stop regardless.
-            //
-            // The recovery draws from the loop's SHARED improper-stop pool
-            // (`coworker_resumes_left`), not a private budget - two
-            // accelerators can never stack beyond the pool the pane's
-            // blocked requester agreed to wait through. The one-shot flag
-            // still exists because the POOL refusing is different from the
-            // detector refusing: a pool-exhausted pane (empty-stop resumes
-            // spent earlier) must stop HERE rather than burn the shared
-            // budget on a loop the model has not yet been told about -
-            // spend the detector's share on it once, then let the ladder
-            // close.
-            //
-            // `has_pending_tools` guards the MID-DISPATCH call sites: while
-            // sibling calls of a batch are still queued (their history rows
-            // recorded, results not), a `continue 'iteration` would build
-            // the next request with orphaned tool_calls the pair-validating
-            // providers reject. So a recovery is only granted when the loop
-            // can cleanly continue. When the guard REFUSES the recovery
-            // mid-dispatch, the pre-existing stop path runs as-is - queued
-            // siblings keep their orphaned rows (unchanged from the old
-            // `bool` detector); fixing that would mean deferring the stop,
-            // a behavioral change beyond this ladder's scope.
-            if self.owes_report()
-                && self.tool_loop_recovery_left
-                && self.coworker_resumes_left > 0
+            // A mid-dispatch recovery could strand sibling calls in the
+            // history. Only continue once the entire batch has results.
+            let owes_report = self.owes_report();
+            if self.tool_loop_recovery_left
+                && (!owes_report || self.coworker_resumes_left > 0)
                 && !self.has_pending_tools()
                 && !self.stop
                 && !stop_signal.load(Ordering::Relaxed)
             {
                 self.tool_loop_recovery_left = false;
-                self.coworker_resumes_left -= 1;
+                if owes_report {
+                    self.coworker_resumes_left -= 1;
+                }
                 let _ = tx.send(super::events::HarnessEvent::Toast {
                     message: "Loop guard: repeated identical tool calls detected - \
                               one recovery attempt granted before the loop stops."
                         .to_string(),
                     variant: super::events::ToastVariant::Info,
                 });
-                log::warn!(
-                    target: "laya",
-                    "loop-detection: recovery granted (report-owing turn, nobody asked \
-                     it to stop) - steering instead of stopping"
-                );
+                log::warn!(target: "laya", "loop-detection: steering after identical tool results");
                 return LoopGuardVerdict::Recovery(
-                    "[harness:loop-guard:tool-loop] You have repeated the SAME tool \
-                     calls with the SAME results several times in a row - the harness \
-                     detected the loop and is giving you ONE more attempt instead of \
-                     ending your turn. Do NOT repeat those calls: change the approach \
-                     (different tool, different arguments, or ask/inspect what you are \
-                     missing) and end with your final report as soon as you can."
-                        .to_string(),
+                    super::limits::TOOL_LOOP_RECOVERY_PROMPT.to_owned(),
                 );
             }
             // Heuristic guard: the stop stands, but the decision model

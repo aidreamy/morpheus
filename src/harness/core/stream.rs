@@ -46,6 +46,7 @@ impl Harness {
         self.last_connector_error = None;
         self.pending_thinking_blocks.clear();
         self.attempt_reasoning.clear();
+        self.last_failed_raw.clear();
 
         // A queued TYPED error takes precedence over the scripted response: it
         // rides the same classification the real connector path uses, so the
@@ -113,7 +114,7 @@ impl Harness {
                     // emitting `tool_calls`/`tool_use`/`functionCall` parts).
                     if let Some(calls) = self.mock_native_stream_queue.pop_front() {
                         for call in calls {
-                            self.process_native_tool_call(&call, &mut extractor, &mut on_event);
+                            self.process_native_tool_call(&call, &extractor);
                         }
                     }
                     // Tests can simulate a provider-side truncation by queueing
@@ -130,6 +131,7 @@ impl Harness {
                     // extractor's end-of-stream state for the natural-stop
                     // gate (a parked call or unclosed JSON object = a cut).
                     self.last_stream_unfinished = extractor.has_unfinished_stream();
+                    self.last_failed_raw = extractor.take_last_failed_raw();
                     return Ok("done".into());
                 }
                 Err(msg) => {
@@ -335,7 +337,7 @@ impl Harness {
         on_event: &mut dyn FnMut(StreamEvent),
     ) {
         if let Some(native) = native {
-            self.process_native_tool_call(native, extractor, on_event);
+            self.process_native_tool_call(native, extractor);
         } else if self.connector.tool_call_mode() == ToolCallMode::Inline {
             self.process_stream_chunk(token, extractor, on_event);
         } else {
@@ -401,77 +403,40 @@ impl Harness {
         self.attempt_reasoning.clear();
     }
 
-    /// Route a tool call the provider delivered NATIVELY (structured
-    /// `tool_calls`/`tool_use`/`functionCall` parts) through the extractor's
-    /// native validation funnel - the same `StreamAction` dispatch as the
-    /// inline-JSON path, minus the text parsing. Validation failures are
-    /// counted and fed to the correction memory exactly like a failed inline
-    /// call (the tool-failure message streams as text).
-    fn process_native_tool_call(
-        &mut self,
-        native: &NativeToolCall,
-        extractor: &mut ExtractAction,
-        on_event: &mut dyn FnMut(StreamEvent),
-    ) {
+    /// Validate a provider-native call and keep any rejection on that call's
+    /// own tool result. A UI warning never becomes assistant history.
+    fn process_native_tool_call(&mut self, native: &NativeToolCall, extractor: &ExtractAction) {
         let native = morpheus_sdk::extract_action::NativeToolCall {
             id: native.id.clone(),
             name: native.name.clone(),
             arguments: native.arguments.clone(),
             thought_signature: native.thought_signature.clone(),
         };
-        let action = extractor.register_native_call(&native);
-        self.tool_extraction_failure_count += extractor.take_tool_failures();
-        match action {
-            StreamAction::Text(text) => {
-                // A REJECTED native call keeps its tool_call → tool chain.
-                //
-                // The extractor renders the rejection as prose (the inline
-                // path needs that: it parses the call out of the text, so a
-                // correction message has to go back into the text). A NATIVE
-                // call has a real id and a real place in the conversation,
-                // and prose loses both: the model reads "⚠ Tool call failure"
-                // as its OWN words, with no failed call anywhere in the
-                // history to correlate with, and re-issues the same call
-                // (measured: 2 sessions, 16 and 6 identical retries).
-                //
-                // Recording the rejected call as an assistant `tool_calls`
-                // row plus a `tool` row carrying the error gives the model
-                // what Goose gives it: a normal failed tool response bound to
-                // the call id it sent, so it can correct the arguments
-                // instead of doubting its own output.
-                let call_id = if native.id.is_empty() {
-                    format!("call_rejected_{:016x}", self.context_manager_pending_id())
-                } else {
-                    native.id.clone()
-                };
-                let arguments = if native.arguments.trim().is_empty() {
-                    serde_json::json!({})
-                } else {
-                    serde_json::from_str(&native.arguments)
-                        .unwrap_or_else(|_| serde_json::Value::String(native.arguments.clone()))
-                };
+        match extractor.validate_native_call(&native) {
+            Ok(call) => self.route_tool_call(call),
+            Err(reason) => {
+                // The loop must ask for another response even when every
+                // call in this response was rejected before dispatch.
+                self.tool_extraction_failure_count += 1;
+                let arguments = serde_json::from_str::<serde_json::Value>(&native.arguments)
+                    .ok()
+                    .filter(serde_json::Value::is_object)
+                    .unwrap_or_else(|| serde_json::json!({}));
                 let tool_id = self.record_tool_call(
-                    &call_id,
+                    &native.id,
                     &native.name,
                     &arguments,
                     &native.thought_signature,
                 );
-                // Strip the prose envelope: inside a `tool` message the
-                // model needs the reason, not the "⚠ Tool call failure"
-                // label it already reads in the UI.
-                let reason = text
-                    .split_once("Rejected call:")
-                    .map(|(_, rest)| format!("Rejected call:{rest}"))
-                    .unwrap_or(text);
-                self.record_tool_result(&tool_id, &native.name, reason.trim());
-                // The UI still shows the warning; nothing is dispatched.
-                on_event(StreamEvent::Token(
-                    "\n\n> ⚠ Tool call rejected before dispatch - the error was returned to the model as the tool result.\n"
-                        .to_string(),
-                ));
+                let reason = reason.trim_end();
+                self.record_tool_result(&tool_id, &native.name, reason);
+                if let Some(tx) = &self.reasoning_tx {
+                    let _ = tx.send(super::events::HarnessEvent::Toast {
+                        message: format!("Tool call rejected before dispatch: {reason}"),
+                        variant: super::events::ToastVariant::Warning,
+                    });
+                }
             }
-            StreamAction::ToolCall(tc) => self.route_tool_call(tc),
-            StreamAction::Pending => {}
         }
     }
 

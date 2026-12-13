@@ -139,16 +139,10 @@ async fn test_agent_loop_with_tool_call() {
 
 // ── Crush-style loop detection ────────────────────────────────────────────
 //
-// When the model repeats the EXACT same tool interaction (name + arguments +
-// result) more than LOOP_DETECTION_MAX_REPEATS times within the recent
-// LOOP_DETECTION_WINDOW_SIZE tool-calling iterations, the loop stops with a
-// `Done` (plus a Toast) instead of burning tokens up to MAX_ITERATIONS.
-// Here the model calls `test_tool` with the same arguments 20 times; the
-// identical signature (canned success result) trips the detector at the
-// 10th tool-calling iteration, so only 10 streams are consumed.
+// The first full window of identical tool interactions yields one recovery
+// request. The next identical result ends the loop.
 #[tokio::test]
 async fn loop_detection_stops_repeated_identical_tool_calls() {
-    // 20 identical tool-calling iterations - the detector must stop at 10.
     let streams: Vec<Result<Vec<&str>, &str>> = (0..20)
         .map(|_| Ok(vec![r#"{"name": "test_tool", "arguments": {"x": "same"}}"#]))
         .collect();
@@ -196,17 +190,11 @@ async fn loop_detection_stops_repeated_identical_tool_calls() {
     }
     handle.abort();
 
-    // The 10th tool call is dispatched, THEN the detector fires - so the
-    // loop stops with exactly 10 dispatched calls, not 20.
     let tool_calls = events
         .iter()
         .filter(|e| matches!(e, HarnessEvent::ToolCall { .. }))
         .count();
-    assert_eq!(
-        tool_calls, 10,
-        "loop must stop at the 10th identical tool call, got {tool_calls}; \
-         events={events:?}"
-    );
+    assert_eq!(tool_calls, 11, "the guard allows one recovery attempt");
     assert!(
         matches!(events.last(), Some(HarnessEvent::Done { .. })),
         "loop detection must end with Done, got {:?}",

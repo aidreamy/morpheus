@@ -95,9 +95,13 @@ pub(crate) const COWORKER_RESUME_BUDGET: u32 = 2;
 /// whose pool was spent on empty-stop resumes stops here rather than
 /// silently re-branding its last unit as a tool-loop recovery. (A second
 /// detector firing stops regardless - see `tool_loop_recovery_left`.)
-/// Chat turns (which owe no report) never draw from the pool: their stop
-/// is the user's to read.
+/// Chat turns use the same one-shot recovery independently of that pool.
 pub(crate) const TOOL_LOOP_RECOVERY_SHARE: u32 = 1;
+
+pub(crate) const TOOL_LOOP_RECOVERY_PROMPT: &str = "[harness:loop-guard:tool-loop] \
+    The last several identical tool calls already ran and returned the same result. \
+    Treat that result as observed. Do not repeat the same call. Change the query or \
+    inspect a different source to continue the current task.";
 
 /// Loop-detection window: the number of recent tool-call iterations watched
 /// for a repeated identical interaction, mirroring crush's

@@ -2,11 +2,9 @@
 //! SAME prompt against the SAME model, with every provider request and every
 //! provider response recorded by one local proxy.
 //!
-//! Why: a model loop (`recursive/flint-v1.1` emitting tool calls with empty
-//! arguments) reproduces in Morpheus and not in Goose. Reading both code bases
-//! produced theories; this fixture produces evidence. Both harnesses reach the
-//! model through [`spawn_proxy`], so the recorded files are directly
-//! comparable: same upstream, same key, same model, same prompt, same cwd.
+//! The trace shows which tool calls Flint emitted and what each harness sent
+//! back on the following turn. Both harnesses use [`spawn_proxy`] with the
+//! same upstream, key, model, prompt, and working directory.
 //!
 //! Output goes to a directory (default `/tmp/morpheus-ab`, override with
 //! `MORPHEUS_AB_DIR`):
@@ -20,7 +18,7 @@
 //! Run (real network, real key from `.env`):
 //!
 //! ```text
-//! cargo test --lib harness::test::ab_harness -- --ignored --nocapture
+//! cargo test --lib ab_morpheus_vs_goose -- --ignored --nocapture
 //! ```
 //!
 //! `MORPHEUS_AB_ONLY=morpheus|goose` runs one side only. The model is rate
@@ -60,8 +58,7 @@ struct Meta {
     status: u16,
     request_bytes: usize,
     response_bytes: usize,
-    /// How many times the response carried an empty tool-call argument
-    /// object. This is the signature of the defect under investigation.
+    /// How many times the response carried an empty tool-call argument object.
     empty_argument_objects: usize,
     /// How many `"tool_calls"` occurrences the response carried.
     tool_call_mentions: usize,
@@ -433,4 +430,157 @@ async fn ab_morpheus_vs_goose() {
     }
 
     print_summary(&dir);
+}
+
+/// Replay a stuck Flint turn at the Vercel gateway before and after cleaning
+/// up rejection feedback, then send the harness recovery prompt. The replay
+/// input is a request body from the old harness. Returned calls are inspected
+/// without dispatching them.
+///
+/// `MORPHEUS_FLINT_REPLAY=/tmp/captured-request.json cargo test --lib
+/// flint_recovers_on_vercel -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "live Flint replay: requires a Vercel key and MORPHEUS_FLINT_REPLAY"]
+async fn flint_recovers_on_vercel() {
+    use crate::harness::core::TOOL_LOOP_RECOVERY_PROMPT;
+    use morpheus_sdk::extract_action::{ExtractAction, NativeToolCall, ToolSchema};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    let path = std::env::var("MORPHEUS_FLINT_REPLAY").expect("capture of the stuck request");
+    let mut original: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(original["model"], MODEL);
+    let repeated = original["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|message| message["tool_calls"].as_array()?.first())
+        .expect("the replay must include the repeated tool call");
+    assert_eq!(repeated["function"]["name"], "bash_run");
+    let previous: Value =
+        serde_json::from_str(repeated["function"]["arguments"].as_str().unwrap()).unwrap();
+    let command = previous["command"]
+        .as_str()
+        .expect("the repeated shell command");
+    let mut extractor = ExtractAction::new();
+    for tool in original["tools"].as_array().expect("the request's schemas") {
+        let function = &tool["function"];
+        extractor.add_tool(ToolSchema {
+            name: function["name"].as_str().unwrap().to_owned(),
+            input_schema: function["parameters"].clone(),
+            example_args: None,
+        });
+    }
+    original["stream"] = json!(true);
+    original["max_tokens"] = json!(768);
+
+    let mut paired_only = original.clone();
+    let messages = paired_only["messages"].as_array_mut().unwrap();
+    messages.retain(|message| {
+        message["role"] != "assistant"
+            || !message["content"].as_str().is_some_and(|content| {
+                content
+                    .trim_start()
+                    .starts_with("> ⚠ Tool call rejected before dispatch")
+            })
+    });
+    if messages.last().is_some_and(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|content| content.trim_start().starts_with("## Correction History\n"))
+    }) {
+        messages.pop();
+    }
+    let mut recovered = paired_only.clone();
+    recovered["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": TOOL_LOOP_RECOVERY_PROMPT}));
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .unwrap();
+    let key = gateway_key();
+    for (label, body) in [
+        ("original", original),
+        ("paired-only", paired_only),
+        ("recovery", recovered),
+    ] {
+        let reply = client
+            .post(DEFAULT_UPSTREAM)
+            .bearer_auth(&key)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .expect("reach Vercel");
+        assert!(
+            reply.status().is_success(),
+            "Vercel reply for {label}: {}",
+            reply.status()
+        );
+        let sse = reply.text().await.expect("read the SSE response");
+        let mut calls = std::collections::BTreeMap::<u64, (String, String)>::new();
+        let mut text = String::new();
+        let mut finish = None;
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
+            let frame: Value = serde_json::from_str(line).expect("SSE data frame");
+            for choice in frame["choices"].as_array().into_iter().flatten() {
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    finish = Some(reason.to_owned());
+                }
+                let delta = &choice["delta"];
+                if let Some(content) = delta["content"].as_str() {
+                    text.push_str(content);
+                }
+                for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                    let (name, arguments) = calls
+                        .entry(call["index"].as_u64().unwrap_or(0))
+                        .or_default();
+                    name.push_str(call["function"]["name"].as_str().unwrap_or(""));
+                    arguments.push_str(call["function"]["arguments"].as_str().unwrap_or(""));
+                }
+            }
+        }
+        let repeated = calls.values().any(|(name, args)| {
+            name == "bash_run"
+                && serde_json::from_str::<Value>(args).is_ok_and(|args| {
+                    args["command"]
+                        .as_str()
+                        .is_some_and(|next| next.trim() == command.trim())
+                })
+        });
+        println!(
+            "{label}: finish={finish:?}, calls={}, repeated={repeated}",
+            calls.len()
+        );
+        if label == "recovery" {
+            assert!(
+                !repeated,
+                "Flint repeated the stalled command after steering"
+            );
+            assert!(
+                finish.as_deref() == Some("stop") && !text.trim().is_empty()
+                    || finish.as_deref() == Some("tool_calls")
+                        && calls.values().any(|(name, args)| {
+                            name != "stop_agent_loop"
+                                && extractor
+                                    .validate_native_call(&NativeToolCall {
+                                        id: String::new(),
+                                        name: name.clone(),
+                                        arguments: args.clone(),
+                                        thought_signature: String::new(),
+                                    })
+                                    .is_ok()
+                        }),
+                "Flint should produce an answer or switch to a valid tool call"
+            );
+        }
+    }
 }

@@ -1033,18 +1033,13 @@ impl Harness {
                 );
             }
 
-            // Record extraction failures in the correction memory so the model
-            // sees the pattern even when no specific dispatch error is available.
-            if extraction_failures > 0 {
-                let msg = if self.last_failed_raw.is_empty() {
-                    "Invalid JSON tool call - no registered schema matched".to_string()
-                } else {
-                    format!(
-                        "Tool call failed - you sent: {}\nThe JSON did not match any registered tool schema.\nFollow the Tool format and Schema definition above exactly.",
-                        self.last_failed_raw
-                    )
-                };
-                self.correction_memory.push(&msg);
+            // Only inline extraction failures need separate feedback. A
+            // rejected native call already has a result tied to its call ID.
+            if extraction_failures > 0 && !self.last_failed_raw.is_empty() {
+                self.correction_memory.push(&format!(
+                    "Tool call failed - you sent: {}\nThe JSON did not match any registered tool schema.\nFollow the Tool format and Schema definition above exactly.",
+                    self.last_failed_raw,
+                ));
             }
 
             // Textual-output repetition detection: the crush-style window
@@ -1985,17 +1980,6 @@ impl Harness {
                 break;
             }
 
-            // Crush-style loop detection: an identical tool+input+result
-            // signature seen more than LOOP_DETECTION_MAX_REPEATS times
-            // within the recent window means the model is stuck repeating
-            // the exact same action (e.g. re-running a failing command).
-            // The ladder decides the shape: a report-owing turn's first
-            // firing recovers (steering), everything else stops the loop -
-            // instead of burning tokens up to MAX_ITERATIONS - same safety
-            // intent, caught far earlier. (The `break` exits the outer
-            // iteration loop directly, so no terminal_sent bookkeeping is
-            // needed at this call site; a recovery `continue`s with the
-            // steering as the next input.)
             // No-op plan churn (see the locals above): count CONSECUTIVE
             // iterations whose only tool work was a byte-identical `plan_*`
             // write. Any different tool - or a genuinely changed plan - resets
@@ -2076,7 +2060,7 @@ impl Harness {
             if !had_tools {
                 if extraction_failures > 0 {
                     // Model tried but all tool calls failed validation.
-                    // Give it another chance with the correction prompt.
+                    // Give it another chance with the validation feedback.
                     if iteration >= MAX_ITERATIONS {
                         // Safety net - emit a terminal event so the TUI does
                         // not stay in a "running" state. Heuristic guard:

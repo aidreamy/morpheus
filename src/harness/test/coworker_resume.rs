@@ -324,15 +324,15 @@ async fn tool_loop_detection_recovers_once_then_stops_on_the_second_firing() {
     );
 }
 
-/// The tool-loop recovery is a PANE-only courtesy: a chat turn's stop on the
-/// detector firing is final (the user reads the answer), so the ladder must
-/// not inject steering there either.
 #[tokio::test]
-async fn tool_loop_detection_stops_a_chat_turn_without_recovery() {
-    let streams: Vec<Result<Vec<&str>, &str>> = (0..12)
-        .map(|_| Ok(vec![r#"{"name": "test_tool", "arguments": {"x": "same"}}"#]))
-        .collect();
-    let h = Harness::new_test()
+async fn tool_loop_recovery_lets_the_chat_change_approach_and_finish() {
+    let queries = [
+        "first", "second", "third", "fourth", "same", "same", "same", "same", "same", "same",
+        "different",
+    ];
+    let mut streams = vec![Ok(vec![]); queries.len()];
+    streams.push(Ok(vec!["final report"]));
+    let mut h = Harness::new_test()
         .with_test_tool(
             "test_tool",
             serde_json::json!({
@@ -341,24 +341,31 @@ async fn tool_loop_detection_stops_a_chat_turn_without_recovery() {
                 "required": ["x"]
             }),
         )
+        .with_tool_call_mode(aiface::connector::ToolCallMode::Native)
         .with_mock_streams(streams);
+    for (i, query) in queries.into_iter().enumerate() {
+        h = h
+            .with_mock_finish_reason(Some("tool_calls"))
+            .with_mock_native_calls(vec![aiface::NativeToolCall {
+                id: format!("call_{i}"),
+                name: "test_tool".into(),
+                arguments: serde_json::json!({ "x": query }).to_string(),
+                thought_signature: String::new(),
+            }]);
+    }
 
-    let (_h, events) = drive(h).await;
+    let (h, events) = drive(h).await;
 
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, HarnessEvent::Done { .. })),
-        "the chat turn stops on the detector firing: {events:?}"
+    assert!(has_toast(&events, "one recovery attempt granted"));
+    assert!(!has_toast(
+        &events,
+        "Agent stopped: repeated identical tool calls"
+    ));
+    assert_eq!(
+        h.context_manager.final_answer().as_deref(),
+        Some("final report")
     );
-    assert!(
-        has_toast(&events, "repeated identical tool calls"),
-        "the stop must stay visible: {events:?}"
-    );
-    assert!(
-        !has_toast(&events, "one recovery attempt granted"),
-        "a chat turn never draws from the recovery budget: {events:?}"
-    );
+    assert_eq!(h.coworker_resumes_left(), Harness::coworker_resume_budget());
 }
 
 /// The pending-todos throttle: a pane reaching a natural completion while

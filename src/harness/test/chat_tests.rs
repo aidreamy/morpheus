@@ -268,10 +268,7 @@ async fn stream_chat_routes_native_tool_call_directly() {
 }
 
 #[tokio::test]
-async fn stream_chat_native_call_invalid_schema_feeds_correction_memory() {
-    // A native call that fails schema validation must NOT be queued for
-    // dispatch - it is counted and recorded for the correction memory, like
-    // a failed inline-JSON call.
+async fn stream_chat_native_rejection_is_only_a_paired_tool_result() {
     let mut h = make_harness()
         .with_test_tool(
             "fetch",
@@ -295,16 +292,10 @@ async fn stream_chat_native_call_invalid_schema_feeds_correction_memory() {
         .await;
 
     assert!(
-        texts.iter().any(|t| t.contains("Tool call rejected")),
-        "failed native call streams the rejection notice"
+        texts.is_empty(),
+        "a native rejection must not become assistant text"
     );
     assert!(!h.has_pending_tools(), "invalid call must not be queued");
-    // A rejected NATIVE call keeps its place in the conversation: the model
-    // must see the call it made plus a failed tool result bound to that id,
-    // not a prose warning with no correlating call (which made the model
-    // re-issue the same call). The failure is also counted inside the
-    // extractor (`take_tool_failures`), so the correction memory still learns
-    // from it exactly like an inline-JSON failure.
     let items = &h.context_manager.save_state().items;
     let call = items.iter().find_map(|item| match item {
         ContextItem::ToolCall { call_id, name, .. } => Some((call_id.clone(), name.clone())),
@@ -313,16 +304,84 @@ async fn stream_chat_native_call_invalid_schema_feeds_correction_memory() {
     let (call_id, name) = call.expect("the rejected call is recorded as a tool call");
     assert_eq!(name, "fetch");
     let result = items.iter().find_map(|item| match item {
-        ContextItem::ToolResult { call_id: id, content, .. } if *id == call_id => {
-            Some(content.clone())
-        }
+        ContextItem::ToolResult {
+            call_id: id,
+            content,
+            ..
+        } if *id == call_id => Some(content.clone()),
         _ => None,
     });
     let result = result.expect("the rejected call carries a tool result");
     assert!(
-        result.contains("Rejected call") || result.contains("missing"),
-        "the tool result explains the rejection: {result}"
+        result.contains("invalid arguments") && result.contains("url"),
+        "the tool result explains the rejection and the required field: {result}"
     );
+    assert!(!result.contains("Rejected call:"));
+}
+
+#[tokio::test]
+async fn a_successful_native_call_does_not_replay_an_older_rejection_as_user_input() {
+    use crate::harness::agent_coworkers::CoworkerRegistry;
+    use crate::harness::events::HarnessEvent;
+    use std::sync::Arc;
+
+    let mut h = make_harness()
+        .with_test_tool(
+            "fetch",
+            json!({
+                "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"]
+            }),
+        )
+        .with_tool_call_mode(aiface::connector::ToolCallMode::Native)
+        .with_mock_streams(vec![Ok(vec![]), Ok(vec![]), Ok(vec!["Finished."])])
+        .with_mock_finish_reason(Some("tool_calls"))
+        .with_mock_finish_reason(Some("tool_calls"))
+        .with_mock_reasonings(vec![vec!["Choosing the fetch arguments."]])
+        .with_mock_native_calls(vec![NativeToolCall {
+            id: "rejected".into(),
+            name: "fetch".into(),
+            arguments: "{}".into(),
+            thought_signature: String::new(),
+        }])
+        .with_mock_native_calls(vec![NativeToolCall {
+            id: "executed".into(),
+            name: "fetch".into(),
+            arguments: r#"{"url":"https://example.com"}"#.into(),
+            thought_signature: String::new(),
+        }]);
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (_answers, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_permissions, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+    CoworkerRegistry::default()
+        .run(h.run_agent_loop("fetch the example", tx, answer_rx, perm_rx, Arc::default()))
+        .await;
+
+    let messages = h.context_manager.build_messages("");
+    let roles: Vec<_> = messages
+        .iter()
+        .map(|message| message.role.as_str())
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant"
+        ]
+    );
+    assert_eq!(
+        messages[1].reasoning_content.as_deref(),
+        Some("Choosing the fetch arguments.")
+    );
+    assert_eq!(messages[2].tool_call_id.as_deref(), Some("rejected"));
+    assert_eq!(messages[4].tool_call_id.as_deref(), Some("executed"));
+    assert_eq!(messages[4].content.as_deref(), Some("ok:fetch"));
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+        HarnessEvent::Toast { message, .. } if message.contains("Tool call rejected before dispatch")
+    )));
 }
 
 #[tokio::test]

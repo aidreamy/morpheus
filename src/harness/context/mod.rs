@@ -105,7 +105,7 @@ pub enum ContextItem {
         ///
         /// STRICTLY DISPLAY-ONLY and WRITE-ONCE: set at the item's birth
         /// (never mutated in place afterwards), read only by display
-        /// projections (the agents manager coworker). It NEVER enters
+        /// projections (the agents Morpheus coworker). It NEVER enters
         /// `build_messages` - the model must not see its own thinking as
         /// assistant prose - and `tokens()` must never count it (the
         /// compaction budget must not inflate with text the model will
@@ -280,7 +280,7 @@ impl ContextItem {
 ///
 /// This is the whole rule, in one place, because two consumers must agree on
 /// it exactly: the session store's `ctx_ids` mapper (one group → one message's
-/// item ids) and the agents manager's persisted projection (one group → one
+/// item ids) and the Morpheus pane's persisted projection (one group → one
 /// message's parts). A group that differs by one breaks the message ↔ context
 /// mapping the Revert/Fork actions resolve by, so neither side reimplements
 /// it.

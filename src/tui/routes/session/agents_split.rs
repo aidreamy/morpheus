@@ -1,5 +1,5 @@
 //! Split-view "panes" for the `/agents` route: one pane per agent the user
-//! picked (the `morpheus` manager pane only when explicitly marked), laid out
+//! picked (the `morpheus` Morpheus pane only when explicitly marked), laid out
 //! over the session area with a simple bin-packing heuristic.
 //!
 //! This module owns ONLY the pane model + layout + painting. The prompt is
@@ -8,11 +8,11 @@
 //! concern - it only tracks which pane (if any) the prompt targets.
 //!
 //! Layout heuristic (deliberately approximate - "fits nicely", not a perfect
-//! bin-packing): EVERY pane - the manager included - is an equal participant
+//! bin-packing): EVERY pane - the Morpheus pane included - is an equal participant
 //! in the area division: one row of equal columns while each column stays
 //! readable (>= 24 cols), otherwise two balanced rows (ceil/floor split, the
 //! top row slightly taller when the height is odd). Pane order is preserved,
-//! so marked agents keep the picker order; when the manager pane is picked it
+//! so marked agents keep the picker order; when the Morpheus pane is picked it
 //! keeps its grid position among them. The last row may end up
 //! narrower/taller than the others; what matters is that the panes tile the
 //! area with only 1-cell gaps and no holes.
@@ -48,9 +48,9 @@ use crate::theme::{Theme, blend, contrast_fg, luminance, rgba_color};
 use crate::util::text_region::{TextRegion, extract_text_in_region, text_from_cell_row};
 use morpheus::harness::Mode;
 
-/// Display label of the manager pane when the picker marks it: the TUI's
+/// Display label of the Morpheus pane when the picker marks it: the TUI's
 /// own agent. No pane carries it unless the user marked `morpheus`.
-pub const MANAGER_LABEL: &str = "morpheus";
+pub const MORPHEUS_LABEL: &str = "morpheus";
 
 /// The synthesized `/worktree` slash entry, re-exported from the slash menu
 /// where the command vocabulary now lives (`worktree_entry`). Kept as a thin
@@ -136,7 +136,7 @@ pub struct PanePermissionRequest {
 /// One agent pane: identity, live activity stream and lifecycle state.
 #[derive(Debug, Clone, Default)]
 pub struct AgentPane {
-    /// Agent CLI name (`"claude"`, `"kilo"`, …). The manager pane is `"morpheus"`.
+    /// Agent CLI name (`"claude"`, `"kilo"`, …). The Morpheus pane is `"morpheus"`.
     pub agent: String,
     /// Stable identity of THIS pane object, stamped by [`AgentPane::new`]
     /// and carried unchanged by every pane-set rebuild that keeps the pane
@@ -171,7 +171,7 @@ pub struct AgentPane {
     /// through this handle and reuse the same harness process/session; it is
     /// dropped only for the named rebuild reasons (rewind, cwd move, harness
     /// death, pane hidden/closed, app restart). `None` for a fresh pane and
-    /// for the manager pane (which runs morpheus's own loop).
+    /// for the Morpheus pane (which runs morpheus's own loop).
     pub acp_session: Option<morpheus_agents::acp::SessionHandle>,
     /// Coordination grant for this pane while it is the external manager.
     pub manager_mcp: Option<Arc<morpheus::mcp_server::ManagerEndpoint>>,
@@ -598,7 +598,7 @@ impl AgentPane {
 /// State of the whole `/agents` split view.
 #[derive(Debug, Default)]
 pub struct AgentsSplitState {
-    /// One pane per agent in picker order. The `morpheus` manager pane exists
+    /// One pane per agent in picker order. The `morpheus` Morpheus pane exists
     /// only when the picker marked it, and only as an ordinary pane.
     pub panes: Vec<AgentPane>,
     /// The pane under the cursor AND the content-row span of the input
@@ -675,7 +675,7 @@ pub struct AgentsSplitState {
 
 impl AgentsSplitState {
     /// Build the pane set from the user's split config, in the order they
-    /// setup. NO manager insert: the `morpheus` pane exists ONLY when the picker
+    /// setup. NO Morpheus pane insert: the `morpheus` pane exists ONLY when the picker
     /// marked it - the split is a plain reflection of the user's choice.
     /// Each entry carries its persisted binding (`AgentPaneRef::Bound`
     /// resumes its ACP session).
@@ -719,7 +719,7 @@ impl AgentsSplitState {
         }
     }
 
-    /// Number of panes (manager pane included).
+    /// Number of panes (Morpheus pane included).
     #[must_use]
     pub fn pane_count(&self) -> usize {
         self.panes.len()
@@ -1094,7 +1094,7 @@ impl AgentsSplitState {
     /// the pointer moves, the others stay put). `false` when no pane owns
     /// the position. The grid layout places panes side by side sharing the
     /// same row band, so the column must be part of the hit-test - a row-only
-    /// match lands every wheel on the FIRST pane of the row (the manager pane).
+    /// match lands every wheel on the FIRST pane of the row (the Morpheus pane).
     pub fn scroll_at(&mut self, x: u16, y: u16, rows: i32) -> bool {
         let Some(index) = self
             .pane_rects
@@ -1339,7 +1339,7 @@ impl AgentsSplitState {
     }
 
     /// Apply one sub-agent event to pane `pane`'s activity stream. Out-of
-    /// range panes are ignored: every pane incl. the manager pane is ordinary here.
+    /// range panes are ignored: every pane incl. the Morpheus pane is ordinary here.
     pub fn apply_event(&mut self, pane: usize, event: &SubagentEvent) {
         if let Some(p) = self.panes.get_mut(pane) {
             p.activity.apply(event);
@@ -1401,10 +1401,10 @@ impl AgentsSplitState {
     }
 
     /// The focused pane's slash-menu source: `None` when NO pane is
-    /// focused. A MANAGER pane (morpheus itself: an ACP probe would be
+    /// focused. A Morpheus pane (morpheus itself: an ACP probe would be
     /// meaningless) serves the TUI's OWN command set - which already carries
     /// `/worktree` - plus `/confidence`, since it is still a pane. Applying
-    /// `/worktree` on the manager pane is honored like on any other
+    /// `/worktree` on the Morpheus pane is honored like on any other
     /// (`apply_worktree_command`): a bound morpheus pane runs its turns in
     /// the worktree cwd.
     /// Otherwise the focused pane's
@@ -1422,7 +1422,7 @@ impl AgentsSplitState {
     #[must_use]
     pub fn slash_source(&self) -> Option<(Vec<crate::ui::slash_menu::SlashCommand>, bool)> {
         let pane = self.focused_pane()?;
-        if pane.agent == MANAGER_LABEL {
+        if pane.agent == MORPHEUS_LABEL {
             // A morpheus pane's commands ARE the base list, which already ends
             // with `/worktree`; only `/confidence` is appended, since the base
             // list is the main agent's and deliberately omits it.
@@ -1541,7 +1541,7 @@ impl AgentsSplitState {
     /// The registry id this pane is addressable under in `agents_call`: the
     /// agent CLI name, or `name#k` when THIS split runs several panes of the
     /// same CLI (the same disambiguation `pane_mirror_label` renders). The
-    /// manager pane is addressable like every other agent: a `morpheus` pane's
+    /// Morpheus pane is addressable like every other agent: a `morpheus` pane's
     /// id is `"morpheus"` (or `"morpheus#k"` among several `morpheus` panes).
     #[must_use]
     pub fn pane_registry_id(&self, pane: usize) -> Option<String> {
@@ -1701,8 +1701,8 @@ impl AgentsSplitState {
 /// Compute the pane rects for `pane_count` panes inside `area`.
 ///
 /// Heuristic (documented at module level; NOT a perfect bin-packing): EVERY
-/// pane - the morpheus manager pane included - is an equal participant in the tiling,
-/// so the manager pane's block comes out of the same area division as the agents'
+/// pane - the `morpheus` pane included - is an equal participant in the tiling,
+/// so the Morpheus pane's block comes out of the same area division as the agents'
 /// instead of a fixed strip:
 /// - 1 pane: the whole area.
 /// - `n >= 2`: a single row of equal columns while every column stays >=
@@ -1712,7 +1712,7 @@ impl AgentsSplitState {
 /// - Gaps are exactly 1 cell (row/column) between panes; there are no
 ///   double borders.
 ///
-/// Pane ORDER is preserved: the app's own manager pane keeps its index
+/// Pane ORDER is preserved: the app's own Morpheus pane keeps its index
 /// position in the grid, so focus hotkeys and dispatch routing stay stable.
 ///
 /// Returns exactly `pane_count` rects (empty for 0), all inside `area` and
@@ -1763,7 +1763,7 @@ fn compute_layout_grid(pane_count: usize, area: Rect) -> Vec<Rect> {
     }
 
     // Every pane is an equal participant: the single-row test uses the FULL
-    // pane count (the manager pane is not subtracted), so its block is one of the
+    // pane count (the Morpheus pane is not subtracted), so its block is one of the
     // equal cells rather than a special-cased strip.
     let single_row = {
         let usable = area.width.saturating_sub((pane_count - 1) as u16 * GAP);
@@ -2598,7 +2598,7 @@ fn draw_activity_line(
             // panel's accents never dim either) - a dimmed brand over a
             // dimmed base washes the sweep out. Finished calls keep the
             // static muted text.
-            // A non-catalog agent (the `morpheus` manager pane included) has no
+            // A non-catalog agent (the `morpheus` Morpheus pane included) has no
             // brand palette: `brand_rgba` would return the very tone the
             // base uses (theme.text focused), and a sweep lerping between
             // two identical colors is mathematically invisible. Those fall
@@ -3234,22 +3234,22 @@ mod tests {
     }
 
     /// The `/worktree` entry is discoverable in EVERY pane kind: the ACP
-    /// panes (where it is synthesized) AND the manager pane, whose menu used
+    /// panes (where it is synthesized) AND the Morpheus pane, whose menu used
     /// to fall back to the plain morpheus set and silently lose it. Applying it
-    /// is honored on the manager pane too (see `apply_worktree_command`); the
+    /// is honored on the Morpheus pane too (see `apply_worktree_command`); the
     /// `agents_worktree` TOOL is the only layer that refuses a morpheus pane.
     #[test]
     fn the_worktree_command_is_listed_in_every_pane_menu_including_the_manager() {
-        let mut state = AgentsSplitState::new(vec![MANAGER_LABEL.into(), "claude".into()]);
+        let mut state = AgentsSplitState::new(vec![MORPHEUS_LABEL.into(), "claude".into()]);
         // Manager focused (pane 0, the fresh-split default).
-        let (entries, loading) = state.slash_source().expect("the manager serves a list");
+        let (entries, loading) = state.slash_source().expect("the Morpheus pane serves a list");
         assert!(!loading);
         assert!(
             entries.iter().any(|e| e.name == "worktree"),
-            "the manager pane must list /worktree: {:?}",
+            "the Morpheus pane must list /worktree: {:?}",
             entries.iter().map(|e| &e.name).collect::<Vec<_>>()
         );
-        // The manager keeps the TUI's own commands alongside it.
+        // The Morpheus pane keeps the TUI's own commands alongside it.
         assert!(entries.iter().any(|e| e.name == "models"));
 
         // An ACP pane lists it too - same entry, same description.
@@ -3267,7 +3267,7 @@ mod tests {
     }
 
     /// Layout invariants for one (n, area) pair: exact pane count, containment,
-    /// no overlap, manager strip on top, and every cell covered at most once
+    /// no overlap, Morpheus pane strip on top, and every cell covered at most once
     /// with only a small gap budget left uncovered.
     fn assert_layout_ok(pane_count: usize, area: Rect) {
         let rects = compute_layout_with_maximized(pane_count, area, None);
@@ -3290,14 +3290,14 @@ mod tests {
             }
         }
         if pane_count >= 2 {
-            let manager = rects[0];
-            // Order preservation: the manager pane keeps its grid slot (dispatch
+            let morpheus = rects[0];
+            // Order preservation: the Morpheus pane keeps its grid slot (dispatch
             // routing and hotkeys depend on the stable index).
-            assert_eq!(manager.y, area.y, "pane 0 first in the grid");
-            assert_eq!(manager.x, area.x);
+            assert_eq!(morpheus.y, area.y, "pane 0 first in the grid");
+            assert_eq!(morpheus.x, area.x);
             assert!(
-                manager.area() < area.area(),
-                "manager pane is not the whole area"
+                morpheus.area() < area.area(),
+                "Morpheus pane is not the whole area"
             );
         }
 
@@ -3391,18 +3391,18 @@ mod tests {
     }
 
     #[test]
-    fn new_keeps_picker_order_and_never_injects_the_manager_pane() {
+    fn new_keeps_picker_order_and_never_injects_the_morpheus_pane() {
         // Used to insert a forced `morpheus` pane 0 - the Morpheus Manager block
         // then existed in /agents without the user ever picking morpheus. The
         // split must be a plain reflection of the picker's marks.
         let state = AgentsSplitState::new(vec!["kilo".into(), "claude".into()]);
-        assert_eq!(state.pane_count(), 2, "no manager pane appears uninvited");
+        assert_eq!(state.pane_count(), 2, "no Morpheus pane appears uninvited");
         assert_eq!(state.panes[0].agent, "kilo");
         assert_eq!(state.panes[1].agent, "claude");
 
         // An explicitly marked morpheus keeps its marked position (first) and is
         // NOT duplicated.
-        let state = AgentsSplitState::new(vec![MANAGER_LABEL.into(), "claude".into()]);
+        let state = AgentsSplitState::new(vec![MORPHEUS_LABEL.into(), "claude".into()]);
         assert_eq!(state.pane_count(), 2);
         assert_eq!(state.panes[0].agent, "morpheus");
         assert_eq!(state.panes[1].agent, "claude");
@@ -3415,9 +3415,9 @@ mod tests {
     #[test]
     fn morpheus_panes_are_registry_addressable_with_occurrence_suffixes() {
         let state = AgentsSplitState::new(vec![
-            MANAGER_LABEL.into(),
+            MORPHEUS_LABEL.into(),
             "claude".into(),
-            MANAGER_LABEL.into(),
+            MORPHEUS_LABEL.into(),
         ]);
         assert_eq!(state.pane_registry_id(0).as_deref(), Some("morpheus#1"));
         assert_eq!(state.pane_registry_id(1).as_deref(), Some("claude"));
@@ -4484,7 +4484,7 @@ mod tests {
     /// The header name sits one breathing column past the pane edge, is
     /// bold, and carries the agent's OWN brand color: Claude focused paints
     /// the terracotta (lifted only when the theme would dissolve it), the
-    /// morpheus manager pane keeps the theme's text color (no invented brand), and an
+    /// `morpheus` pane keeps the theme's text color (no invented brand), and an
     /// unfocused brand name dims toward the background.
     #[test]
     fn header_name_is_indented_bold_and_brand_colored() {
@@ -5258,7 +5258,7 @@ mod tests {
     /// The sweep must be VISIBLE: the pane tool spinner's accent never
     /// equals its base. The first cut fed `brand_rgba(agent, …, focused)`
     /// (the UNFOCUSED brand is blended 45% into the background) as accent
-    /// over the muted base, and the manager pane's `morpheus` has no palette at
+    /// over the muted base, and the Morpheus pane's `morpheus` has no palette at
     /// all (`brand_rgba` returns `theme.text`) - both pairings made the
     /// beam's lerp mathematically colorless, so the highlight painted
     /// exactly like plain text (the user-visible "nothing changed").
@@ -5267,9 +5267,9 @@ mod tests {
     #[test]
     fn running_tool_call_sweep_is_actually_visible() {
         let theme = test_theme();
-        // A catalog agent (claude → terracotta) AND the manager pane (morpheus,
+        // A catalog agent (claude → terracotta) AND the Morpheus pane (morpheus,
         // no palette) must both paint a beam that departs from the base.
-        for agent in ["claude", MANAGER_LABEL] {
+        for agent in ["claude", MORPHEUS_LABEL] {
             let mut state =
                 AgentsSplitState::new(vec![morpheus::types::AgentPaneRef::Name(agent.to_string())]);
             state.set_running(0, true);

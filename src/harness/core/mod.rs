@@ -182,7 +182,7 @@ pub struct Harness {
     nested: bool,
     /// Which loop this harness drives for the /agents coworker bridge
     /// ([`super::agent_coworkers::MAIN`] for the normal chat loop,
-    /// [`super::agent_coworkers::MANAGER`] for the split's morpheus-coworker manager loop). Tags
+    /// [`super::agent_coworkers::PANE`] for the split's Morpheus pane loop). Tags
     /// every `agents_call` request so a background report is drained ONLY
     /// by the loop that asked for it - the two loops never run
     /// concurrently (the `/agents` gate refuses to open while the main
@@ -191,7 +191,7 @@ pub struct Harness {
     /// The registry id of the /agents coworker this harness itself runs in
     /// (`Some("morpheus")`, `Some("morpheus#2")`, …) when the loop IS a pane; `None`
     /// for the MAIN chat loop, which has no coworker. `agents_call` refuses to
-    /// target this id: the manager would queue a turn behind the very turn
+    /// target this id: the pane would queue a turn behind the very turn
     /// making the call, deadlocking the wait.
     own_coworker_id: Option<String>,
     /// PreToolUse hooks runner (empty when no hooks are configured).

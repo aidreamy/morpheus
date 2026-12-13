@@ -11,7 +11,7 @@ use crate::component::budget::{budget_bar_style, budget_block, budget_pct_style}
 use crate::component::prompt::PanePromptInfo;
 use crate::component::prompt_avatar;
 use crate::left_panel::{MIN_WIDTH_FOR_LEFT_PANEL, Mode};
-use crate::routes::session::agents_split::{MANAGER_LABEL, brand_name_styles};
+use crate::routes::session::agents_split::{MORPHEUS_LABEL, brand_name_styles};
 use crate::routes::session::footer::FooterView;
 use crate::routes::session::right_panel::render_right_panel;
 use crate::state::PendingQueues;
@@ -976,13 +976,13 @@ impl App {
                         // Focused `/agents` pane badge: the prompt targets
                         // that pane, so the agent-label row leads with the
                         // pane's brand name + serving triple instead of the
-                        // gateway triple. The manager pane IS the main agent
+                        // gateway triple. The Morpheus pane IS the main agent
                         // itself, but its bridge never emits a `SessionModel`
                         // report - its triple resolves from the pane's own
                         // selection source (`effective_pane_prompt_info`):
                         // a committed per-pane pick shows the moment it is
                         // picked, not only on the pane's next turn, and a
-                        // manager pane with no pick of its own keeps the
+                        // Morpheus pane with no pick of its own keeps the
                         // row exactly the mode + gateway triple it always
                         // was (no badge). An ACP pane keeps its reported
                         // triple (provider only when advertised) - empty
@@ -1004,9 +1004,9 @@ impl App {
                         let mut name_styles = Vec::new();
                         // The badge's inputs, resolved BEFORE the prompt's
                         // mutable borrow: the ACP harness's own report, or -
-                        // for the manager (morpheus) pane, whose bridge never
+                        // for the Morpheus pane, whose bridge never
                         // reports one - the pane's own selection source (the
-                        // per-pane pick, the session markers). A manager pane
+                        // per-pane pick, the session markers). A Morpheus pane
                         // with no pick of its own drops the badge entirely:
                         // the row keeps the mode + gateway triple it always
                         // painted (the pre-feature behavior). The info copy
@@ -1023,7 +1023,7 @@ impl App {
                         {
                             let name = display_name(&pane.agent);
                             let info = self.effective_pane_prompt_info(index);
-                            if info.is_some() || pane.agent != MANAGER_LABEL {
+                            if info.is_some() || pane.agent != MORPHEUS_LABEL {
                                 badge_name = Some(name);
                                 badge_info = Some(info.unwrap_or_default());
                                 // The header's own per-glyph sweep, resolved

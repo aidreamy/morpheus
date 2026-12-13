@@ -513,7 +513,7 @@ impl App {
     /// global config, the persisted global slot and the main session are
     /// never touched. A pane that has not run its first turn yet has no
     /// session to stamp - the in-memory selection rides along until
-    /// `ensure_manager_pane_session` mints the session shell.
+    /// `ensure_morpheus_pane_session` mints the session shell.
     pub(in crate::app) fn commit_pane_model_selection(
         &mut self,
         pane: usize,
@@ -525,7 +525,7 @@ impl App {
             && let Some(mut session) = self.session_store.load_session(&session_id)
         {
             record_session_model_fields(&mut session, provider, model, reasoning);
-            // Synchronous like the manager shell save: one tiny metadata
+            // Synchronous like the Morpheus pane shell save: one tiny metadata
             // write per dialog confirm, and the markers land before any
             // later save could race them.
             self.session_store.save_session(&session);
@@ -545,7 +545,7 @@ impl App {
             );
             // The prompt badge reads the pane's chrome, not the selection:
             // overwrite its serving pair too, so the pick shows the moment
-            // it is committed (the manager pane's bridge emits no
+            // it is committed (the Morpheus pane's bridge emits no
             // `SessionModel` event to repaint it later).
             pane_state.session_info = Some(
                 crate::routes::session::agents_split::PaneModelSelection::new(

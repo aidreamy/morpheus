@@ -1,7 +1,7 @@
 use super::super::App;
 use crossterm::event::KeyCode;
 
-use crate::routes::session::agents_split::MANAGER_LABEL;
+use crate::routes::session::agents_split::MORPHEUS_LABEL;
 use crate::routes::session::right_panel::types::SubagentTimelineEntry;
 use crate::ui::dialogs::DialogType;
 
@@ -26,7 +26,7 @@ impl App {
     ///   command, so with an external agent focused the App still handles it,
     ///   and the only meaningful target is that agent's own conversation;
     /// - otherwise the native, store-backed list is unchanged: the current
-    ///   session's pre-revert references (a manager pane included - its
+    ///   session's pre-revert references (a Morpheus pane included - its
     ///   conversation IS a morpheus session).
     pub(in crate::app) fn open_undo_dialog(&mut self) {
         if let Some(pane) = self.focused_external_pane() {
@@ -65,7 +65,7 @@ impl App {
         });
     }
 
-    /// The focused ACP pane of the LIVE split, if any. A MANAGER pane is not
+    /// The focused ACP pane of the LIVE split, if any. A Morpheus pane is not
     /// one: its turns run on a morpheus session in the store, so the native list
     /// already answers for it.
     fn focused_external_pane(&self) -> Option<usize> {
@@ -74,7 +74,7 @@ impl App {
         split
             .panes
             .get(focused)
-            .filter(|pane| pane.agent != MANAGER_LABEL)
+            .filter(|pane| pane.agent != MORPHEUS_LABEL)
             .map(|_| focused)
     }
 

@@ -272,7 +272,7 @@ impl App {
     /// so the dialog hands over the user-echo ordinal and the entry index;
     /// TWO routes answer for them, chosen by what backs the pane:
     ///
-    /// - a MANAGER pane has a morpheus session in the store - the clicked prompt
+    /// - a Morpheus pane has a morpheus session in the store - the clicked prompt
     ///   resolves to one of its messages and `run_pane_session_action` runs
     ///   the store's branch machinery (a real truncation);
     /// - an ACP pane has no morpheus session (its `session_id` is the agent's),
@@ -343,7 +343,7 @@ impl App {
         };
         // Pane kinds differ in what backs their conversation:
         //
-        // - the MANAGER (morpheus) pane owns a real morpheus session in the store,
+        // - the Morpheus pane owns a real morpheus session in the store,
         //   whose context snapshot IS the agent's memory - Revert/Fork run
         //   the store's own branch machinery (and really truncate what the
         //   next turn sends);
@@ -353,12 +353,12 @@ impl App {
         //   local timeline instead (`run_pane_timeline_action`): Fork
         //   branches a new morpheus session from the transcript prefix, Revert
         //   truncates the transcript and restarts the agent session.
-        let store_session = if agent == crate::routes::session::agents_split::MANAGER_LABEL {
+        let store_session = if agent == crate::routes::session::agents_split::MORPHEUS_LABEL {
             match session_id.as_deref() {
                 // Never persisted: the pane's transcript is all there is, so
                 // the timeline branch is the only thing that can act.
                 None => None,
-                // A BOUND manager pane whose session the store cannot read
+                // A BOUND Morpheus pane whose session the store cannot read
                 // is refused, never demoted: the timeline branch ABANDONS the
                 // binding and rewrites the metadata as an unbound `Name`
                 // pane, which would silently drop a conversation that is
@@ -670,7 +670,7 @@ impl App {
             return;
         };
         // Every USER echo is a prompt the pane can be rewound to, on BOTH
-        // pane kinds: the manager pane runs the store's branch machinery over
+        // pane kinds: the Morpheus pane runs the store's branch machinery over
         // its own morpheus session, and an ACP pane runs them over its local
         // timeline (`run_pane_message_action` picks the path). An
         // `agents_call` input still offers Copy only - it is the other
@@ -750,7 +750,7 @@ impl App {
                 // revert exactly like they survive a restart.
                 let events = match self.session_store.load_context(session_id) {
                     Some(context) => {
-                        crate::app::agents_dispatch::manager_context_replay_events(&context)
+                        crate::app::agents_dispatch::morpheus_context_replay_events(&context)
                     }
                     // A pre-feature session with no context records: fold the
                     // display projection (prose only - all it has).

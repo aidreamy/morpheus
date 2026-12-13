@@ -1322,7 +1322,7 @@ async fn enter_while_pane_report_is_outstanding_before_awaiting_event_sends() {
         vec!["claude".into()],
     ));
     app.sync_agents_pane_registry();
-    // Target the MAIN agent (Alt+0 / unfocused): the manager is the
+    // Target the MAIN agent (Alt+0 / unfocused): the Morpheus pane is the
     // conversation the user is sending to.
     app.process_key_event(mod_key(KeyCode::Char('0'), KeyModifiers::ALT))
         .unwrap();
@@ -1351,7 +1351,7 @@ async fn enter_while_pane_report_is_outstanding_before_awaiting_event_sends() {
 
     assert!(
         !app.queue_choice_dialog.visible,
-        "the idle-awaiting manager must not flash the queue dialog in the event lag"
+        "the idle-awaiting Morpheus pane must not flash the queue dialog in the event lag"
     );
     assert!(
         app.prompt_view.input.is_empty(),

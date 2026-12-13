@@ -12,7 +12,7 @@ use crate::util::draw::draw_text_line_compact;
 use crate::util::list_selection::ListSelection;
 
 /// One row of the picker: a fixed listing entry plus the user's mark. The
-/// synthetic `morpheus` manager entry and every ACP harness share this shape so
+/// synthetic `morpheus` entry and every ACP harness share this shape so
 /// keyboard, mouse and render can treat them uniformly.
 #[derive(Clone, Debug)]
 pub struct AgentEntry {
@@ -108,7 +108,7 @@ pub enum AgentsPickerAction {
 /// Central multi-select dialog for the `/agents` command: pick which agent
 /// CLIs may receive delegated work.
 ///
-/// The first entry is always the synthetic `morpheus` manager - the top-level
+/// The first entry is always the synthetic `morpheus` entry - the top-level
 /// agent that delegates to the ACP harnesses below it. The remaining entries
 /// mirror [`morpheus_agents::acp::ACP_AGENTS`] in registry order.
 ///

@@ -499,7 +499,7 @@ impl Harness {
             // /agents coworker reports (background `agents_call` calls): drain
             // THIS requester's finished deliveries next to the background
             // sub-agent notes above - same contract, same shape. A delivery
-            // tagged for the OTHER requester stays parked: the manager loop
+            // tagged for the OTHER requester stays parked: the pane loop
             // must never inject a report the main loop asked for, and vice
             // versa (the requester tag on each delivery routes it home).
             // Nested loops never drain (the requester tag is MAIN for a
@@ -538,7 +538,7 @@ impl Harness {
             //
             // Only the chat that registered a task can drain its report, even
             // when another chat is running or the originating turn has ended.
-            // The manager loop (the /agents split's morpheus coworker) must not drain
+            // The pane loop (the /agents split's morpheus coworker) must not drain
             // the TOP-LEVEL background registry either: those notifications
             // belong to the main chat loop's context (the same rule a
             // nested loop obeys - the requester tag keeps the streams

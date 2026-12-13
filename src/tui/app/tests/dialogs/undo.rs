@@ -231,11 +231,11 @@ async fn acp_undo_removes_the_dropped_turn_from_the_painted_pane() {
     );
 }
 
-/// The manager (morpheus) pane keeps the NATIVE store-backed list: its
-/// conversation is a real morpheus session, so a focused manager pane must never
+/// The Morpheus pane keeps the NATIVE store-backed list: its
+/// conversation is a real morpheus session, so a focused Morpheus pane must never
 /// be routed to the ACP checkpoint path.
 #[tokio::test]
-async fn undo_on_a_manager_pane_uses_the_store_backed_list() {
+async fn undo_on_a_morpheus_pane_uses_the_store_backed_list() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".to_string());

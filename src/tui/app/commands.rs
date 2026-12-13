@@ -13,7 +13,7 @@ impl App {
     /// confirmed, in the order they were marked. Each pick carries its own
     /// instance count: the pane list receives `instances` copies of the
     /// agent so two Claude panes are two INDEPENDENT sessions (the
-    /// per-pane binding lands in task "binding"). The `morpheus` manager pane is
+    /// per-pane binding lands in task "binding"). The `morpheus` Morpheus pane is
     /// NOT inserted automatically: the Morpheus Manager belongs to the user's
     /// own split choice: only an explicitly marked `morpheus` entry creates
     /// its block. The MAIN agent needs no pane: `Alt+0` unfocuses every
@@ -87,7 +87,7 @@ impl App {
     /// `parked_agents_split` slot and keeps receiving events, the prompt
     /// returns to the normal session view. The pane set + bindings stay in
     /// the session metadata (`agents_panes`), but `agents_mode_open` drops
-    /// to `false` - a session switch or app restart replays the manager set
+    /// to `false` - a session switch or app restart replays the Morpheus pane set
     /// as AVAILABLE (pre-marked picker), never as a live split screen.
     pub(super) fn park_agents_split(&mut self) {
         if let Some(split) = self.agents_split.take() {
@@ -165,11 +165,11 @@ impl App {
             // The mirrors are already in place (the parked slot kept them
             // alive); one sync re-affirms their state for the re-open.
             self.sync_agents_pane_mirrors();
-            // The manager panes' own model selections hydrate from their
+            // The Morpheus panes' own model selections hydrate from their
             // bound sessions' markers (one disk read per morpheus pane): a pick
             // made in a previous run shows on the pane's prompt badge the
             // moment the mode re-attaches, not only on its next turn.
-            self.hydrate_manager_pane_model_selections();
+            self.hydrate_morpheus_pane_model_selections();
             // The re-attached pane set carries its focus (pane 0 on a
             // rebuilt one): the slash menu's source follows it - agent
             // list when the pane was already probed, spinner/morpheus
@@ -199,7 +199,7 @@ impl App {
 
     /// Mirror the /agents pane set into the harness-side `agents_call`
     /// registry: each pane's registry id (the agent name, `name#k` for
-    /// same-CLI duplicates; the manager pane is addressable like every
+    /// same-CLI duplicates; the Morpheus pane is addressable like every
     /// other agent) becomes
     /// a [`morpheus::harness::agent_coworkers::AgentCoworkerDescriptor`], with the pane's bound
     /// state as the context block reports it. Called on EVERY split
@@ -241,11 +241,11 @@ impl App {
         {
             connection.revoke_manager();
         }
-        // The manager (morpheus) pane is the main agent itself: its bridge never
+        // The Morpheus pane is the main agent itself: its bridge never
         // emits an ACP `SessionModel` report, so `session_info` stays `None`
         // for it no matter how many turns it ran - the model its turns run
         // with is the GLOBAL config (the same `llm_config` the main loop
-        // reads). The fallback chain below consults it for manager panes
+        // reads). The fallback chain below consults it for Morpheus panes
         // only; an `auto` pick renders as `auto` (truthful: the routing
         // chain serves the pane), an empty model renders nothing.
         let global_model = self
@@ -262,8 +262,8 @@ impl App {
                         .enumerate()
                         .filter_map(|(i, p)| {
                             let id = split.pane_registry_id(i)?;
-                            let is_manager =
-                                p.agent == crate::routes::session::agents_split::MANAGER_LABEL;
+                            let is_morpheus =
+                                p.agent == crate::routes::session::agents_split::MORPHEUS_LABEL;
                             Some(
                                 morpheus::harness::agent_coworkers::AgentCoworkerDescriptor {
                                     profile: self.pane_profile(split, i),
@@ -274,7 +274,7 @@ impl App {
                                     // vouch for a dead pane's traffic (Issue 3).
                                     coworker_id: p.id,
                                     agent: p.agent.clone(),
-                                    is_manager,
+                                    is_morpheus,
                                     bound: p.session_id.is_some(),
                                     // The worktree NAME (not the path) - the
                                     // context block renders it next to the pane
@@ -310,7 +310,7 @@ impl App {
                                                 .map(|sel| sel.model.clone())
                                                 .filter(|model| !model.is_empty())
                                         })
-                                        // A manager pane's turns run on the
+                                        // A Morpheus pane's turns run on the
                                         // GLOBAL config (its bridge never
                                         // reports a model, and a `/models`
                                         // pick is optional) - the global model
@@ -320,7 +320,7 @@ impl App {
                                         // no-guess contract: nothing reported,
                                         // nothing rendered.
                                         .or_else(|| {
-                                            is_manager.then(|| global_model.clone()).flatten()
+                                            is_morpheus.then(|| global_model.clone()).flatten()
                                         }),
                                 },
                             )
@@ -328,12 +328,12 @@ impl App {
                         .collect()
                 })
                 .unwrap_or_default();
-        // Only external panes are probed: a manager pane's card is built
+        // Only external panes are probed: a Morpheus pane's card is built
         // from the harness facts above, and probing "morpheus" would spawn
         // this very binary as an external agent.
         let probe: Vec<_> = panes
             .iter()
-            .filter(|pane| !pane.is_manager)
+            .filter(|pane| !pane.is_morpheus)
             .filter_map(|pane| pane.profile.clone())
             .collect();
         if !cfg!(test) {
@@ -596,11 +596,11 @@ impl App {
             // app rehydrate their transcript from the agent's own replay
             // here.
             self.trigger_agents_pane_replays();
-            // The manager panes' own model selections hydrate from their
+            // The Morpheus panes' own model selections hydrate from their
             // bound sessions' markers (one disk read per morpheus pane): a pick
             // made in a previous run shows on the pane's prompt badge the
             // moment the split takes the screen, not only on its next turn.
-            self.hydrate_manager_pane_model_selections();
+            self.hydrate_morpheus_pane_model_selections();
         }
         self.sync_agent_spinner();
         // The slash menu's source follows the pane set on EVERY change
@@ -824,9 +824,9 @@ impl App {
         // focus already sits on it, so the slash menu's source follows.
         self.trigger_agents_pane_replays();
         // The restored pane's own model selection hydrates from its bound
-        // session's markers (a hidden manager pane shows its pick on the
+        // session's markers (a hidden Morpheus pane shows its pick on the
         // prompt badge immediately, like every other rebuild path).
-        self.hydrate_manager_pane_model_selections();
+        self.hydrate_morpheus_pane_model_selections();
         super::agents_dispatch::ensure_pane_snapshot(self, index);
         super::agents_dispatch::sync_slash_source(self);
     }
@@ -1147,12 +1147,12 @@ impl App {
                 // A session left with the mode open carries `Bound` panes
                 // whose timelines died with the process - rehydrate them.
                 self.trigger_agents_pane_replays();
-                // The manager panes' own model selections hydrate from
+                // The Morpheus panes' own model selections hydrate from
                 // their bound sessions' markers (one disk read per morpheus
                 // pane): a pick made in a previous run shows on the pane's
                 // prompt badge the moment the session takes the screen,
                 // not only on its next turn.
-                self.hydrate_manager_pane_model_selections();
+                self.hydrate_morpheus_pane_model_selections();
             }
             Some((Some(panes), false, _)) if !panes.is_empty() => {
                 // An EMPTY persisted set is the legacy emptied-split shape
@@ -1515,7 +1515,7 @@ impl App {
         }) {
             return Err("Wait for the affected panes to finish or stop their turns before changing the manager.".into());
         }
-        let endpoint = if pane.agent != crate::routes::session::agents_split::MANAGER_LABEL
+        let endpoint = if pane.agent != crate::routes::session::agents_split::MORPHEUS_LABEL
             && execution.is_pane_manager(&ids[index])
             && pane.manager_mcp.is_none()
         {
@@ -1584,7 +1584,7 @@ impl App {
                 else {
                     continue;
                 };
-                if pane.agent == crate::routes::session::agents_split::MANAGER_LABEL
+                if pane.agent == crate::routes::session::agents_split::MORPHEUS_LABEL
                     || pane.manager_mcp.is_some()
                 {
                     continue;
@@ -1621,7 +1621,7 @@ impl App {
     ///   outright, so a `/background` picked while a claude pane holds the
     ///   focus still toggles THIS terminal's background - never the pane's;
     /// - everything else is handled here, by the App, on the app-level state
-    ///   the main agent reads (which is exactly what the manager pane wants,
+    ///   the main agent reads (which is exactly what the Morpheus pane wants,
     ///   since its agent IS this app's own loop).
     ///
     /// Scope, not the menu's incidental `source`, decides: the source only

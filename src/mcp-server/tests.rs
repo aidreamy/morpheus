@@ -18,7 +18,7 @@ fn pane(id: u64, label: &str) -> crate::harness::agent_coworkers::AgentCoworkerD
         id: label.into(),
         coworker_id: id,
         agent: "test-agent".into(),
-        is_manager: false,
+        is_morpheus: false,
         bound: false,
         worktree: None,
         cwd: std::env::temp_dir(),

@@ -852,7 +852,7 @@ impl App {
                         ctx_state,
                         // The MAIN loop: MAIN requester tag, owns no pane
                         // (keeps `agents_call`).
-                        as_manager: false,
+                        as_pane: false,
                         own_coworker_id: None,
                         user_images,
                     };

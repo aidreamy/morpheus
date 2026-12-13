@@ -87,8 +87,8 @@ pub(super) fn default_harness_tools() -> Vec<HarnessTool> {
         // read-only, and available to nested agents too.
         HarnessTool {
             name: "subagent_status".into(),
-            description: "Check the status of background sub-agent tasks (spawned with \
-                subagent_call using run_in_background: true). Pass task_id to query one task \
+            description: "Check the status of background sub-agent tasks spawned by \
+                subagent_call. Pass task_id to query one task \
                 (status + final report when completed); omit it to list ALL background tasks \
                 with their ids, agents, and statuses. A completed task's report is included \
                 in the result; completed tasks are ALSO pushed to you automatically as an \

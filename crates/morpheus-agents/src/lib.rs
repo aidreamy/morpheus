@@ -263,14 +263,21 @@ impl SubAgent {
                      false` when the new task is unrelated and needs clean context.\n\
                      - Omit `agent` (or pass an empty string) to call the internal \
                      agent instead of an external ACP harness.\n\
-                     - Set `run_in_background: true` to spawn the sub-agent without \
-                     blocking: the call returns a `task_id` immediately and the final \
-                     report is delivered later as an automated completion notification. \
-                     Query progress with `subagent_status`. Keep background spawns \
-                     focused: prefer 3–5 parallel sub-agents, and use the synchronous \
-                     mode when you need the result before continuing.\n\
+                     - Sub-agent calls run in the BACKGROUND: the call returns a \
+                     `task_id` immediately and the final report is delivered later as \
+                     an automated completion notification. Query progress with \
+                     `subagent_status`. Keep spawns focused: prefer 3–5 parallel \
+                     sub-agents.\n\
                      - Use `bash_run` for regular shell commands. \
                      These are separate tools with different purposes.";
+        // `run_in_background` was removed from the tool description (the
+        // argument no longer exists). Kept commented for easy restore.
+        // - Set `run_in_background: true` to spawn the sub-agent without
+        // blocking: the call returns a `task_id` immediately and the final
+        // report is delivered later as an automated completion notification.
+        // Query progress with `subagent_status`. Keep background spawns
+        // focused: prefer 3–5 parallel sub-agents, and use the synchronous
+        // mode when you need the result before continuing.
 
         let description = if installed.is_empty() {
             // No agents installed - the LLM will see this and likely
@@ -345,10 +352,13 @@ impl SubAgent {
                         "type": "boolean",
                         "description": "Resume the agent's most recent session, keeping its context (default). Set false to start a brand-new session when the new task is unrelated and needs clean context.",
                     },
-                    "run_in_background": {
-                        "type": "boolean",
-                        "description": "Set true to spawn the sub-agent WITHOUT blocking: the call returns a task_id immediately and the final report is delivered later as an automated completion notification. Query progress with the subagent_status tool. Omitted or false (default): the call blocks until the sub-agent finishes and returns its report directly.",
-                    },
+                    // `run_in_background` was removed from the schema: calls
+                    // are now always background by default. Kept commented for
+                    // easy restore.
+                    // "run_in_background": {
+                    //     "type": "boolean",
+                    //     "description": "Set true to spawn the sub-agent WITHOUT blocking: the call returns a task_id immediately and the final report is delivered later as an automated completion notification. Query progress with the subagent_status tool. Omitted or false (default): the call blocks until the sub-agent finishes and returns its report directly.",
+                    // },
                 },
                 "required": [],
             },

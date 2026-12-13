@@ -14,13 +14,13 @@ use std::{collections::BTreeSet, path::PathBuf};
 use super::core::Mode;
 
 /// Which loop backs an agent instance. External instances are driven
-/// through their own CLI/transport; a manager instance is this app's own
+/// through their own CLI/transport; a Morpheus instance is this app's own
 /// agent loop running in a pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentKind {
     #[default]
     External,
-    Manager,
+    Morpheus,
 }
 
 /// One agent instance as the rest of the app describes it.
@@ -32,7 +32,7 @@ pub struct AgentInstance {
     /// Addressable id: the agent name, suffixed `name#k` when the surface
     /// runs several instances of the same agent.
     pub id: String,
-    /// The agent CLI (or `morpheus` for the manager) backing the instance.
+    /// The agent CLI (or `morpheus` for this app's own agent) backing the instance.
     pub agent: String,
     pub kind: AgentKind,
     /// The model this instance is confirmed to serve.
@@ -58,9 +58,9 @@ pub struct AgentInstance {
 }
 
 impl AgentInstance {
-    /// Whether this instance runs this app's own manager loop.
+    /// Whether this instance runs this app's own Morpheus loop.
     #[must_use]
-    pub fn is_manager(&self) -> bool {
-        self.kind == AgentKind::Manager
+    pub fn is_morpheus(&self) -> bool {
+        self.kind == AgentKind::Morpheus
     }
 }

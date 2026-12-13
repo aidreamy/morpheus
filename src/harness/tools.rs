@@ -168,6 +168,12 @@ pub struct MorpheusTools {
     /// ref (the input1↔output1 cross-pairing bug).
     active_call_ref: std::sync::Mutex<Option<String>>,
     pub(super) background_session: Option<String>,
+    /// Whether an external `subagent_call` may spawn in the BACKGROUND (now
+    /// the default). Nested harnesses and non-main (manager) loops cannot
+    /// receive the completion notification, so `Harness::as_nested` /
+    /// `Harness::as_pane` clear this and the call stays synchronous. This
+    /// replaces the removed model-facing `run_in_background` argument.
+    pub(super) subagent_background_allowed: bool,
     /// Shared stop flag for interruptible tools (Phase 5): the agent loop's
     /// `stop_signal` reaches a running `subagent_call` through this, turning
     /// an ESC into a spec-conformant ACP `session/cancel` - the only way a
@@ -245,6 +251,7 @@ impl MorpheusTools {
             event_tx: None,
             active_call_ref: std::sync::Mutex::new(None),
             background_session: None,
+            subagent_background_allowed: true,
             stop_signal: None,
             #[cfg(feature = "embed")]
             local_base_urls: std::collections::HashMap::new(),
@@ -1666,19 +1673,16 @@ impl Tools for MorpheusTools {
                     input.code_review,
                 );
 
-                // Background mode (opt-in): register the task, spawn the ACP
-                // turn DETACHED on the process-wide runtime, and return the
-                // receipt immediately - the model keeps working. The detached
-                // task streams live events to the TUI (the user watches the
-                // sub-agent box as usual) and records the outcome in the
-                // registry when the turn ends; the report reaches the MODEL
-                // later - as the automated completion notification pushed by
-                // the top-level loop's next drain, or via `subagent_status`
-                // (poll). Session bookkeeping shares the same map the
-                // synchronous path uses (via `session_recorder`), so a later
-                // `continue_session` call resumes the background turn's
-                // session as normal.
-                if input.run_in_background {
+                // Background is now the default for the main loop (the
+                // `run_in_background` argument was removed from the schema):
+                // register the task, spawn the ACP turn DETACHED on the
+                // process-wide runtime, and return the receipt immediately.
+                // Nested harnesses and non-main (manager) loops clear
+                // `subagent_background_allowed`, so they fall through to the
+                // synchronous path below. The removed `run_in_background`
+                // gate is kept commented for easy restore.
+                // if input.run_in_background {
+                if self.subagent_background_allowed {
                     // Busy guard: a second background spawn for the SAME
                     // agent with `continue_session` (the default) would
                     // resume the same remote ACP session concurrently with

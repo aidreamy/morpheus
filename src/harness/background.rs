@@ -1,5 +1,5 @@
-//! Registry of BACKGROUND sub-agent tasks (`subagent_call` with
-//! `run_in_background: true`).
+//! Registry of BACKGROUND sub-agent tasks spawned by `subagent_call`
+//! (background is the default; nested/pane loops stay foreground).
 //!
 //! The registry lives for the process so tasks can survive a turn. Each
 //! task belongs to the session that registered it. The frontends build a fresh

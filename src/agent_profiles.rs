@@ -806,7 +806,7 @@ mod tests {
         let instance = crate::harness::AgentInstance {
             id: "morpheus".into(),
             agent: "morpheus".into(),
-            kind: crate::harness::AgentKind::Manager,
+            kind: crate::harness::AgentKind::Morpheus,
             model: Some("auto".into()),
             mode: Some(crate::harness::Mode::Yolo),
             commands: vec!["review".into()],

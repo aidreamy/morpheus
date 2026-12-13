@@ -74,28 +74,34 @@ impl Harness {
         // answer). The internal path needs this harness's connector and stop
         // signal, so it is routed here, at harness level, before Tier 1.
         if tool_name == "subagent_call" {
-            // Nested harnesses run FOREGROUND-ONLY (Claude Code's
-            // non-interactive nesting rule): a background task spawned
-            // inside a sub-agent could outlive the nested loop that
-            // requested it, and its completion notification has nowhere
-            // coherent to land. Rejected for BOTH dispatch paths before
-            // any parsing, so the model gets one consistent refusal.
-            let run_in_background = args_map
-                .get("run_in_background")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if run_in_background
-                && (self.nested || self.coworkers_requester != super::agent_coworkers::MAIN)
-            {
-                self.tool_issuer.pop_front();
-                return Err(
-                    "run_in_background is not available in this loop: background \
-                     sub-agent spawns are disabled here - the completion \
-                     notification would have nowhere coherent to land. Run the \
-                     task in the foreground (omit run_in_background) instead."
-                        .to_string(),
-                );
-            }
+            // Background sub-agent calls are now the DEFAULT: the
+            // `run_in_background` argument was removed from the model-facing
+            // schema, so a call is non-blocking unless the loop cannot receive
+            // the completion notification. Nested harnesses and non-main
+            // (manager) loops stay FOREGROUND-ONLY (Claude Code's
+            // non-interactive nesting rule): a background task spawned there
+            // could outlive the loop that requested it, and its completion
+            // notification has nowhere coherent to land. The removed
+            // argument-handling code is kept commented for easy restore.
+            //
+            // let run_in_background = args_map
+            //     .get("run_in_background")
+            //     .and_then(|v| v.as_bool())
+            //     .unwrap_or(false);
+            // if run_in_background
+            //     && (self.nested || self.coworkers_requester != super::agent_coworkers::MAIN)
+            // {
+            //     self.tool_issuer.pop_front();
+            //     return Err(
+            //         "run_in_background is not available in this loop: background \
+            //          sub-agent spawns are disabled here - the completion \
+            //          notification would have nowhere coherent to land. Run the \
+            //          task in the foreground (omit run_in_background) instead."
+            //             .to_string(),
+            //     );
+            // }
+            let background_allowed =
+                !self.nested && self.coworkers_requester == super::agent_coworkers::MAIN;
             let agent_empty = args_map
                 .get("agent")
                 .and_then(|v| v.as_str())
@@ -142,12 +148,15 @@ impl Harness {
                     &call_input,
                     input.code_review,
                 );
-                // Background mode (opt-in): register the task BEFORE the
-                // spawn so `subagent_status` already reports it as
-                // `running` when the acknowledgment below reaches the
-                // model, then return the spawn receipt immediately. The
-                // foreground path is untouched (task_id = None).
-                let task_id = input.run_in_background.then(|| {
+                // Background is now the default for the main loop: register
+                // the task BEFORE the spawn so `subagent_status` already
+                // reports it as `running` when the acknowledgment below
+                // reaches the model, then return the spawn receipt
+                // immediately. Nested/pane loops stay foreground
+                // (task_id = None). The removed `run_in_background` gate is
+                // kept commented for easy restore.
+                // let task_id = input.run_in_background.then(|| {
+                let task_id = background_allowed.then(|| {
                     background::register_for_session(
                         self.background_session(),
                         "internal",
@@ -213,17 +222,17 @@ impl Harness {
                         .to_string(),
                 );
             }
-            // Self-call guard (deadlock): a MANAGER loop runs INSIDE its own
+            // Self-call guard (deadlock): a PANE loop runs INSIDE its own
             // coworker, so asking that same coworker to run a turn would queue behind
             // the turn making the call - the `wait` could never resolve and
             // the background busy-guard would spin forever. This refuses
             // BOTH modes for the coworker's OWN id; the cross-coworker `Wait` case
-            // (a manager targeting ANOTHER morpheus coworker) is refused inside
+            // (a pane targeting ANOTHER morpheus coworker) is refused inside
             // `agent_coworkers::enqueue` with a pointer to background mode. Sibling
             // morpheus coworkers reached in background stay addressable.
             if self.own_coworker_id.as_deref() == Some(coworker.as_str()) {
                 return Err(format!(
-                    "`agents_call` cannot target this coworker's own session ('{coworker}'): the manager is already running in it, so the request could never be served. Address a different coworker."
+                    "`agents_call` cannot target this coworker's own session ('{coworker}'): the pane is already running in it, so the request could never be served. Address a different coworker."
                 ));
             }
             let background = args_map

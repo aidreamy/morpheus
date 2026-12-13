@@ -924,8 +924,8 @@ impl SessionStore {
     /// a context snapshot, and store it in `session.ctx_ids`.
     ///
     /// The grouping is [`crate::harness::context::display_groups`] - the same
-    /// rule `tui::app::agents_dispatch::manager_context_display` projects the
-    /// manager pane's messages with, so the two can never disagree on where a
+    /// rule `tui::app::agents_dispatch::morpheus_context_display` projects the
+    /// Morpheus pane's messages with, so the two can never disagree on where a
     /// message boundary falls.
     ///
     /// Conservative: if the group count does not match the message count the

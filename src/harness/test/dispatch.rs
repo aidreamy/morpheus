@@ -1088,16 +1088,17 @@ fn handoff_notice_lists_each_stale_tool_once() {
     );
 }
 
-/// A pane loop (any harness with its own pane id bound) NEVER coordinates:
-/// `with_own_coworker_id` strips the `agents_call` tool at build time, and the
-/// dispatch arm refuses pane-originated calls as defense in depth. This
-/// test drives the dispatch arm directly with a pushed call (simulating a
-/// stale/re-added tool) and asserts the pane-call refusal fires BEFORE the
-/// registry is touched - no queue entry, no self-call error shape.
+/// A pane loop (any harness with its own pane id bound) NEVER coordinates
+/// unless it holds a Manager grant: `with_own_coworker_id` strips the
+/// `agents_call` tool at build time, and the dispatch arm refuses
+/// pane-originated calls as defense in depth. This test drives the dispatch
+/// arm directly with a pushed call (simulating a stale/re-added tool) and
+/// asserts the pane-call refusal fires BEFORE the registry is touched - no
+/// queue entry, no self-call error shape.
 #[tokio::test]
 async fn agents_call_is_refused_from_a_pane_loop() {
     let mut h = Harness::new_test()
-        .as_manager()
+        .as_pane()
         .with_own_coworker_id(Some("morpheus".into()));
 
     h.push_tool_call(ToolCallData {
@@ -1108,7 +1109,7 @@ async fn agents_call_is_refused_from_a_pane_loop() {
     });
     let err = h.dispatch_next().await.unwrap_err();
     assert!(
-        err.contains("`agents_call` is not available to a pane"),
+        err.contains("`agents_call` is only available to a pane with an active Manager grant"),
         "a pane loop must never coordinate: {err}"
     );
 }
@@ -1121,7 +1122,7 @@ async fn agents_call_is_refused_from_a_pane_loop() {
 #[tokio::test]
 async fn agents_compact_is_refused_from_a_pane_loop() {
     let mut h = Harness::new_test()
-        .as_manager()
+        .as_pane()
         .with_own_coworker_id(Some("morpheus".into()));
 
     h.push_tool_call(ToolCallData {

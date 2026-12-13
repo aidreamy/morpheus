@@ -316,7 +316,7 @@ impl Chat {
                 assembly.summarization_models.clear();
             }
             if is_agent_pane {
-                assembly.as_manager = true;
+                assembly.as_pane = true;
                 assembly.own_coworker_id = coworker_label;
                 assembly.disabled_tools =
                     morpheus::coordinator::policy::pane_disabled_tools(&assembly.disabled_tools);

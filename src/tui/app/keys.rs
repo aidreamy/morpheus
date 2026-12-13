@@ -299,7 +299,7 @@ impl App {
                 // Only the Session screen owns the "Esc interrupts the
                 // running agent" gesture. Overlay routers (settings, tools,
                 // router, …) opened via slash commands must NOT stop the
-                // manager loop - Esc there only closes the overlay and
+                // pane loop - Esc there only closes the overlay and
                 // returns to the same session, whose turn keeps running.
                 && matches!(self.mode(), AppMode::Session)
                 // The /agents split owns Esc FIRST (issue 3): its Esc is
@@ -1870,7 +1870,7 @@ impl App {
                         // below: `Retry` is a terminal state (the harness
                         // thread already exited), never a winding-down loop.
                         // Only on the Session screen: overlay routers must
-                        // never stop the manager loop on Esc.
+                        // never stop the pane loop on Esc.
                         self.stop_signal.store(true, Ordering::Relaxed);
                     }
                 }

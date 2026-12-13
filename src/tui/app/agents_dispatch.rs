@@ -27,7 +27,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::App;
 use crate::routes::session::agents_split::{
-    AgentPane, AgentsSplitState, MANAGER_LABEL, PaneModelSelection,
+    AgentPane, AgentsSplitState, MORPHEUS_LABEL, PaneModelSelection,
 };
 use crate::ui::toast::{ToastOptions, ToastVariant};
 use crossterm::event::KeyCode;
@@ -126,10 +126,10 @@ fn slash_lists_equal(
 ///    Never handed to a pane, whoever is focused - a `/background` picked on
 ///    a claude pane is still this one terminal's background.
 /// 2. **Agent**, and applied by morpheus itself: `/worktree`, the pane's cwd
-///    binding. Consumed here for ANY pane kind - the MANAGER included, since
+///    binding. Consumed here for ANY pane kind - the PANE included, since
 ///    a bound morpheus pane runs its turns in the checkout exactly like a bound
 ///    ACP pane.
-/// 3. **Agent**, on a MANAGER pane: the manager's agent IS the main loop, so
+/// 3. **Agent**, on a Morpheus pane: morpheus's own agent IS the main loop, so
 ///    its `/models`, `/compact`, … are the App's own handlers (they write the
 ///    very `llm_config` that loop reads).
 /// 4. **Agent**, on an ACP pane: a mapped group with a config target
@@ -174,14 +174,14 @@ pub(super) fn route_agent_slash_command(
         // `/cwd` is the pane's own working-directory override - a morpheus-side
         // binding like `/worktree`, listed in EVERY pane's menu (the main
         // agent's list omits it), consumed here so it never reaches an agent
-        // as prose. The manager pane is a pane like any other: its turns
+        // as prose. The Morpheus pane is a pane like any other: its turns
         // resolve their cwd through the same `pane_effective_cwd`.
         let tail =
             crate::ui::slash_menu::SlashMenu::command_arg_tail(&app.prompt_view.input, &cmd.name);
         apply_cwd_command(app, tail.as_deref());
         return true;
     }
-    // 2b. The manager pane's /models: the pane's OWN model picker. The
+    // 2b. The Morpheus pane's /models: the pane's OWN model picker. The
     // manager's agent is this app's own loop, so the fall-through below
     // would open the GLOBAL picker and move every agent's model with it -
     // but the split's contract is per-pane agents: a pick here lands on
@@ -189,13 +189,13 @@ pub(super) fn route_agent_slash_command(
     // markers, never the global config). External agents keep their own
     // config-dialog path (the `resolve` branch below) - the picker here is
     // the morpheus pane's, which has no ACP config options to offer.
-    if cmd.name == "models" && pane.agent == MANAGER_LABEL {
+    if cmd.name == "models" && pane.agent == MORPHEUS_LABEL {
         app.open_pane_model_dialog(focused);
         return true;
     }
-    // 3. The manager pane's agent is this app's own loop: the App's handlers
+    // 3. The Morpheus pane's agent is this app's own loop: the App's handlers
     // ARE its handlers, so nothing is passed to it as prose.
-    if pane.agent == MANAGER_LABEL {
+    if pane.agent == MORPHEUS_LABEL {
         return false;
     }
     if let Some(target) =
@@ -222,7 +222,7 @@ pub(super) fn route_agent_slash_command(
 ///   only the pane's cwd binding is dropped).
 ///
 /// Anything else (no args, unknown subcommand) is refused with a usage
-/// toast. The MANAGER pane is a pane like any other here: morpheus's own agent
+/// toast. The Morpheus pane is a pane like any other here: morpheus's own agent
 /// loop resolves its cwd from the SAME per-pane binding an ACP pane uses
 /// (`dispatch_to_pane` → `HarnessAssembly::cwd`), so binding it really does
 /// move the turns into the checkout. The applied binding re-syncs the
@@ -1131,7 +1131,7 @@ impl App {
 /// keeps serving `agents_call`, so an agent ask can legitimately target a
 /// pane while the mode is closed, and the confirmation resolver resolves
 /// its index through the same `either_split` view). Every pane kind is
-/// addressable here, the MANAGER included: a
+/// addressable here, the PANE included: a
 /// morpheus pane runs a real agent session whose assembly takes the same
 /// per-pane cwd an ACP pane's does (`pane_effective_cwd`), so isolating it
 /// is honored rather than cosmetic. What keeps the user in charge is
@@ -1169,7 +1169,7 @@ pub(super) fn persist_pane_refs(app: &mut App) {
 
 /// The LIVE split's focused pane for mutation - the worktree command is a
 /// LIVE-pane command (a parked split cannot take focus, so nothing else
-/// can reach it). `None` when no pane is focused. The MANAGER pane is a
+/// can reach it). `None` when no pane is focused. The Morpheus pane is a
 /// valid target: its turns run morpheus's own loop, whose assembly takes the
 /// SAME per-pane cwd an ACP pane's does (`dispatch_to_pane`), so a binding
 /// on it is honored rather than cosmetic.
@@ -1183,7 +1183,7 @@ fn focused_agent_pane_mut(app: &mut App) -> Option<(usize, &mut AgentsSplitState
 /// Focus arrived on pane `pane` (hotkey or click): when the pane has never
 /// collected its agent's command/config snapshot, spawn the on-demand ACP
 /// probe (`session_snapshot` - resume + observe, never prompts) and flag
-/// the slash menu's spinner until the result lands. The manager pane is
+/// the slash menu's spinner until the result lands. The Morpheus pane is
 /// skipped: it is morpheus itself, and the morpheus command set already serves the
 /// menu (its slash commands are the TUI's own, not an ACP publication).
 /// The LIVE split only - a parked pane cannot take focus.
@@ -1194,7 +1194,7 @@ pub(super) fn ensure_pane_snapshot(app: &mut App, pane: usize) {
     let Some(p) = split.panes.get_mut(pane) else {
         return;
     };
-    if p.agent == MANAGER_LABEL
+    if p.agent == MORPHEUS_LABEL
         || (p.commands.is_some() && p.config_options.is_some())
         || p.snapshot_loading
         // A pane with a live session owns its connection: a probe must never
@@ -1370,7 +1370,7 @@ impl App {
     ///
     /// Recovery never depends on the turn thread answering: the stop
     /// signal is stored first (best-effort graceful cancel - ACP sends
-    /// `session/cancel`, the manager loop breaks out), then the state is
+    /// `session/cancel`, the pane loop breaks out), then the state is
     /// closed unconditionally. This is the pane's ONLY keyboard stop path.
     fn force_close_pane(&mut self, pane: usize, reason: &str) {
         // The registry request fails keyed by the pane's id, read BEFORE the
@@ -1404,7 +1404,7 @@ impl App {
             }
         }
         // Retire the turn this pane was running: the stop is best-effort
-        // (the ACP call sends `session/cancel` and the manager loop breaks
+        // (the ACP call sends `session/cancel` and the pane loop breaks
         // out of its next check), so the thread keeps winding down for a
         // while. Bumping the generation HERE - before the queues below can
         // dispatch the pane's next turn in this same frame - is what keeps
@@ -1570,7 +1570,7 @@ impl App {
         let Some(focused) = split.focused else {
             // Unfocused (`Alt+0`): the message goes to the MAIN agent -
             // the plain normal-mode loop on the current session (unchanged
-            // by the split; no manager prompt or tool set). The main loop
+            // by the split; no pane prompt or tool set). The main loop
             // reads, and clears, the pending images itself.
             self.submit_prompt_message(msg);
             return;
@@ -1692,8 +1692,8 @@ impl App {
         images: Vec<Vec<u8>>,
     ) {
         // Snapshot everything the spawned turn needs BEFORE any effect
-        // below: the agent name, resume id and the manager pane's connector
-        // config (only when the focused pane IS the manager pane - the connector
+        // below: the agent name, resume id and the Morpheus pane's connector
+        // config (only when the focused pane IS the Morpheus pane - the connector
         // resolution runs lazily so a split of ACP agents alone never
         // computes it).
         let Some((agent, resume, picks, pane_cwd, handoff, rewind, coworker_identity)) =
@@ -1733,7 +1733,7 @@ impl App {
                         // the pane is pinned (`/worktree`), the session's
                         // working directory otherwise. Every layer of the
                         // isolation model rides THIS single resolution -
-                        // the ACP session cwd, the MANAGER turn's
+                        // the ACP session cwd, the PANE turn's
                         // `HarnessAssembly::cwd` (harness root, MorpheusTools
                         // root, LSP, hooks) and the fs sandbox root all
                         // derive from it inside the turn.
@@ -1778,14 +1778,14 @@ impl App {
             .and_then(|modes| {
                 crate::routes::session::agent_command_map::map_mode_to_agent(own_mode, modes)
             });
-        let is_manager_pane = agent == MANAGER_LABEL;
+        let is_morpheus_pane = agent == MORPHEUS_LABEL;
         // The registry id this pane answers to while THIS turn runs. For the
-        // manager pane it is the id `agents_call` would use to reach it; the
+        // Morpheus pane it is the id `agents_call` would use to reach it; the
         // manager harness carries it so it refuses to address itself (a
         // self-call would queue behind the very turn making it - deadlock).
         // The ACP branch uses the same id for the awareness preamble
         // (`agent_coworkers::take_preamble` keys the announced-generation bookkeeping
-        // by it), so it is computed for EVERY pane, not just the manager.
+        // by it), so it is computed for EVERY pane, not just the Morpheus pane.
         let pane_registry_id = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.pane_registry_id(pane));
         let external_manager = either_split(&self.agents_split, &self.parked_agents_split)
@@ -1806,21 +1806,21 @@ impl App {
             }
             return;
         }
-        let own_registry_id = if is_manager_pane {
+        let own_registry_id = if is_morpheus_pane {
             pane_registry_id.clone()
         } else {
             None
         };
         // Fallible pre-flight BEFORE any bookkeeping: minting (or reusing)
-        // the manager pane's own morpheus session can fail (I/O), and a refused
+        // the Morpheus pane's own morpheus session can fail (I/O), and a refused
         // turn must leave the pane idle - never stranded `running` with a
         // spinner and a mirror spinning.
-        let manager_session: Option<String> = if is_manager_pane {
-            let Some(id) = self.ensure_manager_pane_session(pane) else {
+        let pane_session: Option<String> = if is_morpheus_pane {
+            let Some(id) = self.ensure_morpheus_pane_session(pane) else {
                 if from_agent && let Some(pane) = &pane_registry_id {
                     morpheus::harness::agent_coworkers::fail_serving(
                         pane,
-                        "Could not create the manager session.".into(),
+                        "Could not create the Morpheus pane session.".into(),
                     );
                     self.wake_main_agent_with_reports(None);
                 }
@@ -1860,21 +1860,21 @@ impl App {
         // router's fallbacks. The old hand-cut subset forced Native and
         // froze the first fallback - the assembly honors the user's choices.
         // An EMPTY provider degrades to the router's first fallback (the
-        // deleted `daemon_connector`'s behavior): an unconfigured manager route
+        // deleted `daemon_connector`'s behavior): an unconfigured Morpheus route
         // must not fail the pane when a working fallback exists.
         // The pane's OWN model selection (the per-pane /models pick) wins
         // over the global config; a pane that never picked falls back to it
         // - the global model at spawn time, the pre-feature behavior.
         // `auto` (empty provider) degrades to the fallback chain below,
         // exactly like the global config's auto.
-        let pane_selection = if is_manager_pane {
+        let pane_selection = if is_morpheus_pane {
             either_split(&self.agents_split, &self.parked_agents_split)
                 .and_then(|split| split.panes.get(pane))
-                .and_then(|p| self.manager_pane_model_selection(p))
+                .and_then(|p| self.morpheus_pane_model_selection(p))
         } else {
             None
         };
-        let manager_route = if is_manager_pane {
+        let morpheus_route = if is_morpheus_pane {
             let (provider, model) = match pane_selection.as_ref() {
                 Some(selection) => (
                     selection.provider.trim().to_string(),
@@ -1921,7 +1921,7 @@ impl App {
         // by whatever effort the global config carries (switching the main
         // model's reasoning must not touch a pane that picked its own).
         // Panes without a selection keep the global config.
-        let self_llm_reasoning = if is_manager_pane {
+        let self_llm_reasoning = if is_morpheus_pane {
             match pane_selection.as_ref() {
                 Some(selection) => selection.reasoning.clone(),
                 None => self.llm_config.reasoning.clone(),
@@ -1933,7 +1933,7 @@ impl App {
         let self_base_urls = local_base_urls.clone();
         // The pane's effective cwd (worktree path when pinned), resolved in
         // the snapshot above - NOT the session's working directory. The
-        // manager pane rides the SAME resolution as an ACP pane: its
+        // Morpheus pane rides the SAME resolution as an ACP pane: its
         // binding feeds the assembly's `cwd` below (harness root, `MorpheusTools`
         // root, LSP, hooks), so `/worktree add` on a morpheus pane really moves
         // its turns into the checkout.
@@ -1952,7 +1952,7 @@ impl App {
         } else {
             Some((self.recall_suffix(), self.recall_dbs_vec()))
         };
-        // The manager session's persistence rides a CLONE: the turn thread
+        // The Morpheus pane session's persistence rides a CLONE: the turn thread
         // outlives the &mut self borrow.
         let store = self.session_store.clone();
         let cwd = pane_cwd;
@@ -1970,7 +1970,7 @@ impl App {
         // queued "next request" goes out at the turn boundary instead, from
         // `serve_agents_pane_user_queues` (no prompt in flight to inject
         // into, but the message still becomes the pane's next request).
-        let steer = is_manager_pane.then(morpheus::harness::queued_input::QueuedInput::default);
+        let steer = is_morpheus_pane.then(morpheus::harness::queued_input::QueuedInput::default);
         let signal = Arc::new(AtomicBool::new(false));
         // The TURN stamp: every event of this turn carries it, and a
         // force-closed turn's generation is never reused - so its late
@@ -2013,7 +2013,7 @@ impl App {
         // stale-epoch events instead of binding them into a replacement.
         let epoch = self.agents_pane_epoch;
         let event_tx = self.event_tx.clone();
-        if is_manager_pane {
+        if is_morpheus_pane {
             // The morpheus pane: the MAIN agent itself, running delegated work
             // on its OWN morpheus session - a real, persisted session (visible
             // in the history panel, openable like any other), not a
@@ -2023,12 +2023,12 @@ impl App {
             // NOT removed - only `Mode::Manager` owns that restriction. The
             // session was bound by the pre-flight above (a second ensure
             // would just re-read it), so this only unwraps.
-            let Some(morpheus_session) = manager_session else {
+            let Some(morpheus_session) = pane_session else {
                 return;
             };
             let context = self.session_store.load_context(&morpheus_session);
             // The cwd may have MOVED under this pane (`/worktree add|exit`
-            // re-flags the handoff): the manager loop carries no prompt-side
+            // re-flags the handoff): the pane loop carries no prompt-side
             // preamble layer - its sibling awareness rides the harness's
             // panes context block - so the handoff block is the ONE thing
             // prepended here. Without it the first post-move turn would
@@ -2043,7 +2043,7 @@ impl App {
                 }
                 None => msg,
             };
-            // The manager runs the user's real mode (the mapped ACP mode
+            // The Morpheus pane runs the user's real mode (the mapped ACP mode
             // above only concerns EXTERNAL agents; this pane needs no
             // mapping - it runs the actual harness). The permission channel
             // rides the mode exactly like the ACP panes': a non-Yolo mode
@@ -2063,7 +2063,7 @@ impl App {
                     either_split_mut(&mut self.agents_split, &mut self.parked_agents_split)
                 {
                     // The pane state holds the ONLY sender: the box's answer
-                    // reaches the manager turn through it (the receiver
+                    // reaches the Morpheus turn through it (the receiver
                     // below forwards to the harness loop's gate).
                     split.set_permission_tx(pane, Some(tx));
                 }
@@ -2075,20 +2075,20 @@ impl App {
                 // The pane's ONE assembly: the assembly's inputs, with the
                 // pane's declared deviations from the main loop - the
                 // mode's normal prompt minus the self-review loop, the
-                // MANAGER requester tag, the bound pane id (strips
+                // PANE requester tag, the bound pane id (strips
                 // `agents_call`), the pane's OWN steering queue (the user's
                 // "next request" messages - see `pane_steer`), NO decision
                 // audit (not distributed) and the pane's OWN session id as
                 // the cache-affinity key.
                 let assembly = morpheus::assembly::HarnessAssembly {
-                    provider: manager_route
+                    provider: morpheus_route
                         .as_ref()
                         .map(|(p, _)| p.clone())
                         .unwrap_or_default(),
-                    model: manager_route.as_ref().and_then(|(_, m)| m.clone()),
+                    model: morpheus_route.as_ref().and_then(|(_, m)| m.clone()),
                     reasoning: self_llm_reasoning.clone(),
                     tool_call_mode: self_tool_call_mode,
-                    base_url: manager_route
+                    base_url: morpheus_route
                         .as_ref()
                         .and_then(|(p, _)| self_base_urls.get(p).cloned()),
                     local_base_urls: local_base_urls.clone(),
@@ -2133,14 +2133,14 @@ impl App {
                     #[cfg(feature = "embed")]
                     recall: recall_inputs.clone(),
                     ctx_state: context,
-                    as_manager: true,
+                    as_pane: true,
                     own_coworker_id: own_registry_id,
                     user_images: images
                         .iter()
                         .map(|png| aiface::connector::ImageBlock::png(png))
                         .collect(),
                 };
-                run_manager_turn(
+                run_morpheus_turn(
                     index,
                     pane_id,
                     epoch,
@@ -3111,7 +3111,7 @@ impl App {
                     let ok = harness.compact_on_demand(&tx, stop_signal).await;
                     if ok == morpheus::harness::ManualCompactionOutcome::Compacted {
                         // Persist the compacted context back to the PANE's
-                        // session record (the same path the manager loop
+                        // session record (the same path the pane loop
                         // saves with) - the pane's next turn restores from
                         // here. Read from the harness BEFORE dropping it.
                         let context = harness.context_manager.save_state();
@@ -3121,8 +3121,8 @@ impl App {
                         // queued (all senders are gone, so this
                         // terminates) and discard it.
                         while rx.recv().await.is_some() {}
-                        let display = manager_context_display(&context);
-                        persist_manager_session(&store, &session_id, display, context);
+                        let display = morpheus_context_display(&context);
+                        persist_morpheus_session(&store, &session_id, display, context);
                     } else {
                         drop(harness);
                         drop(tx);
@@ -3165,12 +3165,12 @@ impl App {
         let _ = pane_index;
     }
 
-    /// The manager pane's OWN morpheus session id, minted on first use: the
+    /// The Morpheus pane's OWN morpheus session id, minted on first use: the
     /// pane is not a throwaway nested harness - it is a real session in the
     /// store (the history panel lists it from birth, and reopening it
-    /// restores the manager's conversation). The claim open-locks the id,
+    /// restores the pane's conversation). The claim open-locks the id,
     /// so a second process can never adopt it.
-    fn ensure_manager_pane_session(&mut self, pane: usize) -> Option<String> {
+    fn ensure_morpheus_pane_session(&mut self, pane: usize) -> Option<String> {
         if let Some(session_id) = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.panes.get(pane))
             .and_then(|p| p.session_id.clone())
@@ -3199,17 +3199,17 @@ impl App {
         };
         let Some((session_id, now_ms)) = self.session_store.claim_fresh_session_id() else {
             // Every candidate failed to lock (I/O trouble): refuse the turn
-            // rather than run an unpersisted manager session.
+            // rather than run an unpersisted Morpheus pane session.
             self.toast_state.show(ToastOptions {
                 title: Some("Agents".into()),
-                message: "Could not create the manager session - try again.".into(),
+                message: "Could not create the Morpheus pane session - try again.".into(),
                 variant: ToastVariant::Error,
                 duration_ms: 4000,
             });
             return None;
         };
         // Persist the empty shell synchronously so the history lists the
-        // manager session even if the first turn never completes.
+        // Morpheus pane session even if the first turn never completes.
         self.session_store.save_session(&crate::types::Session {
             id: session_id.clone(),
             title: "agents manager".to_string(),
@@ -3236,14 +3236,14 @@ impl App {
         Some(session_id)
     }
 
-    /// The manager pane's OWN model selection, with the session markers'
+    /// The Morpheus pane's OWN model selection, with the session markers'
     /// precedence: the pane's committed per-pane pick wins; absent one, the
     /// pane's morpheus session carries the same provider/model/reasoning markers
     /// the main session does (a pick made in a previous run comes back -
     /// the SAME precedence `restore_current_session_model` honors when the
     /// main view re-enters a session); `None` = the pane has no selection
     /// and inherits the global config at spawn time.
-    pub(in crate::app) fn manager_pane_model_selection(
+    pub(in crate::app) fn morpheus_pane_model_selection(
         &self,
         pane: &AgentPane,
     ) -> Option<PaneModelSelection> {
@@ -3277,11 +3277,11 @@ impl App {
     /// the pane's JSONL per repaint). External ACP panes read the pane's
     /// `session_info` - the harness's own `SessionModel` report - and yield
     /// `None` when nothing was reported yet (the badge shows only the
-    /// brand name). The manager (morpheus) pane is the main agent itself: its
+    /// brand name). The Morpheus pane is the main agent itself: its
     /// bridge never emits a `SessionModel` event, so its badge resolves
     /// from the pane's OWN selection (`model_selection` - committed by the
     /// per-pane picker, hydrated from the session markers on every split
-    /// rebuild by `hydrate_manager_pane_model_selections`). Without this a
+    /// rebuild by `hydrate_morpheus_pane_model_selections`). Without this a
     /// committed per-pane pick changed the pane's TURNS while the badge
     /// kept showing the main agent's global model - the pick looked broken.
     pub(in crate::app) fn effective_pane_prompt_info(
@@ -3290,14 +3290,14 @@ impl App {
     ) -> Option<crate::routes::session::agents_split::AgentSessionInfo> {
         let split = either_split(&self.agents_split, &self.parked_agents_split)?;
         let pane_state = split.panes.get(pane)?;
-        if pane_state.agent != MANAGER_LABEL {
+        if pane_state.agent != MORPHEUS_LABEL {
             return pane_state.session_info.clone();
         }
         let selection = pane_state.model_selection.as_ref()?;
         Some(selection.to_session_info())
     }
 
-    /// Hydrate every manager (morpheus) pane's OWN model selection from its
+    /// Hydrate every Morpheus pane's OWN model selection from its
     /// bound session's markers, ONE disk read per pane per call - never per
     /// frame (the render badge reads the in-memory `model_selection` the
     /// hydration lands in). A pane that already carries a selection (the
@@ -3306,8 +3306,8 @@ impl App {
     /// re-attach - so a pick made in a previous run (or in another session
     /// view) shows on the pane's badge the moment the split takes the
     /// screen, exactly like the dispatch route resolves it.
-    pub(in crate::app) fn hydrate_manager_pane_model_selections(&mut self) {
-        // Phase 1 (shared borrow): the manager panes still missing a
+    pub(in crate::app) fn hydrate_morpheus_pane_model_selections(&mut self) {
+        // Phase 1 (shared borrow): the Morpheus panes still missing a
         // selection, keyed by index - with the selections resolved from
         // their sessions. The store reads happen here, BEFORE the mutable
         // phase: `load_session` borrows `self` immutably and cannot run
@@ -3318,9 +3318,9 @@ impl App {
         )> = Vec::new();
         if let Some(split) = either_split(&self.agents_split, &self.parked_agents_split) {
             for (index, pane) in split.panes.iter().enumerate() {
-                if pane.agent == MANAGER_LABEL
+                if pane.agent == MORPHEUS_LABEL
                     && pane.model_selection.is_none()
-                    && let Some(selection) = self.manager_pane_model_selection(pane)
+                    && let Some(selection) = self.morpheus_pane_model_selection(pane)
                 {
                     hydrated.push((index, selection));
                 }
@@ -3399,18 +3399,18 @@ impl App {
         let Some((agent, pane_id)) = agent else {
             return;
         };
-        // The manager pane is NOT an ACP client - its bound session is a
+        // The Morpheus pane is NOT an ACP client - its bound session is a
         // real morpheus session in THIS app's store, so cold-restore reads the
         // session directly (no `session/load` round-trip): the persisted
         // CONTEXT - the same authoritative snapshot a resume would restore
         // into a fresh harness - replays as the pane's typed event stream
         // through the SAME pane-event channel, then the terminal replayed
         // event clears the in-flight flag.
-        if agent == MANAGER_LABEL {
+        if agent == MORPHEUS_LABEL {
             let epoch = self.agents_pane_epoch;
             let mut events = Vec::new();
             if let Some(context) = self.session_store.load_context(&session_id) {
-                events.extend(manager_context_replay_events(&context));
+                events.extend(morpheus_context_replay_events(&context));
             } else {
                 // Sessions persisted before the context snapshot existed in
                 // the store (or display-only shells) carry none: degrade to
@@ -3602,10 +3602,10 @@ pub(in crate::app) fn pane_handoff_summary(timeline: &[SubagentTimelineEntry]) -
 /// A pane's EFFECTIVE working directory - the ONE resolution every
 /// consumer reads: the worktree path when the pane is pinned (`/worktree`),
 /// the session's working directory otherwise. The ACP turn's
-/// `acp::call(cwd)`, the MANAGER turn's `HarnessAssembly::cwd` (harness
+/// `acp::call(cwd)`, the PANE turn's `HarnessAssembly::cwd` (harness
 /// root, `MorpheusTools` root, LSP, hooks) and the focus-time snapshot probe
 /// all funnel through it, so a binding is either honored by every layer or
-/// by none - the manager pane included (a morpheus pane is a pane like any
+/// by none - the Morpheus pane included (a morpheus pane is a pane like any
 /// other here; only the `agents_worktree` TOOL refuses to target one).
 pub(super) fn pane_effective_cwd(pane: &AgentPane, session_cwd: &str) -> PathBuf {
     // A `/cwd` override is the most specific binding a pane can carry, so it
@@ -3620,13 +3620,13 @@ pub(super) fn pane_effective_cwd(pane: &AgentPane, session_cwd: &str) -> PathBuf
     )
 }
 
-/// One manager-pane turn: the pane's harness assembled through the ONE
+/// One Morpheus-pane turn: the pane's harness assembled through the ONE
 /// assembly (`morpheus::assembly::assemble`), whose plain event stream is bridged
 /// into the SAME typed `SubagentEvent` stream the external ACP panes emit -
 /// both pane flavors render identically. The final report (the loop's
 /// closure) arrives as `AgentsPaneDone`.
 #[allow(clippy::too_many_arguments)]
-fn run_manager_turn(
+fn run_morpheus_turn(
     pane: usize,
     pane_id: u64,
     epoch: u64,
@@ -3665,7 +3665,7 @@ fn run_manager_turn(
         let registry = morpheus::harness::agent_coworkers::CoworkerRegistry::current();
         rt.block_on(registry.run_pane(pane_id, async move {
             let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
-            // The manager loop's permission channel: with a TUI-connected
+            // The pane loop's permission channel: with a TUI-connected
             // receiver the answers forwarded below reach the loop's
             // permission gate; without one (Yolo) the throwaway pair keeps
             // the loop self-contained.
@@ -3678,7 +3678,7 @@ fn run_manager_turn(
             // user's tool-call mode + reasoning resolution, prompt-cache
             // headers keyed to the PANE's own session, MCP boot, RAG,
             // effective-context budget, skills - with its role declared as
-            // parameters (pane instructions, MANAGER requester tag, bound
+            // parameters (pane instructions, PANE requester tag, bound
             // pane id, no queued input, no audit). An assembly failure
             // closes the pane's turn with it instead of an Error event (the
             // pane has its own Done contract, not the main chat's).
@@ -3699,7 +3699,7 @@ fn run_manager_turn(
                         turn,
                         output: error,
                         stop_reason: "error".to_string(),
-                        // The manager session was already minted and its
+                        // The Morpheus pane session was already minted and its
                         // shell persisted by the pre-flight - the binding
                         // must reach the metadata even on a failed first
                         // turn, or a reboot would rebuild the pane UNBOUND
@@ -3710,7 +3710,7 @@ fn run_manager_turn(
                 }
             };
 
-            // The TUI's answer → the manager loop's permission action. The
+            // The TUI's answer → the pane loop's permission action. The
             // mapping mirrors the main dialog's semantics: the first
             // allow-kind option the agent offered selects `Allow`/
             // `AllowOnce` per its kind; the cancel semantic denies.
@@ -3720,7 +3720,7 @@ fn run_manager_turn(
                 let forward_perm_tx = manager_perm_tx.clone();
                 tokio::spawn(async move {
                     while let Some(answer) = permission_rx.recv().await {
-                        // The manager's own box offers exactly the three
+                        // The pane's own box offers exactly the three
                         // options the bridge synthesized (`allow`,
                         // `allow_once`, `deny`) - matched EXACTLY, never by
                         // substring (a label like "don't always allow" must
@@ -3749,7 +3749,7 @@ fn run_manager_turn(
                 });
             }
 
-            // Bridge: manager-loop events → typed SubagentEvents → the pane
+            // Bridge: pane-loop events → typed SubagentEvents → the pane
             // channel. Same mapping the harness's internal sub-agent uses,
             // routed by pane index instead of call_ref.
             //
@@ -3914,15 +3914,15 @@ fn run_manager_turn(
             manager.context_manager.close_loop();
             let final_answer = manager.context_manager.final_answer();
             let fallback = manager.context_manager.last_assistant_text();
-            // Persist the manager session BEFORE dropping the harness: the
-            // context snapshot must be taken while the manager still owns
+            // Persist the Morpheus pane session BEFORE dropping the harness: the
+            // context snapshot must be taken while the pane still owns
             // it. The pane is a REAL morpheus session - the history panel lists
             // it and reopening it restores the conversation.
             let context_state = manager.context_manager.save_state();
-            let display = manager_context_display(&context_state);
+            let display = morpheus_context_display(&context_state);
             drop(manager);
             let _ = bridge.await;
-            persist_manager_session(&store, &session_id, display, context_state);
+            persist_morpheus_session(&store, &session_id, display, context_state);
 
             // WHY the loop ended, as captured by the bridge. `None` means the
             // loop never emitted a terminal event at all (a panic path the
@@ -3944,7 +3944,7 @@ fn run_manager_turn(
                 // promotes the persisted pane ref to `Bound { agent: morpheus,
                 // session_id }` - without it the binding never reached
                 // disk and a reboot rebuilt the pane UNBOUND (empty chat,
-                // issue 6), even though the manager session itself was
+                // issue 6), even though the Morpheus pane session itself was
                 // fully persisted in the store.
                 session: Some(session_id),
             });
@@ -3963,28 +3963,28 @@ fn run_manager_turn(
             pane_id,
             epoch,
             turn,
-            output: "the manager turn panicked".to_string(),
+            output: "the Morpheus turn panicked".to_string(),
             stop_reason: "error".to_string(),
             session: Some(panic_session),
         });
     }
 }
 
-/// Project a manager context snapshot into the DISPLAY messages the session
+/// Project a Morpheus context snapshot into the DISPLAY messages the session
 /// store persists: user prompts (synthetic provenance kept) and assistant
 /// text/closures, each carrying its DISPLAY-ONLY reasoning (`None` for user
 /// prompts and reasoning-less responses - see
 /// [`morpheus::harness::context::ContextItem::Assistant::reasoning`]). Tool
 /// calls/results are structural context, not display prose - the pane's live
 /// timeline already showed them.
-/// Rebuild the manager pane's replayed event stream from the session's
-/// persisted CONTEXT - the same authoritative snapshot `run_manager_turn`
+/// Rebuild the Morpheus pane's replayed event stream from the session's
+/// persisted CONTEXT - the same authoritative snapshot `run_morpheus_turn`
 /// restores into a fresh harness on resume.
 ///
 /// The old cold-restore replayed the session's DISPLAY projection instead:
-/// `manager_context_display` persists only User/Assistant prose (text +
+/// `morpheus_context_display` persists only User/Assistant prose (text +
 /// reasoning), so every `ContextItem::ToolCall`/`ToolResult` - the tool rows
-/// and output tails that make up most of a working manager pane's visible
+/// and output tails that make up most of a working Morpheus pane's visible
 /// history - was silently dropped from the rebuilt timeline. The bug
 /// surfaced when adding a pane: `open_agents_split` rebuilds the split from
 /// scratch (`AgentsSplitState::new`), `trigger_agents_pane_replays` refills
@@ -3993,7 +3993,7 @@ fn run_manager_turn(
 /// kept their tool rows.
 ///
 /// The mapping mirrors the LIVE bridge (`InternalEventBridge` plus the
-/// `HarnessEvent` → `SubagentEvent` match in `run_manager_turn`), driven by
+/// `HarnessEvent` → `SubagentEvent` match in `run_morpheus_turn`), driven by
 /// the same item order the harness appended during its turns:
 ///
 /// - `User` → `UserMessage` (the pane's input rail, same as the old
@@ -4017,7 +4017,7 @@ fn run_manager_turn(
 /// cancelled-run debris and compaction boundaries only hide items from the
 /// MODEL - the user watched every one of them stream into the pane, so the
 /// rebuilt timeline keeps them; masking likewise never rewrote the row.
-pub(in crate::app) fn manager_context_replay_events(
+pub(in crate::app) fn morpheus_context_replay_events(
     context: &morpheus::harness::context::ContextManagerState,
 ) -> Vec<SubagentEvent> {
     use morpheus::harness::context::ContextItem;
@@ -4116,7 +4116,7 @@ pub(in crate::app) fn manager_context_replay_events(
     events
 }
 
-/// Project a manager context snapshot into the DISPLAY messages the session
+/// Project a Morpheus context snapshot into the DISPLAY messages the session
 /// store persists: ONE message per context item GROUP, using the shared rule
 /// [`morpheus::harness::context::display_groups`] that the store's `update_ctx_ids`
 /// also derives its mapping from (a tool call absorbs every result carrying
@@ -4128,12 +4128,12 @@ pub(in crate::app) fn manager_context_replay_events(
 /// message id through those boundaries. The old prose-only projection
 /// (User/Assistant/Closure, tool calls dropped) broke the invariant on any
 /// turn that used a tool, so `update_ctx_ids` refused to guess and left the
-/// map empty - every Revert/Fork on a real manager session failed with
+/// map empty - every Revert/Fork on a real Morpheus pane session failed with
 /// "Could not record the revert" / "Could not create the branch".
 ///
-/// The projection is also what the history view shows when the manager
+/// The projection is also what the history view shows when the pane
 /// session is reopened as a normal chat, so tool rows belong here anyway.
-pub(in crate::app) fn manager_context_display(
+pub(in crate::app) fn morpheus_context_display(
     context: &morpheus::harness::ContextManagerState,
 ) -> Vec<(crate::types::MessageRole, Vec<crate::types::Part>)> {
     use crate::types::{MessageRole, Part, ReasoningPart, TextPart, ToolPart, ToolStatus};
@@ -4238,10 +4238,10 @@ pub(in crate::app) fn manager_context_display(
     display
 }
 
-/// Persist one manager turn: load the session shell (for `created_at`),
+/// Persist one Morpheus turn: load the session shell (for `created_at`),
 /// replace its display messages with the fresh projection, and enqueue the
 /// save with the context snapshot. A missing shell (first turn) builds one.
-pub(in crate::app) fn persist_manager_session(
+pub(in crate::app) fn persist_morpheus_session(
     store: &crate::session::store::SessionStore,
     session_id: &str,
     display: Vec<(crate::types::MessageRole, Vec<crate::types::Part>)>,
@@ -4271,7 +4271,7 @@ pub(in crate::app) fn persist_manager_session(
             execution: Default::default(),
         });
     // The projection is already grouped one-message-per-context-group (see
-    // `manager_context_display`), so the ids are purely positional.
+    // `morpheus_context_display`), so the ids are purely positional.
     session.messages = display
         .into_iter()
         .enumerate()

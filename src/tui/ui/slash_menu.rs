@@ -81,7 +81,7 @@ impl From<Command> for SlashCommand {
 /// but an ACP pane's menu is built from its OWN published commands - the
 /// harness has no notion of morpheus checkpoints and never lists it. The entry is
 /// therefore synthesized for every ACP pane, exactly like `/worktree`; the
-/// manager pane gets `/undo` from the base list and must not append a second
+/// Morpheus pane gets `/undo` from the base list and must not append a second
 /// copy. Picking it with an ACP pane focused opens that pane's checkpoints.
 #[must_use]
 pub fn undo_command_entry() -> SlashCommand {

@@ -128,8 +128,8 @@ pub enum HarnessEvent {
         finished: bool,
         /// The sub-agent CLI this output belongs to (`subagent_call`
         /// mirrors only): the TUI routes the output to THAT agent's
-        /// right-panel window. Parallel background sub-agents (ACP,
-        /// `run_in_background: true`) each have a Running window, so a
+        /// right-panel window. Parallel background sub-agents (ACP) each
+        /// have a Running window, so a
         /// "last Running window" choice would land the report in a
         /// SIBLING's window - both leak. `None` everywhere else (bash,
         /// find, `subagent_status` notifications - those self-identify
@@ -171,7 +171,7 @@ pub enum HarnessEvent {
     /// stopped turn's terminal delivery can never land in a replacement
     /// pane that merely shares the index.
     AgentsPaneEvent {
-        /// Index into `App::agents_split`'s panes (0 = the `morpheus` manager pane).
+        /// Index into `App::agents_split`'s panes (0 = the `morpheus` pane).
         pane: usize,
         /// Stable identity of the pane object this turn was dispatched to
         /// (`AgentPane::id`). The event handler routes by THIS, not the
@@ -227,7 +227,7 @@ pub enum HarnessEvent {
         /// `end_turn`, `cancelled`, or a spawn-failure marker.
         stop_reason: String,
         /// The ACP session id to resume on the pane's next prompt (external
-        /// agents only; the nested morpheus manager pane has no resumable session).
+        /// agents only; the nested Morpheus pane has no resumable session).
         session: Option<String>,
     },
     /// A `/agents` pane's cold-restore REPLAY ended. The pane rehydrated

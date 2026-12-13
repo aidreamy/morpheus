@@ -240,7 +240,7 @@ impl Chat {
                 id: profile.id.clone(),
                 coworker_id: pane.as_u64(),
                 agent: profile.agent.clone(),
-                is_manager: is_morpheus,
+                is_morpheus: is_morpheus,
                 bound: profile.bound,
                 worktree: profile.worktree.clone(),
                 cwd: profile.cwd.clone(),

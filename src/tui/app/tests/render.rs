@@ -828,7 +828,7 @@ async fn prompt_mode_indicator_follows_the_focused_pane() {
 /// manager must see a card for it (mode, model, tools), not just its name in
 /// the availability list.
 #[tokio::test]
-async fn manager_pane_reaches_the_agent_cards() {
+async fn morpheus_pane_reaches_the_agent_cards() {
     use morpheus::harness::Mode;
 
     let _guard = HOME_LOCK.lock();
@@ -851,7 +851,7 @@ async fn manager_pane_reaches_the_agent_cards() {
     assert_eq!(
         profile.model.as_deref(),
         Some("auto"),
-        "a manager pane's card names the model its turns run on"
+        "a Morpheus pane's card names the model its turns run on"
     );
 
     let cards = morpheus::agent_profiles::render_cards(&[profile]).unwrap();

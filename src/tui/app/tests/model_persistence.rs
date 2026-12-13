@@ -522,7 +522,7 @@ async fn persisted_auto_selection_survives_the_credential_gate() {
 
 use crate::routes::session::agents_split::AgentsSplitState;
 
-/// Build an app with a live split of `count` morpheus (manager) panes, pane 0
+/// Build an app with a live split of `count` morpheus panes, pane 0
 /// focused. The split is the plain reflection of the picker the real flow
 /// produces (`AgentPaneRef::Name` panes, no bound sessions yet).
 fn app_with_morpheus_panes(count: usize) -> App {
@@ -617,7 +617,7 @@ async fn main_model_change_leaves_existing_panes_alone() {
     assert_eq!(selection.reasoning.as_deref(), Some("high"));
 
     // And the route the pane's next turn dispatches with is still its own.
-    let route = app.manager_pane_model_selection(pane_a).unwrap();
+    let route = app.morpheus_pane_model_selection(pane_a).unwrap();
     assert_eq!(route.model, "pane-a-model");
     assert_eq!(route.reasoning.as_deref(), Some("high"));
 }
@@ -676,13 +676,13 @@ async fn pane_model_persists_in_the_session_markers() {
     // session's markers do.
     let mut restarted = crate::routes::session::agents_split::AgentPane::new("morpheus".into());
     restarted.session_id = Some(session_id);
-    let route = app.manager_pane_model_selection(&restarted).unwrap();
+    let route = app.morpheus_pane_model_selection(&restarted).unwrap();
     assert_eq!(route.model, "auto");
     assert!(route.provider.is_empty(), "auto must not pin a provider");
     // ...while a pane that never recorded anything resolves to None (the
     // global config at spawn time).
     restarted.session_id = None;
-    assert!(app.manager_pane_model_selection(&restarted).is_none());
+    assert!(app.morpheus_pane_model_selection(&restarted).is_none());
 }
 
 /// The routing contract: `/models` on a focused morpheus pane opens the
@@ -756,21 +756,21 @@ async fn pane_model_pick_shows_on_the_prompt_badge() {
     assert_eq!(info.model.as_deref(), Some("pane-a-model"));
     assert_eq!(info.provider.as_deref(), Some("pane-a-provider"));
 
-    // Pane B never picked: a manager pane with no pick of its own shows NO
+    // Pane B never picked: a Morpheus pane with no pick of its own shows NO
     // badge triple (the row falls through to the gateway triple it always
     // painted) - the global config stays untouched beneath it.
     let info_b = app.effective_pane_prompt_info(1);
     assert!(
         info_b.is_none(),
-        "a manager pane with no pick shows no badge triple"
+        "a Morpheus pane with no pick shows no badge triple"
     );
 }
 
-/// A hydrated manager pane (a pick recorded on its bound session in a
+/// A hydrated Morpheus pane (a pick recorded on its bound session in a
 /// previous run) shows its own model on the badge the moment the split
 /// rebuilds - before any new turn runs.
 #[tokio::test]
-async fn hydrated_manager_pane_shows_the_session_model_on_the_badge() {
+async fn hydrated_morpheus_pane_shows_the_session_model_on_the_badge() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = app_with_morpheus_panes(1);
@@ -801,7 +801,7 @@ async fn hydrated_manager_pane_shows_the_session_model_on_the_badge() {
 
     // The rebuild hydration resolves the markers into the pane's live
     // selection and its badge chrome.
-    app.hydrate_manager_pane_model_selections();
+    app.hydrate_morpheus_pane_model_selections();
     let info = app
         .effective_pane_prompt_info(0)
         .expect("the hydrated pane's badge triple");

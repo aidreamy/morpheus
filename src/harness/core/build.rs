@@ -392,20 +392,34 @@ impl Harness {
     /// drains background completion notifications, so a notification meant
     /// for the top-level agent's context is never swallowed by a sub-agent.
     #[must_use]
-    pub const fn as_nested(mut self) -> Self {
+    pub fn as_nested(mut self) -> Self {
         self.nested = true;
+        // The model-facing `run_in_background` argument is gone; background
+        // is the default. A nested loop cannot receive the completion
+        // notification, so its sub-agent calls stay synchronous.
+        if let Some(tools) = &mut self.morpheus_tools {
+            tools.subagent_background_allowed = false;
+        }
         self
     }
 
-    /// Mark this harness as the MANAGER loop (the `/agents` split's `morpheus`
+    /// Mark this harness as the PANE loop (the `/agents` split's `morpheus`
     /// coworker, at any position):
-    /// its `agents_call` requests are tagged [`super::agent_coworkers::MANAGER`] so a
+    /// its `agents_call` requests are tagged [`super::agent_coworkers::PANE`] so a
     /// background coworker report is drained only by this loop - the main
-    /// chat loop must never inject a report the manager asked for, and
+    /// chat loop must never inject a report the pane asked for, and
     /// vice versa. Default is [`super::agent_coworkers::MAIN`] (the normal loop).
     #[must_use]
-    pub const fn as_manager(mut self) -> Self {
-        self.coworkers_requester = super::agent_coworkers::MANAGER;
+    pub fn as_pane(mut self) -> Self {
+        self.coworkers_requester = super::agent_coworkers::PANE;
+        // The model-facing `run_in_background` argument is gone; background
+        // is the default. A pane loop owns its own notification stream and
+        // must not drain the top-level one, so its sub-agent calls stay
+        // synchronous (same rule the dispatch gate applies to the internal
+        // path).
+        if let Some(tools) = &mut self.morpheus_tools {
+            tools.subagent_background_allowed = false;
+        }
         self
     }
 

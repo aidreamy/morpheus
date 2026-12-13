@@ -57,9 +57,11 @@ use std::{
 
 /// The top-level agent loop (the normal chat session) as a requester tag.
 pub const MAIN: &str = "main";
-/// The manager loop (the `morpheus` coworker's own morpheus session - the app's own
-/// coworker, at any split position) as a requester tag.
-pub const MANAGER: &str = "manager";
+/// A `/agents` pane loop (a coworker's own morpheus session - the app's own
+/// agent, at any split position) as a requester tag. This is NOT a Manager
+/// grant: the tag only routes deliveries to the loop that asked. A pane
+/// becomes a manager through `/manager` (`toggle_pane_manager`).
+pub const PANE: &str = "pane";
 
 const EXTERNAL_MANAGER: &str = "external_manager";
 pub const PRIMARY_MANAGER_ID: u64 = 0;
@@ -70,7 +72,7 @@ pub const PRIMARY_MANAGER_QUEUE: &str = "primary manager";
 pub struct AgentCoworkerDescriptor {
     /// The addressable id: the agent CLI name, or `name#k` when the split
     /// runs several coworkers of the same CLI (same disambiguation the right
-    /// panel's mirrors use). The manager coworker is addressable like every
+    /// panel's mirrors use). The Morpheus coworker is addressable like every
     /// other agent, under `"morpheus"` (or `"morpheus#k"` among several).
     pub id: String,
     /// The coworker's IDENTITY - the `AgentPane::id` the TUI stamped at coworker
@@ -85,11 +87,11 @@ pub struct AgentCoworkerDescriptor {
     pub coworker_id: u64,
     /// The agent CLI backing the coworker (`"claude"`, `"kilo"`, …).
     pub agent: String,
-    /// Whether this coworker runs THIS app's own manager loop (a `morpheus` coworker).
-    /// Manager coworkers can never free themselves while a peer manager waits on
+    /// Whether this coworker runs THIS app's own Morpheus loop (a `morpheus` coworker).
+    /// Morpheus coworkers can never free themselves while a peer Morpheus waits on
     /// them, so `agents_call` gates `Wait` calls between them (see
     /// [`enqueue`]); background calls stay allowed.
-    pub is_manager: bool,
+    pub is_morpheus: bool,
     /// Whether the coworker already carries a bound agent session (`true`) or
     /// has never run (`false` - the first `agents_call` wakes it).
     pub bound: bool,
@@ -142,7 +144,7 @@ pub struct AgentCoworkerRequest {
     pub coworker_id: u64,
     /// The message text (the agent's input to the coworker).
     pub text: String,
-    /// Which loop asked for this (`MAIN` or `MANAGER`) - routes the
+    /// Which loop asked for this (`MAIN` or `PANE`) - routes the
     /// background delivery home.
     pub requester: &'static str,
     /// How the answer reaches the requester.
@@ -241,7 +243,7 @@ pub struct AgentCoworkerDelivery {
     pub coworker_id: u64,
     /// The request this answer completes.
     pub request_id: String,
-    /// Which loop drains it (`MAIN` or `MANAGER`).
+    /// Which loop drains it (`MAIN` or `PANE`).
     pub requester: &'static str,
     manager_id: Option<u64>,
     /// The coworker's final report (or the failure reason).
@@ -396,7 +398,7 @@ pub struct WorktreeOp {
     /// Which loop parked the op - routes the outcome delivery home. Always
     /// [`MAIN`] in practice: `agents_worktree` is stripped from every coworker
     /// loop (`with_own_coworker_id`) and the dispatch arm refuses a
-    /// coworker-originated call before the registry is touched, so the manager
+    /// coworker-originated call before the registry is touched, so the pane
     /// loop can never park one. The tag is kept (rather than hardcoded at
     /// the delivery site) because it is the requester routing every other
     /// delivery already uses; if a coworker ever gains this power it stays
@@ -1153,7 +1155,7 @@ pub fn has_coworkers() -> bool {
 ///
 /// An unknown coworker id (the model guessed a name that is not bound - the
 /// error names the known ids so the model can correct itself). Also a
-/// `Wait` call from a manager (`MANAGER`) loop to a morpheus coworker: see the
+/// `Wait` call from a pane (`PANE`) loop to a morpheus coworker: see the
 /// mutual-deadlock guard below.
 pub fn enqueue(
     coworker: &str,
@@ -1583,23 +1585,24 @@ fn resolve_request_route(
     {
         return Err("This manager cannot delegate to that pane in the current scope.".into());
     }
-    let target_is_manager = target.is_none_or(|target| target.is_manager);
-    // Mutual-deadlock guard: a morpheus coworker runs a MANAGER loop, and a manager
+    let target_is_morpheus = target.is_none_or(|target| target.is_morpheus);
+    // Mutual-deadlock guard: a morpheus coworker runs a pane (`PANE`) loop, and a pane
     // turn cannot end while it waits on another coworker. A `Wait` call between
-    // morpheus coworkers can therefore deadlock (self on the same id, or two managers
-    // on each other's coworker: both turns stay busy, `serve_agents_pane_queues`
-    // skips running coworkers, and no turn ever reaches `complete_request`).
+    // morpheus coworkers can therefore deadlock (self on the same id, or two
+    // morpheus panes on each other's coworker: both turns stay busy,
+    // `serve_agents_pane_queues` skips running coworkers, and no turn ever
+    // reaches `complete_request`).
     // Background calls are non-blocking and safe - they are the intended
     // coordination path for a planner/implementer pair - so only `Wait` is
     // refused, with a pointer to `run_in_background`. (The separate self-call
     // guard in `Harness` also refuses a background call a coworker makes to its
     // OWN id: that request could only run after the current turn, which the
-    // busy-guard keeps alive.) A manager may still `Wait` on an ACP coworker: an
+    // busy-guard keeps alive.) A morpheus pane may still `Wait` on an ACP coworker: an
     // external CLI's turn ends on its own and frees the waiter.
-    if requester == MANAGER && target_is_manager && mode == ReplyMode::Wait {
+    if requester == PANE && target_is_morpheus && mode == ReplyMode::Wait {
         return Err(format!(
-            "`agents_call` to the morpheus pane '{coworker}' cannot block: morpheus panes run manager \
-             loops, and a manager turn cannot finish while waiting on a peer coworker - two of \
+            "`agents_call` to the morpheus pane '{coworker}' cannot block: morpheus panes run \
+             their own loop, and a pane turn cannot finish while waiting on a peer coworker - two of \
              them waiting on each other would deadlock. Re-run with \
              `run_in_background: true`: the report then arrives as an [automated notification]."
         ));
@@ -1727,7 +1730,7 @@ pub fn pop_next_request(coworker: &str) -> Option<AgentCoworkerRequest> {
     // its dispatch was refused after the pop (manager-session mint
     // failure), or its terminal `AgentsPaneDone` was dropped against a
     // torn-down epoch. Leaving it would keep `has_outstanding_requests`
-    // true forever and hang the requester's busy-guard (the manager loop
+    // true forever and hang the requester's busy-guard (the pane loop
     // waits at its natural-completion point) - the coworker would sit
     // `running` with no activity behind it. Fail the stale wait so the
     // requester unblocks instead.
@@ -1785,7 +1788,7 @@ pub fn has_queued_request(coworker: &str) -> bool {
 /// no tracked request (a pure user turn) is a no-op.
 ///
 /// Returns the resolved request's requester tag (`Some(MAIN)` /
-/// `Some(MANAGER)`) - the App's wake promise reads it: a MAIN-requested
+/// `Some(PANE)`) - the App's wake promise reads it: a MAIN-requested
 /// coworker turn that completes while the main loop is NOT running must wake
 /// the main agent with the report (the caller promised an output for its
 /// input; a user-initiated coworker turn promises nothing). `None` when the
@@ -2080,7 +2083,7 @@ fn fail_wait(state: &mut RegistryState, request_id: &str, error: String) {
 /// Drain the finished background deliveries tagged for `requester`.
 /// Called by the agent loop at its natural-drain point (the same place
 /// `background::take_ready_notifications` runs). Undelivered deliveries
-/// for the OTHER requester stay parked - the manager loop must never
+/// for the OTHER requester stay parked - the pane loop must never
 /// inject a report the main loop asked for, and vice versa.
 #[must_use]
 pub fn take_ready_deliveries(requester: &str) -> Vec<AgentCoworkerDelivery> {
@@ -2168,7 +2171,7 @@ pub fn take_ready_worktree_delivery(
 ///
 /// Overwrite semantics: a coworker object runs at most one turn at a time, so
 /// a later record for the same `coworker_id` is the turn's own authoritative
-/// latest answer (e.g. the manager coworker re-binding after a session mint).
+/// latest answer (e.g. the Morpheus coworker re-binding after a session mint).
 /// `drain_session_bindings` is the consumer half - all-or-nothing per
 /// pass, so an absorbed id can never resurface after the App deliberately
 /// dropped it.
@@ -2386,7 +2389,7 @@ fn claim_redirect(coworker_id: u64, end: AgentCoworkerTurnEnd) -> u32 {
 /// the requester's loop drain on a later turn.
 ///
 /// The TARGET rule is uniform: every coworker in the set is addressable, the
-/// morpheus (`is_manager`) ones included - a morpheus coworker runs a real agent session
+/// morpheus (`is_morpheus`) ones included - a morpheus coworker runs a real agent session
 /// with its own cwd, so isolating one is a legitimate ask exactly like
 /// isolating a `claude` coworker, and it is the supremacy check (a
 /// User-assigned binding always opens the user's permission box) plus the
@@ -2530,8 +2533,8 @@ pub fn enqueue_compact_op(coworker: &str, requester: &'static str) -> Result<Str
         .coworkers
         .iter()
         .find(|p| p.id == coworker)
-        .map(|p| (p.coworker_id, p.is_manager));
-    let Some((target_coworker_id, is_manager)) = target else {
+        .map(|p| (p.coworker_id, p.is_morpheus));
+    let Some((target_coworker_id, is_morpheus)) = target else {
         return Err(format!(
             "no pane '{coworker}' in this session's /agents split; known panes: {known:?}"
         ));
@@ -2543,7 +2546,7 @@ pub fn enqueue_compact_op(coworker: &str, requester: &'static str) -> Result<Str
     {
         return Err("This Manager cannot compact that pane in the current scope.".into());
     }
-    if !is_manager {
+    if !is_morpheus {
         return Err(format!(
             "pane '{coworker}' runs an external agent - its context is owned by its own CLI \
              and cannot be compacted from here. Only morpheus coworkers (this app's own \
@@ -3147,7 +3150,7 @@ pub(crate) fn context_block_for_tools(messages: bool, worktrees: bool) -> Option
 /// addressability (the replication bug `with_own_coworker_id` documents) - but
 /// it still benefits from knowing WHICH siblings share its workspace, so
 /// it can mention them ("claude is on the same branch") instead of assuming
-/// it is alone. Rendered for the manager coworker's context tail (Phase 1) and
+/// it is alone. Rendered for the Morpheus coworker's context tail (Phase 1) and
 /// as the preamble text for the ACP coworkers (Phase 3's prompt prefix).
 #[must_use]
 pub fn peer_block(own_id: &str) -> Option<String> {
@@ -3230,7 +3233,7 @@ pub fn take_preamble(coworker_id: u64) -> Option<String> {
     if state.announced.get(&coworker_id) == Some(&state.generation) {
         return None;
     }
-    // Announce exactly the peer view (same text the manager coworker sees).
+    // Announce exactly the peer view (same text the Morpheus coworker sees).
     let block = {
         let siblings: Vec<String> = state
             .coworkers
@@ -3352,7 +3355,7 @@ pub fn agents_call_tool() -> super::core::HarnessTool {
 }
 
 /// The `agents_worktree` harness tool, built against the CURRENT coworker set:
-/// the same addressable ids `agents_call` speaks, the morpheus (`is_manager`)
+/// the same addressable ids `agents_call` speaks, the morpheus (`is_morpheus`)
 /// coworkers INCLUDED - a morpheus coworker runs a real agent session with its own cwd,
 /// so the agent may ask to isolate it exactly like any other coworker, and the
 /// user keeps the final word through the session permission box (Allow /
@@ -3442,7 +3445,7 @@ pub fn agents_compact_tool() -> super::core::HarnessTool {
              `coworker` is the addressable coworker id ({pane_list}).\n\n\
              The coworker's turn must be finished (it runs between the coworker's turns, \
              exactly like the user's own /compact on that session): a busy coworker \
-             refuses the call. Only morpheus coworkers (this app's own manager sessions) \
+             refuses the call. Only morpheus coworkers (this app's own Morpheus sessions) \
              are compactable - an external agent owns its own context.\n\n\
              ## When to use\n\n\
              - The coworker reports a heavy context (long transcript, repeated large \
@@ -3608,9 +3611,9 @@ mod tests {
             id: id.to_string(),
             coworker_id,
             agent: agent.to_string(),
-            // `morpheus` is the app's manager label; the production sync sets the
-            // flag from the manager-coworker label, mirrored here for the tests.
-            is_manager: agent == "morpheus",
+            // `morpheus` is the app's own-agent label; the production sync sets the
+            // flag from the Morpheus-coworker label, mirrored here for the tests.
+            is_morpheus: agent == "morpheus",
             bound,
             worktree: None,
             cwd: std::path::PathBuf::from("/workspace"),
@@ -3626,7 +3629,7 @@ mod tests {
             id: id.to_string(),
             coworker_id,
             agent: agent.to_string(),
-            is_manager: agent == "morpheus",
+            is_morpheus: agent == "morpheus",
             bound: false,
             worktree: None,
             cwd: std::path::PathBuf::from("/workspace"),
@@ -3652,7 +3655,7 @@ mod tests {
             coworker("claude", "claude", false),
         ]);
         let op1 = enqueue_compact_op("morpheus", MAIN).expect("parks");
-        let op2 = enqueue_compact_op("morpheus", MANAGER).expect("parks");
+        let op2 = enqueue_compact_op("morpheus", PANE).expect("parks");
         assert_ne!(op1, op2, "ids are unique");
         // FIFO across requesters.
         assert_eq!(peek_compact_op().unwrap().id, op1);
@@ -3667,7 +3670,7 @@ mod tests {
         assert_eq!(drained[0].kind, DeliveryKind::Compact);
         assert_eq!(drained[0].output.clone().unwrap(), "pane compacted");
         assert!(
-            take_ready_deliveries(MANAGER).is_empty(),
+            take_ready_deliveries(PANE).is_empty(),
             "wrong loop never drains"
         );
         // The second op is now the head; its delivery is taken by the
@@ -3675,7 +3678,7 @@ mod tests {
         assert_eq!(peek_compact_op().unwrap().id, op2);
         let second = pop_compact_op().expect("the second op");
         complete_compact_op(&second, Err("refused".to_string()));
-        let taken = take_ready_compact_delivery(MANAGER, &op2).expect("the paused tool's poll");
+        let taken = take_ready_compact_delivery(PANE, &op2).expect("the paused tool's poll");
         assert_eq!(taken.kind, DeliveryKind::Compact);
         assert_eq!(taken.output.clone().unwrap_err(), "refused");
         assert!(take_ready_deliveries(MAIN).is_empty(), "MAIN unaffected");
@@ -3720,7 +3723,7 @@ mod tests {
             "the parked op's outcome is still owed to this loop"
         );
         assert!(
-            !has_outstanding_requests(MANAGER),
+            !has_outstanding_requests(PANE),
             "another loop is not held by this op"
         );
         let op = pop_compact_op().expect("the parked op");
@@ -3913,10 +3916,10 @@ mod tests {
     fn background_mode_parks_a_delivery_for_its_requester_only() {
         let _g = lock();
         set_coworkers(vec![coworker("claude", "claude", true)]);
-        let handle = enqueue("claude", "go", MANAGER, ReplyMode::Background).unwrap();
+        let handle = enqueue("claude", "go", PANE, ReplyMode::Background).unwrap();
         assert!(handle.receiver.is_none(), "background carries no receiver");
         // Nothing drained yet, and the MAIN loop must not see the
-        // manager's delivery even after completion.
+        // pane's delivery even after completion.
         assert!(take_ready_deliveries(MAIN).is_empty());
         assert!(pop_next_request("claude").is_some(), "dispatched");
         // The completion is keyed by coworker; the BACKGROUND mode parks the
@@ -3926,9 +3929,9 @@ mod tests {
                 "claude",
                 AgentCoworkerReport::new(Ok("report".to_string()), AgentCoworkerTurnEnd::EndTurn)
             ),
-            Some(MANAGER)
+            Some(PANE)
         );
-        let deliveries = take_ready_deliveries(MANAGER);
+        let deliveries = take_ready_deliveries(PANE);
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].coworker, "claude");
         assert_eq!(deliveries[0].output.clone().unwrap(), "report".to_string());
@@ -3937,7 +3940,7 @@ mod tests {
             "wrong requester never drains"
         );
         // Drained once - a second drain is empty.
-        assert!(take_ready_deliveries(MANAGER).is_empty());
+        assert!(take_ready_deliveries(PANE).is_empty());
     }
 
     #[test]
@@ -3949,7 +3952,7 @@ mod tests {
         ]);
         let op1 = enqueue_worktree_op("claude", WorktreeAction::Assign, Some("fix-1"), MAIN)
             .expect("parks");
-        let op2 = enqueue_worktree_op("kilo", WorktreeAction::Clear, None, MANAGER).expect("parks");
+        let op2 = enqueue_worktree_op("kilo", WorktreeAction::Clear, None, PANE).expect("parks");
         assert_ne!(op1, op2, "ids are unique");
         // FIFO across coworkers: the FIRST parked ask pops first, whichever
         // coworker it targets.
@@ -3968,7 +3971,7 @@ mod tests {
         assert_eq!(drained[0].kind, DeliveryKind::Worktree);
         assert_eq!(drained[0].output.clone().unwrap(), "isolated");
         assert!(
-            take_ready_deliveries(MANAGER).is_empty(),
+            take_ready_deliveries(PANE).is_empty(),
             "wrong loop never drains"
         );
         // The second op is now the head.
@@ -4034,7 +4037,7 @@ mod tests {
             "the parked op's outcome is still owed to this loop"
         );
         assert!(
-            !has_outstanding_requests(MANAGER),
+            !has_outstanding_requests(PANE),
             "another loop is not held by this op"
         );
         // The App executes it and delivers the outcome: no longer outstanding.
@@ -4136,10 +4139,10 @@ mod tests {
 
         let _guard = lock();
         set_coworkers(vec![coworker("claude", "claude", true)]);
-        let request = enqueue("claude", "investigate", MANAGER, ReplyMode::Background).unwrap();
+        let request = enqueue("claude", "investigate", PANE, ReplyMode::Background).unwrap();
         pop_next_request("claude").unwrap();
         let mut harness = Harness::new_test()
-            .as_manager()
+            .as_pane()
             .with_test_tool(
                 "test_tool",
                 serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}}),
@@ -4196,7 +4199,7 @@ mod tests {
             harness.context_manager.final_answer().as_deref(),
             Some("I incorporated the delegated result.")
         );
-        assert!(take_ready_deliveries(MANAGER).is_empty());
+        assert!(take_ready_deliveries(PANE).is_empty());
     }
 
     #[test]
@@ -4264,29 +4267,29 @@ mod tests {
         set_coworkers(vec![coworker("claude", "claude", true)]);
         // A background request pops into serving (the App dispatched it),
         // then the coworker's turn completes and the delivery parks.
-        let handle = enqueue("claude", "go", MANAGER, ReplyMode::Background).unwrap();
+        let handle = enqueue("claude", "go", PANE, ReplyMode::Background).unwrap();
         assert!(pop_next_request("claude").is_some());
         assert_eq!(
             complete_request(
                 "claude",
                 AgentCoworkerReport::new(Ok("report".to_string()), AgentCoworkerTurnEnd::EndTurn)
             ),
-            Some(MANAGER)
+            Some(PANE)
         );
         // A parked delivery is FINISHED work, not outstanding (it drains on
         // the requester's next turn - the same contract the background
         // sub-agents run on); the drain here is the sanity check.
         assert!(
-            !has_outstanding_requests(MANAGER),
+            !has_outstanding_requests(PANE),
             "a parked delivery is finished work, not outstanding"
         );
         set_coworkers(vec![]);
-        let reports = take_ready_deliveries(MANAGER);
+        let reports = take_ready_deliveries(PANE);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].request_id, handle.request_id);
         assert_eq!(reports[0].output.as_deref(), Ok("report"));
         assert!(take_ready_deliveries(MAIN).is_empty());
-        assert!(take_ready_deliveries(MANAGER).is_empty());
+        assert!(take_ready_deliveries(PANE).is_empty());
     }
 
     #[test]
@@ -4349,14 +4352,14 @@ mod tests {
             coworker("morpheus#1", "morpheus", false),
             coworker("morpheus#2", "morpheus", false),
         ]);
-        let err = match enqueue("morpheus#2", "plan", MANAGER, ReplyMode::Wait) {
+        let err = match enqueue("morpheus#2", "plan", PANE, ReplyMode::Wait) {
             Err(error) => error,
             Ok(_) => panic!("morpheus→morpheus wait must be refused"),
         };
         assert!(err.contains("cannot block"), "{err}");
         assert!(err.contains("run_in_background"), "suggests the fix: {err}");
 
-        let handle = enqueue("morpheus#2", "plan", MANAGER, ReplyMode::Background)
+        let handle = enqueue("morpheus#2", "plan", PANE, ReplyMode::Background)
             .expect("background morpheus→morpheus is the supported path");
         assert!(handle.receiver.is_none(), "background carries no receiver");
         assert!(
@@ -4366,18 +4369,18 @@ mod tests {
 
         // The reverse direction must behave identically: the guard is about
         // the morpheus↔morpheus pair, not the specific ids or ordering.
-        let reverse = match enqueue("morpheus#1", "plan", MANAGER, ReplyMode::Wait) {
+        let reverse = match enqueue("morpheus#1", "plan", PANE, ReplyMode::Wait) {
             Err(error) => error,
             Ok(_) => panic!("morpheus#2→morpheus#1 wait must be refused too"),
         };
         assert!(reverse.contains("cannot block"), "{reverse}");
         assert!(
-            enqueue("morpheus#1", "plan", MANAGER, ReplyMode::Background).is_ok(),
+            enqueue("morpheus#1", "plan", PANE, ReplyMode::Background).is_ok(),
             "background morpheus#2→morpheus#1 is the supported path"
         );
     }
 
-    /// The guard is about morpheus→morpheus only: a manager may still `Wait` on an ACP
+    /// The guard is about morpheus→morpheus only: a Morpheus pane may still `Wait` on an ACP
     /// coworker (its turn ends on its own), and the MAIN loop may `Wait` on a morpheus
     /// coworker (the main loop is not a coworker and cannot be the one blocking it).
     #[test]
@@ -4388,7 +4391,7 @@ mod tests {
             coworker("morpheus", "morpheus", false),
         ]);
         assert!(
-            enqueue("claude", "review", MANAGER, ReplyMode::Wait).is_ok(),
+            enqueue("claude", "review", PANE, ReplyMode::Wait).is_ok(),
             "manager → ACP wait is safe"
         );
         assert!(
@@ -4441,7 +4444,7 @@ mod tests {
 
     /// Issue 5 regression: `fail_serving` is the teardown-side release -
     /// the coworker's in-flight wait resolves with the given reason and the
-    /// registry shows no outstanding work (the manager loop's busy-guard
+    /// registry shows no outstanding work (the pane loop's busy-guard
     /// can reach its Done instead of waiting forever).
     #[test]
     fn fail_serving_releases_the_in_flight_wait() {

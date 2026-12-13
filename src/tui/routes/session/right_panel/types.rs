@@ -3495,8 +3495,8 @@ impl RightPanelState {
     /// `complete_last_pty`, targeted at one agent's subagent window.
     /// `HarnessEvent`s carry no session id (see the `SubagentEvent`
     /// handler in `app/events.rs`), so the default method acts on the
-    /// LAST Running window. With PARALLEL background sub-agents (ACP,
-    /// `run_in_background: true`) the first completion notification must
+    /// LAST Running window. With PARALLEL background sub-agents (ACP)
+    /// the first completion notification must
     /// close ITS OWN window, not whichever sibling happens to be last -
     /// otherwise one window finishes with the wrong agent's report and
     /// the other's report lands in the WRONG window (both leak). The

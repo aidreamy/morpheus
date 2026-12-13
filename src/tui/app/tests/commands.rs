@@ -1461,7 +1461,7 @@ async fn agents_pane_done_promotes_the_pane_binding_for_the_next_open() {
     isolate_home();
     let mut app = App::new("/tmp".to_string());
     // One session, split open with a fresh pick list: claude ×2, morpheus last
-    // (the manager pane exists ONLY because the user marked it).
+    // (the Morpheus pane exists ONLY because the user marked it).
     let session_id = crate::session::store::generate_session_id();
     app.state
         .add_empty_session(session_id.clone(), "pane binding".into(), 0);
@@ -1947,7 +1947,7 @@ async fn parked_agents_split_survives_park_and_re_attach() {
 }
 
 /// A session switch NEVER grabs the screen back for a PARKED set: the new
-/// session's `agents_mode_open: false` rebuilds the manager into the
+/// session's `agents_mode_open: false` rebuilds the Morpheus pane into the
 /// parked slot (`/agents` re-attaches later), while `true` restores the
 /// split screen; a session with no set restores nothing. The UI slots are
 /// also emptied on switch: running turns of the OLD session stop.
@@ -2796,8 +2796,8 @@ async fn a_usage_event_lands_on_the_pane() {
 /// End-to-end `/agents` queue flow with a `morpheus` pane. The registry mirrors
 /// the split (morpheus addressable like any agent), an `agents_call` queued to
 /// "morpheus" is picked up by the App's queue service (which used to skip the
-/// manager loop), and the pane-keyed completion resolves the waiter - exactly the
-/// path a manager delegation to a sibling takes.
+/// pane loop), and the pane-keyed completion resolves the waiter - exactly the
+/// path a pane delegation to a sibling takes.
 #[tokio::test]
 async fn agents_call_serves_a_queued_morpheus_pane_end_to_end() {
     use morpheus::harness::agent_coworkers::{self, ReplyMode};
@@ -2806,8 +2806,8 @@ async fn agents_call_serves_a_queued_morpheus_pane_end_to_end() {
     isolate_home();
     let mut app = App::new("/tmp".to_string());
     // Contract: this test drives `serve_agents_pane_queues` → `dispatch_to_pane`,
-    // which spawns a manager turn thread. Neutralize the manager route so
-    // `run_manager_turn` returns its error immediately (the assembly's
+    // which spawns a Morpheus turn thread. Neutralize the Morpheus route so
+    // `run_morpheus_turn` returns its error immediately (the assembly's
     // `build_connector` fails before building a runtime) instead of ever
     // touching the network or $HOME - no live turn thread is left behind,
     // regardless of any provider in the ambient environment.
@@ -2846,7 +2846,7 @@ async fn agents_call_serves_a_queued_morpheus_pane_end_to_end() {
     );
 
     // The MAIN loop delegates to the morpheus pane: the request queues, the
-    // queue service dispatches it (the manager pane routing is live), and the turn
+    // queue service dispatches it (the Morpheus pane routing is live), and the turn
     // is running.
     let handle = agent_coworkers::enqueue(
         "morpheus",
@@ -2900,13 +2900,13 @@ async fn agents_call_serves_a_queued_morpheus_pane_end_to_end() {
 }
 
 /// Issue 6 - rebooting with a morpheus pane in the split restores its chat:
-/// 1. the manager turn's terminal Done carries the pane's OWN morpheus session
+/// 1. the Morpheus turn's terminal Done carries the pane's OWN morpheus session
 ///    id, so the persisted entry promotes to `Bound` (before the fix every
 ///    manager Done carried `session: None` and the binding never reached
 ///    disk);
 /// 2. a reboot rebuilds the pane `Bound` from that metadata and the
 ///    cold-restore replay loads the session straight from the STORE (the
-///    manager pane is not an ACP client - no `session/load` round-trip):
+///    Morpheus pane is not an ACP client - no `session/load` round-trip):
 ///    the pane's timeline refills with the conversation.
 #[tokio::test]
 async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
@@ -2925,11 +2925,11 @@ async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
         instances: 1,
     }]);
 
-    // The manager pane's morpheus session exists in the store with a real
-    // conversation (as `persist_manager_session` leaves it after a turn).
-    let manager_session_id = "mgr-sess-issue6";
+    // The Morpheus pane's morpheus session exists in the store with a real
+    // conversation (as `persist_morpheus_session` leaves it after a turn).
+    let pane_session_id = "mgr-sess-issue6";
     app.session_store.save_session(&crate::types::Session {
-        id: manager_session_id.into(),
+        id: pane_session_id.into(),
         title: "agents manager".into(),
         messages: vec![
             Message {
@@ -2947,7 +2947,7 @@ async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
                 id: "m1".into(),
                 role: MessageRole::Assistant,
                 // Reasoning precedes the text, exactly as
-                // `persist_manager_session` writes a reasoning-carrying turn.
+                // `persist_morpheus_session` writes a reasoning-carrying turn.
                 parts: vec![
                     Part::Reasoning(ReasoningPart {
                         text: "thinking about the plan".into(),
@@ -2977,7 +2977,7 @@ async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
         execution: Default::default(),
     });
 
-    // The manager turn completes: the Done now carries the pane's session.
+    // The Morpheus turn completes: the Done now carries the pane's session.
     app.agents_split.as_mut().unwrap().set_running(0, true);
     app.event_tx
         .send(HarnessEvent::AgentsPaneDone {
@@ -2992,7 +2992,7 @@ async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
             turn: 0,
             output: "the report".into(),
             stop_reason: "end_turn".into(),
-            session: Some(manager_session_id.into()),
+            session: Some(pane_session_id.into()),
         })
         .ok();
     app.poll_events();
@@ -3006,10 +3006,10 @@ async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
             .unwrap()[0],
         AgentPaneRef::Bound {
             agent: "morpheus".into(),
-            session_id: manager_session_id.into(),
+            session_id: pane_session_id.into(),
             worktree: None,
         },
-        "the manager Done must promote the morpheus pane's binding (issue 6)"
+        "the Morpheus Done must promote the morpheus pane's binding (issue 6)"
     );
 
     // REBOOT: the process died with the app - a fresh split rebuilds from
@@ -3048,7 +3048,7 @@ async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
     );
     assert!(
         texts.iter().any(|t| t.contains("the plan")),
-        "the replayed manager reply lands in the rebooted pane: {texts:?}"
+        "the replayed Morpheus reply lands in the rebooted pane: {texts:?}"
     );
     // The persisted REASONING replays as a Thought entry (dimmed, like the
     // live pane's thinking blocks), BEFORE the message it preceded - a
@@ -3093,7 +3093,7 @@ async fn a_rebooted_morpheus_pane_replays_its_session_from_the_store() {
             .clone()
             .unwrap()[0]
             .session_id(),
-        Some(manager_session_id),
+        Some(pane_session_id),
         "a replay never rebinds the pane's session"
     );
 }
@@ -3521,11 +3521,11 @@ async fn a_cancelled_pane_report_never_wakes_the_main_agent() {
     );
 }
 
-/// A MANAGER-requested pane completion (a sibling pane a manager pane
+/// A PANE-requested pane completion (a sibling pane a Morpheus pane
 /// delegated to - legacy shape; pane loops no longer carry the tool) must
-/// not wake the MAIN agent: the delivery belongs to the manager's drain.
+/// not wake the MAIN agent: the delivery belongs to the pane's drain.
 #[tokio::test]
-async fn a_manager_initiated_pane_report_never_wakes_the_main_agent() {
+async fn a_pane_initiated_pane_report_never_wakes_the_main_agent() {
     use morpheus::harness::agent_coworkers::{self, ReplyMode};
 
     let _guard = HOME_LOCK.lock();
@@ -3544,7 +3544,7 @@ async fn a_manager_initiated_pane_report_never_wakes_the_main_agent() {
     let handle = agent_coworkers::enqueue(
         "morpheus",
         "manager to sibling",
-        agent_coworkers::MANAGER,
+        agent_coworkers::PANE,
         ReplyMode::Background,
     )
     .expect("morpheus pane is addressable");
@@ -3558,17 +3558,17 @@ async fn a_manager_initiated_pane_report_never_wakes_the_main_agent() {
             agent_coworkers::AgentCoworkerTurnEnd::EndTurn,
         ),
     );
-    assert_eq!(requester, Some(agent_coworkers::MANAGER));
+    assert_eq!(requester, Some(agent_coworkers::PANE));
     app.wake_main_agent_if_promised(requester);
 
     assert_eq!(
         app.state.status,
         crate::types::SessionStatus::Idle,
-        "a manager-tagged delivery never wakes the MAIN agent"
+        "a pane-tagged delivery never wakes the MAIN agent"
     );
     assert!(
-        agent_coworkers::take_ready_deliveries(agent_coworkers::MANAGER).len() == 1,
-        "the delivery stays parked for the manager loop's own drain"
+        agent_coworkers::take_ready_deliveries(agent_coworkers::PANE).len() == 1,
+        "the delivery stays parked for the pane loop's own drain"
     );
 }
 
@@ -4357,7 +4357,7 @@ async fn slash_worktree_handoff_flows_into_the_next_turn_input() {
     let pane = &app.agents_split.as_ref().unwrap().panes[0];
     assert!(pane.worktree_handoff_pending);
 
-    // A turn consumes the flag (the manager pane path is testable: morpheus
+    // A turn consumes the flag (the Morpheus pane path is testable: morpheus
     // panes run the real harness loop). Use the ACP pane's INPUT path:
     // dispatch_to_pane flags running + spawns ACP, which tests must not
     // do - so consume via the split's setter, the same call the dispatch
@@ -5178,25 +5178,25 @@ async fn agents_worktree_ask_holds_the_box_and_re_shows_a_parked_permission_requ
     );
 }
 
-// ── /worktree on the MANAGER (morpheus) pane ────────────────────────────────
+// ── /worktree on the Morpheus pane ────────────────────────────────
 //
 // A morpheus pane is a pane like any other for the slash command: it LISTS
-// `/worktree`, APPLYING it pins the pane, and the manager turn's own
+// `/worktree`, APPLYING it pins the pane, and the Morpheus turn's own
 // `HarnessAssembly::cwd` resolves through `pane_effective_cwd`, so a bound
 // morpheus pane really runs its turns in the checkout. Only the
 // `agents_worktree` TOOL refuses a morpheus pane (the user's call, never a
 // peer agent's ask).
 
-/// One `morpheus` (manager) pane split with pane 0 focused - the manager-pane
+/// One `morpheus` pane split with pane 0 focused - the Morpheus-pane
 /// mirror of `worktree_split_app`.
-fn manager_worktree_split_app(repo: &std::path::Path) -> App {
+fn morpheus_worktree_split_app(repo: &std::path::Path) -> App {
     let mut app = App::new(repo.display().to_string());
     let session_id = crate::session::store::generate_session_id();
     app.state
         .add_empty_session(session_id.clone(), "manager worktree".into(), 0);
     app.state.current_session_id = Some(session_id);
     app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
-        name: crate::routes::session::agents_split::MANAGER_LABEL.into(),
+        name: crate::routes::session::agents_split::MORPHEUS_LABEL.into(),
         instances: 1,
     }]);
     app
@@ -5206,11 +5206,11 @@ fn manager_worktree_split_app(repo: &std::path::Path) -> App {
 /// `worktree` entry (it comes from the base list, duplicated nowhere) and the
 /// `/confidence` entry the base list omits.
 #[tokio::test]
-async fn manager_pane_slash_source_lists_worktree_exactly_once() {
+async fn morpheus_pane_slash_source_lists_worktree_exactly_once() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
-    let app = manager_worktree_split_app(&repo);
+    let app = morpheus_worktree_split_app(&repo);
 
     // The split source (what the menu is seeded from).
     let (entries, _) = app
@@ -5223,7 +5223,7 @@ async fn manager_pane_slash_source_lists_worktree_exactly_once() {
     assert_eq!(
         count,
         1,
-        "the manager pane lists /worktree exactly once: {:?}",
+        "the Morpheus pane lists /worktree exactly once: {:?}",
         entries.iter().map(|e| &e.name).collect::<Vec<_>>()
     );
     // The primary menu omits these pane commands.
@@ -5253,16 +5253,16 @@ async fn manager_pane_slash_source_lists_worktree_exactly_once() {
     );
 }
 
-/// (b) `/worktree add <branch>` on a MANAGER pane creates the worktree,
+/// (b) `/worktree add <branch>` on a Morpheus pane creates the worktree,
 /// stamps the binding (assigned_by: User) on that pane and flags the
 /// handoff - the SAME side effects as on an ACP pane.
 #[tokio::test]
-async fn slash_worktree_add_pins_the_manager_pane() {
+async fn slash_worktree_add_pins_the_morpheus_pane() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
     let app_repo = repo.clone();
-    let mut app = manager_worktree_split_app(&app_repo);
+    let mut app = morpheus_worktree_split_app(&app_repo);
     let wt = repo.join("wt-manager");
 
     app.prompt_view.input = format!("/worktree add {} feat-mgr", wt.display());
@@ -5271,10 +5271,10 @@ async fn slash_worktree_add_pins_the_manager_pane() {
     let pane = &app.agents_split.as_ref().unwrap().panes[0];
     assert_eq!(
         pane.agent,
-        crate::routes::session::agents_split::MANAGER_LABEL,
+        crate::routes::session::agents_split::MORPHEUS_LABEL,
         "precondition: pane 0 is the manager"
     );
-    let pin = pane.worktree.as_ref().expect("the manager pane got pinned");
+    let pin = pane.worktree.as_ref().expect("the Morpheus pane got pinned");
     assert_eq!(pin.branch, "feat-mgr");
     assert_eq!(pin.path, wt);
     assert_eq!(pin.assigned_by, morpheus::git::worktree::AssignedBy::User);
@@ -5291,20 +5291,20 @@ async fn slash_worktree_add_pins_the_manager_pane() {
     );
 }
 
-/// (c) The manager pane's EFFECTIVE cwd equals the worktree path - the
+/// (c) The Morpheus pane's EFFECTIVE cwd equals the worktree path - the
 /// single resolution that feeds `dispatch_to_pane` (the ACP `acp::call`
-/// cwd AND the manager turn's `HarnessAssembly::cwd`), so a binding is
+/// cwd AND the Morpheus turn's `HarnessAssembly::cwd`), so a binding is
 /// honored by every layer rather than cosmetic. Asserted through
 /// `pane_effective_cwd` itself: it is the ONE seam both branches read,
 /// which makes it the cleanest probe of the contract (the turn's spawn is
 /// out of test reach, but its cwd comes from exactly this call).
 #[tokio::test]
-async fn manager_pane_effective_cwd_is_the_worktree_path() {
+async fn morpheus_pane_effective_cwd_is_the_worktree_path() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
     let app_repo = repo.clone();
-    let mut app = manager_worktree_split_app(&app_repo);
+    let mut app = morpheus_worktree_split_app(&app_repo);
     let wt = repo.join("wt-manager-cwd");
 
     let session_cwd = app.state.working_directory.clone();
@@ -5326,18 +5326,18 @@ async fn manager_pane_effective_cwd_is_the_worktree_path() {
     assert_eq!(
         super::super::agents_dispatch::pane_effective_cwd(pane, &session_cwd),
         wt,
-        "the bound manager pane's effective cwd IS the worktree path"
+        "the bound Morpheus pane's effective cwd IS the worktree path"
     );
 }
 
-/// (d) `/worktree exit` clears the MANAGER pane's binding and flags the
+/// (d) `/worktree exit` clears the Morpheus pane's binding and flags the
 /// handoff back - nothing on disk is touched.
 #[tokio::test]
-async fn slash_worktree_exit_clears_the_manager_pane_binding() {
+async fn slash_worktree_exit_clears_the_morpheus_pane_binding() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
-    let mut app = manager_worktree_split_app(&repo);
+    let mut app = morpheus_worktree_split_app(&repo);
     let wt = repo.join("wt-manager-exit");
 
     app.prompt_view.input = format!("/worktree add {} feat-mgr-exit", wt.display());
@@ -5346,7 +5346,7 @@ async fn slash_worktree_exit_clears_the_manager_pane_binding() {
         app.agents_split.as_ref().unwrap().panes[0]
             .worktree
             .is_some(),
-        "precondition: the manager pane is pinned"
+        "precondition: the Morpheus pane is pinned"
     );
 
     app.prompt_view.input = "/worktree exit".into();
@@ -5362,7 +5362,7 @@ async fn slash_worktree_exit_clears_the_manager_pane_binding() {
 }
 
 /// (e) The `agents_worktree` TOOL addresses a morpheus pane like any other: the
-/// manager pane gets no special refusal - it runs its own agent session with
+/// Morpheus pane gets no special refusal - it runs its own agent session with
 /// its own cwd, so isolating it is the same ask as isolating a `claude` pane.
 /// What still protects the user is unchanged: panes never receive this tool
 /// (`with_own_coworker_id` strips it) and a User-assigned binding always opens
@@ -5372,7 +5372,7 @@ async fn agents_worktree_tool_accepts_a_morpheus_pane() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
-    let mut app = manager_worktree_split_app(&repo);
+    let mut app = morpheus_worktree_split_app(&repo);
     app.sync_agents_pane_registry();
 
     // The tool's pane enum offers the manager alongside every other pane...
@@ -6095,12 +6095,12 @@ async fn agents_compact_of_an_unbound_pane_is_refused_and_frees_the_guard() {
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
     let app_repo = repo.clone();
-    let mut app = manager_worktree_split_app(&app_repo);
+    let mut app = morpheus_worktree_split_app(&app_repo);
     app.sync_agents_pane_registry();
     let pane_id = app.agents_split.as_ref().unwrap().panes[0].id;
 
     let op_id = morpheus::harness::agent_coworkers::enqueue_compact_op(
-        crate::routes::session::agents_split::MANAGER_LABEL,
+        crate::routes::session::agents_split::MORPHEUS_LABEL,
         morpheus::harness::agent_coworkers::MAIN,
     )
     .expect("the ask parks");
@@ -6152,9 +6152,9 @@ async fn agents_compact_waits_for_a_running_pane_instead_of_failing() {
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
     let app_repo = repo.clone();
-    let mut app = manager_worktree_split_app(&app_repo);
+    let mut app = morpheus_worktree_split_app(&app_repo);
     app.sync_agents_pane_registry();
-    let pane_label = crate::routes::session::agents_split::MANAGER_LABEL;
+    let pane_label = crate::routes::session::agents_split::MORPHEUS_LABEL;
     let op_id = morpheus::harness::agent_coworkers::enqueue_compact_op(
         pane_label,
         morpheus::harness::agent_coworkers::MAIN,

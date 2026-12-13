@@ -8,7 +8,7 @@
 //! (mode, instructions, disabled tools, cache key, checkup, queued input),
 //! never as a re-implemented subset. The assembly used to live twice in the
 //! TUI (once for the main loop, a hand-cut subset in
-//! `agents_dispatch::run_manager_turn`); the subset had already drifted
+//! `agents_dispatch::run_morpheus_turn`); the subset had already drifted
 //! (`effective_context`, MCP, cache headers, tool-call mode never reached
 //! the pane).
 //!
@@ -100,10 +100,10 @@ pub struct HarnessAssembly {
     /// The authoritative model-facing history (the session JSONL's
     /// context records). `None` starts the loop with an empty context.
     pub ctx_state: Option<ContextManagerState>,
-    /// Tag this loop's `agents_call` requests as the MANAGER requester:
+    /// Tag this loop's `agents_call` requests as the PANE requester:
     /// a background pane report drains ONLY there, never into the main
     /// chat loop. The main loop stays MAIN (`false`).
-    pub as_manager: bool,
+    pub as_pane: bool,
     /// Images attached to the user prompt of THIS turn (transport-only).
     /// Empty for loops that carry no image (the common case).
     pub user_images: Vec<aiface::connector::ImageBlock>,
@@ -270,8 +270,8 @@ pub async fn assemble(
     if let Some(instructions) = a.instructions {
         harness = harness.with_instructions(instructions);
     }
-    if a.as_manager {
-        harness = harness.as_manager();
+    if a.as_pane {
+        harness = harness.as_pane();
     }
     if let Some(ref pane_id) = a.own_coworker_id {
         harness = harness.with_own_coworker_id(Some(pane_id.clone()));

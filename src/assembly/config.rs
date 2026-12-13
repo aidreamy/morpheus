@@ -182,7 +182,7 @@ impl AgentConfig {
             recall: None,
             ctx_state,
             user_images: Vec::new(),
-            as_manager: false,
+            as_pane: false,
             own_coworker_id: None,
         }
     }

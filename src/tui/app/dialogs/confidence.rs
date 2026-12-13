@@ -1,7 +1,7 @@
 use morpheus::agent_profiles::{AgentProfile, CONFIDENCE_USAGE, Confidence, ConfidenceCommand};
 
 use crate::component::list_dialog::FilterState;
-use crate::routes::session::agents_split::{AgentsSplitState, MANAGER_LABEL};
+use crate::routes::session::agents_split::{AgentsSplitState, MORPHEUS_LABEL};
 use crate::ui::{
     dialogs::DialogType,
     toast::{ToastOptions, ToastVariant},
@@ -22,7 +22,7 @@ impl App {
         index: usize,
     ) -> Option<AgentProfile> {
         let pane = split.panes.get(index)?;
-        let is_manager = pane.agent == MANAGER_LABEL;
+        let is_morpheus = pane.agent == MORPHEUS_LABEL;
         let info = pane.session_info.as_ref();
         let options = pane.config_options.as_deref().unwrap_or_default();
         let model_option_id = morpheus::coordinator::turn::model_option_id(options);
@@ -41,7 +41,7 @@ impl App {
         // that never picked, so it must not become the confidence identity.
         let picked = model_option_id
             .is_some_and(|id| pane.picked_config_ids.iter().any(|picked| picked == id));
-        // The pane's own `/models` pick (a manager pane) is a confirmation of
+        // The pane's own `/models` pick (a Morpheus pane) is a confirmation of
         // its configured serving triple, exactly like a harness report is for
         // an ACP pane.
         let selected = pane.model_selection.as_ref();
@@ -54,10 +54,10 @@ impl App {
                     .filter(|model| !model.is_empty())
             })
             .or_else(|| self.agents_model_picks.get(&pane.agent).map(str::to_owned))
-            // A manager pane's turns run on the GLOBAL config unless it made
+            // A Morpheus pane's turns run on the GLOBAL config unless it made
             // its own pick; that model is the truthful answer for its card.
             .or_else(|| {
-                is_manager
+                is_morpheus
                     .then(|| self.llm_config.model.clone())
                     .flatten()
                     .filter(|model| !model.is_empty())
@@ -66,8 +66,8 @@ impl App {
         let profile = AgentProfile::from(morpheus::harness::agent_instance::AgentInstance {
             id: split.pane_registry_id(index)?,
             agent: pane.agent.clone(),
-            kind: if is_manager {
-                morpheus::harness::AgentKind::Manager
+            kind: if is_morpheus {
+                morpheus::harness::AgentKind::Morpheus
             } else {
                 morpheus::harness::AgentKind::External
             },

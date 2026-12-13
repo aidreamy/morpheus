@@ -862,19 +862,19 @@ async fn pane_fork_works_on_a_legacy_prefeature_session() {
     );
 }
 
-/// A manager pane's session is persisted by `persist_manager_session`: its
+/// A Morpheus pane's session is persisted by `persist_morpheus_session`: its
 /// display projection must stay 1:1 with the context item GROUPS (a tool
 /// call absorbing its results), or `update_ctx_ids` refuses to record the
 /// message → context boundaries and Revert/Fork fail on every session that
 /// used a tool. This drives the REAL projection.
 #[tokio::test]
-async fn pane_fork_works_on_a_manager_session_with_tool_calls() {
+async fn pane_fork_works_on_a_morpheus_pane_session_with_tool_calls() {
     use crate::routes::session::agents_split::AgentsSplitState;
     use crate::types::AgentPaneRef;
 
     let _guard = HOME_LOCK.lock();
     isolate_home();
-    let mut app = app_with_manager_context_session();
+    let mut app = app_with_morpheus_context_session();
     let mut split = AgentsSplitState::new(vec![AgentPaneRef::Bound {
         agent: "morpheus".into(),
         session_id: "pane-m".into(),
@@ -896,7 +896,7 @@ async fn pane_fork_works_on_a_manager_session_with_tool_calls() {
         toast
             .as_ref()
             .is_some_and(|(_, message)| message.contains("New session created")),
-        "pane fork must succeed on a manager session with tool calls; got: {toast:?}"
+        "pane fork must succeed on a Morpheus pane session with tool calls; got: {toast:?}"
     );
     let current = app.state.current_session().expect("a session is open");
     assert!(current.title.contains("(fork)"), "{:?}", current.title);
@@ -908,20 +908,20 @@ async fn pane_fork_works_on_a_manager_session_with_tool_calls() {
     let store_session = app.session_store.load_session("pane-m").unwrap();
     assert!(
         !store_session.ctx_ids.is_empty(),
-        "the manager session must carry its message → context mapping"
+        "the Morpheus pane session must carry its message → context mapping"
     );
 }
 
-/// Revert on the same real manager session: truncates the pane's stored
+/// Revert on the same real Morpheus pane session: truncates the pane's stored
 /// session at the clicked prompt and rebuilds the pane's timeline.
 #[tokio::test]
-async fn pane_revert_works_on_a_manager_session_with_tool_calls() {
+async fn pane_revert_works_on_a_morpheus_pane_session_with_tool_calls() {
     use crate::routes::session::agents_split::AgentsSplitState;
     use crate::types::AgentPaneRef;
 
     let _guard = HOME_LOCK.lock();
     isolate_home();
-    let mut app = app_with_manager_context_session();
+    let mut app = app_with_morpheus_context_session();
     let mut split = AgentsSplitState::new(vec![AgentPaneRef::Bound {
         agent: "morpheus".into(),
         session_id: "pane-m".into(),
@@ -970,9 +970,9 @@ async fn pane_revert_works_on_a_manager_session_with_tool_calls() {
     assert_eq!(texts, vec!["first prompt", "first answer"], "{texts:?}");
 }
 
-/// The manager context a real turn leaves behind: prose plus a tool call and
+/// The Morpheus context a real turn leaves behind: prose plus a tool call and
 /// its result (the shape that used to break the message/group invariant).
-fn manager_test_context() -> morpheus::harness::context::ContextManagerState {
+fn morpheus_test_context() -> morpheus::harness::context::ContextManagerState {
     use morpheus::harness::context::{ContextItem, ContextManagerState};
     ContextManagerState {
         items: vec![
@@ -1021,15 +1021,15 @@ fn manager_test_context() -> morpheus::harness::context::ContextManagerState {
     }
 }
 
-/// Build the manager pane's stored session the way a finished turn does:
-/// the REAL `manager_context_display` projection, saved with the context.
-fn app_with_manager_context_session() -> App {
+/// Build the Morpheus pane's stored session the way a finished turn does:
+/// the REAL `morpheus_context_display` projection, saved with the context.
+fn app_with_morpheus_context_session() -> App {
     use crate::types::{Message, Part};
 
     let mut app = App::new("/tmp".to_string());
     let now = 1_000u64;
-    let context = manager_test_context();
-    let display = crate::app::agents_dispatch::manager_context_display(&context);
+    let context = morpheus_test_context();
+    let display = crate::app::agents_dispatch::morpheus_context_display(&context);
     let messages: Vec<Message> = display
         .into_iter()
         .enumerate()
@@ -1281,7 +1281,7 @@ async fn pane_action_targets_the_clicked_prompt_across_agent_call_prompts() {
 /// turns - a projection that skipped or merged one would silently disable
 /// both actions on the whole session, which is exactly the bug this pins.
 #[test]
-fn manager_context_display_keeps_one_message_per_context_group() {
+fn morpheus_context_display_keeps_one_message_per_context_group() {
     use crate::types::{MessageRole, Part, ToolStatus};
     use morpheus::harness::context::{ContextItem, ContextManagerState};
 
@@ -1338,7 +1338,7 @@ fn manager_context_display_keeps_one_message_per_context_group() {
         ..Default::default()
     };
 
-    let display = crate::app::agents_dispatch::manager_context_display(&context);
+    let display = crate::app::agents_dispatch::morpheus_context_display(&context);
     // Seven groups over eight items: the result joins its call, everything
     // else is one message each (prompt, answer, compaction, error, command,
     // second prompt).
@@ -1361,7 +1361,7 @@ fn manager_context_display_keeps_one_message_per_context_group() {
         ],
         "the replayed timeline's roles (compaction reads as a user turn)"
     );
-    // The reasoning rides its answer, before the text (`persist_manager_session`
+    // The reasoning rides its answer, before the text (`persist_morpheus_session`
     // used to build these parts itself).
     assert!(
         matches!(display[1].1.as_slice(), [Part::Reasoning(_), Part::Text(_)]),
@@ -1469,12 +1469,12 @@ async fn pane_action_refuses_an_unmatched_prompt_instead_of_guessing() {
         "the pane's session was left untouched"
     );
 }
-/// A BOUND manager pane whose session the store cannot read must REFUSE, not
+/// A BOUND Morpheus pane whose session the store cannot read must REFUSE, not
 /// fall through to the ACP timeline branch: that branch abandons the binding
 /// and rewrites the metadata to an unbound `Name` pane, silently dropping a
 /// conversation that is still (or temporarily unreadable) on disk.
 #[tokio::test]
-async fn pane_action_refuses_a_manager_session_the_store_cannot_load() {
+async fn pane_action_refuses_a_morpheus_pane_session_the_store_cannot_load() {
     use crate::routes::session::agents_split::AgentsSplitState;
     use crate::types::AgentPaneRef;
 
@@ -1499,7 +1499,7 @@ async fn pane_action_refuses_a_manager_session_the_store_cannot_load() {
     let toast = app.toast_state.current.clone().expect("a refusal fired");
     assert!(
         toast.message.contains("Could not load this pane's session"),
-        "the manager refusal, not the ACP rewind; got: {:?}",
+        "the Morpheus pane refusal, not the ACP rewind; got: {:?}",
         toast.message
     );
     let split = app.agents_split.as_ref().expect("the split survives");

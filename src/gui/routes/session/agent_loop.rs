@@ -692,13 +692,14 @@ impl Chat {
                 if session_id != self.session.id {
                     return false;
                 }
-                let Some(start) = turn.external_start else {
-                    return false;
-                };
+                // The marker can be missing if a later terminal event lands
+                // after a queued turn consumed it. The turn is still over:
+                // finish it, or the prompt stays busy forever.
+                let start = turn.external_start;
                 let turn_mode = turn.mode;
                 turn.reply.finish(&mut self.session);
                 let coworker = turn.coworker.take();
-                if let PrimaryHarness::External { agent, .. } = &harness {
+                if let (Some(start), PrimaryHarness::External { agent, .. }) = (start, &harness) {
                     if stop_reason != "error"
                         && !output.trim().is_empty()
                         && !self.session.messages.iter().skip(start).any(|message| {

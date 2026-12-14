@@ -17,6 +17,16 @@ use tokio::sync::mpsc;
 
 use crate::harness::{HarnessEvent, Mode, PermissionAction, agent_mode::map_mode_to_agent};
 
+/// Marker for a tool that finished without producing any output. The
+/// Morpheus harness already uses this wording at its own boundary; an empty
+/// external result must never render as a blank row that looks unfinished.
+const NO_OUTPUT: &str = "(no output was produced)";
+
+/// Why an open tool call is closed when the turn ends before the harness
+/// reports its result. A cancelled or crashed turn must not leave a
+/// spinner running in the transcript forever.
+const UNREPORTED_RESULT: &str = "The harness ended the turn before it reported this tool's result.";
+
 use super::execution::{AgentTransport, PrimaryHarness};
 
 pub fn harness_catalog() -> Vec<(PrimaryHarness, String)> {
@@ -172,34 +182,36 @@ impl ExternalPrimary {
             chunks,
         );
         tokio::pin!(turn);
-        let mut pending_permission = None;
-        let mut open_tools = HashSet::new();
-        let mut plan_revision = 0;
+        let mut external_turn = ExternalTurn::default();
         let _ = events.send(HarnessEvent::BeginAssistant);
         let outcome = loop {
             tokio::select! {
                 update = updates.recv() => match update {
-                    Some(update) => self.translate(update, &events, &mut open_tools, &mut pending_permission, &mut plan_revision),
+                    Some(update) => {
+                        if let Some(update) = external_turn.translate(update, &events) {
+                            self.update_metadata(update);
+                        }
+                    }
                     None => break turn.await,
                 },
-                answer = approvals.recv(), if pending_permission.is_some() => {
-                    let options = pending_permission.take().unwrap_or_default();
+                answer = approvals.recv(), if external_turn.pending_permission.is_some() => {
+                    let options = external_turn.pending_permission.take().unwrap_or_default();
                     let _ = permission.send(permission_answer(answer, &options));
                 }
                 result = &mut turn => break result,
             }
         };
         while let Ok(update) = updates.try_recv() {
-            if !matches!(update, SubagentEvent::PermissionRequest { .. }) {
-                self.translate(
-                    update,
-                    &events,
-                    &mut open_tools,
-                    &mut pending_permission,
-                    &mut plan_revision,
-                );
+            if !matches!(update, SubagentEvent::PermissionRequest { .. })
+                && let Some(update) = external_turn.translate(update, &events)
+            {
+                self.update_metadata(update);
             }
         }
+        // The turn is over. Any call the harness announced but never closed
+        // would keep its row spinning in the transcript; close them here,
+        // whatever ended the turn (idle, cancel, error).
+        external_turn.finish(&events);
         if let Some(id) = &outcome.session_id {
             *self
                 .expected_session
@@ -207,122 +219,6 @@ impl ExternalPrimary {
                 .unwrap_or_else(|error| error.into_inner()) = Some(id.clone());
         }
         outcome
-    }
-
-    fn translate(
-        &self,
-        event: SubagentEvent,
-        events: &mpsc::UnboundedSender<HarnessEvent>,
-        open_tools: &mut HashSet<String>,
-        pending_permission: &mut Option<Vec<AgentPermissionOption>>,
-        plan_revision: &mut usize,
-    ) {
-        let event = match event {
-            SubagentEvent::Message { text } => HarnessEvent::Token { text },
-            SubagentEvent::Thought { text } => HarnessEvent::Reasoning { text },
-            SubagentEvent::ToolCall {
-                id,
-                title,
-                tool,
-                raw_input,
-                ..
-            } => {
-                if !open_tools.insert(id.clone()) {
-                    return;
-                }
-                HarnessEvent::ToolCall {
-                    tool: tool.unwrap_or(title),
-                    input: raw_input.unwrap_or(serde_json::Value::Null),
-                    call_ref: Some(format!("external:{id}")),
-                }
-            }
-            SubagentEvent::ToolCallUpdate {
-                id,
-                status: Some(status @ (ToolCallStatus::Completed | ToolCallStatus::Failed)),
-                content,
-                raw_output,
-                ..
-            } => {
-                if !open_tools.remove(&id) {
-                    return;
-                }
-                let call_ref = Some(format!("external:{id}"));
-                let output = tool_output(content, raw_output);
-                match status {
-                    ToolCallStatus::Completed => HarnessEvent::ToolResult { output, call_ref },
-                    _ => HarnessEvent::ToolError {
-                        error: output,
-                        call_ref,
-                    },
-                }
-            }
-            SubagentEvent::PermissionRequest {
-                title,
-                raw_input,
-                options,
-                ..
-            } => {
-                *pending_permission = Some(options);
-                HarnessEvent::PermissionRequest {
-                    tool: title.clone(),
-                    description: title,
-                    args: raw_input.map_or_else(String::new, |value| value.to_string()),
-                }
-            }
-            SubagentEvent::Plan { entries } => {
-                let list = TodoList {
-                    items: entries
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, entry)| TodoItem {
-                            id: (index + 1).to_string(),
-                            description: entry.content,
-                            status: match entry.status {
-                                PlanEntryStatus::InProgress => TodoStatus::InProgress,
-                                PlanEntryStatus::Completed => TodoStatus::Completed,
-                                PlanEntryStatus::Pending | PlanEntryStatus::Unknown => {
-                                    TodoStatus::Pending
-                                }
-                            },
-                            depends_on: Vec::new(),
-                        })
-                        .collect(),
-                };
-                *plan_revision += 1;
-                let call_ref = Some(format!("morpheus:external-plan:{plan_revision}"));
-                let _ = events.send(HarnessEvent::ToolCall {
-                    tool: "plan_todo_write".into(),
-                    input: serde_json::Value::Null,
-                    call_ref: call_ref.clone(),
-                });
-                HarnessEvent::ToolResult {
-                    output: serde_json::json!({ "list": list }).to_string(),
-                    call_ref,
-                }
-            }
-            update @ (SubagentEvent::SessionModel { .. }
-            | SubagentEvent::Usage { .. }
-            | SubagentEvent::Commands { .. }
-            | SubagentEvent::ConfigOptions { .. }) => {
-                self.update_metadata(update);
-                HarnessEvent::ExternalPrimaryMetadata
-            }
-            // The session records its own input and title. The transport uses
-            // mode updates to select permissions. Tool rows stay open until
-            // the final update supplies their output.
-            SubagentEvent::UserMessage { .. }
-            | SubagentEvent::UserImage { .. }
-            | SubagentEvent::AgentMessage { .. }
-            | SubagentEvent::SessionInfo { .. }
-            | SubagentEvent::Mode { .. }
-            | SubagentEvent::Modes { .. }
-            | SubagentEvent::ToolCallUpdate { .. } => return,
-            _ => {
-                log::debug!("Ignoring an unsupported external primary event");
-                return;
-            }
-        };
-        let _ = events.send(event);
     }
 
     fn update_metadata(&self, update: SubagentEvent) {
@@ -372,6 +268,187 @@ impl ExternalPrimary {
     }
 }
 
+/// Per-turn translation state: the calls still waiting for a terminal update
+/// and the permission request awaiting an answer.
+///
+/// Kept separate from the live session handle so the translation contract -
+/// every announced call is closed exactly once - is testable without a
+/// transport.
+#[derive(Default)]
+struct ExternalTurn {
+    open_tools: HashSet<String>,
+    pending_permission: Option<Vec<AgentPermissionOption>>,
+    plan_revision: usize,
+}
+
+impl ExternalTurn {
+    /// Convert one transport event into at most one harness event.
+    ///
+    /// Metadata events are returned to the caller, which owns the shared
+    /// metadata snapshot; everything else is sent on `events`.
+    fn translate(
+        &mut self,
+        event: SubagentEvent,
+        events: &mpsc::UnboundedSender<HarnessEvent>,
+    ) -> Option<SubagentEvent> {
+        let event = match event {
+            SubagentEvent::Message { text } => HarnessEvent::Token { text },
+            SubagentEvent::Thought { text } => HarnessEvent::Reasoning { text },
+            SubagentEvent::ToolCall {
+                id,
+                title,
+                tool,
+                raw_input,
+                status,
+                ..
+            } => {
+                if !self.open_tools.insert(id.clone()) {
+                    return None;
+                }
+                let call_ref = Some(format!("external:{id}"));
+                // A blank name renders as an unlabeled row. Fall back to the
+                // title, then to a generic label, so the call is never shown
+                // as nothing.
+                let tool = tool
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if title.trim().is_empty() {
+                            "tool".to_string()
+                        } else {
+                            title
+                        }
+                    });
+                let _ = events.send(HarnessEvent::ToolCall {
+                    tool,
+                    input: raw_input.unwrap_or(serde_json::Value::Null),
+                    call_ref: call_ref.clone(),
+                });
+                // A call can already be terminal when it is first observed:
+                // the native transport announces the part it found, including
+                // one that finished before the first snapshot. Leaving it open
+                // would spin forever because no later update is coming.
+                match status {
+                    ToolCallStatus::Completed => {
+                        self.open_tools.remove(&id);
+                        HarnessEvent::ToolResult {
+                            output: NO_OUTPUT.to_string(),
+                            call_ref,
+                        }
+                    }
+                    ToolCallStatus::Failed => {
+                        self.open_tools.remove(&id);
+                        HarnessEvent::ToolError {
+                            error: "The harness reported a failed tool call without details."
+                                .to_string(),
+                            call_ref,
+                        }
+                    }
+                    ToolCallStatus::Pending
+                    | ToolCallStatus::InProgress
+                    | ToolCallStatus::Unknown => return None,
+                }
+            }
+            SubagentEvent::ToolCallUpdate {
+                id,
+                status: Some(status @ (ToolCallStatus::Completed | ToolCallStatus::Failed)),
+                content,
+                raw_output,
+                ..
+            } => {
+                if !self.open_tools.remove(&id) {
+                    return None;
+                }
+                let call_ref = Some(format!("external:{id}"));
+                let output = tool_output(content, raw_output);
+                match status {
+                    ToolCallStatus::Completed => HarnessEvent::ToolResult { output, call_ref },
+                    _ => HarnessEvent::ToolError {
+                        error: output,
+                        call_ref,
+                    },
+                }
+            }
+            SubagentEvent::PermissionRequest {
+                title,
+                raw_input,
+                options,
+                ..
+            } => {
+                self.pending_permission = Some(options);
+                HarnessEvent::PermissionRequest {
+                    tool: title.clone(),
+                    description: title,
+                    args: raw_input.map_or_else(String::new, |value| value.to_string()),
+                }
+            }
+            SubagentEvent::Plan { entries } => {
+                let list = TodoList {
+                    items: entries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, entry)| TodoItem {
+                            id: (index + 1).to_string(),
+                            description: entry.content,
+                            status: match entry.status {
+                                PlanEntryStatus::InProgress => TodoStatus::InProgress,
+                                PlanEntryStatus::Completed => TodoStatus::Completed,
+                                PlanEntryStatus::Pending | PlanEntryStatus::Unknown => {
+                                    TodoStatus::Pending
+                                }
+                            },
+                            depends_on: Vec::new(),
+                        })
+                        .collect(),
+                };
+                self.plan_revision += 1;
+                let call_ref = Some(format!("morpheus:external-plan:{}", self.plan_revision));
+                let _ = events.send(HarnessEvent::ToolCall {
+                    tool: "plan_todo_write".into(),
+                    input: serde_json::Value::Null,
+                    call_ref: call_ref.clone(),
+                });
+                HarnessEvent::ToolResult {
+                    output: serde_json::json!({ "list": list }).to_string(),
+                    call_ref,
+                }
+            }
+            update @ (SubagentEvent::SessionModel { .. }
+            | SubagentEvent::Usage { .. }
+            | SubagentEvent::Commands { .. }
+            | SubagentEvent::ConfigOptions { .. }) => return Some(update),
+            // The session records its own input and title. The transport uses
+            // mode updates to select permissions. Tool rows stay open until
+            // the final update supplies their output.
+            SubagentEvent::UserMessage { .. }
+            | SubagentEvent::UserImage { .. }
+            | SubagentEvent::AgentMessage { .. }
+            | SubagentEvent::SessionInfo { .. }
+            | SubagentEvent::Mode { .. }
+            | SubagentEvent::Modes { .. }
+            | SubagentEvent::ToolCallUpdate { .. } => return None,
+            _ => {
+                log::debug!("Ignoring an unsupported external primary event");
+                return None;
+            }
+        };
+        let _ = events.send(event);
+        None
+    }
+
+    /// Close every call the turn left open. The frontends bind results to
+    /// open rows by `call_ref`, so this is the only thing that stops a row
+    /// (and its spinner) after a cancelled or unreported turn.
+    fn finish(&mut self, events: &mpsc::UnboundedSender<HarnessEvent>) {
+        self.pending_permission = None;
+        for id in self.open_tools.drain() {
+            let _ = events.send(HarnessEvent::ToolError {
+                error: UNREPORTED_RESULT.to_string(),
+                call_ref: Some(format!("external:{id}")),
+            });
+        }
+    }
+}
+
 fn tool_output(content: ToolOutputBlock, raw_output: Option<serde_json::Value>) -> String {
     let mut text = content.text;
     if text.is_empty()
@@ -383,7 +460,11 @@ fn tool_output(content: ToolOutputBlock, raw_output: Option<serde_json::Value>) 
         };
     }
     let Some(diff) = content.diff else {
-        return text;
+        return if text.trim().is_empty() {
+            NO_OUTPUT.to_string()
+        } else {
+            text
+        };
     };
     if let Some(unified) = diff.unified {
         if text.is_empty() {
@@ -399,6 +480,196 @@ fn tool_output(content: ToolOutputBlock, raw_output: Option<serde_json::Value>) 
         summary
     } else {
         format!("{text}\n\n{summary}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morpheus_agents::events::{AgentPermissionOption, ToolKind};
+
+    fn tool_call(id: &str, status: ToolCallStatus) -> SubagentEvent {
+        SubagentEvent::ToolCall {
+            id: id.into(),
+            title: "Bash".into(),
+            kind: ToolKind::Execute,
+            status,
+            raw_input: None,
+            tool: Some("bash_run".into()),
+        }
+    }
+
+    fn completion(id: &str, status: ToolCallStatus, text: &str) -> SubagentEvent {
+        SubagentEvent::ToolCallUpdate {
+            id: id.into(),
+            status: Some(status),
+            title: None,
+            raw_output: None,
+            content: ToolOutputBlock {
+                text: text.into(),
+                skipped: 0,
+                diff: None,
+            },
+        }
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<HarnessEvent>) -> Vec<HarnessEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn translate(
+        turn: &mut ExternalTurn,
+        event: SubagentEvent,
+    ) -> (Vec<HarnessEvent>, Option<SubagentEvent>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let metadata = turn.translate(event, &tx);
+        drop(tx);
+        (drain(&mut rx), metadata)
+    }
+
+    #[test]
+    fn a_tool_announced_as_completed_is_closed_immediately() {
+        let mut turn = ExternalTurn::default();
+        let (events, _) = translate(&mut turn, tool_call("t1", ToolCallStatus::Completed));
+        assert_eq!(events.len(), 2, "the announcement and its result");
+        assert!(
+            matches!(events[0], HarnessEvent::ToolCall { ref call_ref, .. } if call_ref.as_deref() == Some("external:t1"))
+        );
+        assert!(matches!(
+            events[1],
+            HarnessEvent::ToolResult { ref output, ref call_ref }
+                if output == NO_OUTPUT && call_ref.as_deref() == Some("external:t1")
+        ));
+        assert!(turn.open_tools.is_empty());
+    }
+
+    #[test]
+    fn a_tool_left_open_is_closed_once_when_the_turn_ends() {
+        let mut turn = ExternalTurn::default();
+        let (events, _) = translate(&mut turn, tool_call("t1", ToolCallStatus::InProgress));
+        assert_eq!(events.len(), 1, "no result until the harness reports one");
+        assert_eq!(turn.open_tools.len(), 1);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        turn.finish(&tx);
+        // A second close cannot emit another result (the set is drained).
+        turn.finish(&tx);
+        drop(tx);
+        let closed = drain(&mut rx);
+        assert_eq!(
+            closed.len(),
+            1,
+            "exactly one synthetic result per open call"
+        );
+        assert!(matches!(
+            closed[0],
+            HarnessEvent::ToolError { ref error, ref call_ref }
+                if error == UNREPORTED_RESULT
+                    && call_ref.as_deref() == Some("external:t1")
+        ));
+    }
+
+    #[test]
+    fn a_terminal_update_closes_a_call_exactly_once() {
+        let mut turn = ExternalTurn::default();
+        translate(&mut turn, tool_call("t1", ToolCallStatus::InProgress));
+        let (closed, _) = translate(&mut turn, completion("t1", ToolCallStatus::Completed, "ok"));
+        assert_eq!(closed.len(), 1);
+        assert!(matches!(
+            closed[0],
+            HarnessEvent::ToolResult { ref output, .. } if output == "ok"
+        ));
+        // A duplicate completion from the transport is dropped, not applied
+        // to a row that already closed.
+        let (duplicate, _) = translate(&mut turn, completion("t1", ToolCallStatus::Failed, "late"));
+        assert!(duplicate.is_empty());
+        assert!(turn.open_tools.is_empty());
+    }
+
+    #[test]
+    fn an_empty_tool_result_is_annotated() {
+        let mut turn = ExternalTurn::default();
+        translate(&mut turn, tool_call("t1", ToolCallStatus::InProgress));
+        let (closed, _) = translate(
+            &mut turn,
+            completion("t1", ToolCallStatus::Completed, "   "),
+        );
+        assert!(matches!(
+            closed[0],
+            HarnessEvent::ToolResult { ref output, .. } if output == NO_OUTPUT
+        ));
+    }
+
+    #[test]
+    fn a_blank_tool_name_falls_back_to_the_title() {
+        let mut turn = ExternalTurn::default();
+        let (events, _) = translate(
+            &mut turn,
+            SubagentEvent::ToolCall {
+                id: "t1".into(),
+                title: "Bash".into(),
+                kind: ToolKind::Execute,
+                status: ToolCallStatus::InProgress,
+                raw_input: None,
+                tool: Some("   ".into()),
+            },
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::ToolCall { tool, .. }] if tool == "Bash"
+        ));
+    }
+
+    #[test]
+    fn each_plan_snapshot_gets_its_own_call_ref() {
+        let mut turn = ExternalTurn::default();
+        let plan = || SubagentEvent::Plan {
+            entries: Vec::new(),
+        };
+        let (first, _) = translate(&mut turn, plan());
+        let (second, _) = translate(&mut turn, plan());
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert_ne!(
+            match &first[0] {
+                HarnessEvent::ToolCall { call_ref, .. } => call_ref.clone(),
+                _ => None,
+            },
+            match &second[0] {
+                HarnessEvent::ToolCall { call_ref, .. } => call_ref.clone(),
+                _ => None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_permission_request_waits_for_the_next_answer() {
+        let mut turn = ExternalTurn::default();
+        let (events, _) = translate(
+            &mut turn,
+            SubagentEvent::PermissionRequest {
+                call_id: "p1".into(),
+                title: "Run the tests?".into(),
+                kind: ToolKind::Execute,
+                raw_input: None,
+                options: vec![AgentPermissionOption {
+                    id: "allow-once".into(),
+                    name: "Allow once".into(),
+                    kind: "allow_once".into(),
+                }],
+            },
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::PermissionRequest { .. }]
+        ));
+        let options = turn.pending_permission.take().unwrap_or_default();
+        assert!(matches!(
+            permission_answer(Some(PermissionAction::AllowOnce), &options),
+            PanePermissionAnswer::Selected(ref id) if id == "allow-once"
+        ));
+        turn.finish(&mpsc::unbounded_channel().0);
+        assert!(turn.pending_permission.is_none());
     }
 }
 

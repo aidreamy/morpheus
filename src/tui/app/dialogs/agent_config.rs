@@ -489,10 +489,18 @@ impl App {
             }
             return;
         }
-        if let Some(choices) = self.primary_harness_choices.take() {
+        if self.primary_harness_choices.is_some() {
+            // A search that matches nothing must say so and keep the box
+            // open: closing it silently looked like the confirm was ignored.
+            let Some(selection) = selection else {
+                self.primary_harness_notice("No harness matches the search.");
+                return;
+            };
+            let choices = self.primary_harness_choices.take().unwrap_or_default();
             self.dialog.pop();
             if let Some(harness) = selection
-                .and_then(|index| index.parse::<usize>().ok())
+                .parse::<usize>()
+                .ok()
                 .and_then(|index| choices.into_iter().nth(index))
             {
                 self.select_primary_harness(harness);

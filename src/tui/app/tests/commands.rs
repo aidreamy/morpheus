@@ -6550,3 +6550,83 @@ async fn control_band_correct_button_starts_the_prompt_correction() {
         Some("Write a prompt before correcting it.")
     );
 }
+
+#[tokio::test]
+async fn an_external_done_without_a_start_marker_still_ends_the_turn() {
+    use crate::types::SessionStatus;
+    use morpheus::harness::HarnessEvent;
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.start_new_session();
+    let harness = PrimaryHarness::External {
+        agent: "opencode".into(),
+        transport: AgentTransport::Native,
+    };
+    app.state
+        .current_session_mut()
+        .unwrap()
+        .execution
+        .primary_harness = harness.clone();
+    let session_id = app.state.current_session_id.clone().unwrap();
+    app.active_loop_session_id = Some(session_id.clone());
+    // The marker a normal turn sets. A duplicate or late terminal event can
+    // find it already consumed (a queued turn took it) - the turn is still
+    // over, so the handler must not leave the session Working.
+    app.external_primary_turn_start = None;
+    app.state.status = SessionStatus::Working;
+    app.agent_spinner = Some(crate::component::any_spinner::AnySpinner::new(
+        crate::types::AgentActivity::Working.label(),
+        &app.theme,
+        app.setup.appearance.spinner,
+    ));
+
+    app.event_tx
+        .send(HarnessEvent::ExternalPrimaryDone {
+            session_id,
+            harness,
+            workspace: "/tmp".into(),
+            binding: None,
+            output: "finished".into(),
+            stop_reason: "end_turn".into(),
+            model: None,
+        })
+        .ok();
+    app.poll_events();
+
+    assert_eq!(app.state.status, SessionStatus::Idle);
+    assert!(
+        app.agent_spinner.is_none(),
+        "the agent-loop spinner must stop with the turn"
+    );
+    assert!(!app.any_agent_running());
+}
+
+#[tokio::test]
+async fn a_harness_search_without_matches_keeps_the_picker_open() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.start_new_session();
+    app.open_primary_harness_picker();
+    assert!(app.dialog.visible(), "the harness picker opens");
+    if let Some(d) = app.dialog.current_mut()
+        && let DialogType::AgentConfigList { filter, .. } = &mut d.dialog_type
+    {
+        filter.filter = "no-such-harness".into();
+    }
+    app.confirm_agent_config_selection();
+    assert!(
+        app.dialog.visible(),
+        "an empty result set must not close the picker"
+    );
+    assert_eq!(
+        app.toast_state
+            .current
+            .as_ref()
+            .map(|toast| toast.message.as_str()),
+        Some("No harness matches the search.")
+    );
+}

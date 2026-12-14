@@ -1542,9 +1542,11 @@ impl App {
                     if self.active_loop_session_id.as_deref() != Some(session_id.as_str()) {
                         continue;
                     }
-                    let Some(start) = self.external_primary_turn_start.take() else {
-                        continue;
-                    };
+                    // `None` means the start marker was lost (for example a
+                    // second terminal event after a queued turn). The turn is
+                    // still over: never leave the status Working, or the
+                    // spinner would run forever.
+                    let start = self.external_primary_turn_start.take();
                     let failed = stop_reason == "error";
                     let cancelled = stop_reason == "cancelled";
                     use morpheus::harness::agent_coworkers::{
@@ -1567,10 +1569,12 @@ impl App {
                     if self.deleted_loop_session_id.is_none()
                         && let Some(session) = self.state.session_cache.get_mut(&session_id)
                     {
-                        if let morpheus::session::execution::PrimaryHarness::External {
-                            agent,
-                            ..
-                        } = &harness
+                        if let (
+                            Some(start),
+                            morpheus::session::execution::PrimaryHarness::External {
+                                agent, ..
+                            },
+                        ) = (start, &harness)
                         {
                             if !failed
                                 && !output.trim().is_empty()
@@ -1629,6 +1633,10 @@ impl App {
                     }
                     self.permission_dialog.visible = false;
                     self.state.status = SessionStatus::Idle;
+                    // The external turn ended, so no pane report wait survives
+                    // it (same contract as the Morpheus Done handler).
+                    self.awaiting_pane_reports = false;
+                    self.set_agent_activity(crate::types::AgentActivity::Working);
                     self.end_loop_owner_turn();
                     if !self.handle_loop_end(!failed) && !self.any_agent_running() {
                         self.trigger_bell();

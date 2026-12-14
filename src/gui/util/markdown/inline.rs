@@ -2,12 +2,12 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, FontStyle, FontWeight, HighlightStyle, InteractiveText, IntoElement,
-    StrikethroughStyle, StyledText, UnderlineStyle, px,
+    StrikethroughStyle, StyledText, TextAlign, UnderlineStyle, px,
 };
 use pulldown_cmark::{Event, Tag};
 use url::Url;
 
-use super::Node;
+use super::{Node, TextEnd, track_end};
 use crate::theme::Theme;
 
 #[derive(Default)]
@@ -24,8 +24,15 @@ impl Text {
         text
     }
 
-    pub(super) fn render(self, id: usize) -> AnyElement {
+    pub(super) fn render(
+        self,
+        id: usize,
+        end: Option<&mut Option<TextEnd>>,
+        alignment: TextAlign,
+    ) -> AnyElement {
+        let index = self.text.trim_end().len();
         let text = StyledText::new(self.text).with_highlights(self.highlights);
+        track_end(end, &text, index, alignment);
         if self.links.is_empty() {
             return text.into_any_element();
         }

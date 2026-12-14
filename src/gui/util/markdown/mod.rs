@@ -1,6 +1,9 @@
 mod inline;
 
-use gpui::{AnyElement, FontWeight, HighlightStyle, StyledText, TextAlign, div, prelude::*, px};
+use gpui::{
+    AnyElement, FontWeight, HighlightStyle, Pixels, Point, StyledText, TextAlign, TextLayout, div,
+    prelude::*, px,
+};
 use morpheus_sdk::tree_sitter::highlight::{HighlightCategory, highlight};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
@@ -17,6 +20,25 @@ pub(crate) const CODE_FONT: &str = if cfg!(target_os = "macos") {
 enum Node<'a> {
     Element(Tag<'a>, Vec<Node<'a>>),
     Leaf(Event<'a>),
+}
+
+impl Node<'_> {
+    fn is_block(&self) -> bool {
+        matches!(
+            self,
+            Self::Element(
+                Tag::Paragraph
+                    | Tag::HtmlBlock
+                    | Tag::Heading { .. }
+                    | Tag::BlockQuote(_)
+                    | Tag::List(_)
+                    | Tag::CodeBlock(_)
+                    | Tag::Table(_)
+                    | Tag::FootnoteDefinition(_),
+                _
+            ) | Self::Leaf(Event::Rule)
+        )
+    }
 }
 
 fn parse(markdown: &str) -> Option<Vec<Node<'_>>> {
@@ -51,15 +73,88 @@ fn parse(markdown: &str) -> Option<Vec<Node<'_>>> {
 }
 
 pub(crate) fn render(theme: &Theme, markdown: &str) -> AnyElement {
+    render_content(theme, markdown, None)
+}
+
+pub(crate) fn render_with_tail(
+    theme: &Theme,
+    markdown: &str,
+    tail: impl FnOnce(TextEnd) -> AnyElement,
+) -> AnyElement {
+    let mut end = None;
+    let content = render_content(theme, markdown, Some(&mut end));
+    match end {
+        Some(end) => div()
+            .relative()
+            .min_w_0()
+            .child(content)
+            .child(tail(end))
+            .into_any_element(),
+        None => content,
+    }
+}
+
+pub(crate) struct TextEnd {
+    layout: TextLayout,
+    index: usize,
+    alignment: TextAlign,
+}
+
+impl TextEnd {
+    pub(crate) fn position(&self) -> Option<(Point<Pixels>, Pixels)> {
+        let mut caret = self.layout.position_for_index(self.index)?;
+        if self.alignment != TextAlign::Left
+            && let Some(line_end) = self.layout.position_for_index(self.layout.len())
+            && line_end.y == caret.y
+        {
+            let remaining = self.layout.bounds().right() - line_end.x;
+            caret.x += match self.alignment {
+                TextAlign::Center => remaining / 2.,
+                TextAlign::Right => remaining,
+                TextAlign::Left => px(0.),
+            };
+        }
+        Some((caret, self.layout.line_height()))
+    }
+}
+
+fn track_end(
+    end: Option<&mut Option<TextEnd>>,
+    text: &StyledText,
+    index: usize,
+    alignment: TextAlign,
+) {
+    if let Some(end) = end
+        && index > 0
+    {
+        *end = Some(TextEnd {
+            layout: text.layout().clone(),
+            index,
+            alignment,
+        });
+    }
+}
+
+fn render_content(theme: &Theme, markdown: &str, end: Option<&mut Option<TextEnd>>) -> AnyElement {
     match parse(markdown) {
-        Some(nodes) => Renderer { theme, next_id: 0 }.blocks(&nodes),
-        None => div().child(markdown.to_owned()).into_any_element(),
+        Some(nodes) => Renderer {
+            theme,
+            next_id: 0,
+            end,
+        }
+        .blocks(&nodes),
+        None => {
+            let text = StyledText::new(markdown.to_owned());
+            track_end(end, &text, markdown.trim_end().len(), TextAlign::Left);
+            div().child(text).into_any_element()
+        }
     }
 }
 
 struct Renderer<'a> {
     theme: &'a Theme,
     next_id: usize,
+    end: Option<&'a mut Option<TextEnd>>,
 }
 
 impl Renderer<'_> {
@@ -70,20 +165,15 @@ impl Renderer<'_> {
     }
 
     fn blocks(&mut self, nodes: &[Node<'_>]) -> AnyElement {
-        let mut blocks = Vec::new();
-        let mut start = 0;
-        for (index, node) in nodes.iter().enumerate() {
-            if let Some(block) = self.block(node) {
-                if start < index {
-                    blocks.push(self.inline(&nodes[start..index]));
+        let blocks = nodes
+            .chunk_by(|left, right| !left.is_block() && !right.is_block())
+            .filter_map(|group| {
+                if group[0].is_block() {
+                    self.block(&group[0])
+                } else {
+                    Some(self.inline(group))
                 }
-                blocks.push(block);
-                start = index + 1;
-            }
-        }
-        if start < nodes.len() {
-            blocks.push(self.inline(&nodes[start..]));
-        }
+            });
         div()
             .flex()
             .flex_col()
@@ -143,7 +233,15 @@ impl Renderer<'_> {
     }
 
     fn inline(&mut self, nodes: &[Node<'_>]) -> AnyElement {
-        inline::Text::from_nodes(self.theme, nodes).render(self.id())
+        self.aligned_inline(nodes, TextAlign::Left)
+    }
+
+    fn aligned_inline(&mut self, nodes: &[Node<'_>], alignment: TextAlign) -> AnyElement {
+        inline::Text::from_nodes(self.theme, nodes).render(
+            self.id(),
+            self.end.as_deref_mut(),
+            alignment,
+        )
     }
 
     fn list(&mut self, start: Option<u64>, items: &[Node<'_>]) -> AnyElement {
@@ -216,6 +314,12 @@ impl Renderer<'_> {
             ))
         });
         let code = StyledText::new(source.to_owned()).with_highlights(highlights);
+        track_end(
+            self.end.as_deref_mut(),
+            &code,
+            source.trim_end().len(),
+            TextAlign::Left,
+        );
 
         div()
             .flex()
@@ -272,6 +376,11 @@ impl Renderer<'_> {
                             let Node::Element(Tag::TableCell, content) = cell else {
                                 return None;
                             };
+                            let alignment = match alignment {
+                                Alignment::Center => TextAlign::Center,
+                                Alignment::Right => TextAlign::Right,
+                                _ => TextAlign::Left,
+                            };
                             Some(
                                 div()
                                     .flex_1()
@@ -281,12 +390,8 @@ impl Renderer<'_> {
                                     .when(column > 0, |cell| {
                                         cell.border_l_1().border_color(theme.markdown.table_border)
                                     })
-                                    .text_align(match alignment {
-                                        Alignment::Center => TextAlign::Center,
-                                        Alignment::Right => TextAlign::Right,
-                                        _ => TextAlign::Left,
-                                    })
-                                    .child(self.inline(content)),
+                                    .text_align(alignment)
+                                    .child(self.aligned_inline(content, alignment)),
                             )
                         },
                     )),

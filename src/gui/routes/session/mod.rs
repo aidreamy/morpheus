@@ -1248,7 +1248,7 @@ impl Render for Chat {
             &cx.entity().downgrade(),
             history_actions,
             waiting,
-            self.turn.is_some(),
+            self.turn.as_ref().and_then(Turn::streaming_message_id),
         );
         let queue = self.render_queue(&theme, cx);
         let feedback = |footer: Div| {

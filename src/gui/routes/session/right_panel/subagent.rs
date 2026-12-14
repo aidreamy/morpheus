@@ -395,23 +395,27 @@ impl Activity {
         &self,
         theme: &Theme,
     ) -> impl Iterator<Item = Stateful<Div>> + '_ {
-        self.render_blocks(theme, false)
+        self.render_blocks(theme, false, false)
     }
 
     pub(in crate::routes::session) fn render_chat(
         &self,
         theme: &Theme,
+        expanded: bool,
+        streaming: bool,
     ) -> impl Iterator<Item = Stateful<Div>> + '_ {
-        self.render_blocks(theme, true)
+        self.render_blocks(theme, expanded, streaming)
     }
 
     fn render_blocks(
         &self,
         theme: &Theme,
         expanded: bool,
+        streaming: bool,
     ) -> impl Iterator<Item = Stateful<Div>> + '_ {
         let theme = *theme;
         self.blocks.iter().enumerate().map(move |(index, block)| {
+            let live_block = streaming && index + 1 == self.blocks.len();
             div().id(("agent-block", index)).child(match block {
                 Block::Prompt { text, images } if expanded => {
                     transcript::sent(&theme, text.clone(), images)
@@ -433,7 +437,8 @@ impl Activity {
                             ),
                             _ => ("agent-entry", index).into(),
                         };
-                        div().id(id).child(render_entry(&theme, entry))
+                        let live_entry = live_block && index + 1 == reply.timeline.len();
+                        div().id(id).child(render_entry(&theme, entry, live_entry))
                     }),
                 ),
             })
@@ -495,13 +500,15 @@ impl Entry {
     }
 }
 
-fn render_entry(theme: &Theme, entry: &SubagentTimelineEntry) -> Div {
+fn render_entry(theme: &Theme, entry: &SubagentTimelineEntry, streaming: bool) -> Div {
     match entry {
         SubagentTimelineEntry::Tool(call) => render_tool(theme, call),
-        SubagentTimelineEntry::Message { text } => div().child(markdown::render(theme, text)),
+        SubagentTimelineEntry::Message { text } => {
+            div().child(transcript::streaming_markdown(theme, text, streaming))
+        }
         SubagentTimelineEntry::Thought { text } => div()
             .text_color(theme.muted)
-            .child(markdown::render(theme, text)),
+            .child(transcript::streaming_markdown(theme, text, streaming)),
         SubagentTimelineEntry::Plan { entries } => div().children(
             entries
                 .iter()

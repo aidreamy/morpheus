@@ -92,6 +92,10 @@ impl Drop for Turn {
 }
 
 impl Turn {
+    pub(super) fn streaming_message_id(&self) -> Option<&str> {
+        self.reply.streaming_message_id().map(String::as_str)
+    }
+
     fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.cancel_assembly.notify_one();

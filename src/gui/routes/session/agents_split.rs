@@ -1283,8 +1283,7 @@ impl Render for ExternalPane {
                 .child(transcript::frame(
                     theme,
                     &self.scroll,
-                    self.activity.render_chat(theme),
-                    self.turn.is_some(),
+                    self.activity.render_chat(theme, true, self.turn.is_some()),
                 ))
                 .child(composer_frame(false, |footer| {
                     footer
@@ -1320,8 +1319,10 @@ impl Render for ExternalPane {
                             .flex()
                             .flex_col()
                             .gap(px(7.))
-                            .children(self.activity.render(theme))
-                            .children(self.turn.is_some().then(transcript::tail_logo)),
+                            .when(self.turn.is_some(), |body| {
+                                body.pr(turn_activity::INLINE_LOGO_GUTTER)
+                            })
+                            .children(self.activity.render_chat(theme, false, self.turn.is_some())),
                     ),
             )
             .children(

@@ -8,7 +8,7 @@ use gpui::{
 use morpheus::types::{Message, MessageRole, Part, ToolPart};
 
 use super::{CONTENT_PADDING, CONTENT_WIDTH, tool_render, turn_activity::TailLogo};
-use crate::{theme::Theme, ui::button_with_content, util::markdown};
+use crate::{left_panel::tooltip, theme::Theme, util::markdown};
 
 const ENTRY_GAP: Pixels = px(20.);
 
@@ -35,18 +35,25 @@ pub(super) fn render(
     chat: &gpui::WeakEntity<super::Chat>,
     history_actions: bool,
     waiting: Option<(&ToolPart, &'static str)>,
-    turn_active: bool,
+    streaming_message_id: Option<&str>,
 ) -> Stateful<Div> {
     frame(
         theme,
         scroll,
         messages.iter().filter_map(|entry| {
-            let body = message(theme, entry, chat, cache, history_actions, waiting)?;
+            let body = message(
+                theme,
+                entry,
+                chat,
+                cache,
+                history_actions,
+                waiting,
+                streaming_message_id == Some(entry.id.as_str()),
+            )?;
             #[cfg(feature = "speak")]
             let body = body.children(super::speech::control(theme, speech, &entry.id, chat));
             Some(body)
         }),
-        turn_active,
     )
 }
 
@@ -54,7 +61,6 @@ pub(super) fn frame(
     theme: &Theme,
     scroll: &ScrollHandle,
     entries: impl IntoIterator<Item = impl gpui::IntoElement>,
-    turn_active: bool,
 ) -> Stateful<Div> {
     // GPUI follows the new bottom only when the reader was already at the end.
     if scroll.offset().y + scroll.max_offset().height <= px(1.) {
@@ -84,16 +90,20 @@ pub(super) fn frame(
                 .text_size(px(15.))
                 .line_height(px(23.))
                 .text_color(theme.text)
-                .children(entries)
-                .children(turn_active.then(|| tail_logo().mt(-ENTRY_GAP / 2.))),
+                .children(entries),
         )
 }
 
-pub(super) fn tail_logo() -> Stateful<Div> {
-    div().id("turn-logo").child(TailLogo)
+pub(super) fn streaming_markdown(theme: &Theme, text: &str, streaming: bool) -> gpui::AnyElement {
+    if streaming {
+        markdown::render_with_tail(theme, text, |end| TailLogo(end).into_any_element())
+    } else {
+        markdown::render(theme, text)
+    }
 }
 
 fn reasoning_control(theme: &Theme, collapsed: bool) -> Stateful<Div> {
+    let theme = *theme;
     let ink = theme.muted;
     let chevron = canvas(
         |_, _, _| (),
@@ -116,16 +126,27 @@ fn reasoning_control(theme: &Theme, collapsed: bool) -> Stateful<Div> {
     )
     .size(px(12.));
 
-    button_with_content(
-        theme,
-        "toggle-reasoning",
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(chevron)
-            .child("Reasoning"),
-    )
+    div()
+        .id("toggle-reasoning")
+        .size(px(22.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .hover(move |style| style.bg(theme.hover))
+        .focus(move |style| style.bg(theme.focus))
+        .tooltip(move |_, cx| {
+            let label = if collapsed {
+                "Expand reasoning"
+            } else {
+                "Collapse reasoning"
+            };
+            tooltip(theme, label, cx)
+        })
+        .child(chevron)
 }
 
 fn message(
@@ -135,9 +156,20 @@ fn message(
     cache: &mut Cache,
     history_actions: bool,
     waiting: Option<(&ToolPart, &'static str)>,
+    streaming: bool,
 ) -> Option<Stateful<Div>> {
     let mut blocks = Vec::new();
     let mut text = String::new();
+    let tail_part = streaming
+        .then(|| {
+            message.parts.iter().rposition(|part| match part {
+                Part::Text(part) => !part.synthetic && !part.text.trim().is_empty(),
+                Part::Reasoning(part) => !part.collapsed && !part.text.trim().is_empty(),
+                _ => false,
+            })
+        })
+        .flatten();
+    let mut text_ends_stream = false;
     for (index, part) in message.parts.iter().enumerate() {
         match part {
             Part::Text(part) if !part.synthetic && !part.text.trim().is_empty() => {
@@ -145,10 +177,16 @@ fn message(
                     text.push_str("\n\n");
                 }
                 text.push_str(&part.text);
+                text_ends_stream = tail_part == Some(index);
             }
             Part::Reasoning(part) if !part.text.trim().is_empty() => {
                 if !text.is_empty() {
-                    blocks.push(text_block(theme, message, std::mem::take(&mut text)));
+                    blocks.push(text_block(
+                        theme,
+                        message,
+                        std::mem::take(&mut text),
+                        text_ends_stream,
+                    ));
                 }
                 let chat = chat.clone();
                 let id = message.id.clone();
@@ -183,13 +221,22 @@ fn message(
                             .border_l_1()
                             .border_color(theme.border)
                             .pl(px(10.))
-                            .child(markdown::render(theme, &part.text))
+                            .child(streaming_markdown(
+                                theme,
+                                &part.text,
+                                tail_part == Some(index),
+                            ))
                     }));
                 blocks.push(thought.into_any_element());
             }
             Part::Tool(part) => {
                 if !text.is_empty() {
-                    blocks.push(text_block(theme, message, std::mem::take(&mut text)));
+                    blocks.push(text_block(
+                        theme,
+                        message,
+                        std::mem::take(&mut text),
+                        text_ends_stream,
+                    ));
                 }
                 blocks.push(
                     div()
@@ -226,7 +273,7 @@ fn message(
         });
         blocks.push(sent(theme, text, images).into_any_element());
     } else if !text.is_empty() {
-        blocks.push(text_block(theme, message, text));
+        blocks.push(text_block(theme, message, text, text_ends_stream));
     }
     (!blocks.is_empty()).then(|| {
         div()
@@ -273,14 +320,14 @@ fn message(
     })
 }
 
-fn text_block(theme: &Theme, message: &Message, text: String) -> gpui::AnyElement {
+fn text_block(theme: &Theme, message: &Message, text: String, streaming: bool) -> gpui::AnyElement {
     match message.role {
         MessageRole::User => sent(theme, text, &[]).into_any_element(),
         // Stored sessions represent errors as assistant messages with this ID prefix.
         MessageRole::Assistant if message.id.starts_with("msg-err-") => {
             error(theme, text).into_any_element()
         }
-        MessageRole::Assistant => markdown::render(theme, &text),
+        MessageRole::Assistant => streaming_markdown(theme, &text, streaming),
     }
 }
 

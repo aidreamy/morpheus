@@ -76,7 +76,12 @@ pub(crate) struct CommandDialog {
     scroll: ScrollHandle,
     body: Body,
     feedback: Option<String>,
-    search: Option<String>,
+    /// The reusable search field for pickers with many rows. It renders as the
+    /// same `Prompt` field the providers/router views use as their search bar.
+    search: Option<Entity<Prompt>>,
+    /// Last query seen from `search`; a filter edit resets the selection, but
+    /// caret movement alone must not.
+    last_query: String,
     scope: Option<(gpui::EntityId, Vec<gpui::EntityId>)>,
 }
 
@@ -91,6 +96,7 @@ impl CommandDialog {
             body,
             feedback: None,
             search: None,
+            last_query: String::new(),
             scope: None,
         }
     }
@@ -144,7 +150,7 @@ impl CommandDialog {
                 value: Confirmed::Theme(name.into()),
             })
             .collect();
-        Self::choices("Themes", items, current, cx)
+        Self::choices("Themes", items, current, cx).with_search("Search themes", cx)
     }
 
     pub(crate) fn tool_call(mode: ToolCallMode, cx: &mut Context<Self>) -> Self {
@@ -287,7 +293,7 @@ impl CommandDialog {
                 value: Confirmed::ExternalModel(pane, option.id.clone(), item.value),
             })
             .collect();
-        Self::choices("Agent model", items, current, cx)
+        Self::choices("Agent model", items, current, cx).with_search("Search models", cx)
     }
 
     pub(crate) fn reasoning(
@@ -346,9 +352,7 @@ impl CommandDialog {
                 value: Confirmed::PrimaryHarness(harness),
             })
             .collect();
-        let mut dialog = Self::choices("Primary harness", items, selected, cx);
-        dialog.search = Some(String::new());
-        dialog
+        Self::choices("Primary harness", items, selected, cx).with_search("Search harnesses", cx)
     }
 
     pub(crate) fn manager_scope(
@@ -372,10 +376,108 @@ impl CommandDialog {
                 value: Confirmed::ScopeWorker(id),
             }
         }));
-        let mut dialog = Self::choices("Manager scope", items, None, cx);
-        dialog.search = Some(String::new());
+        let mut dialog =
+            Self::choices("Manager scope", items, None, cx).with_search("Search agents", cx);
         dialog.scope = Some((manager, workers));
         dialog
+    }
+
+    /// Attach the shared search field to this picker. The field is the same
+    /// `Prompt` component the providers and router views use, so text editing,
+    /// paste and IME behave identically everywhere.
+    fn with_search(mut self, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        let field = cx.new(|cx| Prompt::field(placeholder, String::new(), false, cx));
+        cx.observe(&field, |dialog, _, cx| {
+            let query = dialog.search_value(cx);
+            // A caret move also notifies; only a real filter edit resets the
+            // selection to the first match.
+            if query != dialog.last_query {
+                dialog.last_query = query;
+                dialog.reset_selection(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&field, |dialog, _, Submitted(_, _), cx| {
+            dialog.activate_selected(cx);
+        })
+        .detach();
+        self.search = Some(field);
+        self
+    }
+
+    fn search_value(&self, cx: &App) -> String {
+        self.search
+            .as_ref()
+            .map_or_else(String::new, |field| field.read(cx).value().to_lowercase())
+    }
+
+    fn reset_selection(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_value(cx);
+        if let Body::Choices {
+            items, selected, ..
+        } = &mut self.body
+        {
+            *selected = items
+                .iter()
+                .position(|item| item.matches_search(&query))
+                .unwrap_or(0);
+        }
+        self.scroll.scroll_to_item(0);
+        cx.notify();
+    }
+
+    /// Enter on the search field activates the highlighted row, but never a
+    /// row the filter hides.
+    fn activate_selected(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_value(cx);
+        let value = match &self.body {
+            Body::Choices {
+                items, selected, ..
+            } => items
+                .get(*selected)
+                .filter(|item| item.matches_search(&query))
+                .map(|item| item.value.clone()),
+            _ => None,
+        };
+        if let Some(value) = value {
+            self.activate_choice(value, cx);
+        }
+    }
+
+    /// Move the highlight through the filtered rows; used by Up/Down while the
+    /// search field owns the focus (the field consumes those keys).
+    fn move_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+        let query = self.search_value(cx);
+        let next = {
+            let Body::Choices {
+                items, selected, ..
+            } = &mut self.body
+            else {
+                return;
+            };
+            let visible: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.matches_search(&query))
+                .map(|(index, _)| index)
+                .collect();
+            if visible.is_empty() {
+                return;
+            }
+            let position = visible
+                .iter()
+                .position(|index| index == selected)
+                .unwrap_or(0);
+            let next = if down {
+                (position + 1) % visible.len()
+            } else {
+                (position + visible.len() - 1) % visible.len()
+            };
+            *selected = visible[next];
+            next
+        };
+        self.scroll.scroll_to_item(next);
+        cx.notify();
     }
 
     fn activate_choice(&mut self, value: Confirmed, cx: &mut Context<Self>) {
@@ -447,6 +549,8 @@ impl CommandDialog {
     pub(crate) fn focus(&self, window: &mut Window, cx: &App) {
         if let Body::Rename(field) = &self.body {
             field.read(cx).focus(window);
+        } else if let Some(search) = &self.search {
+            search.read(cx).focus(window);
         } else {
             self.focus.focus(window);
         }
@@ -479,6 +583,7 @@ impl CommandDialog {
 impl Render for CommandDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
+        let query = self.search_value(cx);
         let is_picker = matches!(self.body, Body::Choices { .. });
         let is_shortcuts = self.is_shortcuts();
         let scroll_height = if is_shortcuts {
@@ -548,11 +653,7 @@ impl Render for CommandDialog {
                     items
                         .iter()
                         .enumerate()
-                        .filter(|(_, item)| {
-                            self.search.as_deref().is_none_or(|query| {
-                                item.matches_search(query)
-                            })
-                        })
+                        .filter(|(_, item)| item.matches_search(&query))
                         .map(|(index, item)| {
                             let value = item.value.clone();
                             let is_current = *current == Some(index) || matches!(&item.value, Confirmed::ScopeWorker(id)
@@ -708,6 +809,17 @@ impl Render for CommandDialog {
                     .rounded(px(16.))
                     .shadow_lg()
             })
+            // The search field consumes Up/Down for its caret, so the dialog
+            // intercepts them first and moves the picker selection instead.
+            .capture_key_down(cx.listener(|dialog, event: &gpui::KeyDownEvent, _, cx| {
+                if dialog.search.is_some()
+                    && event.keystroke.modifiers == Modifiers::none()
+                    && matches!(event.keystroke.key.as_str(), "up" | "down")
+                {
+                    dialog.move_selection(event.keystroke.key == "down", cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(
                 cx.listener(|dialog, event: &gpui::KeyDownEvent, window, cx| {
                     if dialog.is_shortcuts() {
@@ -740,52 +852,20 @@ impl Render for CommandDialog {
                         crate::routes::handle_tab(event, window, cx);
                         return;
                     }
+                    if event.keystroke.modifiers != Modifiers::none() {
+                        return;
+                    }
+                    let query = dialog.search_value(cx);
                     let Body::Choices {
                         items, selected, ..
                     } = &mut dialog.body
                     else {
                         return;
                     };
-                    if event.keystroke.modifiers != Modifiers::none() {
-                        return;
-                    }
-                    if let Some(search) = &mut dialog.search {
-                        let edited = match event.keystroke.key.as_str() {
-                            "backspace" => {
-                                search.pop();
-                                true
-                            }
-                            "up" | "down" | "enter" => false,
-                            _ => {
-                                if let Some(text) = &event.keystroke.key_char {
-                                    search.push_str(text);
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                        };
-                        if edited {
-                            *selected = items
-                                .iter()
-                                .position(|item| item.matches_search(search))
-                                .unwrap_or(0);
-                            dialog.scroll.scroll_to_item(0);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                    }
                     let visible: Vec<_> = items
                         .iter()
                         .enumerate()
-                        .filter_map(|(index, item)| {
-                            dialog
-                                .search
-                                .as_deref()
-                                .is_none_or(|query| item.matches_search(query))
-                                .then_some(index)
-                        })
+                        .filter_map(|(index, item)| item.matches_search(&query).then_some(index))
                         .collect();
                     if visible.is_empty() {
                         return;
@@ -817,11 +897,7 @@ impl Render for CommandDialog {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.title),
             )
-            .children(
-                self.search
-                    .as_ref()
-                    .map(|query| hint(&theme, format!("Search  {query}"))),
-            )
+            .children(self.search.clone())
             .child(body)
             .children(
                 self.feedback

@@ -247,9 +247,23 @@ async fn install(target: &str) -> Result<(), String> {
 }
 
 /// The release variant this binary was built from - the installers default to
-/// `slim`, which would silently drop local RAG from an `embed` build.
+/// `slim`, which would silently drop local RAG from an `embed` build and the
+/// whole voice engine (plus the `morpheus-ttsd` sibling) from a `speak` build.
 fn variant() -> &'static str {
-    if cfg!(feature = "embed") {
+    variant_for(cfg!(unix), cfg!(feature = "speak"), cfg!(feature = "embed"))
+}
+
+/// The mapping itself, free of `cfg` so every combination is covered by a unit
+/// test even though one test binary can only be built with one feature set.
+///
+/// A build with BOTH features keeps `slim-embed`: no release asset carries
+/// both, and a lost voice engine announces itself (the app stays silent) while
+/// a lost local index does not. The Windows matrix has no voice variant, so
+/// `speak` only matters on Unix.
+const fn variant_for(unix: bool, speak: bool, embed: bool) -> &'static str {
+    if unix && speak && !embed {
+        "slim-speak"
+    } else if embed {
         "slim-embed"
     } else {
         "slim"
@@ -262,11 +276,59 @@ mod tests {
 
     #[test]
     fn the_variant_matches_the_build() {
+        // The compiled-in answer must be the mapping's answer for this build.
+        assert_eq!(
+            variant(),
+            variant_for(cfg!(unix), cfg!(feature = "speak"), cfg!(feature = "embed"))
+        );
+        // A voice build must keep installing slim-speak: the slim archive has
+        // no `speak` feature and no `morpheus-ttsd`, so the update would
+        // silently remove voice output.
+        #[cfg(all(unix, feature = "speak"))]
+        assert_eq!(variant(), "slim-speak");
         // A slim-embed release must keep installing slim-embed: the installer
         // defaults to slim, which would silently drop local RAG.
-        #[cfg(feature = "embed")]
+        #[cfg(all(not(feature = "speak"), feature = "embed"))]
         assert_eq!(variant(), "slim-embed");
-        #[cfg(not(feature = "embed"))]
+        #[cfg(not(any(feature = "speak", feature = "embed")))]
         assert_eq!(variant(), "slim");
+        #[cfg(all(windows, feature = "speak"))]
+        {
+            // The release matrix has no Windows voice variant; an embed or
+            // slim build keeps its own variant instead of an asset that
+            // does not exist.
+            assert_eq!(
+                variant(),
+                if cfg!(feature = "embed") {
+                    "slim-embed"
+                } else {
+                    "slim"
+                }
+            );
+        }
+    }
+
+    /// Every combination the cfg gating above cannot reach in one test binary:
+    /// an update must never fall back to `slim` and silently drop the feature
+    /// the binary was built for.
+    #[test]
+    fn the_variant_mapping_covers_every_feature_combination() {
+        let cases = [
+            (true, false, false, "slim"),
+            (true, true, false, "slim-speak"),
+            (true, false, true, "slim-embed"),
+            (true, true, true, "slim-embed"),
+            (false, false, false, "slim"),
+            (false, true, false, "slim"),
+            (false, false, true, "slim-embed"),
+            (false, true, true, "slim-embed"),
+        ];
+        for (unix, speak, embed, expected) in cases {
+            assert_eq!(
+                variant_for(unix, speak, embed),
+                expected,
+                "unix={unix} speak={speak} embed={embed}"
+            );
+        }
     }
 }

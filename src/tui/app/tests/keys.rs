@@ -1304,6 +1304,67 @@ async fn enter_while_only_awaiting_pane_reports_sends_instead_of_queuing() {
     );
 }
 
+/// A submit from a FOCUSED `/agents` pane must carry the draft's attached
+/// images. The pane branch used to call `send_message` first - which clears
+/// `attached_images` - and then dispatch an empty image list, so every image
+/// sent from a pane was silently dropped. An image-only turn is the sharpest
+/// probe: `dispatch_to_agents_split` records the `[image]` marker only when it
+/// actually received image bytes.
+#[tokio::test]
+async fn enter_with_a_focused_pane_keeps_the_attached_image() {
+    use crate::types::AgentPaneRef;
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("t".into(), "t".into(), 0);
+    app.state.current_session_id = Some("t".into());
+    app.state.current_session_mut().unwrap().agents_panes =
+        Some(vec![AgentPaneRef::Name("kilo".into())]);
+    let panes = app
+        .state
+        .current_session()
+        .unwrap()
+        .agents_panes
+        .clone()
+        .unwrap();
+    app.agents_split = Some(crate::routes::session::agents_split::AgentsSplitState::new(
+        panes,
+    ));
+    assert_eq!(
+        app.agents_split.as_ref().and_then(|split| split.focused),
+        Some(0),
+        "the split starts focused on its first pane"
+    );
+
+    app.prompt_view.add_image(
+        super::commands::test_png_bytes(),
+        "shot.png".into(),
+        String::new(),
+    );
+    app.process_key_event(mod_key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+
+    assert!(
+        !app.prompt_view.has_images(),
+        "the attachment was consumed by the submit"
+    );
+    assert!(
+        app.agents_split.as_ref().unwrap().panes[0].running,
+        "the focused pane received the turn"
+    );
+    assert!(
+        app.state
+            .current_session()
+            .unwrap()
+            .input_history
+            .iter()
+            .any(|entry| entry == "[image]"),
+        "the image reached the pane dispatch: {:?}",
+        app.state.current_session().unwrap().input_history
+    );
+}
+
 /// Same as the awaiting-flag case, but the async `AwaitingCoworkerReports`
 /// event has not been polled yet: the live registry already shows the
 /// outstanding pane report the loop is waiting on, so Enter must still send

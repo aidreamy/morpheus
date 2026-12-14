@@ -441,7 +441,7 @@ async fn slash_toolcall_command_opens_tool_call_dialog() {
     assert!(!app.slash_menu.visible, "slash menu closes after Enter");
 }
 
-fn test_png_bytes() -> Vec<u8> {
+pub(super) fn test_png_bytes() -> Vec<u8> {
     let image =
         image::RgbImage::from_fn(2, 2, |x, y| image::Rgb([x as u8 * 127, y as u8 * 127, 0]));
     let mut png = Vec::new();

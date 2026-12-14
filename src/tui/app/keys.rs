@@ -16,6 +16,24 @@ use crate::ui::dialogs::{ConfirmAction, DialogType};
 use crate::util::edit_history::{RedoOutcome, UndoOutcome};
 use crate::util::selection;
 
+/// Re-encode the draft's attached images to PNG, the byte format both pane
+/// transports declare (`prompt_blocks`/`prompt_parts` label every attachment
+/// `image/png`). Attachments that cannot be decoded are skipped, matching the
+/// main-agent submit path.
+fn png_attachment_bytes(attached: Vec<crate::component::prompt::AttachedImage>) -> Vec<Vec<u8>> {
+    attached
+        .into_iter()
+        .filter_map(|img| {
+            let decoded = image::load_from_memory(&img.bytes).ok()?;
+            let mut buf = Vec::new();
+            decoded
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .ok()?;
+            Some(buf)
+        })
+        .collect()
+}
+
 impl App {
     pub(super) fn cycle_harness_mode(&mut self) {
         if !matches!(self.mode(), AppMode::Session) {
@@ -1697,11 +1715,17 @@ impl App {
                                 .open_for_pane(preview, pane_id, live_loop);
                             return Ok(false);
                         }
+                        // Capture the draft's images BEFORE `send_message`
+                        // clears them: they ride the focused pane's turn, not
+                        // the main loop's. The old `Vec::new()` here silently
+                        // dropped every attachment submitted from a pane.
+                        let attached = self.prompt_view.take_images();
+                        let pane_images = png_attachment_bytes(attached);
                         let msg = self.prompt_view.send_message();
-                        if msg.trim().is_empty() {
+                        if msg.trim().is_empty() && pane_images.is_empty() {
                             return Ok(false);
                         }
-                        self.dispatch_to_agents_split(msg, Vec::new());
+                        self.dispatch_to_agents_split(msg, pane_images);
                         return Ok(false);
                     }
                     // The loop is still `Working`, but it is parked on
@@ -1772,20 +1796,11 @@ impl App {
                         attached.iter().map(|img| img.bytes.clone()).collect();
                     let sources: Vec<String> =
                         attached.iter().map(|img| img.source.clone()).collect();
-                    let image_blocks: Vec<aiface::connector::ImageBlock> = attached
-                        .into_iter()
-                        .filter_map(|img| {
-                            let decoded = image::load_from_memory(&img.bytes).ok()?;
-                            let mut buf = Vec::new();
-                            decoded
-                                .write_to(
-                                    &mut std::io::Cursor::new(&mut buf),
-                                    image::ImageFormat::Png,
-                                )
-                                .ok()?;
-                            Some(aiface::connector::ImageBlock::png(&buf))
-                        })
-                        .collect();
+                    let image_blocks: Vec<aiface::connector::ImageBlock> =
+                        png_attachment_bytes(attached)
+                            .iter()
+                            .map(|png| aiface::connector::ImageBlock::png(png))
+                            .collect();
                     self.pending_user_images = image_blocks.clone();
                     self.last_image_sources = sources;
                     self.turn_had_images = !image_blocks.is_empty();

@@ -2,6 +2,16 @@ use gpui::{App, Global, Hsla, rgb, rgba};
 use morpheus::harness::Mode;
 use morpheus_tui::core::lib::rgba::RGBA;
 
+/// Blend amounts for the quiet border colors. The panel border derives
+/// from the surface and the menu border from the menu, both by blending
+/// toward the theme's muted ink; the prompt borders are soft tints over
+/// the muted ink. The amounts stay subtle: these are separations from
+/// the background, not loud brand colors.
+const BORDER_BLEND: f32 = 0.20;
+const MENU_BORDER_BLEND: f32 = 0.25;
+const PROMPT_BORDER_BLEND: f32 = 0.20;
+const PROMPT_FOCUSED_BORDER_BLEND: f32 = 0.35;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Theme {
     pub(crate) canvas: Hsla,
@@ -100,7 +110,7 @@ pub(crate) fn morpheus() -> Theme {
     let menu = gray(0x0e);
     let muted = gray(0xa3);
     let text = gray(0xe7);
-    let border = surface.blend(muted.opacity(0.085));
+    let border = surface.blend(muted.opacity(BORDER_BLEND));
 
     Theme {
         canvas,
@@ -108,7 +118,7 @@ pub(crate) fn morpheus() -> Theme {
         surface,
         menu,
         border,
-        menu_border: menu.blend(muted.opacity(0.14)),
+        menu_border: menu.blend(muted.opacity(MENU_BORDER_BLEND)),
         focus: border.blend(muted.opacity(0.10)),
         hover: menu.blend(muted.opacity(0.08)),
         selected: menu.blend(muted.opacity(0.15)),
@@ -126,8 +136,8 @@ pub(crate) fn morpheus() -> Theme {
         scrim: rgba(0x00000066).into(),
         prompt: PromptColors {
             fill: canvas.opacity(0.90),
-            border: muted.opacity(0.075),
-            focused_border: muted.opacity(0.15),
+            border: muted.opacity(PROMPT_BORDER_BLEND),
+            focused_border: muted.opacity(PROMPT_FOCUSED_BORDER_BLEND),
         },
         markdown: MarkdownColors {
             heading: gray(0xe0),
@@ -208,13 +218,19 @@ pub(crate) fn named(name: &str) -> Option<Theme> {
     let menu = color(menu_rgba);
     let text = color(text_rgba);
     let muted = color(muted_rgba);
+    // Borders derive from the component backgrounds (the surface for
+    // the panel border, the menu for the menu border) instead of
+    // reusing the terminal palette's loud border colors; the prompt
+    // borders are soft tints over the muted ink.
+    let border_rgba = morpheus::theme::blend(surface_rgba, muted_rgba, BORDER_BLEND);
+    let menu_border_rgba = morpheus::theme::blend(menu_rgba, muted_rgba, MENU_BORDER_BLEND);
     Some(Theme {
         canvas,
         panel: color(panel_rgba),
         surface,
         menu,
-        border: color(source.border),
-        menu_border: color(source.border),
+        border: hsla_of(border_rgba),
+        menu_border: hsla_of(menu_border_rgba),
         focus: color(selected_rgba),
         hover: color(hover_rgba),
         selected: color(selected_rgba),
@@ -232,8 +248,8 @@ pub(crate) fn named(name: &str) -> Option<Theme> {
         scrim: rgba(0x00000066).into(),
         prompt: PromptColors {
             fill: canvas,
-            border: color(source.border),
-            focused_border: color(source.border_active),
+            border: muted.opacity(PROMPT_BORDER_BLEND),
+            focused_border: muted.opacity(PROMPT_FOCUSED_BORDER_BLEND),
         },
         markdown: MarkdownColors {
             heading: accent(source.markdown_heading),

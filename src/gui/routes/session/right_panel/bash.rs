@@ -7,7 +7,7 @@ use crate::{theme::Theme, ui::button};
 use super::super::tool_render;
 
 fn runs(messages: &[Message]) -> impl DoubleEndedIterator<Item = (&str, &ToolPart)> {
-    tools(messages).filter(|(_, part)| part.tool == tool_render::BASH)
+    tools(messages).filter(|(_, part)| tool_render::is_bash(&part.tool))
 }
 
 fn selected_run<'a>(
@@ -29,6 +29,8 @@ pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div 
             .filter(|_| state.bash_history),
     );
     let history = state.bash_history;
+    let waiting =
+        super::super::agent_loop::waiting_tool(chat.turn.as_ref(), &chat.session.messages);
     let commands = div()
         .id("bash-history-commands")
         .max_h(px(210.))
@@ -64,12 +66,7 @@ pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div 
                             .truncate()
                             .child(command.to_owned()),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(theme.muted)
-                            .child(tool_render::status_text(&part.status)),
-                    )
+                    .child(tool_render::card_status(theme, part, waiting))
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         chat.right_panel.bash_selection = Some(id.clone());
                         cx.notify();
@@ -104,7 +101,13 @@ pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div 
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(tool_render::bash_card(theme, "Command", part, px(320.)))
+                .child(tool_render::bash_card(
+                    theme,
+                    "Command",
+                    part,
+                    px(320.),
+                    tool_render::card_status(theme, part, waiting),
+                ))
                 .child(
                     div().flex().flex_wrap().gap(px(4.)).children(
                         [("Copy command", command), ("Copy output", output)]

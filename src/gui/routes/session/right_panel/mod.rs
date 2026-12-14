@@ -49,7 +49,7 @@ pub(super) fn has_content(chat: &Chat) -> bool {
     !chat.agents.panes.is_empty()
         || chat.agents.picking
         || chat.subagents.has_entries()
-        || tools(&chat.session.messages).any(|(_, part)| part.tool == tool_render::BASH)
+        || tools(&chat.session.messages).any(|(_, part)| tool_render::is_bash(&part.tool))
         || latest_todo(&chat.session.messages).is_some()
 }
 
@@ -83,7 +83,7 @@ pub(super) fn render(
     let latest = latest_todo(&chat.session.messages);
     let show_bash = view == View::Bash
         || (overview
-            && tools(&chat.session.messages).any(|(_, part)| part.tool == tool_render::BASH));
+            && tools(&chat.session.messages).any(|(_, part)| tool_render::is_bash(&part.tool)));
     let show_subagents = view == View::Subagents || (overview && chat.subagents.has_entries());
     let mut body = div().flex().flex_col().gap(px(14.)).p(px(10.));
     if overview {

@@ -16,7 +16,7 @@ use morpheus::session::{
     external::{ExternalPrimary, ExternalPrompt},
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
-use morpheus::types::{MessageRole, Part, ToolStatus};
+use morpheus::types::{AgentActivity, Message, MessageRole, Part, ToolPart, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -34,6 +34,7 @@ pub(super) struct Turn {
     pub(super) approval: Option<Approval>,
     pub(super) question: Option<super::question::Form>,
     pub(super) tool: Option<String>,
+    pub(super) activity: AgentActivity,
     pub(super) stopping: bool,
     pub(super) mode: Mode,
     pub(super) queued_input: Option<QueuedInput>,
@@ -106,6 +107,37 @@ pub(super) enum TurnInput {
         coworker: Option<super::coworkers::DelegatedTurn>,
     },
     GitHub(Box<(GitHubTurnTarget, ReportHandoff)>),
+}
+
+pub(super) fn waiting_tool<'a>(
+    turn: Option<&Turn>,
+    messages: &'a [Message],
+) -> Option<(&'a ToolPart, &'static str)> {
+    let turn = turn.filter(|turn| !turn.stopping)?;
+    let (tool, label) = if turn.question.is_some() {
+        ("ask_questions", "Waiting for answers")
+    } else if let Some(approval) = &turn.approval {
+        (approval.tool.as_str(), "Waiting for approval")
+    } else {
+        return None;
+    };
+    let mut open = messages
+        .iter()
+        .rev()
+        .flat_map(|message| message.parts.iter().rev())
+        .filter_map(|part| match part {
+            Part::Tool(part) if part.status == ToolStatus::Running => Some(part),
+            _ => None,
+        })
+        .peekable();
+    let latest = open.next()?;
+    let tool_part =
+        if latest.tool == tool || (turn.external_start.is_some() && open.peek().is_none()) {
+            latest
+        } else {
+            open.find(|part| part.tool == tool)?
+        };
+    Some((tool_part, label))
 }
 
 impl Chat {
@@ -242,6 +274,7 @@ impl Chat {
             approval: None,
             question: None,
             tool: None,
+            activity: AgentActivity::Working,
             stopping: false,
             mode: selected_mode,
             queued_input: queued_input.clone(),
@@ -501,6 +534,7 @@ impl Chat {
                 if turn.reply.append(&text, &mut self.session) == ReplyEffect::Unchanged {
                     return false;
                 }
+                turn.activity = AgentActivity::Working;
             }
             HarnessEvent::BeginAssistant => {
                 turn.reply.begin(&mut self.session);
@@ -514,6 +548,7 @@ impl Chat {
                 if turn.reply.reasoning(&text, &mut self.session) == ReplyEffect::Unchanged {
                     return false;
                 }
+                turn.activity = AgentActivity::Pondering;
             }
             HarnessEvent::PermissionRequest {
                 tool,
@@ -573,6 +608,13 @@ impl Chat {
             }
             HarnessEvent::ToolError { error, call_ref } => {
                 self.complete_tool(call_ref.as_deref(), Err(error));
+            }
+            HarnessEvent::ToolDiagnostics { tool, notes } => {
+                if let Some(part) =
+                    tool_render::running(&mut self.session.messages, None, Some(&tool))
+                {
+                    part.lsp_notes = Some(notes);
+                }
             }
             event @ (HarnessEvent::ToolOutput { .. } | HarnessEvent::SubagentEvent { .. }) => {
                 self.handle_tool_stream(event, true, cx);
@@ -797,15 +839,13 @@ impl Chat {
         match result {
             Ok(mut output) => {
                 part.status = ToolStatus::Completed;
-                match part.tool.as_str() {
-                    tool_render::BASH => {
-                        tool_render::trim_output(&mut output);
-                        part.output = Some(output);
-                    }
-                    tool_render::TODO => part.output = Some(output),
-                    tool_render::SUBAGENT => {}
-                    _ => part.output = Some(output),
+                if tool_render::is_bash(&part.tool) {
+                    tool_render::trim_output(&mut output);
                 }
+                if part.tool != tool_render::SUBAGENT {
+                    part.output = Some(output);
+                }
+                part.cached_line_count = None;
             }
             Err(error) => part.status = ToolStatus::Failed(error),
         }
@@ -833,6 +873,7 @@ impl Chat {
         if let Some(turn) = &mut self.turn {
             turn.tool = tool_render::running(&mut self.session.messages, None, None)
                 .map(|part| part.tool.clone());
+            turn.activity = AgentActivity::Working;
         }
     }
 
@@ -855,17 +896,15 @@ impl Chat {
                 "subagent_status" if finished => {
                     self.subagents.notification(call_ref.as_deref(), &output)
                 }
-                tool_render::BASH if main_turn => {
+                tool if main_turn && tool_render::streams_output(tool) => {
                     let Some(part) = tool_render::running(
                         &mut self.session.messages,
                         call_ref.as_deref(),
-                        Some(tool_render::BASH),
+                        Some(tool),
                     ) else {
                         return;
                     };
-                    let buffer = part.output.get_or_insert_with(String::new);
-                    buffer.push_str(&output);
-                    tool_render::trim_output(buffer);
+                    tool_render::append_output(part, &output);
                     true
                 }
                 _ => false,

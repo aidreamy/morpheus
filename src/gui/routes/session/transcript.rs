@@ -5,7 +5,7 @@ use gpui::{
     Div, FontWeight, Image, ImageFormat, MouseButton, ObjectFit, ScrollHandle, SharedString,
     Stateful, StyledImage as _, div, img, prelude::*, px, relative,
 };
-use morpheus::types::{Message, MessageRole, Part};
+use morpheus::types::{Message, MessageRole, Part, ToolPart};
 
 use super::{CONTENT_PADDING, CONTENT_WIDTH, tool_render};
 use crate::{theme::Theme, util::markdown};
@@ -32,6 +32,7 @@ pub(super) fn render(
     #[cfg(feature = "speak")] speech: &super::speech::Speech,
     chat: &gpui::WeakEntity<super::Chat>,
     history_actions: bool,
+    waiting: Option<(&ToolPart, &'static str)>,
 ) -> Stateful<Div> {
     // Use the previous layout to tell whether the reader is following the end.
     // GPUI then resolves the new bottom after laying out the text and footer.
@@ -43,7 +44,7 @@ pub(super) fn render(
         theme,
         scroll,
         messages.iter().filter_map(|entry| {
-            let body = message(theme, entry, chat, cache, history_actions)?;
+            let body = message(theme, entry, chat, cache, history_actions, waiting)?;
             #[cfg(feature = "speak")]
             let body = body.children(super::speech::control(theme, speech, &entry.id, chat));
             Some(body)
@@ -90,6 +91,7 @@ fn message(
     chat: &gpui::WeakEntity<super::Chat>,
     cache: &mut Cache,
     history_actions: bool,
+    waiting: Option<(&ToolPart, &'static str)>,
 ) -> Option<Stateful<Div>> {
     let mut blocks = Vec::new();
     let mut text = String::new();
@@ -145,19 +147,22 @@ fn message(
                 blocks.push(thought.into_any_element());
             }
             Part::Tool(part) => {
-                if let Some(tool) =
-                    tool_render::render(theme, part, &message.id, index, &mut cache.tools)
-                {
-                    if !text.is_empty() {
-                        blocks.push(text_block(theme, message, std::mem::take(&mut text)));
-                    }
-                    blocks.push(
-                        div()
-                            .id(("tool-card", index))
-                            .child(tool)
-                            .into_any_element(),
-                    );
+                if !text.is_empty() {
+                    blocks.push(text_block(theme, message, std::mem::take(&mut text)));
                 }
+                blocks.push(
+                    div()
+                        .id(("tool-card", index))
+                        .child(tool_render::render(
+                            theme,
+                            part,
+                            &message.id,
+                            index,
+                            &mut cache.tools,
+                            waiting,
+                        ))
+                        .into_any_element(),
+                );
             }
             _ => {}
         }

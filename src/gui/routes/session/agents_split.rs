@@ -568,6 +568,7 @@ impl ExternalPane {
                     .update(cx, |prompt, cx| prompt.set_busy(false, cx));
                 match result {
                     Ok(Ok(())) => {
+                        activity.finish(false);
                         pane.activity = activity;
                         pane.observation = observation;
                         pane.scroll.scroll_to_bottom();
@@ -1026,6 +1027,7 @@ impl ExternalPane {
             prompt.set_queueable(false, None, cx);
         });
         let resume_queue = !stopping && outcome.as_ref().is_ok_and(|outcome| !outcome.failed);
+        self.activity.finish(resume_queue);
         match outcome {
             Ok(outcome) => {
                 if let Some(session_id) = outcome.session_id {
@@ -1245,13 +1247,20 @@ impl Render for ExternalPane {
                         .children(self.render_queue(theme, cx))
                         .children(status.map(|status| {
                             div()
+                                .id("external-turn-status")
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .mb(px(8.))
                                 .text_size(px(12.))
                                 .text_color(theme.muted)
-                                .child(status.to_owned())
+                                .child(super::tool_render::indicator(
+                                    status.to_owned(),
+                                    theme.muted,
+                                    self.result.is_none()
+                                        && self.turn.is_some()
+                                        && !self.needs_permission(),
+                                ))
                                 .when(!split && self.turn.is_some(), |line| {
                                     line.child(
                                         button(theme, "stop-external-agent", "Stop")

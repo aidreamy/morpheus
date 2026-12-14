@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
-use gpui::{Context, Div, FontWeight, Image, div, prelude::*, px};
+use gpui::{
+    Context, Div, ElementId, FontWeight, Image, SharedString, Stateful, div, prelude::*, px,
+};
 use morpheus::types::ToolStatus;
 use morpheus_agents::{
     SubAgentCallOutput,
-    events::{PlanEntry, SubagentEvent, ToolCallStatus},
+    activity::{SubagentActivity, SubagentTimelineEntry, SubagentToolCall},
+    events::{SubagentEvent, ToolCallStatus, ToolKind},
 };
 use serde_json::Value;
 
-use crate::{component::agent_logo, theme::Theme, ui::button};
+use crate::{component::agent_logo, theme::Theme, ui::button, util::markdown};
 
 use super::super::{Chat, tool_render, transcript};
 
@@ -31,24 +34,15 @@ struct Entry {
 
 #[derive(Default)]
 pub(in crate::routes::session) struct Activity {
-    lines: Vec<Line>,
+    blocks: Vec<Block>,
 }
 
-enum Line {
+enum Block {
     Prompt {
         text: String,
         images: Vec<Arc<Image>>,
     },
-    Text {
-        thought: bool,
-        text: String,
-    },
-    Tool {
-        id: String,
-        title: String,
-        status: ToolCallStatus,
-    },
-    Plan(Vec<PlanEntry>),
+    Reply(SubagentActivity),
 }
 
 impl Subagents {
@@ -110,7 +104,7 @@ impl Subagents {
             entry.final_stream_received = true;
             entry.set_report(output);
             if entry.background_task.is_some() {
-                entry.status = ToolStatus::Completed;
+                entry.set_status(ToolStatus::Completed);
             }
         } else {
             entry.activity.push_text(false, output);
@@ -128,7 +122,7 @@ impl Subagents {
             return;
         };
         match result {
-            Err(error) => entry.status = ToolStatus::Failed(error.to_owned()),
+            Err(error) => entry.set_status(ToolStatus::Failed(error.to_owned())),
             Ok(output) => match serde_json::from_str::<SubAgentCallOutput>(output) {
                 Ok(envelope) if envelope.stop_reason == "spawned" => {
                     entry.background_task = envelope
@@ -138,20 +132,21 @@ impl Subagents {
                         .map(|(id, _)| id.to_owned())
                         .or_else(|| entry.call_ref.clone());
                     if entry.final_stream_received {
-                        entry.status = ToolStatus::Completed;
+                        entry.set_status(ToolStatus::Completed);
                     }
                 }
                 Ok(envelope) => {
                     entry.set_report(&envelope.output);
-                    entry.status = if envelope.stop_reason == "end_turn" {
+                    let status = if envelope.stop_reason == "end_turn" {
                         ToolStatus::Completed
                     } else {
                         ToolStatus::Failed(envelope.stop_reason.replace('_', " "))
                     };
+                    entry.set_status(status);
                 }
                 Err(_) => {
                     entry.set_report(output);
-                    entry.status = ToolStatus::Completed;
+                    entry.set_status(ToolStatus::Completed);
                 }
             },
         }
@@ -195,14 +190,14 @@ impl Subagents {
         if let Some(report) = report {
             entry.set_report(report);
         }
-        entry.status = status;
+        entry.set_status(status);
         true
     }
 
     pub(in crate::routes::session) fn interrupt(&mut self, reason: &str) {
         for entry in &mut self.entries {
             if entry.status == ToolStatus::Running && entry.background_task.is_none() {
-                entry.status = ToolStatus::Failed(reason.to_owned());
+                entry.set_status(ToolStatus::Failed(reason.to_owned()));
             }
         }
     }
@@ -303,11 +298,7 @@ impl Subagents {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(agent_logo::display(theme, &entry.agent, px(16.))),
                             )
-                            .child(
-                                div()
-                                    .text_color(theme.muted)
-                                    .child(tool_render::status_text(&entry.status)),
-                            ),
+                            .child(tool_render::status(theme, &entry.status)),
                     )
                     .child(div().truncate().text_color(theme.muted).child(
                         if entry.description.is_empty() {
@@ -331,23 +322,16 @@ impl Activity {
         text: String,
         images: Vec<Arc<Image>>,
     ) {
-        self.lines.push(Line::Prompt { text, images });
+        self.blocks.push(Block::Prompt { text, images });
     }
 
     pub(in crate::routes::session) fn push_text(&mut self, thought: bool, text: &str) {
-        if let Some(Line::Text {
-            thought: last,
-            text: current,
-        }) = self.lines.last_mut()
-            && *last == thought
-        {
-            current.push_str(text);
-            tool_render::trim_output(current);
-        } else if !text.is_empty() {
-            let mut text = text.to_owned();
-            tool_render::trim_output(&mut text);
-            self.lines.push(Line::Text { thought, text });
-        }
+        let text = text.to_owned();
+        self.apply(if thought {
+            SubagentEvent::Thought { text }
+        } else {
+            SubagentEvent::Message { text }
+        });
     }
 
     pub(in crate::routes::session) fn apply(&mut self, event: SubagentEvent) -> bool {
@@ -359,98 +343,110 @@ impl Activity {
                 let Some(image) = transcript::preview(&mime_type, &data) else {
                     return false;
                 };
-                if let Some(Line::Prompt { images, .. }) = self.lines.last_mut() {
+                if let Some(Block::Prompt { images, .. }) = self.blocks.last_mut() {
                     images.push(image);
                 } else {
                     self.push_prompt(String::new(), vec![image]);
                 }
             }
-            SubagentEvent::Message { text } => self.push_text(false, &text),
-            SubagentEvent::Thought { text } => self.push_text(true, &text),
-            SubagentEvent::ToolCall {
-                id, title, status, ..
-            } => {
-                if !self.update_tool(&id, Some(&title), Some(status)) {
-                    self.lines.push(Line::Tool { id, title, status });
+            event @ (SubagentEvent::Message { .. }
+            | SubagentEvent::Thought { .. }
+            | SubagentEvent::ToolCall { .. }
+            | SubagentEvent::ToolCallUpdate { .. }
+            | SubagentEvent::Plan { .. }) => {
+                if let Some(Block::Reply(reply)) = self.blocks.last_mut() {
+                    return reply.apply(&event);
                 }
-            }
-            SubagentEvent::ToolCallUpdate {
-                id, status, title, ..
-            } => {
-                self.update_tool(&id, title.as_deref(), status);
-            }
-            SubagentEvent::Plan { entries } => {
-                if let Some(Line::Plan(plan)) = self.lines.last_mut() {
-                    *plan = entries;
-                } else {
-                    self.lines.push(Line::Plan(entries));
+                let mut reply = SubagentActivity::default();
+                if !reply.apply(&event) {
+                    return false;
                 }
+                self.blocks.push(Block::Reply(reply));
             }
             _ => return false,
         }
         true
     }
 
-    fn update_tool(
-        &mut self,
-        id: &str,
-        title: Option<&str>,
-        status: Option<ToolCallStatus>,
-    ) -> bool {
-        for line in self.lines.iter_mut().rev() {
-            if matches!(line, Line::Prompt { .. }) {
-                break;
-            }
-            if let Line::Tool {
-                id: existing,
-                title: old_title,
-                status: old_status,
-            } = line
-                && existing == id
-            {
-                if let Some(title) = title {
-                    *old_title = title.to_owned();
+    pub(in crate::routes::session) fn finish(&mut self, completed: bool) {
+        for block in &mut self.blocks {
+            if let Block::Reply(reply) = block {
+                for entry in &mut reply.timeline {
+                    if let SubagentTimelineEntry::Tool(call) = entry {
+                        call.status = match call.status {
+                            ToolCallStatus::InProgress if completed => ToolCallStatus::Completed,
+                            ToolCallStatus::Pending | ToolCallStatus::InProgress => {
+                                ToolCallStatus::Failed
+                            }
+                            status => status,
+                        };
+                    }
                 }
-                if let Some(status) = status {
-                    *old_status = status;
-                }
-                return true;
             }
         }
-        false
     }
 
     pub(in crate::routes::session) fn ends_with_message(&self, text: &str) -> bool {
-        matches!(self.lines.last(), Some(Line::Text { thought: false, text: last }) if last.trim() == text.trim())
+        matches!(self.blocks.last(), Some(Block::Reply(reply))
+            if matches!(reply.timeline.last(), Some(SubagentTimelineEntry::Message { text: last }) if last.trim() == text.trim()))
     }
 
     pub(in crate::routes::session) fn render(
         &self,
         theme: &Theme,
-    ) -> impl Iterator<Item = Div> + '_ {
-        let theme = *theme;
-        self.lines.iter().map(move |line| line.render(&theme))
+    ) -> impl Iterator<Item = Stateful<Div>> + '_ {
+        self.render_blocks(theme, false)
     }
 
     pub(in crate::routes::session) fn render_chat(
         &self,
         theme: &Theme,
-    ) -> impl Iterator<Item = gpui::AnyElement> + '_ {
+    ) -> impl Iterator<Item = Stateful<Div>> + '_ {
+        self.render_blocks(theme, true)
+    }
+
+    fn render_blocks(
+        &self,
+        theme: &Theme,
+        expanded: bool,
+    ) -> impl Iterator<Item = Stateful<Div>> + '_ {
         let theme = *theme;
-        self.lines.iter().map(move |line| match line {
-            Line::Prompt { text, images } => {
-                transcript::sent(&theme, text.clone(), images).into_any_element()
-            }
-            Line::Text {
-                thought: false,
-                text,
-            } => crate::util::markdown::render(&theme, text),
-            _ => line.render(&theme).into_any_element(),
+        self.blocks.iter().enumerate().map(move |(index, block)| {
+            div().id(("agent-block", index)).child(match block {
+                Block::Prompt { text, images } if expanded => {
+                    transcript::sent(&theme, text.clone(), images)
+                }
+                Block::Prompt { text, images } => div()
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .pl(px(8.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(!text.is_empty(), |line| line.child(text.clone()))
+                    .when(!images.is_empty(), |line| {
+                        line.child(transcript::image_row(&theme, images))
+                    }),
+                Block::Reply(reply) => div().flex().flex_col().gap(px(8.)).children(
+                    reply.timeline.iter().enumerate().map(|(index, entry)| {
+                        let id = match entry {
+                            SubagentTimelineEntry::Tool(call) => ElementId::Name(
+                                SharedString::from(format!("agent-tool-{}", call.id)),
+                            ),
+                            _ => ("agent-entry", index).into(),
+                        };
+                        div().id(id).child(render_entry(&theme, entry))
+                    }),
+                ),
+            })
         })
     }
 }
 
 impl Entry {
+    fn set_status(&mut self, status: ToolStatus) {
+        self.activity.finish(status == ToolStatus::Completed);
+        self.status = status;
+    }
+
     fn set_report(&mut self, output: &str) {
         let (_, body) = morpheus_agents::severity::extract_severity(output);
         self.report = body.trim().to_owned();
@@ -463,7 +459,7 @@ impl Entry {
         tool_render::card(
             theme,
             agent_logo::display(theme, &self.agent, px(18.)),
-            tool_render::status_text(&self.status),
+            tool_render::status(theme, &self.status),
         )
         .when(!self.description.is_empty(), |card| {
             card.child(div().child(self.description.clone()))
@@ -488,52 +484,100 @@ impl Entry {
                 })
                 .children(self.activity.render(theme))
                 .when(report_is_new, |body| {
-                    body.child(div().child(self.report.clone()))
+                    body.child(
+                        div()
+                            .id("subagent-report")
+                            .child(markdown::render(theme, &self.report)),
+                    )
                 }),
         )
         .children(tool_render::failure(theme, &self.status))
     }
 }
 
-impl Line {
-    fn render(&self, theme: &Theme) -> Div {
-        match self {
-            Self::Prompt { text, images } => div()
-                .border_l_1()
-                .border_color(theme.border)
-                .pl(px(8.))
-                .font_weight(FontWeight::MEDIUM)
-                .when(!text.is_empty(), |line| line.child(text.clone()))
-                .when(!images.is_empty(), |line| {
-                    line.child(transcript::image_row(theme, images))
-                }),
-            Self::Text { thought, text } => div()
-                .text_color(if *thought { theme.muted } else { theme.text })
-                .child(text.clone()),
-            Self::Tool { title, status, .. } => {
-                let marker = match status {
-                    ToolCallStatus::Completed => "[x]",
-                    ToolCallStatus::Failed => "[!]",
-                    ToolCallStatus::InProgress => "[~]",
-                    _ => "[ ]",
-                };
-                div()
-                    .text_color(theme.muted)
-                    .child(format!("{marker} {title}"))
-            }
-            Self::Plan(entries) => div().children(
-                entries
-                    .iter()
-                    .map(|entry| div().text_color(theme.muted).child(entry.content.clone())),
-            ),
+fn render_entry(theme: &Theme, entry: &SubagentTimelineEntry) -> Div {
+    match entry {
+        SubagentTimelineEntry::Tool(call) => render_tool(theme, call),
+        SubagentTimelineEntry::Message { text } => div().child(markdown::render(theme, text)),
+        SubagentTimelineEntry::Thought { text } => div()
+            .text_color(theme.muted)
+            .child(markdown::render(theme, text)),
+        SubagentTimelineEntry::Plan { entries } => div().children(
+            entries
+                .iter()
+                .map(|entry| div().text_color(theme.muted).child(entry.content.clone())),
+        ),
+        SubagentTimelineEntry::UserMessage { text }
+        | SubagentTimelineEntry::AgentMessage { text } => {
+            transcript::sent(theme, text.clone(), &[])
         }
     }
+}
+
+fn render_tool(theme: &Theme, call: &SubagentToolCall) -> Div {
+    let status = match call.status {
+        ToolCallStatus::InProgress => tool_render::indicator("Running", theme.info, true),
+        ToolCallStatus::Completed => tool_render::indicator("Completed", theme.success, false),
+        ToolCallStatus::Failed => tool_render::indicator("Failed", theme.error, false),
+        ToolCallStatus::Pending => tool_render::indicator("Pending", theme.muted, false),
+        ToolCallStatus::Unknown => tool_render::indicator("Unknown", theme.muted, false),
+    };
+    let label = call.tool.as_deref().unwrap_or(&call.title);
+    tool_render::card(theme, label.to_owned(), status)
+        .when(label != call.title, |card| card.child(call.title.clone()))
+        .children(
+            call.detail
+                .as_ref()
+                .filter(|detail| *detail != &call.title)
+                .map(|detail| div().text_color(theme.muted).child(detail.clone())),
+        )
+        .children(call.diff.as_ref().map(|diff| {
+            div()
+                .child(format!("{}  +{}  −{}", diff.path, diff.added, diff.removed))
+                .children(
+                    diff.unified
+                        .as_ref()
+                        .map(|text| tool_render::diff_block(theme, text.clone().into())),
+                )
+        }))
+        .children(call.output_tail.as_deref().and_then(|text| {
+            tool_render::agent_output(
+                theme,
+                label,
+                call.kind == ToolKind::Execute || tool_render::is_bash(label),
+                text,
+            )
+        }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn finishing_tool_activity_preserves_the_streamed_reply() {
+        let mut activity = Activity::default();
+        activity.apply(SubagentEvent::ToolCall {
+            id: "read".into(),
+            title: "Read lib.rs".into(),
+            kind: ToolKind::Read,
+            tool: Some("fs_read".into()),
+            raw_input: None,
+            status: ToolCallStatus::InProgress,
+        });
+        let report = "long reply\n".repeat(1500);
+        activity.push_text(false, &report);
+        activity.finish(false);
+        assert!(activity.ends_with_message(&report));
+        let [Block::Reply(reply)] = activity.blocks.as_slice() else {
+            panic!("the tool and its reply belong to the same turn");
+        };
+        assert!(
+            matches!(&reply.timeline[0], SubagentTimelineEntry::Tool(call)
+            if call.status == ToolCallStatus::Failed)
+        );
+    }
 
     #[test]
     fn queue_navigation_uses_agent_names_and_keeps_a_selection() {

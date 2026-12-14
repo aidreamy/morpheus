@@ -23,7 +23,9 @@ use gpui::{
     App, Div, Entity, EntityId, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window,
     deferred, div, prelude::*, px, relative,
 };
-use morpheus::types::{FilePart, Message, MessageRole, Part, Session, TextPart, now_ms};
+use morpheus::types::{
+    AgentActivity, FilePart, Message, MessageRole, Part, Session, TextPart, now_ms,
+};
 use morpheus::{
     ModelEntry,
     assembly::config::AgentConfig,
@@ -1182,28 +1184,40 @@ impl Render for Chat {
             .and_then(|turn| turn.question.as_mut())
             .map(|form| question::render(&theme, form, window, focus_prompt, cx));
         let approval = self.turn.as_ref().and_then(|turn| turn.approval.as_ref());
-        let status = self
+        let status: Option<(String, bool)> = self
             .turn
             .as_ref()
             .map(|turn| {
                 if turn.stopping {
-                    "Stopping…".into()
+                    ("Stopping…".into(), true)
                 } else if turn.question.is_some() {
-                    "Waiting for answers".into()
+                    ("Waiting for answers".into(), false)
                 } else if turn.approval.is_some() {
-                    "Waiting for approval".into()
+                    ("Waiting for approval".into(), false)
                 } else if let Some(tool) = &turn.tool {
-                    format!("Running {tool}…")
+                    let label = match AgentActivity::for_tool(tool) {
+                        AgentActivity::Searching => "Searching…".into(),
+                        AgentActivity::Recalling => "Recalling…".into(),
+                        _ => format!("Running {tool}…"),
+                    };
+                    (label, true)
                 } else {
-                    "Working…".into()
+                    let label = match turn.activity {
+                        AgentActivity::Pondering => "Thinking…",
+                        _ => "Working…",
+                    };
+                    (label.into(), true)
                 }
             })
             .or_else(|| {
                 self.compaction
                     .as_ref()
-                    .map(|_| "Compacting context…".into())
+                    .map(|_| ("Compacting context…".into(), true))
             })
-            .or_else(|| self.changing_worktree.then(|| "Opening worktree…".into()));
+            .or_else(|| {
+                self.changing_worktree
+                    .then(|| ("Opening worktree…".into(), true))
+            });
         let notice = self.notice.clone().or_else(|| {
             self.session
                 .main_agent_worktree
@@ -1212,6 +1226,7 @@ impl Render for Chat {
         });
         let history_actions =
             !self.is_agent_pane && self.session_store.is_some() && !self.is_busy();
+        let waiting = agent_loop::waiting_tool(self.turn.as_ref(), &self.session.messages);
         let transcript = transcript::render(
             &theme,
             &self.session.messages,
@@ -1221,6 +1236,7 @@ impl Render for Chat {
             &self.speech,
             &cx.entity().downgrade(),
             history_actions,
+            waiting,
         );
         let queue = self.render_queue(&theme, cx);
         let feedback = |footer: Div| {
@@ -1242,14 +1258,22 @@ impl Render for Chat {
                         },
                     )
                 }))
-                .children([status, notice].into_iter().flatten().map(|status| {
+                .children(status.map(|(label, running)| {
+                    div()
+                        .id("turn-status")
+                        .mb(px(8.))
+                        .line_height(px(16.))
+                        .text_size(px(12.))
+                        .child(tool_render::indicator(label, theme.muted, running))
+                }))
+                .children(notice.map(|notice| {
                     div()
                         .flex_shrink_0()
                         .mb(px(8.))
                         .line_height(px(16.))
                         .text_size(px(12.))
                         .text_color(theme.muted)
-                        .child(status)
+                        .child(notice)
                 }))
         };
         let prompt =
@@ -1306,12 +1330,7 @@ impl Render for Chat {
                     .text_color(theme.muted)
                     .child(format!("{tokens} / {limit} tokens"))
             }));
-        let column = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0();
+        let column = div().flex().flex_col().flex_1().min_w_0().min_h_0();
         let column = if self.agents.chat.is_empty() {
             column
                 .children((brand.is_some() || managing || usage.is_some()).then_some(header))

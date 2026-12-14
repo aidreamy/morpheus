@@ -1261,6 +1261,10 @@ impl App {
                             DialogType::QueueActions { .. } => {
                                 self.handle_queue_actions_dialog_key(KeyCode::Up);
                             }
+                            #[cfg(feature = "speak")]
+                            DialogType::VoiceList { .. } => {
+                                self.handle_voice_dialog_key(KeyCode::Up);
+                            }
                             _ => {}
                         }
                     } else if self.sidebar_focused
@@ -1357,6 +1361,10 @@ impl App {
                             DialogType::QueueActions { .. } => {
                                 self.handle_queue_actions_dialog_key(KeyCode::Down);
                             }
+                            #[cfg(feature = "speak")]
+                            DialogType::VoiceList { .. } => {
+                                self.handle_voice_dialog_key(KeyCode::Down);
+                            }
                             _ => {}
                         }
                     } else if self.sidebar_focused
@@ -1425,16 +1433,17 @@ impl App {
         // Model picker hover owns its non-release events too. The regular
         // dialog click dispatch below intentionally runs only on release, so
         // without this path the model highlight could never follow the mouse.
-        // The /agents config box rides the same contract (its row highlight
-        // follows the mouse through the shared list-dialog component).
+        // The /agents config box and the voice picker ride the same contract
+        // (their row highlight follows the mouse through the shared
+        // list-dialog component).
         if matches!(
             event_type,
             MouseEventType::Move | MouseEventType::Drag | MouseEventType::Down
-        ) && self.dialog.current().is_some_and(|d| {
-            matches!(
-                &d.dialog_type,
-                DialogType::ModelList { .. } | DialogType::AgentConfigList { .. }
-            )
+        ) && self.dialog.current().is_some_and(|d| match &d.dialog_type {
+            DialogType::ModelList { .. } | DialogType::AgentConfigList { .. } => true,
+            #[cfg(feature = "speak")]
+            DialogType::VoiceList { .. } => true,
+            _ => false,
         }) {
             let area = self.terminal_size();
             self.dialog.handle_mouse(&mouse, area, &self.theme);

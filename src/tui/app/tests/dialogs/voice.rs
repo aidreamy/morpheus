@@ -1,5 +1,102 @@
 use super::super::{App, HOME_LOCK, isolate_home};
 use crossterm::event::KeyCode;
+#[cfg(feature = "speak")]
+use crossterm::event::{KeyModifiers, MouseEvent as CMouse, MouseEventKind as CKind};
+
+#[cfg(feature = "speak")]
+fn mouse(kind: CKind, x: u16, y: u16) -> CMouse {
+    CMouse {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+/// The voice picker is a shared list box, so it must follow the pointer and
+/// the wheel exactly like `/models`. The app dispatch used to whitelist only
+/// the model and agent-config boxes, so neither gesture ever reached it -
+/// the highlight stayed on the row the keyboard had left it on.
+#[cfg(feature = "speak")]
+#[tokio::test]
+async fn voice_picker_follows_the_pointer_and_the_wheel_through_app_dispatch() {
+    use crate::component::list_dialog::FilterState;
+    use crate::ui::dialogs::DialogType;
+    use crate::ui::voice_list;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.setup.voice.model_dir = "/models/kokoro-multi-lang_v1_0".into();
+    app.setup.voice.speaker = 42;
+    app.setup.voice.language = "pt-br".into();
+    app.set_test_size(100, 40);
+    app.open_voice_dialog();
+
+    // The painted geometry: the SAME shared layout the hit-test runs, so a
+    // hover on the first visible voice row lands on that voice.
+    let area = app.terminal_size();
+    let (x, first_row_y, first_voice, listed) = {
+        let d = app.dialog.current().expect("voice picker open");
+        let DialogType::VoiceList {
+            voices,
+            current,
+            filter,
+        } = &d.dialog_type
+        else {
+            panic!("expected the voice picker on top");
+        };
+        let matching = voice_list::filtered(voices, &filter.filter);
+        let rows = voice_list::rows(&matching, *current);
+        let layout = FilterState::default().layout(
+            voice_list::visual_index(&rows, filter.selected),
+            rows.len(),
+            usize::MAX,
+            50,
+            30,
+            area,
+            false,
+            true,
+        );
+        // Headers occupy visual rows but carry no selection index: walk the
+        // painted window until a voice row shows up.
+        let visual = (layout.scroll_offset..layout.scroll_offset + layout.max_visible as usize)
+            .find(|&visual| voice_list::index_at_visual(&rows, visual).is_some())
+            .expect("a visible voice row");
+        (
+            layout.x + 2,
+            layout.row_y(visual),
+            voice_list::index_at_visual(&rows, visual).expect("a voice row"),
+            matching.len(),
+        )
+    };
+    let selected = |app: &App| {
+        let d = app.dialog.current().expect("voice picker open");
+        let DialogType::VoiceList { filter, .. } = &d.dialog_type else {
+            panic!("expected the voice picker on top");
+        };
+        filter.selected
+    };
+
+    app.handle_mouse_event(mouse(CKind::Moved, x, first_row_y))
+        .expect("hover handled");
+    assert_eq!(selected(&app), first_voice);
+
+    // The wheel walks the same filtered rows the keyboard walks, and it never
+    // confirms: the dialog stays open with the next row highlighted. The
+    // 50 ms debounce (fast emitters send several events per tick) needs a
+    // pause between notches, exactly like a real terminal.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    app.handle_mouse_event(mouse(CKind::ScrollDown, x, first_row_y))
+        .expect("wheel handled");
+    assert_eq!(selected(&app), (first_voice + 1) % listed);
+    assert!(app.dialog.visible());
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    app.handle_mouse_event(mouse(CKind::ScrollUp, x, first_row_y))
+        .expect("wheel handled");
+    assert_eq!(selected(&app), first_voice);
+    assert!(app.dialog.visible());
+}
 
 /// Settings → Voice's picker: search by voice name/language, then Enter
 /// applies speaker AND language from the same row. Esc cancels without

@@ -445,6 +445,7 @@ section of `setup.json` is preserved either way.
 
 | Symptom | Cause and fix |
 | --- | --- |
+| `cannot spawn the tts daemon` / `morpheus-ttsd is missing next to the app` | The daemon binary is not beside the running `morpheus`. The app builds on its own (`cargo run --bin morpheus`), so a voice build needs the daemon too: `cargo build --features speak --bin morpheus-ttsd`, with `speak-phonemize` added when the app has it (`--features speak,speak-phonemize`) - a daemon without the phonemizer cannot speak pt-br, es or fr. Release builds take the same `--release --features ...` set; the error message names the exact command when the app itself was built with voice support. A release install must be the `slim-speak` archive, which carries `morpheus-ttsd`. |
 | `model directory ... does not exist` | No bundle found (see [Model bundles](#model-bundles)). Download one into `<cache>/morpheus/models/`, or set `voice.model_dir`/`MORPHEUS_KOKORO_MODEL_DIR`. |
 | `contains no lexicon-*.txt and the lexicon frontend needs one` | The bundle is incomplete (its `lexicon-*.txt` files are missing) or the model has no lexicon frontend. Use a complete official bundle, or build with `speak-phonemize`. |
 | `voice id N is out of range` | `speaker` was copied from the other bundle. Check the id against the table of the bundle actually loaded. |

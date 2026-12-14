@@ -177,7 +177,28 @@ pub(crate) enum ActivationLock {
 }
 
 pub(crate) fn acquire_activation_lock(name: &str) -> ActivationLock {
-    let path = socket_dir().join(format!("{name}.lock"));
+    lock_in_dir(&socket_dir(), name)
+}
+
+/// [`acquire_activation_lock`] over an explicit directory.
+///
+/// The lock file lives in the socket directory, which does not exist yet on
+/// the first daemon of a session (a fresh `$XDG_RUNTIME_DIR`): opening the
+/// lock would fail with ENOENT and silently disable the protection below for
+/// the rest of the session, so the directory is created first. Taking the
+/// directory as a parameter is what lets a test prove the fresh-directory
+/// case without mutating the process environment.
+fn lock_in_dir(dir: &Path, name: &str) -> ActivationLock {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        log::warn!(
+            "activation lock directory unavailable at {}: {e}",
+            dir.display()
+        );
+        // Racy fallback rather than refusal - fail-open, like the rest of the
+        // layer.
+        return ActivationLock::Held(None);
+    }
+    let path = dir.join(format!("{name}.lock"));
     let file = match std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -187,8 +208,6 @@ pub(crate) fn acquire_activation_lock(name: &str) -> ActivationLock {
         Ok(file) => file,
         Err(e) => {
             log::warn!("activation lock unavailable at {}: {e}", path.display());
-            // Racy fallback rather than refusal - fail-open, like the rest
-            // of the layer.
             return ActivationLock::Held(None);
         }
     };
@@ -232,6 +251,42 @@ fn try_lock(file: &std::fs::File) -> bool {
     held != 0
 }
 
+/// The daemon binary that belongs next to the running app (`morpheus-ttsd`).
+fn sibling_path(exe: &Path, name: &str) -> PathBuf {
+    exe.with_file_name(format!("morpheus-{name}d"))
+}
+
+/// The cargo features the daemon's own `[[bin]]` requires, spelled the way a
+/// user has to pass them.
+///
+/// The voice daemon follows the app's build: without `speak-phonemize` it
+/// cannot phonemize the languages Kokoro ships no lexicon for (pt-br, es,
+/// fr, ...), so a hint that left the feature out would produce a daemon that
+/// fails on exactly those languages - the user's own.
+fn daemon_features(name: &str) -> &'static str {
+    if name != "tts" {
+        "onnx"
+    } else if cfg!(feature = "speak-phonemize") {
+        "speak,speak-phonemize"
+    } else {
+        "speak"
+    }
+}
+
+/// The error for a daemon binary the build did not produce: it names the path
+/// that is missing and the exact command that produces it.
+fn missing_sibling(exe: &Path, name: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!(
+            "{} is missing next to the app - build it with `cargo build --features {} --bin \
+             morpheus-{name}d`, or install a release that ships it",
+            sibling_path(exe, name).display(),
+            daemon_features(name)
+        ),
+    )
+}
+
 /// Spawn the daemon binary next to the running app.
 ///
 /// The daemon shares the app binary's install location by construction
@@ -241,10 +296,18 @@ fn try_lock(file: &std::fs::File) -> bool {
 /// the spawning app (that is the point - other instances share it) and
 /// never write to the app's terminal.
 pub(crate) fn spawn_sibling(name: &'static str) -> Result<(), Lifecycle> {
-    // The real daemon name in both error paths (m4) - "cannot spawn the
-    // daemon daemon" was the old hardcoded-report bug.
     let exe = std::env::current_exe().map_err(|e| Lifecycle::Spawn { name, source: e })?;
-    let daemon_exe = exe.with_file_name(format!("morpheus-{name}d"));
+    let daemon_exe = sibling_path(&exe, name);
+    // A missing sibling must not surface as a bare "No such file or
+    // directory": both binaries have their own [[bin]] target, so a build
+    // that names only `morpheus` (`cargo run --bin morpheus`) legitimately
+    // leaves the daemon out. Say which path is missing and how to produce it.
+    if !daemon_exe.exists() {
+        return Err(Lifecycle::Spawn {
+            name,
+            source: missing_sibling(&exe, name),
+        });
+    }
     let mut command = std::process::Command::new(&daemon_exe);
     command
         .stdin(std::process::Stdio::null())
@@ -287,6 +350,109 @@ mod tests {
         let path = socket_path("decision");
         assert!(path.ends_with("decision.sock"));
         assert!(path.starts_with(socket_dir()));
+    }
+
+    /// The daemon must sit beside the app that spawns it: the sibling name is
+    /// the only thing activation looks for, so a drift here breaks every
+    /// daemon at once.
+    #[test]
+    fn the_daemon_sits_next_to_the_app() {
+        let exe = Path::new("/opt/morpheus/bin/morpheus");
+        assert_eq!(
+            sibling_path(exe, "tts"),
+            Path::new("/opt/morpheus/bin/morpheus-ttsd")
+        );
+        assert_eq!(
+            sibling_path(exe, "decision"),
+            Path::new("/opt/morpheus/bin/morpheus-decisiond")
+        );
+    }
+
+    /// The hint must name the feature the daemon's `[[bin]]` requires. The
+    /// voice daemon inherits the phonemizer from the app's own build: without
+    /// `speak-phonemize` it cannot say pt-br, es or fr, so suggesting a bare
+    /// `speak` to a voice build would hand the user a daemon that fails on
+    /// their own language.
+    #[test]
+    fn the_build_hint_names_the_feature_the_daemon_needs() {
+        assert_eq!(daemon_features("decision"), "onnx");
+        if cfg!(feature = "speak-phonemize") {
+            assert_eq!(daemon_features("tts"), "speak,speak-phonemize");
+        } else {
+            assert_eq!(daemon_features("tts"), "speak");
+        }
+    }
+
+    /// This message is the whole feedback for the most common voice failure,
+    /// so it must carry the real path and a command that produces exactly that
+    /// binary.
+    #[test]
+    fn a_missing_sibling_reports_the_path_and_the_command() {
+        let exe = Path::new("/tmp/build/target/debug/morpheus");
+        let error = missing_sibling(exe, "tts");
+        let message = error.to_string();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            message.contains("/tmp/build/target/debug/morpheus-ttsd"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "`cargo build --features {} --bin morpheus-ttsd`",
+                daemon_features("tts")
+            )),
+            "{message}"
+        );
+    }
+
+    /// The failing path users actually hit, end to end: a test binary has no
+    /// daemon beside it, so activation must refuse with the actionable error
+    /// instead of spawning anything.
+    #[test]
+    fn spawning_without_the_daemon_binary_fails_with_the_hint() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let daemon = sibling_path(&exe, "tts");
+        assert!(
+            !daemon.exists(),
+            "precondition: {} must not exist",
+            daemon.display()
+        );
+
+        let error = spawn_sibling("tts").expect_err("there is no daemon to spawn");
+        let message = error.to_string();
+        assert!(message.contains("cannot spawn the tts daemon"), "{message}");
+        assert!(message.contains(&daemon.display().to_string()), "{message}");
+    }
+
+    /// The lock must be REAL on a fresh runtime directory - the first daemon
+    /// of every session starts there. Failing open there silently drops the
+    /// protection against two spawners unlinking each other's live socket.
+    #[test]
+    fn a_fresh_socket_directory_still_gets_a_real_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket_dir = dir.path().join("morpheus").join("daemon");
+        assert!(!socket_dir.exists(), "precondition: a fresh runtime dir");
+
+        let held = lock_in_dir(&socket_dir, "probe");
+        assert!(
+            matches!(held, ActivationLock::Held(Some(_))),
+            "a fresh runtime dir must not fall back to the racy path"
+        );
+        assert!(socket_dir.join("probe.lock").exists());
+
+        // A second spawner opens its own descriptor and must see the lock
+        // held, not a second live daemon.
+        assert!(matches!(
+            lock_in_dir(&socket_dir, "probe"),
+            ActivationLock::Contended
+        ));
+
+        // The lock dies with its holder: the next activation is free again.
+        drop(held);
+        assert!(matches!(
+            lock_in_dir(&socket_dir, "probe"),
+            ActivationLock::Held(Some(_))
+        ));
     }
 
     /// The daemon's client liveness check must be true for a running

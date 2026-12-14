@@ -2,13 +2,15 @@ use std::{collections::HashMap, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
-    Div, FontWeight, Image, ImageFormat, MouseButton, ObjectFit, ScrollHandle, SharedString,
-    Stateful, StyledImage as _, div, img, prelude::*, px, relative,
+    Div, FontWeight, Image, ImageFormat, MouseButton, ObjectFit, PathBuilder, Pixels, ScrollHandle,
+    SharedString, Stateful, StyledImage as _, canvas, div, img, point, prelude::*, px, relative,
 };
 use morpheus::types::{Message, MessageRole, Part, ToolPart};
 
-use super::{CONTENT_PADDING, CONTENT_WIDTH, tool_render};
-use crate::{theme::Theme, util::markdown};
+use super::{CONTENT_PADDING, CONTENT_WIDTH, tool_render, turn_activity::TailLogo};
+use crate::{theme::Theme, ui::button_with_content, util::markdown};
+
+const ENTRY_GAP: Pixels = px(20.);
 
 pub(super) struct Cache {
     tools: tool_render::Cache,
@@ -33,13 +35,8 @@ pub(super) fn render(
     chat: &gpui::WeakEntity<super::Chat>,
     history_actions: bool,
     waiting: Option<(&ToolPart, &'static str)>,
+    turn_active: bool,
 ) -> Stateful<Div> {
-    // Use the previous layout to tell whether the reader is following the end.
-    // GPUI then resolves the new bottom after laying out the text and footer.
-    if scroll.offset().y + scroll.max_offset().height <= px(1.) {
-        scroll.scroll_to_bottom();
-    }
-
     frame(
         theme,
         scroll,
@@ -49,6 +46,7 @@ pub(super) fn render(
             let body = body.children(super::speech::control(theme, speech, &entry.id, chat));
             Some(body)
         }),
+        turn_active,
     )
 }
 
@@ -56,7 +54,12 @@ pub(super) fn frame(
     theme: &Theme,
     scroll: &ScrollHandle,
     entries: impl IntoIterator<Item = impl gpui::IntoElement>,
+    turn_active: bool,
 ) -> Stateful<Div> {
+    // GPUI follows the new bottom only when the reader was already at the end.
+    if scroll.offset().y + scroll.max_offset().height <= px(1.) {
+        scroll.scroll_to_bottom();
+    }
     div()
         .id("transcript")
         // A single grid column resolves the width before measuring wrapped rows.
@@ -72,7 +75,7 @@ pub(super) fn frame(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(20.))
+                .gap(ENTRY_GAP)
                 .w_full()
                 .max_w(px(CONTENT_WIDTH + 2. * CONTENT_PADDING))
                 .mx_auto()
@@ -81,8 +84,48 @@ pub(super) fn frame(
                 .text_size(px(15.))
                 .line_height(px(23.))
                 .text_color(theme.text)
-                .children(entries),
+                .children(entries)
+                .children(turn_active.then(|| tail_logo().mt(-ENTRY_GAP / 2.))),
         )
+}
+
+pub(super) fn tail_logo() -> Stateful<Div> {
+    div().id("turn-logo").child(TailLogo)
+}
+
+fn reasoning_control(theme: &Theme, collapsed: bool) -> Stateful<Div> {
+    let ink = theme.muted;
+    let chevron = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.5));
+            if collapsed {
+                path.move_to(at(4., 2.5));
+                path.line_to(at(7.5, 6.));
+                path.line_to(at(4., 9.5));
+            } else {
+                path.move_to(at(2.5, 4.));
+                path.line_to(at(6., 7.5));
+                path.line_to(at(9.5, 4.));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, ink);
+            }
+        },
+    )
+    .size(px(12.));
+
+    button_with_content(
+        theme,
+        "toggle-reasoning",
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(chevron)
+            .child("Reasoning"),
+    )
 }
 
 fn message(
@@ -114,36 +157,34 @@ fn message(
                     .id(("thought", index))
                     .flex()
                     .flex_col()
+                    .items_start()
                     .gap(px(6.))
                     .text_color(theme.muted)
                     .child(
-                        div()
-                            .id("toggle-thought")
-                            .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
-                            .child(if collapsed {
-                                "▸ Thought"
-                            } else {
-                                "▾ Thought"
-                            })
-                            .on_click(move |_, _, cx| {
-                                let _ = chat.update(cx, |chat, cx| {
-                                    if let Some(Part::Reasoning(part)) = chat
-                                        .session
-                                        .messages
-                                        .iter_mut()
-                                        .find(|message| message.id == id)
-                                        .and_then(|message| message.parts.get_mut(index))
-                                    {
-                                        part.collapsed = !part.collapsed;
-                                        chat.persist(None);
-                                        cx.notify();
-                                    }
-                                });
-                            }),
+                        reasoning_control(theme, collapsed).on_click(move |_, _, cx| {
+                            let _ = chat.update(cx, |chat, cx| {
+                                if let Some(Part::Reasoning(part)) = chat
+                                    .session
+                                    .messages
+                                    .iter_mut()
+                                    .find(|message| message.id == id)
+                                    .and_then(|message| message.parts.get_mut(index))
+                                {
+                                    part.collapsed = !part.collapsed;
+                                    chat.persist(None);
+                                    cx.notify();
+                                }
+                            });
+                        }),
                     )
-                    .children((!collapsed).then(|| markdown::render(theme, &part.text)));
+                    .children((!collapsed).then(|| {
+                        div()
+                            .w_full()
+                            .border_l_1()
+                            .border_color(theme.border)
+                            .pl(px(10.))
+                            .child(markdown::render(theme, &part.text))
+                    }));
                 blocks.push(thought.into_any_element());
             }
             Part::Tool(part) => {

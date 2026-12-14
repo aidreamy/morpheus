@@ -664,6 +664,16 @@ impl AgentActivity {
         }
     }
 
+    /// Animated glyphs shown beside the activity label.
+    pub const fn glyphs(self) -> &'static [&'static str] {
+        match self {
+            Self::Working => &["·", "•", "●", "•", "·"],
+            Self::Pondering => &["+", "×", "+", "·", "·"],
+            Self::Searching => &["›", "»", "›"],
+            Self::Recalling => &["↶", "↺", "↶"],
+        }
+    }
+
     /// The activity induced by a running tool call. Unknown tools keep the
     /// generic working state.
     pub fn for_tool(tool: &str) -> Self {

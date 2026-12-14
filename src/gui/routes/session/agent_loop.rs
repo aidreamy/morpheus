@@ -33,7 +33,6 @@ pub(super) struct Turn {
     permission: mpsc::UnboundedSender<PermissionAction>,
     pub(super) approval: Option<Approval>,
     pub(super) question: Option<super::question::Form>,
-    pub(super) tool: Option<String>,
     pub(super) activity: AgentActivity,
     pub(super) stopping: bool,
     pub(super) mode: Mode,
@@ -273,7 +272,6 @@ impl Chat {
             permission,
             approval: None,
             question: None,
-            tool: None,
             activity: AgentActivity::Working,
             stopping: false,
             mode: selected_mode,
@@ -600,13 +598,15 @@ impl Chat {
                 if tool == tool_render::SUBAGENT {
                     self.subagents.start(&input, call_ref.clone());
                 }
-                turn.tool = Some(tool.clone());
+                turn.activity = AgentActivity::for_tool(&tool);
                 tool_render::record(&mut self.session.messages, tool, input, call_ref);
             }
             HarnessEvent::ToolResult { output, call_ref } => {
+                turn.activity = AgentActivity::Working;
                 self.complete_tool(call_ref.as_deref(), Ok(output));
             }
             HarnessEvent::ToolError { error, call_ref } => {
+                turn.activity = AgentActivity::Working;
                 self.complete_tool(call_ref.as_deref(), Err(error));
             }
             HarnessEvent::ToolDiagnostics { tool, notes } => {
@@ -869,11 +869,6 @@ impl Chat {
             for previous in snapshots {
                 previous.output = None;
             }
-        }
-        if let Some(turn) = &mut self.turn {
-            turn.tool = tool_render::running(&mut self.session.messages, None, None)
-                .map(|part| part.tool.clone());
-            turn.activity = AgentActivity::Working;
         }
     }
 

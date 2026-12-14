@@ -10,8 +10,8 @@ use std::{
 };
 
 use gpui::{
-    AnyView, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Render,
-    ScrollHandle, Subscription, Window, div, prelude::*, px,
+    AnyView, App, AppContext as _, Context, Div, Entity, EntityId, EventEmitter, FocusHandle,
+    Render, ScrollHandle, Subscription, Window, div, prelude::*, px,
 };
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
@@ -21,13 +21,13 @@ use morpheus::{
     },
     git::worktree::PaneWorktree,
     harness::{Mode, agent_mode::map_mode_to_agent},
-    types::AgentPaneRef,
+    types::{AgentActivity, AgentPaneRef},
 };
 use morpheus_agents::{
     acp::{self, SessionHandle, TurnOutcome},
     events::{
         AgentCommand, AgentConfigOption, AgentPermissionOption, AgentSessionMode,
-        PanePermissionAnswer, SubagentEvent,
+        PanePermissionAnswer, SubagentEvent, ToolCallStatus, ToolKind,
     },
     model_picks::ModelPicks,
 };
@@ -38,7 +38,7 @@ use super::{
     queue::{Entry, Queue, QueueOwner},
     right_panel::Activity,
     split_chat::SplitChat,
-    transcript,
+    tool_render, transcript, turn_activity,
 };
 use crate::{
     component::prompt::{Delivery, ModeChanged, Prompt, Submitted},
@@ -337,6 +337,13 @@ impl AgentPane {
         }
     }
 
+    pub(super) fn prompt_status(&self, theme: &theme::Theme, cx: &App) -> Option<Div> {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).prompt_status(theme),
+            Self::External(pane) => pane.read(cx).prompt_status(theme),
+        }
+    }
+
     pub(super) fn view(&self) -> AnyView {
         match self {
             Self::Morpheus(chat) => chat.clone().into(),
@@ -388,6 +395,7 @@ struct ExternalTurn {
     stop: Arc<AtomicBool>,
     answer: mpsc::UnboundedSender<PanePermissionAnswer>,
     permission: Option<Permission>,
+    activity: AgentActivity,
     coworker: Option<super::coworkers::DelegatedTurn>,
 }
 
@@ -470,7 +478,14 @@ impl ExternalPane {
 
     pub(super) fn new(agent: String, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
         let workspace = cwd.clone();
-        let prompt = cx.new(|cx| Prompt::agent(Mode::Build, true, cx));
+        let pane = cx.weak_entity();
+        let prompt = cx.new(|cx| {
+            Prompt::agent(Mode::Build, true, cx).with_turn_status(move |_, cx| {
+                pane.read_with(cx, |pane, cx| pane.prompt_status(theme::current(cx)))
+                    .ok()
+                    .flatten()
+            })
+        });
         let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text, delivery), cx| {
             let images = if pane.prompt.read(cx).mode() == Mode::Command {
                 Vec::new()
@@ -524,6 +539,17 @@ impl ExternalPane {
             None if self.manager.is_some() => "Manager",
             None => "Ready",
         }
+    }
+
+    fn prompt_status(&self, theme: &theme::Theme) -> Option<Div> {
+        let turn = self.turn.as_ref()?;
+        Some(
+            if turn.stop.load(Ordering::Relaxed) || turn.permission.is_some() {
+                tool_render::indicator(self.status(), theme.muted, false)
+            } else {
+                turn_activity::status(theme, turn.activity)
+            },
+        )
     }
 
     fn refresh_cwd(&mut self) {
@@ -823,6 +849,7 @@ impl ExternalPane {
             stop: stop.clone(),
             answer,
             permission: None,
+            activity: AgentActivity::Working,
             coworker,
         });
         cx.notify();
@@ -993,10 +1020,31 @@ impl ExternalPane {
                 cx.emit(AttentionChanged);
             }
             event => {
-                if !self.activity.apply(event) {
+                let activity = match &event {
+                    SubagentEvent::Thought { .. } => AgentActivity::Pondering,
+                    SubagentEvent::ToolCall { tool, kind, .. } => tool
+                        .as_deref()
+                        .map(AgentActivity::for_tool)
+                        .filter(|activity| *activity != AgentActivity::Working)
+                        .unwrap_or(match kind {
+                            ToolKind::Search | ToolKind::Fetch => AgentActivity::Searching,
+                            ToolKind::Think => AgentActivity::Pondering,
+                            _ => AgentActivity::Working,
+                        }),
+                    SubagentEvent::Message { .. }
+                    | SubagentEvent::ToolCallUpdate {
+                        status: Some(ToolCallStatus::Completed | ToolCallStatus::Failed),
+                        ..
+                    } => AgentActivity::Working,
+                    _ => turn.activity,
+                };
+                let activity_changed = turn.activity != activity;
+                turn.activity = activity;
+                let transcript_changed = self.activity.apply(event);
+                if !transcript_changed && !activity_changed {
                     return;
                 }
-                if following {
+                if transcript_changed && following {
                     self.scroll.scroll_to_bottom();
                 }
             }
@@ -1231,42 +1279,29 @@ impl Render for ExternalPane {
                     )
             });
         if expanded {
-            let status = self
-                .result
-                .as_deref()
-                .or_else(|| self.turn.as_ref().map(|_| self.status()));
             return body
                 .child(transcript::frame(
                     theme,
                     &self.scroll,
                     self.activity.render_chat(theme),
+                    self.turn.is_some(),
                 ))
                 .child(composer_frame(false, |footer| {
                     footer
                         .children(permission)
                         .children(self.render_queue(theme, cx))
-                        .children(status.map(|status| {
+                        .children(self.result.as_ref().map(|result| {
                             div()
-                                .id("external-turn-status")
-                                .flex()
-                                .items_center()
-                                .justify_between()
                                 .mb(px(8.))
                                 .text_size(px(12.))
                                 .text_color(theme.muted)
-                                .child(super::tool_render::indicator(
-                                    status.to_owned(),
-                                    theme.muted,
-                                    self.result.is_none()
-                                        && self.turn.is_some()
-                                        && !self.needs_permission(),
-                                ))
-                                .when(!split && self.turn.is_some(), |line| {
-                                    line.child(
-                                        button(theme, "stop-external-agent", "Stop")
-                                            .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
-                                    )
-                                })
+                                .child(result.clone())
+                        }))
+                        .children((!split && self.turn.is_some()).then(|| {
+                            div().flex().justify_end().child(
+                                button(theme, "stop-external-agent", "Stop")
+                                    .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
+                            )
                         }))
                         .children((!split).then(|| self.prompt.clone()))
                 }));
@@ -1285,7 +1320,8 @@ impl Render for ExternalPane {
                             .flex()
                             .flex_col()
                             .gap(px(7.))
-                            .children(self.activity.render(theme)),
+                            .children(self.activity.render(theme))
+                            .children(self.turn.is_some().then(transcript::tail_logo)),
                     ),
             )
             .children(
@@ -1887,6 +1923,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             answer,
             coworker: None,
+            activity: AgentActivity::Working,
             permission: Some(Permission {
                 id: "current".into(),
                 title: String::new(),

@@ -1,6 +1,16 @@
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{Arc, LazyLock},
+};
 
-use gpui::{AssetSource, Result, SharedString};
+use gpui::{AssetSource, Image, ImageFormat, Result, SharedString};
+
+pub(crate) static AIDREAMY_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../assets/aidreamy.png").to_vec(),
+    ))
+});
 
 pub(crate) struct Source;
 

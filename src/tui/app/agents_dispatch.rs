@@ -1839,9 +1839,19 @@ impl App {
         // The echo goes wherever the pane lives (live or parked).
         let handoff_consumed = handoff.is_some();
         let rewind_consumed = rewind.is_some();
+        // A picture rides the turn as bytes, so the echoed prompt would show
+        // text only. Append the same `[image]` marker the main chat records
+        // for an image turn; an image-only turn echoes just the marker.
+        let echo_text = if images.is_empty() {
+            msg.clone()
+        } else if msg.trim().is_empty() {
+            "[image]".to_string()
+        } else {
+            format!("{msg}\n[image]")
+        };
         if let Some(split) = either_split_mut(&mut self.agents_split, &mut self.parked_agents_split)
         {
-            split.echo_turn_input(pane, &msg, !from_agent);
+            split.echo_turn_input(pane, &echo_text, !from_agent);
             // The handoff block rode THIS turn's input - consume the flag
             // so later turns go out without it (a new `/worktree` add/exit
             // re-flags it).

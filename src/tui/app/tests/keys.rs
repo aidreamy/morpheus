@@ -1363,6 +1363,52 @@ async fn enter_with_a_focused_pane_keeps_the_attached_image() {
         "the image reached the pane dispatch: {:?}",
         app.state.current_session().unwrap().input_history
     );
+    // The pane shows WHAT was sent: an image-only turn still echoes the
+    // marker, like the main chat's transcript.
+    assert!(
+        app.agents_split.as_ref().unwrap().panes[0]
+            .activity
+            .timeline
+            .iter()
+            .any(|entry| matches!(
+                entry,
+                crate::routes::session::right_panel::types::SubagentTimelineEntry::UserMessage { text }
+                    if text == "[image]"
+            )),
+        "the pane echoes the image marker: {:?}",
+        app.agents_split.as_ref().unwrap().panes[0].activity.timeline
+    );
+}
+
+/// A text prompt with an image keeps its text and gains the marker on the
+/// next line, so the pane transcript says a picture went with it.
+#[tokio::test]
+async fn a_pane_prompt_with_an_image_echoes_the_marker_after_the_text() {
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("t".into(), "t".into(), 0);
+    app.state.current_session_id = Some("t".into());
+    app.agents_split = Some(crate::routes::session::agents_split::AgentsSplitState::new(
+        vec!["kilo".into()],
+    ));
+
+    app.dispatch_to_agents_split(
+        "look at this".into(),
+        vec![super::commands::test_png_bytes()],
+    );
+
+    let timeline = &app.agents_split.as_ref().unwrap().panes[0]
+        .activity
+        .timeline;
+    assert!(
+        timeline.iter().any(|entry| matches!(
+            entry,
+            crate::routes::session::right_panel::types::SubagentTimelineEntry::UserMessage { text }
+                if text == "look at this\n[image]"
+        )),
+        "the pane echoes the text plus the marker: {timeline:?}"
+    );
 }
 
 /// Same as the awaiting-flag case, but the async `AwaitingCoworkerReports`

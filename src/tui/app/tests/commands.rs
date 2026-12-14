@@ -6427,6 +6427,63 @@ async fn control_band_models_button_opens_the_model_picker() {
     );
 }
 
+/// The band's `shortcuts` control opens the same keyboard-shortcuts panel
+/// the Ctrl+K toggle opens, and the release belongs to the button.
+#[tokio::test]
+async fn control_band_shortcuts_button_opens_the_shortcuts_panel() {
+    use crossterm::event::{
+        KeyModifiers, MouseButton as CBtn, MouseEvent as CMouse, MouseEventKind as CKind,
+    };
+
+    use crate::component::prompt::{ControlBandButton, control_band_button_at};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.state.add_empty_session("band".into(), "band".into(), 0);
+    app.state.current_session_id = Some("band".into());
+    app.set_test_size(100, 40);
+    app.prompt_view.input = "keep me".into();
+    app.prompt_view.cursor_pos = app.prompt_view.input.len();
+
+    let prompt_area = app.compute_prompt_area().unwrap();
+    let x = (prompt_area.x..prompt_area.right())
+        .find(|&x| {
+            control_band_button_at(prompt_area, x, prompt_area.y - 1)
+                == Some(ControlBandButton::Shortcuts)
+        })
+        .expect("the band draws the shortcuts control");
+    let y = prompt_area.y - 1;
+
+    app.handle_mouse_event(CMouse {
+        kind: CKind::Down(CBtn::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+    .unwrap();
+    assert!(
+        app.is_shortcuts_dialog_visible(),
+        "the press opens the shortcuts panel"
+    );
+
+    app.handle_mouse_event(CMouse {
+        kind: CKind::Up(CBtn::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+    .unwrap();
+    assert!(
+        app.prompt_view.is_focused,
+        "the release belongs to the button and must not blur the prompt"
+    );
+    assert_eq!(
+        app.prompt_view.input, "keep me",
+        "the button never edits the draft"
+    );
+}
+
 /// The band's `correct` control is the right-button gesture's single-press
 /// entrance: it starts the very same correction request, and an empty draft
 /// is refused with the usual warning instead of firing into nothing.

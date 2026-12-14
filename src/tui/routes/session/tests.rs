@@ -36,6 +36,14 @@ fn test_config() -> TuiConfig {
     TuiConfig::default()
 }
 
+/// Build a default TuiConfig with thinking mode on, for tests that exercise
+/// the expanded Thought body (the default is now collapsed).
+fn test_config_thinking_on() -> TuiConfig {
+    let mut config = test_config();
+    config.thinking_mode = true;
+    config
+}
+
 /// Build an AppState with a single session containing `msg` as the only message.
 fn test_state(msg: Message) -> AppState {
     let mut state = AppState::new();
@@ -391,7 +399,9 @@ fn test_reasoning_body_is_dimmed() {
 #[test]
 fn test_reasoning_renders_more_than_ten_lines() {
     let theme = test_theme();
-    let config = test_config();
+    // This test renders the Thought expanded explicitly; keep the config's
+    // thinking default in sync so the height estimate agrees.
+    let config = test_config_thinking_on();
 
     // 25 reasoning lines - comfortably past the old 10-line clamp.
     let text: String = (0..25).map(|i| format!("reasoning line {i}\n")).collect();
@@ -434,7 +444,9 @@ fn test_reasoning_renders_more_than_ten_lines() {
 #[test]
 fn test_reasoning_copy_matches_wrapped_visual_row() {
     let theme = test_theme();
-    let config = test_config();
+    // The test needs the wrapped Thought body on screen; opt into the
+    // expanded Thinking default.
+    let config = test_config_thinking_on();
 
     // One long paragraph: the markdown renderer word-wraps it, pushing the
     // distinctive token onto a continuation visual row (> row 0 of the body).
@@ -491,7 +503,9 @@ fn test_reasoning_copy_matches_wrapped_visual_row() {
 #[test]
 fn test_reasoning_copy_survives_blank_lines() {
     let theme = test_theme();
-    let config = test_config();
+    // The test needs the Thought body below the blank line; opt into the
+    // expanded Thinking default.
+    let config = test_config_thinking_on();
 
     let part = ReasoningPart {
         text: "first paragraph\n\nsecond paragraph with markerword here".to_string(),
@@ -9748,7 +9762,9 @@ fn fresh_part_heights(
 #[test]
 fn interleaved_thought_growth_keeps_heights_and_tail_fresh() {
     let theme = test_theme();
-    let config = test_config();
+    // The test needs the folded thought deltas painted; opt into the
+    // expanded Thinking default.
+    let config = test_config_thinking_on();
     let area = Rect::new(0, 0, 80, 24);
     let max_w = area.width.saturating_sub(6);
 
@@ -9826,7 +9842,9 @@ fn thought_streaming_through_text_opening_keeps_the_tail_reachable() {
     // (healthy path), the answer's Text part then opens (fresh cache build),
     // and reasoning deltas KEEP folding afterwards (the freeze window).
     let theme = test_theme();
-    let config = test_config();
+    // The test needs the thought tail reachable and painted; opt into the
+    // expanded Thinking default.
+    let config = test_config_thinking_on();
     let area = Rect::new(0, 0, 80, 24);
     let max_w = area.width.saturating_sub(6);
 

@@ -295,6 +295,8 @@ pub(crate) enum ControlBandButton {
     /// Corrects the whole prompt - the right-button gesture's second
     /// entrance.
     Correct,
+    /// Opens the keyboard shortcuts helper panel.
+    Shortcuts,
 }
 
 impl ControlBandButton {
@@ -303,13 +305,19 @@ impl ControlBandButton {
         match self {
             Self::Models => "/models",
             Self::Correct => "correct",
+            Self::Shortcuts => "shortcuts",
         }
     }
 }
 
 /// The band's controls, left to right.
-const CONTROL_BAND_BUTTONS: [ControlBandButton; 2] =
-    [ControlBandButton::Models, ControlBandButton::Correct];
+const CONTROL_BAND_BUTTONS: [ControlBandButton; 3] = [
+    ControlBandButton::Models,
+    ControlBandButton::Correct,
+    ControlBandButton::Shortcuts,
+];
+/// How many band controls there are.
+const CONTROL_BAND_BUTTON_COUNT: usize = CONTROL_BAND_BUTTONS.len();
 /// Padding a control keeps on each side of its label.
 const CONTROL_BAND_BUTTON_PAD: u16 = 1;
 /// Blank columns between two controls.
@@ -319,8 +327,10 @@ const CONTROL_BAND_BUTTON_GAP: u16 = 2;
 /// sitting on the prompt box, so the buttons keep their place while the
 /// band grows upward on hover. A control that would cross the band's right
 /// rail is dropped rather than drawn clipped.
-fn control_band_button_rects(area: Rect) -> [Option<(ControlBandButton, Rect)>; 2] {
-    let mut slots = [None; CONTROL_BAND_BUTTONS.len()];
+fn control_band_button_rects(
+    area: Rect,
+) -> [Option<(ControlBandButton, Rect)>; CONTROL_BAND_BUTTON_COUNT] {
+    let mut slots = [None; CONTROL_BAND_BUTTON_COUNT];
     let width = area.width.saturating_sub(CONTROL_BAND_INSET * 2);
     // Same guards as the band itself: no box, or a span too narrow to be
     // chrome, carries no controls either - and a box with no room above it
@@ -2947,6 +2957,10 @@ mod tests {
             controls_row.contains("correct"),
             "the band draws the correction control ({controls_row:?})"
         );
+        assert!(
+            controls_row.contains("shortcuts"),
+            "the band draws the shortcuts control ({controls_row:?})"
+        );
         let models_drawn: String = controls_row
             .chars()
             .skip(models_x)
@@ -2956,11 +2970,16 @@ mod tests {
             models_drawn, "/models",
             "the control starts one gutter inside the band's left rail"
         );
-        assert_eq!(
-            control_band_button_at(area, band_left + 2, area.y - 1),
-            Some(ControlBandButton::Models),
-            "the first control is /models"
-        );
+        // Each control is hit-tested at its own rect, in order.
+        for (control, rect) in control_band_button_rects(area).into_iter().flatten() {
+            assert_eq!(
+                control_band_button_at(area, rect.x, rect.y),
+                Some(control),
+                "the control at x={} is {:?}",
+                rect.x,
+                control
+            );
+        }
         assert_eq!(
             control_band_button_at(area, band_left + 2, area.y - 2),
             None,
@@ -2998,7 +3017,9 @@ mod tests {
         // At rest the band carries no controls at all.
         let resting_row = row_text(&resting, resting_area.y - CONTROL_BAND_H, resting_area.width);
         assert!(
-            !resting_row.contains("/models") && !resting_row.contains("correct"),
+            !resting_row.contains("/models")
+                && !resting_row.contains("correct")
+                && !resting_row.contains("shortcuts"),
             "the resting band must draw no controls ({resting_row:?})"
         );
 

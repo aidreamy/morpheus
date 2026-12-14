@@ -559,6 +559,10 @@ impl App {
                         self.start_prompt_correction();
                     }
                 }
+                ControlBandButton::Shortcuts => {
+                    // The same shortcuts panel the Ctrl+K toggle opens.
+                    self.dialog.show(DialogType::Shortcuts { scroll: 0 });
+                }
             }
             return Ok(true);
         }

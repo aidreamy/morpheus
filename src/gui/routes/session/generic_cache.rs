@@ -1,4 +1,4 @@
-//! Bounded display-text cache for generic tool cards.
+//! Bounded display-text cache for tool cards.
 //!
 //! Source data stays in `ToolPart`; cached values are only presentation copies.
 //! Equality checks protect against a message part changing in place.
@@ -8,6 +8,8 @@ use gpui::SharedString;
 use lru::LruCache;
 use morpheus::types::ToolPart;
 use serde_json::Value;
+
+use super::tool_details::{Kind, Output};
 
 const CAPACITY: usize = 128;
 const BYTE_BUDGET: usize = 16 * 1024 * 1024;
@@ -22,8 +24,15 @@ struct Entry {
     input: Value,
     input_cost: usize,
     formatted: SharedString,
-    output: Option<SharedString>,
+    output: Option<PreparedOutput>,
     cost: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedOutput {
+    raw: SharedString,
+    kind: Kind,
+    pub(super) display: Output,
 }
 
 pub(in crate::routes::session) struct Cache {
@@ -46,7 +55,7 @@ impl Cache {
         message: &str,
         index: usize,
         part: &ToolPart,
-    ) -> (SharedString, Option<SharedString>) {
+    ) -> (SharedString, Option<PreparedOutput>) {
         let key = Key {
             message: message.to_owned(),
             part: index,
@@ -62,22 +71,25 @@ impl Cache {
             Some(entry) if input_matches => (entry.formatted.clone(), entry.input_cost),
             _ => (format_input(&part.input), value_cost(&part.input)),
         };
-        let output = part.output.as_ref().map(|text| match &previous {
-            Some(entry)
-                if entry
-                    .output
-                    .as_ref()
-                    .is_some_and(|cached| cached.as_str() == text) =>
+        let kind = Kind::of(&part.tool);
+        let output = part.output.as_ref().map(|text| {
+            let cached = previous.as_ref().and_then(|entry| entry.output.as_ref());
+            if let Some(cached) =
+                cached.filter(|cached| cached.kind == kind && cached.raw.as_str() == text)
             {
-                entry.output.as_ref().unwrap().clone()
+                return cached.clone();
             }
-            _ => SharedString::new(text.as_str()),
+            let raw = SharedString::new(text.as_str());
+            let display = kind.output(raw.clone());
+            PreparedOutput { raw, kind, display }
         });
         let cost = std::mem::size_of::<Entry>()
             .saturating_add(key.message.len())
             .saturating_add(input_cost)
             .saturating_add(formatted.len())
-            .saturating_add(output.as_ref().map_or(0, |text| text.len()));
+            .saturating_add(output.as_ref().map_or(0, |output| {
+                output.raw.len().saturating_add(output.display.byte_len())
+            }));
         // Keep already-admitted entries stable across full transcript scans.
         // Evicting an old entry for every new card would make a transcript
         // larger than the cache miss on every card on every frame.
@@ -151,6 +163,10 @@ mod tests {
     use morpheus::types::ToolStatus;
     use std::sync::Arc;
 
+    fn raw(output: Option<PreparedOutput>) -> SharedString {
+        output.unwrap().raw
+    }
+
     fn part() -> ToolPart {
         ToolPart {
             tool: "fs_read".into(),
@@ -168,7 +184,7 @@ mod tests {
     #[test]
     fn budget_and_oversized_values_do_not_lose_output() {
         let mut cache = Cache::new();
-        cache.budget = 1024;
+        cache.budget = 2000;
         let mut first = part();
         first.output = Some("x".repeat(700));
         let (_, original) = cache.text("message", 0, &first);
@@ -183,12 +199,9 @@ mod tests {
             part: 0
         }));
         assert!(cache.bytes <= cache.budget);
-        assert_eq!(
-            cache.text("message", 0, &first).1.unwrap().as_str(),
-            original.unwrap().as_str()
-        );
+        assert_eq!(raw(cache.text("message", 0, &first).1), raw(original));
         first.output = Some("z".repeat(1025));
-        assert_eq!(cache.text("message", 0, &first).1.unwrap().len(), 1025);
+        assert_eq!(raw(cache.text("message", 0, &first).1).len(), 1025);
         assert!(cache.bytes <= cache.budget);
     }
 
@@ -197,18 +210,18 @@ mod tests {
         let mut cache = Cache::new();
         let part = part();
         let first: Vec<Arc<str>> = (0..=CAPACITY)
-            .map(|index| cache.text("message", index, &part).1.unwrap().into())
+            .map(|index| raw(cache.text("message", index, &part).1).into())
             .collect();
         assert_eq!(cache.entries.len(), CAPACITY);
         for (index, expected) in first.iter().enumerate().take(CAPACITY) {
-            let output: Arc<str> = cache.text("message", index, &part).1.unwrap().into();
+            let output: Arc<str> = raw(cache.text("message", index, &part).1).into();
             assert!(
                 Arc::ptr_eq(expected, &output),
                 "entry {index} should stay cached"
             );
         }
         assert_eq!(
-            cache.text("message", CAPACITY, &part).1.unwrap().as_str(),
+            raw(cache.text("message", CAPACITY, &part).1).as_str(),
             "first"
         );
         assert_eq!(cache.entries.len(), CAPACITY);
@@ -219,9 +232,9 @@ mod tests {
         let mut cache = Cache::new();
         let mut first = part();
         first.tool_call_id = None;
-        let one = cache.text("one", 0, &first).1.unwrap();
-        let two = cache.text("one", 1, &first).1.unwrap();
-        let three = cache.text("two", 0, &first).1.unwrap();
+        let one = raw(cache.text("one", 0, &first).1);
+        let two = raw(cache.text("one", 1, &first).1);
+        let three = raw(cache.text("two", 0, &first).1);
         assert!(!Arc::ptr_eq(
             &Arc::<str>::from(one.clone()),
             &Arc::<str>::from(two)
@@ -257,12 +270,12 @@ mod tests {
             &Arc::<str>::from(again_input)
         ));
         assert!(Arc::ptr_eq(
-            &Arc::<str>::from(first_output.unwrap()),
-            &Arc::<str>::from(again_output.unwrap())
+            &Arc::<str>::from(raw(first_output)),
+            &Arc::<str>::from(raw(again_output))
         ));
         part.output = Some("second".into());
         let (_, second_output) = cache.text("message", 0, &part);
-        assert_eq!(second_output.unwrap().as_str(), "second");
+        assert_eq!(raw(second_output).as_str(), "second");
         part.input = serde_json::json!({"path":"b"});
         let (changed_input, _) = cache.text("message", 0, &part);
         assert!(changed_input.as_str().contains("\"b\""));

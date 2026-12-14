@@ -42,9 +42,11 @@ use crate::{
 const TAB_HEIGHT: Pixels = px(28.);
 const TAB_LIFT: Pixels = px(4.);
 const TAB_TRANSITION: Duration = Duration::from_millis(120);
+const COMPOSER_INSET: Pixels = px(16.);
 
 type ModelLabel = dyn Fn(Option<EntityId>, &App) -> String;
 type InputHistory = dyn Fn(&App) -> Vec<String>;
+type TurnStatus = dyn Fn(Option<EntityId>, &App) -> Option<Div>;
 
 #[derive(Default)]
 struct TabLift {
@@ -87,6 +89,7 @@ pub(crate) struct Prompt {
     agent_modes: Option<&'static [Mode]>,
     target: Option<AgentTarget>,
     model_label: Option<Box<ModelLabel>>,
+    turn_status: Option<Box<TurnStatus>>,
     /// Source of the sent-message texts for ↑/↓ history browsing. Only the
     /// chat prompt gets one; form and dialog fields have no message history.
     input_history: Option<Rc<InputHistory>>,
@@ -164,6 +167,7 @@ impl Prompt {
             agent_modes: None,
             target: None,
             model_label: None,
+            turn_status: None,
             input_history: None,
             history_index: None,
             history: EditHistory::new(),
@@ -186,6 +190,14 @@ impl Prompt {
         source: impl Fn(&App) -> Vec<String> + 'static,
     ) -> Self {
         self.input_history = Some(Rc::new(source));
+        self
+    }
+
+    pub(crate) fn with_turn_status(
+        mut self,
+        status: impl Fn(Option<EntityId>, &App) -> Option<Div> + 'static,
+    ) -> Self {
+        self.turn_status = Some(Box::new(status));
         self
     }
 
@@ -840,7 +852,7 @@ impl Prompt {
             .relative()
             .w_full()
             .min_w_0()
-            .px(px(16.))
+            .px(COMPOSER_INSET)
             .pt(px(18.))
             .pb(px(8.))
             .rounded(px(16.))
@@ -850,13 +862,33 @@ impl Prompt {
             .child(footer);
 
         div()
-            .relative()
             .flex()
             .flex_col()
             .w_full()
-            .pt(TAB_HEIGHT)
-            .child(self.render_tab(&theme, window, cx))
-            .child(input)
+            .children(self.render_turn_status(COMPOSER_INSET + px(1.), cx))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .pt(TAB_HEIGHT)
+                    .child(self.render_tab(&theme, window, cx))
+                    .child(input),
+            )
+    }
+
+    fn render_turn_status(&self, inset: Pixels, cx: &App) -> Option<Stateful<Div>> {
+        let status = self.turn_status.as_ref()?(self.target(), cx)?;
+        Some(
+            div()
+                .id("turn-status")
+                .px(inset)
+                .pb(px(7.))
+                .line_height(px(16.))
+                .text_size(px(12.))
+                .child(status),
+        )
     }
 
     fn render_tab(
@@ -878,8 +910,8 @@ impl Prompt {
             .id("composer-tab")
             .absolute()
             .top(-TAB_LIFT)
-            .left(px(16.))
-            .right(px(16.))
+            .left(COMPOSER_INSET)
+            .right(COMPOSER_INSET)
             .h(TAB_HEIGHT + TAB_LIFT)
             .when(self.model_label.is_some(), |tab| {
                 tab.on_hover(cx.listener(|prompt, hovered: &bool, _, cx| {
@@ -1010,6 +1042,7 @@ impl Render for Prompt {
                 .flex()
                 .flex_col()
                 .children(self.render_commands(theme, window, cx))
+                .children(self.render_turn_status(px(13.), cx))
                 .child(
                     div()
                         .flex()

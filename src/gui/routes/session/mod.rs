@@ -14,6 +14,7 @@ mod speech;
 mod split_chat;
 mod tool_render;
 mod transcript;
+mod turn_activity;
 mod usage;
 
 use std::{collections::HashMap, sync::Arc};
@@ -163,8 +164,9 @@ impl Chat {
         })
         .detach();
         let chat = cx.weak_entity();
+        let status_owner = chat.clone();
         let prompt = cx.new(|cx| {
-            if is_agent_pane {
+            let prompt = if is_agent_pane {
                 Prompt::agent(config.initial_mode, false, cx)
             } else {
                 let mut prompt = Prompt::new(cx);
@@ -184,7 +186,24 @@ impl Chat {
                             .unwrap_or_default()
                     })
                     .with_image_attachments()
-            }
+            };
+            prompt.with_turn_status(move |agent, cx| {
+                status_owner
+                    .read_with(cx, |chat, cx| {
+                        let theme = theme::current(cx);
+                        match agent {
+                            Some(id) => chat
+                                .agents
+                                .panes
+                                .iter()
+                                .find(|pane| pane.id() == id)?
+                                .prompt_status(theme, cx),
+                            None => chat.prompt_status(theme),
+                        }
+                    })
+                    .ok()
+                    .flatten()
+            })
         });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text, delivery), cx| {
             if let Some(pane) = chat.focused_chat_agent(cx) {
@@ -1165,6 +1184,34 @@ fn composer_frame(compact: bool, content: impl FnOnce(Div) -> Div) -> Div {
         ))
 }
 
+impl Chat {
+    fn prompt_status(&self, theme: &theme::Theme) -> Option<Div> {
+        self.turn
+            .as_ref()
+            .map(|turn| {
+                let label = if turn.stopping {
+                    "Stopping…"
+                } else if turn.question.is_some() {
+                    "Waiting for answers"
+                } else if turn.approval.is_some() {
+                    "Waiting for approval"
+                } else {
+                    return turn_activity::status(theme, turn.activity);
+                };
+                tool_render::indicator(label, theme.muted, turn.stopping)
+            })
+            .or_else(|| {
+                self.compaction
+                    .as_ref()
+                    .map(|_| tool_render::indicator("Compacting context…", theme.muted, true))
+            })
+            .or_else(|| {
+                self.changing_worktree
+                    .then(|| tool_render::indicator("Opening worktree…", theme.muted, true))
+            })
+    }
+}
+
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *theme::current(cx);
@@ -1182,28 +1229,6 @@ impl Render for Chat {
             .and_then(|turn| turn.question.as_mut())
             .map(|form| question::render(&theme, form, window, focus_prompt, cx));
         let approval = self.turn.as_ref().and_then(|turn| turn.approval.as_ref());
-        let status = self
-            .turn
-            .as_ref()
-            .map(|turn| {
-                if turn.stopping {
-                    "Stopping…".into()
-                } else if turn.question.is_some() {
-                    "Waiting for answers".into()
-                } else if turn.approval.is_some() {
-                    "Waiting for approval".into()
-                } else if let Some(tool) = &turn.tool {
-                    format!("Running {tool}…")
-                } else {
-                    "Working…".into()
-                }
-            })
-            .or_else(|| {
-                self.compaction
-                    .as_ref()
-                    .map(|_| "Compacting context…".into())
-            })
-            .or_else(|| self.changing_worktree.then(|| "Opening worktree…".into()));
         let notice = self.notice.clone().or_else(|| {
             self.session
                 .main_agent_worktree
@@ -1212,6 +1237,7 @@ impl Render for Chat {
         });
         let history_actions =
             !self.is_agent_pane && self.session_store.is_some() && !self.is_busy();
+        let waiting = agent_loop::waiting_tool(self.turn.as_ref(), &self.session.messages);
         let transcript = transcript::render(
             &theme,
             &self.session.messages,
@@ -1221,6 +1247,8 @@ impl Render for Chat {
             &self.speech,
             &cx.entity().downgrade(),
             history_actions,
+            waiting,
+            self.turn.as_ref().and_then(Turn::streaming_message_id),
         );
         let queue = self.render_queue(&theme, cx);
         let feedback = |footer: Div| {
@@ -1242,14 +1270,14 @@ impl Render for Chat {
                         },
                     )
                 }))
-                .children([status, notice].into_iter().flatten().map(|status| {
+                .children(notice.map(|notice| {
                     div()
                         .flex_shrink_0()
                         .mb(px(8.))
                         .line_height(px(16.))
                         .text_size(px(12.))
                         .text_color(theme.muted)
-                        .child(status)
+                        .child(notice)
                 }))
         };
         let prompt =
@@ -1306,12 +1334,7 @@ impl Render for Chat {
                     .text_color(theme.muted)
                     .child(format!("{tokens} / {limit} tokens"))
             }));
-        let column = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0();
+        let column = div().flex().flex_col().flex_1().min_w_0().min_h_0();
         let column = if self.agents.chat.is_empty() {
             column
                 .children((brand.is_some() || managing || usage.is_some()).then_some(header))

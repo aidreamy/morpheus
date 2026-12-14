@@ -17,22 +17,28 @@ fn parse(part: &ToolPart) -> Option<TodoList> {
     Some(output.list)
 }
 
-pub(in crate::routes::session) fn render_call(theme: &Theme, part: &ToolPart) -> Div {
+pub(in crate::routes::session) fn render_call(theme: &Theme, part: &ToolPart, status: Div) -> Div {
     let list = parse(part);
     let title = if list.is_some() {
         "Todos"
     } else {
         "TODO Write"
     };
-    render(theme, title, part, list)
+    render(theme, title, part, list, status)
 }
 
 pub(super) fn render_latest(theme: &Theme, part: &ToolPart) -> Option<Div> {
     let list = parse(part)?;
-    Some(render(theme, "TODO", part, Some(list)))
+    Some(render(
+        theme,
+        "TODO",
+        part,
+        Some(list),
+        tool_render::status(theme, &part.status),
+    ))
 }
 
-fn render(theme: &Theme, title: &str, part: &ToolPart, list: Option<TodoList>) -> Div {
+fn render(theme: &Theme, title: &str, part: &ToolPart, list: Option<TodoList>, status: Div) -> Div {
     let completion = list.as_ref().map(|list| {
         let done = list
             .items
@@ -41,49 +47,45 @@ fn render(theme: &Theme, title: &str, part: &ToolPart, list: Option<TodoList>) -
             .count();
         format!("{done}/{} completed", list.items.len())
     });
-    tool_render::card(
-        theme,
-        title.to_owned(),
-        tool_render::status_text(&part.status),
-    )
-    .children(completion.map(|summary| div().text_color(theme.muted).child(summary)))
-    .when(
-        list.as_ref().is_some_and(|list| list.items.is_empty()),
-        |card| {
-            card.child(
-                div()
-                    .text_color(theme.muted)
-                    .child("No tasks in this list."),
-            )
-        },
-    )
-    .children(list.into_iter().flat_map(|list| list.items).map(|item| {
-        let (marker, dimmed) = match item.status {
-            TodoStatus::Completed => ("[✓]", true),
-            TodoStatus::Cancelled => ("[-]", true),
-            TodoStatus::InProgress => ("[•]", false),
-            TodoStatus::Pending => ("[ ]", false),
-        };
-        div()
-            .flex()
-            .items_start()
-            .gap(px(8.))
-            .child(div().flex_shrink_0().text_color(theme.muted).child(marker))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(if dimmed { theme.muted } else { theme.text })
-                    .when(item.status == TodoStatus::InProgress, |item| {
-                        item.font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(item.status == TodoStatus::Completed, |item| {
-                        item.line_through()
-                    })
-                    .child(item.description),
-            )
-    }))
-    .children(tool_render::failure(theme, &part.status))
+    tool_render::card(theme, title.to_owned(), status)
+        .children(completion.map(|summary| div().text_color(theme.muted).child(summary)))
+        .when(
+            list.as_ref().is_some_and(|list| list.items.is_empty()),
+            |card| {
+                card.child(
+                    div()
+                        .text_color(theme.muted)
+                        .child("No tasks in this list."),
+                )
+            },
+        )
+        .children(list.into_iter().flat_map(|list| list.items).map(|item| {
+            let (marker, dimmed) = match item.status {
+                TodoStatus::Completed => ("[✓]", true),
+                TodoStatus::Cancelled => ("[-]", true),
+                TodoStatus::InProgress => ("[•]", false),
+                TodoStatus::Pending => ("[ ]", false),
+            };
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(div().flex_shrink_0().text_color(theme.muted).child(marker))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(if dimmed { theme.muted } else { theme.text })
+                        .when(item.status == TodoStatus::InProgress, |item| {
+                            item.font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(item.status == TodoStatus::Completed, |item| {
+                            item.line_through()
+                        })
+                        .child(item.description),
+                )
+        }))
+        .children(tool_render::failure(theme, &part.status))
 }
 
 pub(in crate::routes::session) fn is_snapshot(part: &ToolPart) -> bool {

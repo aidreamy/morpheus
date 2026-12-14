@@ -39,24 +39,12 @@ const AVAILABLE_RUNES: &[char] = &[
     'ᛗ', 'ᛚ', 'ᛜ', 'ᛞ', 'ᛟ', '▮', '▰', '◼',
 ];
 
-/// Status glyph sequences: the animation shown after the status text. Each
-/// agent activity continuously cycles its own sequence while active; the
-/// runic scramble is unaffected. Switching activity restarts the new
-/// sequence from its first glyph. Shared verbatim with the sibling
-/// spinner components (`agent_spinner_bass`, `agent_spinner_opencode`).
-pub const WORKING_FRAMES: &[&str] = &["·", "•", "●", "•", "·"];
-pub const PONDERING_FRAMES: &[&str] = &["+", "×", "+", "·", "·"];
-pub const SEARCHING_FRAMES: &[&str] = &["›", "»", "›"];
-pub const RECALLING_FRAMES: &[&str] = &["↶", "↺", "↶"];
+#[cfg(test)]
+pub const SEARCHING_FRAMES: &[&str] = AgentActivity::Searching.glyphs();
 
 /// The glyph sequence owned by an agent activity.
 pub const fn activity_frames(activity: AgentActivity) -> &'static [&'static str] {
-    match activity {
-        AgentActivity::Working => WORKING_FRAMES,
-        AgentActivity::Pondering => PONDERING_FRAMES,
-        AgentActivity::Searching => SEARCHING_FRAMES,
-        AgentActivity::Recalling => RECALLING_FRAMES,
-    }
+    activity.glyphs()
 }
 
 /// Initial character shown during the birth animation.

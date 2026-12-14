@@ -9,7 +9,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use morpheus_agents::acp::{self, LivePrompt, McpServer, SessionHandle, TurnOutcome};
 use morpheus_agents::events::{AgentCommand, AgentConfigOption, PlanEntryStatus};
 use morpheus_agents::events::{
-    AgentPermissionOption, PanePermissionAnswer, SubagentEvent, ToolCallStatus,
+    AgentPermissionOption, PanePermissionAnswer, SubagentEvent, ToolCallStatus, ToolOutputBlock,
 };
 use morpheus_agents::{opencode, palette};
 use morpheus_tools::plan::types::{TodoItem, TodoList, TodoStatus};
@@ -247,11 +247,7 @@ impl ExternalPrimary {
                     return;
                 }
                 let call_ref = Some(format!("external:{id}"));
-                let output = if content.text.is_empty() {
-                    raw_output.map_or_else(String::new, |value| value.to_string())
-                } else {
-                    content.text
-                };
+                let output = tool_output(content, raw_output);
                 match status {
                     ToolCallStatus::Completed => HarnessEvent::ToolResult { output, call_ref },
                     _ => HarnessEvent::ToolError {
@@ -373,6 +369,36 @@ impl ExternalPrimary {
             SubagentEvent::ConfigOptions { options } => metadata.options = options,
             _ => {}
         }
+    }
+}
+
+fn tool_output(content: ToolOutputBlock, raw_output: Option<serde_json::Value>) -> String {
+    let mut text = content.text;
+    if text.is_empty()
+        && let Some(raw) = raw_output
+    {
+        text = match raw {
+            serde_json::Value::String(text) => text,
+            value => value.to_string(),
+        };
+    }
+    let Some(diff) = content.diff else {
+        return text;
+    };
+    if let Some(unified) = diff.unified {
+        if text.is_empty() {
+            return unified;
+        }
+        // Use the edit tool's existing JSON shape. Keep the additional
+        // output after the same paragraph boundary used by post-tool hooks.
+        let result = serde_json::json!({"diff": unified});
+        return format!("{result}\n\n{text}");
+    }
+    let summary = format!("{}  +{}  −{}", diff.path, diff.added, diff.removed);
+    if text.is_empty() {
+        summary
+    } else {
+        format!("{text}\n\n{summary}")
     }
 }
 

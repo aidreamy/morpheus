@@ -26,6 +26,8 @@ use ratatui::style::Style;
 
 use crate::theme::{Theme, rgba_color};
 
+use super::agent_spinner::activity_frames;
+
 // ── Constants ──────────────────────────────────────────────────────────────
 
 /// Number of equalizer bars in the row.
@@ -127,24 +129,16 @@ const DARK_SHADE_STRENGTH: f32 = 0.45;
 /// At 30 fps, 8 → ~3.75 steps/sec, quick but not distracting.
 const STATUS_ANIM_SPEED: u32 = 8;
 
-/// Status glyph sequences: the animation shown after the status text. Each
-/// agent activity continuously cycles its own sequence while active; the
-/// equalizer pulse is unaffected. Switching activity restarts the new
-/// sequence from its first glyph.
-const WORKING_FRAMES: &[&str] = &["·", "•", "●", "•", "·"];
-const PONDERING_FRAMES: &[&str] = &["+", "×", "+", "·", "·"];
-const SEARCHING_FRAMES: &[&str] = &["›", "»", "›"];
-const RECALLING_FRAMES: &[&str] = &["↶", "↺", "↶"];
-
-/// The glyph sequence owned by an agent activity.
-const fn activity_frames(activity: crate::types::AgentActivity) -> &'static [&'static str] {
-    match activity {
-        crate::types::AgentActivity::Working => WORKING_FRAMES,
-        crate::types::AgentActivity::Pondering => PONDERING_FRAMES,
-        crate::types::AgentActivity::Searching => SEARCHING_FRAMES,
-        crate::types::AgentActivity::Recalling => RECALLING_FRAMES,
-    }
-}
+#[cfg(test)]
+use crate::types::AgentActivity;
+#[cfg(test)]
+const WORKING_FRAMES: &[&str] = AgentActivity::Working.glyphs();
+#[cfg(test)]
+const PONDERING_FRAMES: &[&str] = AgentActivity::Pondering.glyphs();
+#[cfg(test)]
+const SEARCHING_FRAMES: &[&str] = AgentActivity::Searching.glyphs();
+#[cfg(test)]
+const RECALLING_FRAMES: &[&str] = AgentActivity::Recalling.glyphs();
 
 // ── Floor holds ────────────────────────────────────────────────────────────
 // Random rounds in which a bar - or a group of adjacent bars - is pinned

@@ -24,6 +24,11 @@ use morpheus_agents::palette::display_name;
 /// every `/agents` pane paint through).
 pub(crate) use crate::routes::session::pending_queue::PendingQueueRow;
 
+/// Horizontal offset of the spinner glyph from the spinner row's left
+/// edge; both the agent-loop spinner and the prompt-correction spinner
+/// render there.
+pub(crate) const SPINNER_X_OFFSET: u16 = 4;
+
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, delta_time: f64) {
         self.prompt_eye_area = None;
@@ -963,12 +968,13 @@ impl App {
                         && !self.permission_dialog.visible
                         && !self.queue_choice_dialog.visible
                     {
+                        let spinner_x = spinner_area.x + SPINNER_X_OFFSET;
                         if agent_spinner_active && let Some(spinner) = &self.agent_spinner {
-                            spinner.render(buf, spinner_area.x + 4, spinner_area.y);
+                            spinner.render(buf, spinner_x, spinner_area.y);
                         } else if correction_spinner_active
                             && let Some(spinner) = &self.prompt_correction_spinner
                         {
-                            spinner.render(buf, spinner_area.x + 1, spinner_area.y);
+                            spinner.render(buf, spinner_x, spinner_area.y);
                         }
                         let provider = self.llm_config.provider.as_str();
                         let model_name = self.llm_config.model.as_deref().unwrap_or("");

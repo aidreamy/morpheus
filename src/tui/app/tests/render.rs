@@ -1,6 +1,6 @@
 use super::{App, HOME_LOCK, isolate_home};
 use crate::app::FramePacer;
-use crate::app::render::PendingQueueRow;
+use crate::app::render::{PendingQueueRow, SPINNER_X_OFFSET};
 use std::time::Duration;
 
 #[tokio::test]
@@ -668,7 +668,7 @@ async fn prompt_correction_spinner_yields_to_the_agent_loop_spinner() {
     // The empty session centers the prompt, so the spinner must begin relative
     // to that narrow prompt area rather than the full session width - and one
     // row above the prompt's control band, which owns the rows under it.
-    let correction_spinner_x = prompt_area.x + 1;
+    let correction_spinner_x = prompt_area.x + SPINNER_X_OFFSET;
     let spinner_y = prompt_area
         .y
         .saturating_sub(crate::component::prompt::CONTROL_BAND_H + 1);

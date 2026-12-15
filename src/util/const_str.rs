@@ -13,9 +13,9 @@
 ///
 /// Each part's body is a comma-separated token list that `concat!`
 /// accepts: plain string literals (the classic form) or zero-argument
-/// macro invocations that each expand to a single `concat!(...)` - the
-/// latter lets shared literal groups feed several composites while being
-/// written exactly once.
+/// macro invocations that each expand to a single string literal - the
+/// latter lets shared text feed several composites while being written
+/// exactly once.
 ///
 /// ```ignore
 /// morpheus::const_str_joined! {
@@ -35,8 +35,8 @@
 /// ```
 ///
 /// A part may alternatively be a zero-argument macro invocation whose
-/// body is a single `concat!(...)` (`PART = shared_text!()`), letting one
-/// literal group feed several composites. The invoked macro must be in
+/// body is a single string literal (`PART = shared_text!()`), letting one
+/// text feed several composites. The invoked macro must be in
 /// scope at the expansion site (textual scoping - define it before use in
 /// the same module or import it at the crate root).
 ///
@@ -62,11 +62,11 @@ macro_rules! const_str_joined {
         pub const $full: &str = concat!( $( $($lit),* , )+ );
     };
     // Alternative part form: a zero-argument macro invocation whose body
-    // is itself a `concat!(...)`. This lets one shared literal group feed
-    // several composites (the part constant, composites containing it,
-    // and composites that extend it) while the literals are written
-    // exactly once - `concat!` itself accepts such an invocation as an
-    // argument, so the full constant concatenates the same expansions.
+    // is a single string literal. This lets one shared text feed several
+    // composites (the part constant, composites containing it, and
+    // composites that extend it) while the text is written exactly once -
+    // `concat!` itself accepts such an invocation as an argument, so the
+    // full constant concatenates the same expansions.
     (
         $(#[$full_doc:meta])*
         $full:ident : joined [

@@ -83,16 +83,14 @@ pub struct RoutineOutput {
 pub(super) fn description() -> Value {
     json!({
         "name": TOOL,
-        "description": concat!(
-            "Run a verified desktop routine by ID with typed parameters. Find IDs with ",
-            "computer_routine_list, even before an app opens. Run resolves the running app and ",
-            "current window and verifies the live result in one call. Learn runs an observed ",
-            "window-scoped template once and stores it only after a new result is verified. ",
-            "Use {{name}} for task values in text, values and quoted selector labels. Use only ",
-            "reusable UI labels in the template. Keep private inputs out of model-visible calls. ",
-            "If a stopped call returns a resume token, repair can replace the unfinished suffix ",
-            "in the same live context. The replacement is written only after verification."
-        ),
+        "description": "Run a verified desktop routine by ID with typed parameters. Find IDs with \
+            computer_routine_list, even before an app opens. Run resolves the running app and \
+            current window and verifies the live result in one call. Learn runs an observed \
+            window-scoped template once and stores it only after a new result is verified. Use \
+            {{name}} for task values in text, values and quoted selector labels. Use only \
+            reusable UI labels in the template. Keep private inputs out of model-visible calls. \
+            If a stopped call returns a resume token, repair can replace the unfinished suffix in \
+            the same live context. The replacement is written only after verification.",
         "inputSchema": input_schema(),
     })
 }

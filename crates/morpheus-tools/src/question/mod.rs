@@ -101,31 +101,28 @@ impl Question {
         Self {
             description_ask: serde_json::json!( {
                 "name": "ask_questions",
-                "description": concat!(
-                    "Ask the user one or more questions and collect their answers. ",
-                    "Ask ALL questions you need in a single call - batch your ",
-                    "questions to minimize back-and-forth and avoid frustrating ",
-                    "the user with repeated interruptions. Use the 'purpose' field ",
-                    "to explain WHY you need each piece of information so the user ",
-                    "understands the context and can give better answers.\n\n",
-                    "Each question has:\n",
-                    "- **question**: the complete question text, clear, specific, ",
-                    "ending with a question mark.\n",
-                    "- **header**: very short label displayed as a chip/tag (max 12 ",
-                    "chars). Examples: \"Auth method\", \"Library\", \"Approach\".\n",
-                    "- **options**: 2-4 distinct choices, each {\"label\": display ",
-                    "text (1-5 words), \"description\": what the option means or its ",
-                    "trade-off}. Omit 'options' entirely for a free-text question - ",
-                    "the user can always type a custom answer instead of picking.\n",
-                    "- **multiSelect**: set to true to allow the user to select ",
-                    "multiple options (default false - mutually exclusive choices).\n\n",
-                    "Do NOT add your own 'Other'/custom option - free text is offered ",
-                    "automatically. If you recommend an option, make it the FIRST ",
-                    "option and append \" (Recommended)\" to its label.\n\n",
-                    "Rule of thumb: if you can reasonably infer the answer from ",
-                    "context, do NOT ask - use your existing knowledge or search ",
-                    "tools instead. Only ask when you genuinely need user input."
-                ),
+                "description": "Ask the user one or more questions and collect their answers. Ask \
+                    ALL questions you need in a single call - batch your questions to minimize \
+                    back-and-forth and avoid frustrating the user with repeated interruptions. \
+                    Use the 'purpose' field to explain WHY you need each piece of information so \
+                    the user understands the context and can give better answers.\n\n\
+                    Each question has:\n\
+                    - **question**: the complete question text, clear, specific, ending with a \
+                    question mark.\n\
+                    - **header**: very short label displayed as a chip/tag (max 12 chars). \
+                    Examples: \"Auth method\", \"Library\", \"Approach\".\n\
+                    - **options**: 2-4 distinct choices, each {\"label\": display text (1-5 \
+                    words), \"description\": what the option means or its trade-off}. Omit \
+                    'options' entirely for a free-text question - the user can always type a \
+                    custom answer instead of picking.\n\
+                    - **multiSelect**: set to true to allow the user to select multiple options \
+                    (default false - mutually exclusive choices).\n\n\
+                    Do NOT add your own 'Other'/custom option - free text is offered \
+                    automatically. If you recommend an option, make it the FIRST option and \
+                    append \" (Recommended)\" to its label.\n\n\
+                    Rule of thumb: if you can reasonably infer the answer from context, do NOT \
+                    ask - use your existing knowledge or search tools instead. Only ask when you \
+                    genuinely need user input.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

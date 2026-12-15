@@ -110,25 +110,20 @@ impl Fs {
             lsp: None,
             description_read: serde_json::json!({
                 "name": "fs_read",
-                "description": concat!(
-                    "Read one file, named symbols, or a range of lines from ",
-                    "the project. The call can specify: a path with an optional ",
-                    "`offset` (1-based line number to start reading from - reads ",
-                    "the syntactic block containing that line when used without ",
-                    "`limit`), an optional `limit` (number of lines to read; only ",
-                    "provide together with `offset`, if the file is too large to ",
-                    "read at once), or an optional `symbol` name (function, class, ",
-                    "variable) to look up. `symbol` takes precedence over ",
-                    "`offset`/`limit`. Every result carries a \u{00b6}path#TAG ",
-                    "header; lines are numbered `N| text` so edits can anchor ",
-                    "directly. After an fs_edit the response also carries the ",
-                    "updated header - you only need to re-read when you want ",
-                    "to SEE new content, not to edit again. Blocks larger ",
-                    "than 24 lines are elided to their head/tail with a footer ",
-                    "columns are truncated with `...` and flagged. After a range ",
-                    "read a footer reports how many lines remain and how to ",
-                    "continue - read only what you need instead of whole files."
-                ),
+                "description": "Read one file, named symbols, or a range of lines from the \
+                    project. The call can specify: a path with an optional `offset` (1-based line \
+                    number to start reading from - reads the syntactic block containing that line \
+                    when used without `limit`), an optional `limit` (number of lines to read; \
+                    only provide together with `offset`, if the file is too large to read at \
+                    once), or an optional `symbol` name (function, class, variable) to look up. \
+                    `symbol` takes precedence over `offset`/`limit`. Every result carries a \
+                    \u{00b6}path#TAG header; lines are numbered `N| text` so edits can anchor \
+                    directly. After an fs_edit the response also carries the updated header - you \
+                    only need to re-read when you want to SEE new content, not to edit again. \
+                    Blocks larger than 24 lines are elided to their head/tail with a footer \
+                    columns are truncated with `...` and flagged. After a range read a footer \
+                    reports how many lines remain and how to continue - read only what you need \
+                    instead of whole files.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -139,26 +134,20 @@ impl Fs {
                         },
                         "offset": {
                             "type": "integer",
-                            "description": concat!(
-                                "Optional 1-based line number to start reading from. Only ",
-                                "provide if the file is too large to read at once. Without ",
-                                "`limit`, reads the syntactic block containing that line; ",
-                                "with `limit`, reads exactly offset..offset+limit-1"
-                            )
+                            "description": "Optional 1-based line number to start reading from. \
+                                Only provide if the file is too large to read at once. Without \
+                                `limit`, reads the syntactic block containing that line; with \
+                                `limit`, reads exactly offset..offset+limit-1"
                         },
                         "limit": {
                             "type": "integer",
-                            "description": concat!(
-                                "Optional number of lines to read. Only provide together ",
-                                "with `offset`, if the file is too large to read at once"
-                            )
+                            "description": "Optional number of lines to read. Only provide \
+                                together with `offset`, if the file is too large to read at once"
                         },
                         "symbol": {
                             "type": "string",
-                            "description": concat!(
-                                "Optional symbol name to look up ",
-                                "(function, class, variable) within the file"
-                            )
+                            "description": "Optional symbol name to look up (function, class, \
+                                variable) within the file"
                         }
                     },
                     "required": ["path"]
@@ -166,15 +155,13 @@ impl Fs {
             }),
             description_write: serde_json::json!({
                 "name": "fs_write",
-                "description": concat!(
-                    "Write content to one file. Creates new files or overwrites ",
-                    "existing ones entirely.\n\n",
-                    "IMPORTANT: When overwriting an existing file, you MUST include the ",
-                    "`file_hash` from a previous `fs_read` call. This proves you have ",
-                    "read the file before overwriting it. If you omit `file_hash` on an ",
-                    "existing file, the write will be rejected. For new files (that do ",
-                    "not yet exist), `file_hash` is not needed."
-                ),
+                "description": "Write content to one file. Creates new files or overwrites \
+                    existing ones entirely.\n\n\
+                    IMPORTANT: When overwriting an existing file, you MUST include the \
+                    `file_hash` from a previous `fs_read` call. This proves you have read the \
+                    file before overwriting it. If you omit `file_hash` on an existing file, the \
+                    write will be rejected. For new files (that do not yet exist), `file_hash` is \
+                    not needed.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -188,12 +175,10 @@ impl Fs {
                         },
                         "file_hash": {
                             "type": ["string", "null"],
-                            "description": concat!(
-                                "4-hex content hash tag from `fs_read` OR a previous ",
-                                "fs_edit result (the \u{00B6}path#TAG header). REQUIRED when ",
-                                "overwriting an existing file to prove you have read its ",
-                                "current content. Omit or set to null for new files."
-                            )
+                            "description": "4-hex content hash tag from `fs_read` OR a previous \
+                                fs_edit result (the \u{00B6}path#TAG header). REQUIRED when \
+                                overwriting an existing file to prove you have read its current \
+                                content. Omit or set to null for new files."
                         }
                     },
                     "required": ["path", "content"]
@@ -204,15 +189,12 @@ impl Fs {
             description_ast_edit: Self::description_edit_ast(),
             description_rollback: serde_json::json!({
                 "name": "fs_rollback",
-                "description": concat!(
-                    "Roll back a file to a previously recorded session version: ",
-                    "restore the state identified by the given `hash` (a 4-hex tag ",
-                    "from an earlier fs_read/fs_edit/rollback result for that path). ",
-                    "Pass an empty `hash` to restore the version immediately ",
-                    "preceding the current content. Returns an error if the path ",
-                    "has no rollback history, if the `hash` is not found in it, or ",
-                    "if the file was modified externally since the snapshot."
-                ),
+                "description": "Roll back a file to a previously recorded session version: \
+                    restore the state identified by the given `hash` (a 4-hex tag from an earlier \
+                    fs_read/fs_edit/rollback result for that path). Pass an empty `hash` to \
+                    restore the version immediately preceding the current content. Returns an \
+                    error if the path has no rollback history, if the `hash` is not found in it, \
+                    or if the file was modified externally since the snapshot.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -502,16 +484,13 @@ impl Fs {
     fn description_edit_lines() -> ToolDescription {
         serde_json::json!({
             "name": "fs_edit_lines",
-            "description": concat!(
-                "Apply targeted line/block edits to ONE file per call. Edits are ",
-                "anchored by the file's content hash for safety. ",
-                "Supports replace, delete, insert (before/after/head/tail), and ",
-                "syntactic block operations. A successful edit returns the ",
-                "updated \u{00B6}path#TAG header - use it directly for follow-up ",
-                "edits on the same file without re-reading. ",
-                "Example: {\"path\": \"src/main.rs\", \"file_hash\": \"3C4D\", ",
-                "\"ops\": \"replace 5..7:\\n+fn hello() {\\n+    println!(\\\"hi\\\");\\n+}\"}"
-            ),
+            "description": "Apply targeted line/block edits to ONE file per call. Edits are \
+                anchored by the file's content hash for safety. Supports replace, delete, insert \
+                (before/after/head/tail), and syntactic block operations. A successful edit \
+                returns the updated \u{00B6}path#TAG header - use it directly for follow-up edits \
+                on the same file without re-reading. Example: {\"path\": \"src/main.rs\", \
+                \"file_hash\": \"3C4D\", \"ops\": \"replace 5..7:\\n+fn hello() {\\n+    \
+                println!(\\\"hi\\\");\\n+}\"}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -521,43 +500,37 @@ impl Fs {
                     },
                     "file_hash": {
                         "type": "string",
-                        "description": concat!(
-                            "4-hex content hash tag: the \u{00B6}path#TAG anchor. ",
-                            "Get it from your last fs_read OR from a previous ",
-                            "fs_edit result (the `header` field carries the ",
-                            "updated tag). Copy verbatim."
-                        )
+                        "description": "4-hex content hash tag: the \u{00B6}path#TAG anchor. Get \
+                            it from your last fs_read OR from a previous fs_edit result (the \
+                            `header` field carries the updated tag). Copy verbatim."
                     },
                     "ops": {
                         "type": "string",
-                        "description": concat!(
-                            "Hashline edit operations. Each operation is on its own line:\n",
-                            "- replace N..M:  replace lines N through M with new content\n",
-                            "   (prefix each replacement line with +)\n",
-                            "- delete N..M   delete lines N through M\n",
-                            "- insert before N:  insert lines before line N\n",
-                            "- insert after N:   insert lines after line N\n",
-                            "- insert head:      insert at start of file\n",
-                            "- insert tail:      insert at end of file\n",
-                            "- replace block N:  replace syntactic block at line N\n",
-                            "Example:\n",
-                            "  replace 5..7:\n",
-                            "  +fn hello() {\n",
-                            "  +    println!(\"hi\");\n",
-                            "  +}\n",
-                            "  delete 10..12\n",
-                            "  insert after 15:\n",
-                            "  +// new comment"
-                        )
+                        "description": "Hashline edit operations. Each operation is on its own \
+                            line:\n\
+                            - replace N..M:  replace lines N through M with new content\n   \
+                            (prefix each replacement line with +)\n\
+                            - delete N..M   delete lines N through M\n\
+                            - insert before N:  insert lines before line N\n\
+                            - insert after N:   insert lines after line N\n\
+                            - insert head:      insert at start of file\n\
+                            - insert tail:      insert at end of file\n\
+                            - replace block N:  replace syntactic block at line N\n\
+                            Example:\n  \
+                            replace 5..7:\n  \
+                            +fn hello() {\n  \
+                            +    println!(\"hi\");\n  \
+                            +}\n  \
+                            delete 10..12\n  \
+                            insert after 15:\n  \
+                            +// new comment"
                     },
                     "dry_run": {
                         "type": "boolean",
-                        "description": concat!(
-                            "Preview mode: the edit is applied in memory only and the ",
-                            "result carries the unified diff plus the syntax-probe ",
-                            "verdict without writing anything. Re-issue without dry_run ",
-                            "to apply the exact same edit."
-                        )
+                        "description": "Preview mode: the edit is applied in memory only and the \
+                            result carries the unified diff plus the syntax-probe verdict without \
+                            writing anything. Re-issue without dry_run to apply the exact same \
+                            edit."
                     }
                 },
                 "required": ["path", "file_hash", "ops"]
@@ -569,22 +542,18 @@ impl Fs {
     fn description_edit_ast() -> ToolDescription {
         serde_json::json!({
             "name": "fs_ast_edit",
-            "description": concat!(
-                "Apply structural syntax-tree edits to ONE file per call. ",
-                "Rewrite each match of a pattern (`pat`) to a template (`out`). ",
-                "Patterns must be full, structurally valid source snippets; they support ",
-                "metavariables $NAME (matches exactly one node) and $$$NAME (matches zero or ",
-                "more nodes, e.g. an argument list), and the same metavariable must capture ",
-                "identical text in every occurrence to match. A string literal pattern must ",
-                "include its quotes, and a metavariable captures a whole node - it does not ",
-                "match a substring inside a literal. So to change the text of a string, match ",
-                "the whole literal. ",
-                "Example: {\"path\": \"src/app.js\", \"ops\": [{\"pat\": ",
-                "\"console.log(\\\"$M\\\")\", \"out\": \"console.log([\\\"$M\\'])\"}]}",
-                " A successful edit returns the updated \u{00B6}path#TAG header - ",
-                "use it directly for follow-up edits on the same file without ",
-                "re-reading."
-            ),
+            "description": "Apply structural syntax-tree edits to ONE file per call. Rewrite each \
+                match of a pattern (`pat`) to a template (`out`). Patterns must be full, \
+                structurally valid source snippets; they support metavariables $NAME (matches \
+                exactly one node) and $$$NAME (matches zero or more nodes, e.g. an argument \
+                list), and the same metavariable must capture identical text in every occurrence \
+                to match. A string literal pattern must include its quotes, and a metavariable \
+                captures a whole node - it does not match a substring inside a literal. So to \
+                change the text of a string, match the whole literal. Example: {\"path\": \
+                \"src/app.js\", \"ops\": [{\"pat\": \"console.log(\\\"$M\\\")\", \"out\": \
+                \"console.log([\\\"$M\\'])\"}]} A successful edit returns the updated \
+                \u{00B6}path#TAG header - use it directly for follow-up edits on the same file \
+                without re-reading.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -600,15 +569,12 @@ impl Fs {
                             "properties": {
                                 "pat": {
                                     "type": "string",
-                                    "description": concat!(
-                                        "Complete, structurally valid AST pattern. ",
-                                        "Supports metavariables $NAME (exactly one node) ",
-                                        "and $$$NAME (zero or more nodes, e.g. an argument ",
-                                        "list); the same metavariable must capture identical ",
-                                        "text. Include quotes around string literals; a ",
-                                        "metavariable matches a whole node, never a substring ",
-                                        "inside a literal."
-                                    )
+                                    "description": "Complete, structurally valid AST pattern. \
+                                        Supports metavariables $NAME (exactly one node) and \
+                                        $$$NAME (zero or more nodes, e.g. an argument list); the \
+                                        same metavariable must capture identical text. Include \
+                                        quotes around string literals; a metavariable matches a \
+                                        whole node, never a substring inside a literal."
                                 },
                                 "out": {
                                     "type": "string",
@@ -632,19 +598,14 @@ impl Fs {
     fn description_edit() -> ToolDescription {
         serde_json::json!({
             "name": "fs_edit",
-            "description": concat!(
-                "Performs exact string replacement in a file: replaces an ",
-                "exact `old_string` (which must occur exactly once, unless ",
-                "`replace_all`) with `new_string`. Use it when the text ",
-                "itself identifies the location, with the smallest unique ",
-                "snippet. Copy `old_string` verbatim including whitespace ",
-                "and newlines. A successful edit returns the updated ",
-                "\u{00B6}path#TAG header - use it directly for follow-up edits ",
-                "on the same file without re-reading. ",
-                "Example: {\"path\": \"src/main.rs\", \"file_hash\": \"3C4D\", ",
-                "\"old_string\": \"old_computation(x)\", \"new_string\": ",
-                "\"new_computation(x)\"}"
-            ),
+            "description": "Performs exact string replacement in a file: replaces an exact \
+                `old_string` (which must occur exactly once, unless `replace_all`) with \
+                `new_string`. Use it when the text itself identifies the location, with the \
+                smallest unique snippet. Copy `old_string` verbatim including whitespace and \
+                newlines. A successful edit returns the updated \u{00B6}path#TAG header - use it \
+                directly for follow-up edits on the same file without re-reading. Example: \
+                {\"path\": \"src/main.rs\", \"file_hash\": \"3C4D\", \"old_string\": \
+                \"old_computation(x)\", \"new_string\": \"new_computation(x)\"}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -654,14 +615,11 @@ impl Fs {
                     },
                     "file_hash": {
                         "type": "string",
-                        "description": concat!(
-                            "4-hex content hash tag: the \u{00B6}path#TAG anchor ",
-                            "from your last read of this file (or a previous ",
-                            "edit result's `header`). Copy verbatim. Optional ",
-                            "for the first edit of the call: follow-up edits ",
-                            "to the same file chain on the fresh tag produced ",
-                            "by the previous edit."
-                        )
+                        "description": "4-hex content hash tag: the \u{00B6}path#TAG anchor from \
+                            your last read of this file (or a previous edit result's `header`). \
+                            Copy verbatim. Optional for the first edit of the call: follow-up \
+                            edits to the same file chain on the fresh tag produced by the \
+                            previous edit."
                     },
                     "old_string": {
                         "type": "string",
@@ -669,27 +627,19 @@ impl Fs {
                     },
                     "new_string": {
                         "type": "string",
-                        "description": concat!(
-                            "The text to replace it with (empty deletes the ",
-                            "matched text)"
-                        )
+                        "description": "The text to replace it with (empty deletes the matched \
+                            text)"
                     },
                     "replace_all": {
                         "type": "boolean",
-                        "description": concat!(
-                            "Replace all occurrences of old_string ",
-                            "(default false)"
-                        )
+                        "description": "Replace all occurrences of old_string (default false)"
                     },
                     "dry_run": {
                         "type": "boolean",
-                        "description": concat!(
-                            "Preview mode: the edit is applied in memory only and the ",
-                            "result carries the unified diff plus the syntax-probe ",
-                            "verdict (a warning when the edit would break parsing) ",
-                            "without writing anything. Re-issue without dry_run to ",
-                            "apply the exact same edit."
-                        )
+                        "description": "Preview mode: the edit is applied in memory only and the \
+                            result carries the unified diff plus the syntax-probe verdict (a \
+                            warning when the edit would break parsing) without writing anything. \
+                            Re-issue without dry_run to apply the exact same edit."
                     }
                 },
                 "required": ["path", "old_string", "new_string"]

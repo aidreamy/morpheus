@@ -266,17 +266,14 @@ impl Computer {
             description_sequence: sequence::description(),
             description_apps: serde_json::json!({
                 "name": "computer_apps",
-                "description": concat!(
-                    "List running desktop applications visible to the OS accessibility ",
-                    "tree, with their PIDs and which one is in the foreground. Call ",
-                    "this first to find the `name` or `pid` to pass to computer_snapshot ",
-                    "and computer_act.",
-                    "\n\nWith target \"focused\" (default \"all\") it instead reports the ",
-                    "FOREGROUND application and the element inside it that currently ",
-                    "holds keyboard focus (role, name, current value, role path) - the ",
-                    "cheap focus check before keyboard input. Prefer computer_sequence ",
-                    "to scope keyboard input to an expected focused element."
-                ),
+                "description": "List running desktop applications visible to the OS accessibility \
+                    tree, with their PIDs and which one is in the foreground. Call this first to \
+                    find the `name` or `pid` to pass to computer_snapshot and computer_act.\n\n\
+                    With target \"focused\" (default \"all\") it instead reports the FOREGROUND \
+                    application and the element inside it that currently holds keyboard focus \
+                    (role, name, current value, role path) - the cheap focus check before \
+                    keyboard input. Prefer computer_sequence to scope keyboard input to an \
+                    expected focused element.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -296,31 +293,25 @@ impl Computer {
             }),
             description_snapshot: serde_json::json!({
                 "name": "computer_snapshot",
-                "description": concat!(
-                    "Capture the accessibility tree of a desktop application as a ",
-                    "compact outline (role, name, value and state flags of every ",
-                    "element). Prefer ",
-                    "this over a screenshot when you need structure: names and roles ",
-                    "are exact. Prefer an observed target using the result's observation_id ",
-                    "and the element_id printed on the target line. ",
-                    "Each line carries the element's current state as plain tokens - ",
-                    "disabled, hidden, focused, checked/unchecked/mixed, selected, ",
-                    "expanded/collapsed, editable, busy, modal, required, active - so a ",
-                    "disabled or hidden control, an open modal dialog (clicks outside it ",
-                    "are ignored) or a required-but-empty field is visible BEFORE you ",
-                    "try to act on it. Lines also carry `description=` (tooltip/help, ",
-                    "often the only way to tell two same-named controls apart), ",
-                    "`stable_id=` (a selector attribute that survives UI changes) and ",
-                    "`actions=[…]` (the exact verbs the element accepts). A line reading ",
-                    "`… children not read (depth limit)` means the subtree was CUT, not ",
-                    "empty: raise max_depth. Optionally snapshot only the subtree ",
-                    "matching a CSS-like selector; that match auto-waits up to ",
-                    "`timeout_ms` instead of failing on the first try.",
-                    "\n\nSelector patterns: `button`, `button[name='OK']`, ",
-                    "`text_field[name^='Search']`, `text_field[name*='email']`, ",
-                    "`group > button` (direct child), `window button` (descendant), ",
-                    "`button:nth(2)`."
-                ),
+                "description": "Capture the accessibility tree of a desktop application as a \
+                    compact outline (role, name, value and state flags of every element). Prefer \
+                    this over a screenshot when you need structure: names and roles are exact. \
+                    Prefer an observed target using the result's observation_id and the \
+                    element_id printed on the target line. Each line carries the element's \
+                    current state as plain tokens - disabled, hidden, focused, \
+                    checked/unchecked/mixed, selected, expanded/collapsed, editable, busy, modal, \
+                    required, active - so a disabled or hidden control, an open modal dialog \
+                    (clicks outside it are ignored) or a required-but-empty field is visible \
+                    BEFORE you try to act on it. Lines also carry `description=` (tooltip/help, \
+                    often the only way to tell two same-named controls apart), `stable_id=` (a \
+                    selector attribute that survives UI changes) and `actions=[…]` (the exact \
+                    verbs the element accepts). A line reading `… children not read (depth \
+                    limit)` means the subtree was CUT, not empty: raise max_depth. Optionally \
+                    snapshot only the subtree matching a CSS-like selector; that match auto-waits \
+                    up to `timeout_ms` instead of failing on the first try.\n\n\
+                    Selector patterns: `button`, `button[name='OK']`, \
+                    `text_field[name^='Search']`, `text_field[name*='email']`, `group > button` \
+                    (direct child), `window button` (descendant), `button:nth(2)`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -388,43 +379,39 @@ impl Computer {
             }),
             description_wait: serde_json::json!({
                 "name": "computer_wait",
-                "description": concat!(
-                    "Block until an element of a desktop application reaches a state, ",
-                    "until its VALUE matches, or until the app RAISES AN EVENT - or ",
-                    "time out with a diagnosis of the LAST OBSERVED state. Replaces ",
-                    "poll-loops (computer_snapshot → check → computer_snapshot …, each a ",
-                    "full round trip): 'wait for the export to finish, then snapshot' is ",
-                    "ONE call before the snapshot instead of N.",
-                    "\n\ncomputer_act already auto-waits an element to be visible+enabled ",
-                    "before acting - use computer_wait for the OTHER directions: waiting ",
-                    "for things to DISAPPEAR (state \"detached\" - a dialog closed, a ",
-                    "spinner went away; tolerates the element never having existed), to ",
-                    "ENABLE later (\"enabled\"), to CLOSE (\"hidden\"), or to gain/lose ",
-                    "keyboard focus (\"focused\"/\"unfocused\").",
-                    "\n\nThree element conditions need no state flag: `value`/`value_contains` ",
-                    "block until the element's value equals or contains a string - ",
-                    "value='100%' for a progress bar, value_contains='Done' for a status ",
-                    "label that may word differently across runs - and ",
-                    "`numeric_value_gte` blocks until a slider/spinner/progress bar ",
-                    "reaches a number (numeric_value_gte=100 for a 0..100 bar). The ",
-                    "target may also be a SHELL SURFACE (`surface`) instead of an ",
-                    "application, which is how you wait for a menu bar item, a flyout ",
-                    "or a tray item to appear.",
-                    "\n\nWith `event` instead of `selector` the wait is app-scoped and ",
-                    "blocks until the platform accessibility stream raises the event: ",
-                    "window_opened/window_closed/window_activated/window_deactivated, ",
-                    "focus_changed, value_changed, text_changed, name_changed, ",
-                    "state_changed (any flag), structure_changed, selection_changed, ",
-                    "menu_opened, menu_closed, announcement (a live-region alert; no ",
-                    "text payload - re-query the nearby alert element). The output names the kind and ",
-                    "reports the event's target element (role, name, value) so you can ",
-                    "act on it immediately. Platform support varies - e.g. window ",
-                    "activate/deactivate events are NOT emitted on Windows.",
-                    "\n\nRead-only: no input is sent and nothing moves, so this tool is ",
-                    "allowed in every mode. On timeout the error names the condition and ",
-                    "the last observed state - decide the next move from that instead of ",
-                    "probing again."
-                ),
+                "description": "Block until an element of a desktop application reaches a state, \
+                    until its VALUE matches, or until the app RAISES AN EVENT - or time out with \
+                    a diagnosis of the LAST OBSERVED state. Replaces poll-loops \
+                    (computer_snapshot → check → computer_snapshot …, each a full round trip): \
+                    'wait for the export to finish, then snapshot' is ONE call before the \
+                    snapshot instead of N.\n\n\
+                    computer_act already auto-waits an element to be visible+enabled before \
+                    acting - use computer_wait for the OTHER directions: waiting for things to \
+                    DISAPPEAR (state \"detached\" - a dialog closed, a spinner went away; \
+                    tolerates the element never having existed), to ENABLE later (\"enabled\"), \
+                    to CLOSE (\"hidden\"), or to gain/lose keyboard focus \
+                    (\"focused\"/\"unfocused\").\n\n\
+                    Three element conditions need no state flag: `value`/`value_contains` block \
+                    until the element's value equals or contains a string - value='100%' for a \
+                    progress bar, value_contains='Done' for a status label that may word \
+                    differently across runs - and `numeric_value_gte` blocks until a \
+                    slider/spinner/progress bar reaches a number (numeric_value_gte=100 for a \
+                    0..100 bar). The target may also be a SHELL SURFACE (`surface`) instead of an \
+                    application, which is how you wait for a menu bar item, a flyout or a tray \
+                    item to appear.\n\n\
+                    With `event` instead of `selector` the wait is app-scoped and blocks until \
+                    the platform accessibility stream raises the event: \
+                    window_opened/window_closed/window_activated/window_deactivated, \
+                    focus_changed, value_changed, text_changed, name_changed, state_changed (any \
+                    flag), structure_changed, selection_changed, menu_opened, menu_closed, \
+                    announcement (a live-region alert; no text payload - re-query the nearby \
+                    alert element). The output names the kind and reports the event's target \
+                    element (role, name, value) so you can act on it immediately. Platform \
+                    support varies - e.g. window activate/deactivate events are NOT emitted on \
+                    Windows.\n\n\
+                    Read-only: no input is sent and nothing moves, so this tool is allowed in \
+                    every mode. On timeout the error names the condition and the last observed \
+                    state - decide the next move from that instead of probing again.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -525,40 +512,35 @@ impl Computer {
             }),
             description_screenshot: serde_json::json!({
                 "name": "computer_screenshot",
-                "description": concat!(
-                    "If observation_id is returned, use it with the legend's element_id ",
-                    "for annotated screenshots, or with image_x and image_y from the ",
-                    "delivered image for plain screenshots. Plain image points are scoped ",
-                    "to the window or surface seen during capture.\n\n",
-                    "Capture the screen and return it as an image you can see. Use when visual ",
-                    "layout matters; use computer_snapshot when you need exact element ",
-                    "structure.",
-                    "\n\nThree capture forms (exactly one): full display (omit every ",
-                    "argument); `region` = [x, y, width, height] in desktop pixels; ",
-                    "element capture = a ROOT together with a CSS-like `selector` ",
-                    "(pixels under the element's current bounds; occluded elements ",
-                    "are NOT raised first) - the root is `app`, `pid` or `surface` ",
-                    "(an OS shell surface: menu_bar, status_items, taskbar, panel, ",
-                    "dock, desktop, or a flyout open right now). Oversized captures ",
-                    "are downscaled ",
-                    "to `max_width` (default 1568); the output reports the DELIVERED ",
-                    "image's dimensions, its desktop-space origin, and the desktop scale ",
-                    "- map an image coordinate back to the screen as ",
-                    "desktop = desktop_origin + image_coord * desktop_scale.",
-                    "\n\nWith `annotate: true` the capture becomes SELECTOR-GROUNDED: every ",
-                    "element of the app matching `selector` (default \"*\" = all) gets a ",
-                    "labeled box drawn on the image, and the result carries a legend ",
-                    "mapping each tag (`B7`) back to a round-trippable selector ",
-                    "(`*:nth(7)`) you pass straight to computer_act - visual grounding ",
-                    "without pixel coordinates. Requires `app` or `pid` (annotation groups ",
-                    "must be application-scoped) and captures the full display; omissions ",
-                    "and truncation (>100 matches) are reported - narrow the selector when ",
-                    "truncated. Selectors must be single clauses: comma alternations ",
-                    "(`\"button, link\"`) are rejected - pass one selector per intent.",
-                    "\n\nWith `save_path` (absolute path) the PNG bytes are ALSO written ",
-                    "to disk - parent directories are created as needed and the output ",
-                    "echoes `saved_to` - while the image still travels inline as usual."
-                ),
+                "description": "If observation_id is returned, use it with the legend's \
+                    element_id for annotated screenshots, or with image_x and image_y from the \
+                    delivered image for plain screenshots. Plain image points are scoped to the \
+                    window or surface seen during capture.\n\n\
+                    Capture the screen and return it as an image you can see. Use when visual \
+                    layout matters; use computer_snapshot when you need exact element \
+                    structure.\n\n\
+                    Three capture forms (exactly one): full display (omit every argument); \
+                    `region` = [x, y, width, height] in desktop pixels; element capture = a ROOT \
+                    together with a CSS-like `selector` (pixels under the element's current \
+                    bounds; occluded elements are NOT raised first) - the root is `app`, `pid` or \
+                    `surface` (an OS shell surface: menu_bar, status_items, taskbar, panel, dock, \
+                    desktop, or a flyout open right now). Oversized captures are downscaled to \
+                    `max_width` (default 1568); the output reports the DELIVERED image's \
+                    dimensions, its desktop-space origin, and the desktop scale - map an image \
+                    coordinate back to the screen as desktop = desktop_origin + image_coord * \
+                    desktop_scale.\n\n\
+                    With `annotate: true` the capture becomes SELECTOR-GROUNDED: every element of \
+                    the app matching `selector` (default \"*\" = all) gets a labeled box drawn on \
+                    the image, and the result carries a legend mapping each tag (`B7`) back to a \
+                    round-trippable selector (`*:nth(7)`) you pass straight to computer_act - \
+                    visual grounding without pixel coordinates. Requires `app` or `pid` \
+                    (annotation groups must be application-scoped) and captures the full display; \
+                    omissions and truncation (>100 matches) are reported - narrow the selector \
+                    when truncated. Selectors must be single clauses: comma alternations \
+                    (`\"button, link\"`) are rejected - pass one selector per intent.\n\n\
+                    With `save_path` (absolute path) the PNG bytes are ALSO written to disk - \
+                    parent directories are created as needed and the output echoes `saved_to` - \
+                    while the image still travels inline as usual.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -664,59 +646,51 @@ impl Computer {
             }),
             description_act: serde_json::json!({
                 "name": "computer_act",
-                "description": concat!(
-                    "Prefer observed from computer_snapshot or an annotated screenshot ",
-                    "using the observation_id and target element_id returned together. ",
-                    "The live context must still identify the same target. Refresh the observation ",
-                    "if the tool reports a stale or ambiguous target.\n\n",
-                    "Add guard to an observed step for local recovery or effect checks. ",
-                    "precondition is a required window-scoped selector state or exact value. ",
-                    "expect is a list of alternative outcomes. For Save, include a unique ",
-                    "durable record and set scope to an observed element in the document ",
-                    "window when Save is in a modal. An already met outcome skips dispatch. ",
-                    "reopen names a separate element_id from the same observation and ",
-                    "window plus a known reversible press, expand or show_menu. It is ",
-                    "attempted once if the primary target disappears. timeout_ms budgets ",
-                    "the whole guarded step. Keyboard input after a guarded action requires ",
-                    "the observed target to hold focus. A stopped_at result includes the step status ",
-                    "and can include a fresh subtree. Inspect an uncertain effect before ",
-                    "trying the action again.\n\n",
-                    "Act on a desktop element AND type as ONE pipeline. A call is a ",
-                    "STEP - either a SEMANTIC action on the element matched by ",
-                    "`selector` (press/toggle/select/set_value/..., auto-waiting for ",
-                    "the element to become visible and enabled), a keyboard action ",
-                    "(`key` or `text`), or a `wait` pause - and a step may chain the ",
-                    "NEXT step via `then`: all steps run sequentially in this ONE call ",
-                    "with shell `&&` semantics, each only if the previous succeeded, ",
-                    "and the first failure aborts reporting the exact failing step ",
-                    "plus everything that completed (max 8 steps).",
-                    "\n\nThe pipeline skeleton (`then` → `then` → `wait`) is IDENTICAL ",
-                    "to computer_control's - the model learns the shape once; only the ",
-                    "step kinds differ (semantic actions here, pointer actions there). ",
-                    "Typical flow: computer_apps → computer_snapshot (find role+name) → ",
-                    "computer_act. Value actions need payloads: `set_value`/",
-                    "`type_text`/`perform_action` need `value`, `set_numeric_value` ",
-                    "needs `numeric_value`, `select_text` needs `range: [start, end]` ",
-                    "(0-based). A `wait` step (standalone, millisecond cap 10 s) lets ",
-                    "the app settle between steps. A `hold` step presses keys down and ",
-                    "LEAVES them down (persistent key state across steps and calls), ",
-                    "and a `release` step puts them back up - for apps that behave ",
-                    "differently while a modifier or key is held. A semantic `press` ",
-                    "focuses the ",
-                    "target on many toolkits but NOT reliably on every one - the one ",
-                    "mechanism that always moves OS keyboard focus is a real click, ",
-                    "which is computer_control's job: if chained typing keeps missing ",
-                    "the field, click the field element there instead. `type_text` ",
-                    "inserts at the caret of the target (it focuses the target first) ",
-                    "while `set_value` REPLACES the whole value - use `set_value` to ",
-                    "overwrite a field, `type_text` to append. In Build mode ",
-                    "chains containing an element step ask for approval; keyboard ",
-                    "steps with no element step in the chain are denied (the approval ",
-                    "dialog hands focus to the TUI).",
-                    "\n\nLegacy selector actions report the target's state and keyboard ",
-                    "focus after dispatch. A selector with several matches requires nth ",
-                    "or a narrower selector."
-                ),
+                "description": "Prefer observed from computer_snapshot or an annotated screenshot \
+                    using the observation_id and target element_id returned together. The live \
+                    context must still identify the same target. Refresh the observation if the \
+                    tool reports a stale or ambiguous target.\n\n\
+                    Add guard to an observed step for local recovery or effect checks. \
+                    precondition is a required window-scoped selector state or exact value. \
+                    expect is a list of alternative outcomes. For Save, include a unique durable \
+                    record and set scope to an observed element in the document window when Save \
+                    is in a modal. An already met outcome skips dispatch. reopen names a separate \
+                    element_id from the same observation and window plus a known reversible \
+                    press, expand or show_menu. It is attempted once if the primary target \
+                    disappears. timeout_ms budgets the whole guarded step. Keyboard input after a \
+                    guarded action requires the observed target to hold focus. A stopped_at \
+                    result includes the step status and can include a fresh subtree. Inspect an \
+                    uncertain effect before trying the action again.\n\n\
+                    Act on a desktop element AND type as ONE pipeline. A call is a STEP - either \
+                    a SEMANTIC action on the element matched by `selector` \
+                    (press/toggle/select/set_value/..., auto-waiting for the element to become \
+                    visible and enabled), a keyboard action (`key` or `text`), or a `wait` pause \
+                    - and a step may chain the NEXT step via `then`: all steps run sequentially \
+                    in this ONE call with shell `&&` semantics, each only if the previous \
+                    succeeded, and the first failure aborts reporting the exact failing step plus \
+                    everything that completed (max 8 steps).\n\n\
+                    The pipeline skeleton (`then` → `then` → `wait`) is IDENTICAL to \
+                    computer_control's - the model learns the shape once; only the step kinds \
+                    differ (semantic actions here, pointer actions there). Typical flow: \
+                    computer_apps → computer_snapshot (find role+name) → computer_act. Value \
+                    actions need payloads: `set_value`/`type_text`/`perform_action` need `value`, \
+                    `set_numeric_value` needs `numeric_value`, `select_text` needs `range: \
+                    [start, end]` (0-based). A `wait` step (standalone, millisecond cap 10 s) \
+                    lets the app settle between steps. A `hold` step presses keys down and LEAVES \
+                    them down (persistent key state across steps and calls), and a `release` step \
+                    puts them back up - for apps that behave differently while a modifier or key \
+                    is held. A semantic `press` focuses the target on many toolkits but NOT \
+                    reliably on every one - the one mechanism that always moves OS keyboard focus \
+                    is a real click, which is computer_control's job: if chained typing keeps \
+                    missing the field, click the field element there instead. `type_text` inserts \
+                    at the caret of the target (it focuses the target first) while `set_value` \
+                    REPLACES the whole value - use `set_value` to overwrite a field, `type_text` \
+                    to append. In Build mode chains containing an element step ask for approval; \
+                    keyboard steps with no element step in the chain are denied (the approval \
+                    dialog hands focus to the TUI).\n\n\
+                    Legacy selector actions report the target's state and keyboard focus after \
+                    dispatch. A selector with several matches requires nth or a narrower \
+                    selector.",
                 "inputSchema": {
                     "type": "object",
                     "$defs": {
@@ -950,52 +924,46 @@ impl Computer {
             }),
             description_control: serde_json::json!({
                 "name": "computer_control",
-                "description": concat!(
-                    "Prefer observed with observation_id and element_id from a snapshot ",
-                    "or annotated screenshot. For a plain screenshot, pass its ",
-                    "observation_id with image_x and image_y from the delivered image. ",
-                    "Observed pointer input requires a verified native window at the point. ",
-                    "If that region changed, the step stops before input and may return ",
-                    "a fresh crop. Observed targets support click, double_click, ",
-                    "right_click, move, scroll and down.\n\n",
-                    "Control the desktop: pointer AND keyboard as ONE pipeline. A call ",
-                    "is a STEP - either a pointer action (`action`, default `click`, with ",
-                    "a target) or a keyboard action (`key` or `text`) - and a step may ",
-                    "chain the NEXT step via `then`: all steps run sequentially in this ",
-                    "ONE call with shell `&&` semantics, each only if the previous ",
-                    "succeeded, and the first failure aborts reporting the exact failing ",
-                    "step plus everything that completed (max 8 steps).",
-                    "\n\nTargeting is PER STEP (every step may carry `app`/`pid`/`surface` + ",
-                    "`selector`). Two pointer target forms: ELEMENT form (preferred) - ",
-                    "the point resolves from the element's CURRENT bounds at dispatch ",
-                    "time, never stale; COORDINATE form - x/y from a computer_screenshot ",
-                    "mapped as desktop = desktop_origin + image_coord * desktop_scale, ",
-                    "ONLY when the target has no accessibility node. A real click on an ",
-                    "element MOVES OS KEYBOARD FOCUS to it - the one mechanism that ",
-                    "works on every toolkit - so the canonical pattern for typing into a ",
-                    "field is: click the field element, `then` `text`, `then` `key` ",
-                    "enter. Keyboard steps (`key`/`text`) always type into whatever ",
-                    "holds focus NOW and reject pointer fields.",
-                    "\n\nClick actions accept `count` (2 = double-click) and `held` ",
-                    "modifiers (ctrl+click = held [\"ctrl\"] + click); key + held = ",
-                    "chord (key `a` + held [\"ctrl\"] = select all; keys are lowercase - ",
-                    "for uppercase hold `shift`); `text` types literal text supported by the ",
-                    "keyboard layout and rejects `held`. Use computer_sequence with a ",
-                    "focused target and conditions for workflows that depend on UI transitions. ",
-                    "A standalone `wait` pauses for up to 10 seconds. `action: drag` moves the pressed button from the ",
-                    "start to the end point over `duration_ms` (default 150, range 50–10000) - ",
-                    "endpoints must share the form: x/y + x2/y2, or selector + ",
-                    "to_selector. `action: up` needs no target. A `hold` step presses ",
-                    "keys down across steps for gestures such as ctrl+click. Release ",
-                    "the keys with a standalone `release` step or `release: [\"all\"]`. ",
-                    "Prefer computer_act for accessible targets and computer_sequence ",
-                    "when the result depends on focus or other conditions. The `after:` ",
-                    "line reports the affected target and foreground app when available. A selector ",
-                    "that matches several elements requires `nth` or a narrower selector. In Build ",
-                    "mode the element form asks for approval; the ",
-                    "coordinate form is denied (coordinates go stale when the approval ",
-                    "dialog moves the pointer)."
-                ),
+                "description": "Prefer observed with observation_id and element_id from a \
+                    snapshot or annotated screenshot. For a plain screenshot, pass its \
+                    observation_id with image_x and image_y from the delivered image. Observed \
+                    pointer input requires a verified native window at the point. If that region \
+                    changed, the step stops before input and may return a fresh crop. Observed \
+                    targets support click, double_click, right_click, move, scroll and down.\n\n\
+                    Control the desktop: pointer AND keyboard as ONE pipeline. A call is a STEP - \
+                    either a pointer action (`action`, default `click`, with a target) or a \
+                    keyboard action (`key` or `text`) - and a step may chain the NEXT step via \
+                    `then`: all steps run sequentially in this ONE call with shell `&&` \
+                    semantics, each only if the previous succeeded, and the first failure aborts \
+                    reporting the exact failing step plus everything that completed (max 8 \
+                    steps).\n\n\
+                    Targeting is PER STEP (every step may carry `app`/`pid`/`surface` + \
+                    `selector`). Two pointer target forms: ELEMENT form (preferred) - the point \
+                    resolves from the element's CURRENT bounds at dispatch time, never stale; \
+                    COORDINATE form - x/y from a computer_screenshot mapped as desktop = \
+                    desktop_origin + image_coord * desktop_scale, ONLY when the target has no \
+                    accessibility node. A real click on an element MOVES OS KEYBOARD FOCUS to it \
+                    - the one mechanism that works on every toolkit - so the canonical pattern \
+                    for typing into a field is: click the field element, `then` `text`, `then` \
+                    `key` enter. Keyboard steps (`key`/`text`) always type into whatever holds \
+                    focus NOW and reject pointer fields.\n\n\
+                    Click actions accept `count` (2 = double-click) and `held` modifiers \
+                    (ctrl+click = held [\"ctrl\"] + click); key + held = chord (key `a` + held \
+                    [\"ctrl\"] = select all; keys are lowercase - for uppercase hold `shift`); \
+                    `text` types literal text supported by the keyboard layout and rejects \
+                    `held`. Use computer_sequence with a focused target and conditions for \
+                    workflows that depend on UI transitions. A standalone `wait` pauses for up to \
+                    10 seconds. `action: drag` moves the pressed button from the start to the end \
+                    point over `duration_ms` (default 150, range 50–10000) - endpoints must share \
+                    the form: x/y + x2/y2, or selector + to_selector. `action: up` needs no \
+                    target. A `hold` step presses keys down across steps for gestures such as \
+                    ctrl+click. Release the keys with a standalone `release` step or `release: \
+                    [\"all\"]`. Prefer computer_act for accessible targets and computer_sequence \
+                    when the result depends on focus or other conditions. The `after:` line \
+                    reports the affected target and foreground app when available. A selector \
+                    that matches several elements requires `nth` or a narrower selector. In Build \
+                    mode the element form asks for approval; the coordinate form is denied \
+                    (coordinates go stale when the approval dialog moves the pointer).",
                 "inputSchema": {
                     "type": "object",
                     "$defs": {
@@ -1253,28 +1221,23 @@ impl Computer {
             }),
             description_windows: serde_json::json!({
                 "name": "computer_windows",
-                "description": concat!(
-                    "List the WINDOWS of one desktop application - role, title, bounds ",
-                    "(x, y, width, height), active/minimized/maximized/fullscreen - or ",
-                    "MANAGE one of them. computer_apps tells you WHICH apps exist; this ",
-                    "tells you which of their windows are open and where they sit. With ",
-                    "no `action` the output lists every window of the app (useful when ",
-                    "a dialog hides behind the main window, or before `close`, which ",
-                    "needs a specific target).",
-                    "\n\nWith `action` the target window changes state: minimize, ",
-                    "maximize, enter_fullscreen, restore, close, move (needs `x`+`y` - ",
-                    "the new top-left corner in desktop pixels) or resize (needs ",
-                    "`width`+`height`). The target is the window matched by ",
-                    "`selector` (e.g. \"window[name='Settings']\"); without `selector` ",
-                    "the FIRST listed window is acted on - pass `selector` when the ",
-                    "app has more than one window. The output shows the window's ",
-                    "geometry AFTER the move/resize.",
-                    "\n\nWindow management support varies by platform - e.g. Linux ",
-                    "AT-SPI cannot move or resize windows; the action then errors and ",
-                    "the fallback is driving the app's own window controls (maximize ",
-                    "button via computer_act, close via its close button or the ",
-                    "window's `close` action)."
-                ),
+                "description": "List the WINDOWS of one desktop application - role, title, bounds \
+                    (x, y, width, height), active/minimized/maximized/fullscreen - or MANAGE one \
+                    of them. computer_apps tells you WHICH apps exist; this tells you which of \
+                    their windows are open and where they sit. With no `action` the output lists \
+                    every window of the app (useful when a dialog hides behind the main window, \
+                    or before `close`, which needs a specific target).\n\n\
+                    With `action` the target window changes state: minimize, maximize, \
+                    enter_fullscreen, restore, close, move (needs `x`+`y` - the new top-left \
+                    corner in desktop pixels) or resize (needs `width`+`height`). The target is \
+                    the window matched by `selector` (e.g. \"window[name='Settings']\"); without \
+                    `selector` the FIRST listed window is acted on - pass `selector` when the app \
+                    has more than one window. The output shows the window's geometry AFTER the \
+                    move/resize.\n\n\
+                    Window management support varies by platform - e.g. Linux AT-SPI cannot move \
+                    or resize windows; the action then errors and the fallback is driving the \
+                    app's own window controls (maximize button via computer_act, close via its \
+                    close button or the window's `close` action).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

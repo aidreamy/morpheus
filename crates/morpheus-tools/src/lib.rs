@@ -53,18 +53,16 @@ pub mod web;
 /// Structure: `{ "name": string, "description": string, "inputSchema": { ... } }`
 pub type ToolDescription = serde_json::Value;
 
-pub const TOOL_FORMAT: &str = concat!(
-    "## Tool format\n",
-    "To call a tool, respond with a JSON object:\n",
-    "{\"name\": \"tool_name\", \"arguments\": { ... }}\n\n",
-    "Warning: Do not wrap tool calls in a code block or any markdown formatting. Emit the tool call as raw, unformatted JSON only - no backticks, no language tags, no surrounding text.\n\n",
-    "INCORRECT (do not do this):\n",
-    "```json\n",
-    "    {\"name\": \"tool_name\", \"arguments\": {...}}\n",
-    "```\n\n",
-    "CORRECT:",
-    "{\"name\": \"tool_name\", \"arguments\": {...}}\n"
-);
+pub const TOOL_FORMAT: &str = "## Tool format\n\
+    To call a tool, respond with a JSON object:\n\
+    {\"name\": \"tool_name\", \"arguments\": { ... }}\n\n\
+    Warning: Do not wrap tool calls in a code block or any markdown formatting. Emit the tool \
+    call as raw, unformatted JSON only - no backticks, no language tags, no surrounding text.\n\n\
+    INCORRECT (do not do this):\n\
+    ```json\n    \
+    {\"name\": \"tool_name\", \"arguments\": {...}}\n\
+    ```\n\n\
+    CORRECT:{\"name\": \"tool_name\", \"arguments\": {...}}\n";
 
 /// Native function-calling instruction for providers that MUST use their
 /// structured tool mechanism instead of inline JSON text.
@@ -76,13 +74,11 @@ pub const TOOL_FORMAT: &str = concat!(
 /// fragments (`}`) plus reasoning text leak to the user. The harness selects
 /// this variant when the active provider is Gemini (OpenAI/Claude ignore the
 /// inline instruction and use their native mechanism regardless).
-pub const TOOL_FORMAT_NATIVE: &str = concat!(
-    "## Tool format\n",
-    "You call tools using the NATIVE function calling mechanism: the platform \n",
-    "exposes each tool as a structured functionCall and delivers the result \n",
-    "after you invoke it. NEVER write a tool call as JSON inside your text \n",
-    "response - no {\"name\": ..., \"arguments\": ...} objects in prose, code \n",
-    "blocks or anywhere else. Text output is reserved for answering the user. \n",
-    "When you need a tool, invoke it as a native function call; the platform \n",
-    "handles the rest.\n"
-);
+pub const TOOL_FORMAT_NATIVE: &str = "## Tool format\n\
+    You call tools using the NATIVE function calling mechanism: the platform \n\
+    exposes each tool as a structured functionCall and delivers the result \n\
+    after you invoke it. NEVER write a tool call as JSON inside your text \n\
+    response - no {\"name\": ..., \"arguments\": ...} objects in prose, code \n\
+    blocks or anywhere else. Text output is reserved for answering the user. \n\
+    When you need a tool, invoke it as a native function call; the platform \n\
+    handles the rest.\n";

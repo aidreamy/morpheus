@@ -126,29 +126,22 @@ impl Find {
             format: None,
             description_glob: serde_json::json!({
                 "name": "find_glob",
-                "description": concat!(
-                    "Find files and directories matching a glob pattern. ",
-                    "Search one or more roots in a single call: `paths` (array) ",
-                    "overrides `path`; each entry is a root, glob, or literal ",
-                    "file/directory (e.g. \"src/**/*.rs\", \"*.rs\", or \"src\"). ",
-                    "Literal directories are searched recursively; a bare glob (no ",
-                    "directory prefix) is matched recursively across its root; a ",
-                    "glob WITH a directory prefix (\"src/*.rs\") stays scoped to ",
-                    "that directory (shallow). Missing targets are skipped with a ",
-                    "warning. Zero matches are marked `useless` with a `note` ",
-                    "(adjust the pattern or scope, do not retry blindly). A ",
-                    "timeout returns the partial results with `timed_out: true` - ",
-                    "an empty timed-out result is an INCOMPLETE scan, NOT proof of ",
-                    "absence; scope to a deeper directory instead of retrying. ",
-                    "Results are capped at 200 by default; the optional ",
-                    "`max_results` only LOWERS that cap (a value above 200 ",
-                    "is clamped to 200). ",
-                    "When the cap cuts the list, `limit_reached: true` means more ",
-                    "entries may exist. `format` renders the `formatted` ",
-                    "field as \"flat\", \"grouped\" (per-directory headers), or ",
-                    "\"tree\" (indented). Each entry carries path, file type, ",
-                    "size, and modification time."
-                ),
+                "description": "Find files and directories matching a glob pattern. Search one or \
+                    more roots in a single call: `paths` (array) overrides `path`; each entry is \
+                    a root, glob, or literal file/directory (e.g. \"src/**/*.rs\", \"*.rs\", or \
+                    \"src\"). Literal directories are searched recursively; a bare glob (no \
+                    directory prefix) is matched recursively across its root; a glob WITH a \
+                    directory prefix (\"src/*.rs\") stays scoped to that directory (shallow). \
+                    Missing targets are skipped with a warning. Zero matches are marked `useless` \
+                    with a `note` (adjust the pattern or scope, do not retry blindly). A timeout \
+                    returns the partial results with `timed_out: true` - an empty timed-out \
+                    result is an INCOMPLETE scan, NOT proof of absence; scope to a deeper \
+                    directory instead of retrying. Results are capped at 200 by default; the \
+                    optional `max_results` only LOWERS that cap (a value above 200 is clamped to \
+                    200). When the cap cuts the list, `limit_reached: true` means more entries \
+                    may exist. `format` renders the `formatted` field as \"flat\", \"grouped\" \
+                    (per-directory headers), or \"tree\" (indented). Each entry carries path, \
+                    file type, size, and modification time.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -204,31 +197,26 @@ impl Find {
             }),
             description_grep: serde_json::json!({
                 "name": "find_grep",
-                "description": concat!(
-                    "Search file content for lines matching a regex pattern. ",
-                    "Multi-file searches surface at most 20 distinct files per call ",
-                    "(per-file match cap 20); a single-file scope surfaces up to 200 ",
-                    "matches. When more files matched, `file_limit_reached` is true and ",
-                    "`note` suggests paginating with `skip` (call again with the same ",
-                    "pattern/path plus skip=<N> for the next page). Lines longer than ",
-                    "200 characters are truncated with a `...` suffix and flagged via ",
-                    "`truncated` - read the file for the full line. Patterns containing ",
-                    "a newline (or the `\\n` escape) automatically enable multiline ",
-                    "matching. Zero selected matches are marked `useless` with a `note` ",
-                    "- adjust the pattern or scope instead of blindly retrying. A ",
-                    "timeout returns the partial matches with `timed_out: true` - an ",
-                    "empty timed-out result is an INCOMPLETE scan, NOT proof of ",
-                    "absence; narrow the scope instead of retrying blindly. Search ",
-                    "several targets in one call with `paths` (each validated ",
-                    "individually; when absent, `path` is used). Restrict to a 1-based ",
-                    "inclusive line range with `line_range` (\"start-end\", requires ",
-                    "single-file targets). Each shown file carries a hashline anchor in ",
-                    "the `files` array (path, file_hash, header like \u{00b6}path#TAG). ",
-                    "To edit a matched file directly, pass the header's absolute path ",
-                    "and the tag (file_hash) to fs_edit - no re-read is needed to ",
-                    "obtain the current hash. Files beyond the anchor window have no ",
-                    "entry."
-                ),
+                "description": "Search file content for lines matching a regex pattern. \
+                    Multi-file searches surface at most 20 distinct files per call (per-file \
+                    match cap 20); a single-file scope surfaces up to 200 matches. When more \
+                    files matched, `file_limit_reached` is true and `note` suggests paginating \
+                    with `skip` (call again with the same pattern/path plus skip=<N> for the next \
+                    page). Lines longer than 200 characters are truncated with a `...` suffix and \
+                    flagged via `truncated` - read the file for the full line. Patterns \
+                    containing a newline (or the `\\n` escape) automatically enable multiline \
+                    matching. Zero selected matches are marked `useless` with a `note` - adjust \
+                    the pattern or scope instead of blindly retrying. A timeout returns the \
+                    partial matches with `timed_out: true` - an empty timed-out result is an \
+                    INCOMPLETE scan, NOT proof of absence; narrow the scope instead of retrying \
+                    blindly. Search several targets in one call with `paths` (each validated \
+                    individually; when absent, `path` is used). Restrict to a 1-based inclusive \
+                    line range with `line_range` (\"start-end\", requires single-file targets). \
+                    Each shown file carries a hashline anchor in the `files` array (path, \
+                    file_hash, header like \u{00b6}path#TAG). To edit a matched file directly, \
+                    pass the header's absolute path and the tag (file_hash) to fs_edit - no \
+                    re-read is needed to obtain the current hash. Files beyond the anchor window \
+                    have no entry.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

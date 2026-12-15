@@ -39,6 +39,7 @@ use crate::component::scroll_pill::ScrollPill;
 use crate::component::spinner::SpinnerState;
 use crate::component::spinner_highlight::HighlightSpinner;
 use crate::routes::session::right_panel::subagent_theme_key;
+use crate::speech::{SpeechButton, SpeechState, VoiceTarget};
 use crate::routes::session::right_panel::types::{
     INPUT_BOX_PAD_ROWS, SubagentActivity, SubagentActivityLine, SubagentBlockRenderer,
     SubagentDiffCells, SubagentTimelineEntry, activity_block_height, activity_lines,
@@ -639,6 +640,13 @@ pub struct AgentsSplitState {
     /// `{pane_index}:{timeline_index}`. Lives on the split state (not the
     /// pane) so the pane model stays plain data.
     pub block_cache: HashMap<String, SubagentBlockRenderer>,
+    /// Voice controls of the panes, keyed by the pane's stable id: the SAME
+    /// [`SpeechState`] the main chat uses, so a pane's last delivered report
+    /// gets the identical speak/pause/rewind cluster after its final word.
+    /// A pane only ever carries its LAST report (no closure history), and a
+    /// new turn drops the entry: the old answer's player must not keep
+    /// running under a fresh one.
+    pub voices: HashMap<u64, SpeechState>,
     /// Cached styled cells of the panes' `EditDiff` activity lines - the
     /// SAME per-line cache the right panel's window uses (`SubagentDiffCells`,
     /// pruned by the frame's live keys). Key: `{pane_index}:diff{index}`.
@@ -694,6 +702,7 @@ impl AgentsSplitState {
             maximized: None,
             pane_rects: Vec::new(),
             block_cache: HashMap::new(),
+            voices: HashMap::new(),
             diff_cells: HashMap::new(),
             tool_spinners: HashMap::new(),
             selection_pane: None,
@@ -764,6 +773,7 @@ impl AgentsSplitState {
             Some(f) if f > index => Some(f - 1),
             Some(f) => Some(f),
         };
+        self.voices.remove(&pane.id);
         self.maximized = None;
         self.hovered_input = None;
         self.pending_input_action = None;
@@ -886,12 +896,16 @@ impl AgentsSplitState {
                 }
             }
         }
+        let live_ids: HashSet<u64> = fresh.iter().map(|pane| pane.id).collect();
+        let mut voices = old.voices;
+        voices.retain(|id, _| live_ids.contains(id));
         Self {
             panes: fresh,
             focused: Some(0),
             maximized: None,
             pane_rects: Vec::new(),
             block_cache: old.block_cache,
+            voices,
             diff_cells: old.diff_cells,
             tool_spinners: old.tool_spinners,
             selection_pane: None,
@@ -1514,6 +1528,112 @@ impl AgentsSplitState {
             return;
         };
         p.activity.close_turn(output, end);
+        // The report is now the pane's last delivered answer: point its voice
+        // controls at it. A failed turn speaks its streamed narration instead
+        // of the harness error, so it gets no controls. The stored audio path
+        // is the turn stamp - one file per report, never reused.
+        if end.is_failure() {
+            return;
+        }
+        let Some(text) = p.activity.timeline.iter().rev().find_map(|entry| match entry {
+            SubagentTimelineEntry::Message { text } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let id = p.id;
+        let turn = p.turn_id;
+        let session = p
+            .session_id
+            .clone()
+            .unwrap_or_else(|| format!("pane-{id}"));
+        self.voices.entry(id).or_default().set_targets(
+            &session,
+            vec![VoiceTarget {
+                slot: 0,
+                closure_id: Some(turn),
+                text,
+                audio: None,
+            }],
+        );
+    }
+
+    /// Generate pane `pane`'s ready-to-play audio in the background (the
+    /// end-of-turn path when auto-generation is on). Playback is never
+    /// started unasked - the pane's Speak control does that.
+    pub fn generate_pane_voice(
+        &mut self,
+        pane: usize,
+        store: &morpheus::session::store::SessionStore,
+    ) {
+        let Some(id) = self.panes.get(pane).map(|p| p.id) else {
+            return;
+        };
+        if let Some(voice) = self.voices.get_mut(&id) {
+            voice.generate_tail(store);
+        }
+    }
+
+    /// Speak the FOCUSED pane's last report (Ctrl+Y). Returns whether a pane
+    /// owned the key: `false` when no pane has focus or no answer to speak.
+    pub fn speak_focused_tail(
+        &mut self,
+        store: &morpheus::session::store::SessionStore,
+    ) -> bool {
+        let Some(voice) = self
+            .focused
+            .and_then(|pane| self.panes.get(pane))
+            .and_then(|pane| self.voices.get_mut(&pane.id))
+            .filter(|voice| voice.is_visible())
+        else {
+            return false;
+        };
+        voice.speak_tail(store);
+        true
+    }
+
+    /// The pane voice control under `(x, y)` and the pane it belongs to, from
+    /// the last rendered frame.
+    #[must_use]
+    pub fn voice_button_at(&self, x: u16, y: u16) -> Option<(usize, SpeechButton, usize)> {
+        self.panes.iter().enumerate().find_map(|(index, pane)| {
+            self.voices
+                .get(&pane.id)
+                .and_then(|voice| voice.button_at(x, y))
+                .map(|(button, slot)| (index, button, slot))
+        })
+    }
+
+    /// Run the action for a pane voice control.
+    pub fn activate_voice(
+        &mut self,
+        pane: usize,
+        button: SpeechButton,
+        slot: usize,
+        store: &morpheus::session::store::SessionStore,
+    ) {
+        let Some(id) = self.panes.get(pane).map(|p| p.id) else {
+            return;
+        };
+        if let Some(voice) = self.voices.get_mut(&id) {
+            voice.activate(button, slot, store);
+        }
+    }
+
+    /// Advance every pane's synthesis/playback and return the failures to
+    /// surface (a pane has no stored closure to link, so success is only its
+    /// local file and needs no reporting).
+    pub fn tick_voices(&mut self) -> Vec<String> {
+        self.voices
+            .values_mut()
+            .filter_map(|voice| voice.tick().and_then(|finished| finished.error))
+            .collect()
+    }
+
+    /// Whether a pane is synthesizing or playing (feeds the live frame gate).
+    #[must_use]
+    pub fn voice_animating(&self) -> bool {
+        self.voices.values().any(SpeechState::is_animating)
     }
 
     /// The list label of pane `pane` in the right panel's mirror entry:
@@ -1582,6 +1702,9 @@ impl AgentsSplitState {
             return 0;
         };
         p.turn_id = p.turn_id.wrapping_add(1);
+        // A new turn replaces the pane's audible answer: drop the previous
+        // report's controls (and stop its player) before the next one lands.
+        self.voices.remove(&p.id);
         p.turn_id
     }
 
@@ -1865,6 +1988,7 @@ pub fn render(
         diff_cells,
         tool_spinners,
         pane_regions,
+        voices,
         ..
     } = state;
     // Live-key collection, the right panel's cache-hygiene pattern
@@ -1889,6 +2013,7 @@ pub fn render(
             rect,
             i,
             pane,
+            voices.get_mut(&pane.id),
             Some(i) == focused,
             theme,
             session_mode,
@@ -1964,6 +2089,7 @@ fn render_pane(
     rect: Rect,
     pane_index: usize,
     pane: &mut AgentPane,
+    voice: Option<&mut SpeechState>,
     focused: bool,
     theme: &Theme,
     session_mode: morpheus::harness::Mode,
@@ -2121,6 +2247,11 @@ fn render_pane(
     // left+right padding, so `estimate_height` agrees with the drawn rows.
     let wrap_w = rect.width.saturating_sub(2);
     if body_h == 0 || wrap_w == 0 {
+        // A pane painted nothing this frame owns no control surface either:
+        // drop last frame's hit rects instead of leaving invisible buttons.
+        if let Some(voice) = voice {
+            voice.render_inline(buf, &[], theme);
+        }
         return;
     }
     // ── Worktree badge (the reserved footer row) ──
@@ -2221,6 +2352,9 @@ fn render_pane(
         pane.content_height = 0;
         pane.body_height = view_h;
         pane.pill.clear();
+        if let Some(voice) = voice {
+            voice.render_inline(buf, &[], theme);
+        }
         return;
     }
 
@@ -2428,6 +2562,19 @@ fn render_pane(
         content_row = line_end;
     }
     *out_regions = regions;
+    // Voice controls ride the pane's LAST delivered answer, after its final
+    // word - the chat's contract, pane scoped. Only a finished turn owns
+    // controls (a streaming answer has no report yet) and only the answer's
+    // bottom row is animated: a row scrolled out of view clears the hit
+    // surface, so an invisible control is never clickable.
+    if let Some(voice) = voice {
+        let anchor = (!pane.running && matches!(lines.last(), Some(SubagentActivityLine::Message { .. })))
+            .then(|| content_height.saturating_sub(1))
+            .filter(|row| *row >= scroll_y && *row < scroll_y.saturating_add(view_h))
+            .map(|row| Rect::new(rect.x, body_y + row - scroll_y, rect.width, 1));
+        let anchors: Vec<(usize, Rect)> = anchor.into_iter().map(|rect| (0, rect)).collect();
+        voice.render_inline(buf, &anchors, theme);
+    }
     // Scroll-to-bottom pill, anchored to the pane's last body row (the
     // shared component; per-pane state lives on `pane.pill`). Painted last
     // so it sits above the activity lines.
@@ -5622,5 +5769,73 @@ mod hide_tests {
             assert_eq!(split.panes[0].harness_mode, Some(Mode::Yolo));
             assert_eq!(split.panes[1].harness_mode, Some(Mode::Ask));
         }
+    }
+
+    /// A finished turn paints its Speak control after the report's last word;
+    /// the next turn replaces the answer and drops the control. Gated like the
+    /// main chat's speech tests: controls need the voice engine built in.
+    #[cfg(feature = "speak")]
+    #[test]
+    fn a_finished_turn_paints_speak_and_the_next_turn_drops_it() {
+        let theme = test_theme();
+        let mut state = AgentsSplitState::new(vec!["kilo".into()]);
+        state.finish_turn(
+            0,
+            "the final report",
+            morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd::EndTurn,
+        );
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let colors = crate::agent_colors::AgentColors::from_theme(&theme);
+        render(
+            &mut buf,
+            area,
+            &mut state,
+            &theme,
+            morpheus::harness::Mode::Build,
+            &colors,
+            &[],
+            0.0,
+        );
+
+        let hit = (0..area.height).find_map(|y| {
+            let row: String = (0..area.width)
+                .map(|x| {
+                    buf.cell((x, y))
+                        .map(|cell| cell.symbol().to_string())
+                        .unwrap_or_default()
+                })
+                .collect();
+            row.find("speak").map(|x| (x as u16, y))
+        });
+        let (x, y) = hit.expect("the finished report paints its speak control");
+        assert_eq!(
+            state.voice_button_at(x, y),
+            Some((0, SpeechButton::Speak, 0))
+        );
+
+        // A new turn is a new answer: the old control (and its player) go.
+        state.begin_turn(0);
+        state.finish_turn(
+            0,
+            "the newer report",
+            morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd::EndTurn,
+        );
+        let mut buf = Buffer::empty(area);
+        render(
+            &mut buf,
+            area,
+            &mut state,
+            &theme,
+            morpheus::harness::Mode::Build,
+            &colors,
+            &[],
+            0.0,
+        );
+        let stale = state.voice_button_at(x, y).is_some();
+        assert!(
+            !stale,
+            "the previous answer's controls must not survive the new turn"
+        );
     }
 }

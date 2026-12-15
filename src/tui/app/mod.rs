@@ -1256,6 +1256,25 @@ impl App {
             if let Some(finished) = self.speech.tick() {
                 self.on_speech_finished(finished);
             }
+            // Pane voices: reap finished players and surface synthesis
+            // failures (a pane keeps its WAV locally, so success has
+            // nothing to persist).
+            let voice_errors: Vec<String> = [
+                self.agents_split.as_mut(),
+                self.parked_agents_split.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(crate::routes::session::agents_split::AgentsSplitState::tick_voices)
+            .collect();
+            for error in voice_errors {
+                self.toast_state.show(crate::ui::toast::ToastOptions {
+                    title: Some("Voice".into()),
+                    message: error,
+                    variant: crate::ui::toast::ToastVariant::Warning,
+                    duration_ms: 6000,
+                });
+            }
 
             // The /agents queue service: queued `agents_call` requests whose
             // pane freed (or idled all along) dispatch here - the frame tick
@@ -1853,6 +1872,16 @@ impl App {
     /// Ctrl+Y both land here.
     pub(crate) fn speak_tail(&mut self) {
         self.speech.speak_tail(&self.session_store);
+    }
+
+    /// Speak the focused `/agents` pane's last report. `false` when no pane
+    /// holds the focus or has an answer to speak, so the caller can fall
+    /// back to the main session's tail.
+    pub(crate) fn speak_agents_pane_tail(&mut self) -> bool {
+        let store = &self.session_store;
+        self.agents_split
+            .as_mut()
+            .is_some_and(|split| split.speak_focused_tail(store))
     }
 
     /// `/voice`: toggle background generation and persist the choice.

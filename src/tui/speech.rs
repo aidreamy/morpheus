@@ -146,6 +146,18 @@ pub struct SpeechState {
     prepared: Option<(usize, Clip)>,
 }
 
+impl std::fmt::Debug for SpeechState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The player and synthesis channel are live handles, not data: a
+        // compact summary keeps `App` types printable without them.
+        f.debug_struct("SpeechState")
+            .field("auto_generate", &self.auto_generate)
+            .field("session_id", &self.session_id)
+            .field("targets", &self.targets)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for SpeechState {
     fn default() -> Self {
         Self {

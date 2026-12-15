@@ -697,6 +697,12 @@ impl App {
                         // the coalescer merge it into that same entry -
                         // the "answer twice" bug.
                         split.finish_turn(pane, &output, end);
+                        // The pane's report now has voice controls; with
+                        // auto-generation on, prepare its audio in the
+                        // background (never playing it unasked).
+                        if self.speech.auto_generate() {
+                            split.generate_pane_voice(pane, &self.session_store);
+                        }
                     }
                     self.sync_agents_pane_registry();
                     // The bridge's completion half: a pane turn the

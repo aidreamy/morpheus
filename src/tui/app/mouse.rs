@@ -239,6 +239,19 @@ impl App {
             return Ok(true);
         }
 
+        // Pane voice controls: the same inline cluster, painted by each
+        // pane's own render. Only the LIVE split paints them, so only it
+        // can be hit (a parked split's rects are stale).
+        if !dialog_box_open
+            && event_type == MouseEventType::Down
+            && button == MouseButton::Left
+            && let Some(split) = self.agents_split.as_mut()
+            && let Some((pane, voice_button, slot)) = split.voice_button_at(x, y)
+        {
+            split.activate_voice(pane, voice_button, slot, &self.session_store);
+            return Ok(true);
+        }
+
         // The /agents picker is a top-most modal: it owns clicks over its
         // centered box (toggle the row, wheel to navigate) before the split
         // panes, the slash menu or the transcript can react - but never

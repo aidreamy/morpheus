@@ -63,13 +63,10 @@ impl App {
             return;
         }
         let external = self.external_primary_focused();
-        let manager_available = self
-            .state
-            .current_session()
-            .is_some_and(|session| {
-                (external || session.agents_panes.is_some())
-                    && session.execution.allows_primary_manager()
-            });
+        let manager_available = self.state.current_session().is_some_and(|session| {
+            (external || session.agents_panes.is_some())
+                && session.execution.allows_primary_manager()
+        });
         self.state.mode = morpheus::session::execution::next_primary_mode(
             session_mode,
             external,

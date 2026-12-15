@@ -371,13 +371,7 @@ pub(crate) fn control_band_contains(area: Rect, x: u16, y: u16) -> bool {
         return false;
     }
     area.y.checked_sub(CONTROL_BAND_H).is_some_and(|top| {
-        Rect::new(
-            area.x + CONTROL_BAND_INSET,
-            top,
-            width,
-            CONTROL_BAND_H,
-        )
-        .contains((x, y).into())
+        Rect::new(area.x + CONTROL_BAND_INSET, top, width, CONTROL_BAND_H).contains((x, y).into())
     })
 }
 
@@ -3015,7 +3009,11 @@ mod tests {
             "the resting band must stop one row above the focused one"
         );
         // At rest the band carries no controls at all.
-        let resting_row = row_text(&resting, resting_area.y - CONTROL_BAND_H, resting_area.width);
+        let resting_row = row_text(
+            &resting,
+            resting_area.y - CONTROL_BAND_H,
+            resting_area.width,
+        );
         assert!(
             !resting_row.contains("/models")
                 && !resting_row.contains("correct")

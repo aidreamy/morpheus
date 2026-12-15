@@ -344,7 +344,11 @@ impl ChatControl {
                     provider: observed.and_then(|info| info.provider.clone()),
                     reasoning: observed.and_then(|info| info.reasoning.clone()),
                     mode: format!("{:?}", self.mode),
-                    cwd: self.cwds.get(&key).cloned().unwrap_or_else(|| cwd.to_path_buf()),
+                    cwd: self
+                        .cwds
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| cwd.to_path_buf()),
                     bound: self.sessions.contains_key(&key),
                     commands: observed
                         .and_then(|info| info.commands.clone())
@@ -483,10 +487,10 @@ impl ChatControl {
             let mut text = String::from("*Working directories*\n");
             for entry in &entries {
                 let key = selection::instance_key(&entry.agent, entry.index);
-                let cwd = self.cwds.get(&key).map_or_else(
-                    || "workspace".to_string(),
-                    |path| display(path),
-                );
+                let cwd = self
+                    .cwds
+                    .get(&key)
+                    .map_or_else(|| "workspace".to_string(), |path| display(path));
                 text.push_str(&format!(
                     "• *{}* - {cwd}\n",
                     selection::instance_label(&entry.agent, entry.index, entry.total)
@@ -630,9 +634,9 @@ impl ChatControl {
             ));
         }
         match requested {
-            Some(index) if matching.iter().any(|entry| entry.index == index) => Ok(vec![
-                selection::instance_key(agent, index),
-            ]),
+            Some(index) if matching.iter().any(|entry| entry.index == index) => {
+                Ok(vec![selection::instance_key(agent, index)])
+            }
             Some(index) => Err(format!("`{agent}` has no instance {index}.")),
             None if matching.len() > 1 => Err(format!(
                 "`{agent}` has {} instances. Address one: `{agent}#1` … `{agent}#{}`.",
@@ -1177,18 +1181,32 @@ mod tests {
         command(&mut chat, &format!("/cwd claude {}", other.display())).await;
         let reset = command(&mut chat, "/cwd claude reset").await;
         assert!(reset.contains("returned to the workspace"), "{reset}");
-        assert_eq!(chat.pane_cwd_or("claude#1", workspace), PathBuf::from(workspace));
+        assert_eq!(
+            chat.pane_cwd_or("claude#1", workspace),
+            PathBuf::from(workspace)
+        );
 
         // The main agent is never addressable; an unselected agent is not
         // either, and a bad path changes nothing.
-        assert!(command(&mut chat, "/cwd morpheus /tmp").await.contains("main agent"));
-        assert!(command(&mut chat, "/cwd codex /tmp").await.contains("not selected"));
+        assert!(
+            command(&mut chat, "/cwd morpheus /tmp")
+                .await
+                .contains("main agent")
+        );
+        assert!(
+            command(&mut chat, "/cwd codex /tmp")
+                .await
+                .contains("not selected")
+        );
         assert!(
             command(&mut chat, "/cwd claude /definitely/not/here")
                 .await
                 .contains("not reachable")
         );
-        assert_eq!(chat.pane_cwd_or("claude#1", workspace), PathBuf::from(workspace));
+        assert_eq!(
+            chat.pane_cwd_or("claude#1", workspace),
+            PathBuf::from(workspace)
+        );
     }
 
     #[test]

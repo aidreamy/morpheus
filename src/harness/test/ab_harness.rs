@@ -28,16 +28,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::harness::core::Harness;
 use crate::harness::Mode;
+use crate::harness::core::Harness;
 use crate::harness::events::HarnessEvent;
 use crate::harness::guardrails::PermissionAction;
 
 /// The prompt both harnesses receive. Override with `MORPHEUS_AB_PROMPT` to
 /// replay a real user turn; the default is a small task that exercises a few
 /// tool calls.
-const DEFAULT_PROMPT: &str =
-    "List the files in this directory, read notes.txt, and tell me how many words it has. Use the tools.";
+const DEFAULT_PROMPT: &str = "List the files in this directory, read notes.txt, and tell me how many words it has. Use the tools.";
 
 fn prompt() -> String {
     std::env::var("MORPHEUS_AB_PROMPT").unwrap_or_else(|_| DEFAULT_PROMPT.to_string())
@@ -174,11 +173,7 @@ async fn spawn_proxy(
                     }
                     Err(error) => {
                         let text = format!("proxy upstream error: {error}");
-                        (
-                            502,
-                            "text/plain".to_string(),
-                            text.clone().into_bytes(),
-                        )
+                        (502, "text/plain".to_string(), text.clone().into_bytes())
                     }
                 };
 
@@ -237,8 +232,11 @@ fn workdir() -> PathBuf {
 fn fixture_dir() -> PathBuf {
     let dir = out_dir().join("workdir");
     std::fs::create_dir_all(&dir).expect("create fixture dir");
-    std::fs::write(dir.join("notes.txt"), "alpha beta gamma delta epsilon zeta\n")
-        .expect("write notes.txt");
+    std::fs::write(
+        dir.join("notes.txt"),
+        "alpha beta gamma delta epsilon zeta\n",
+    )
+    .expect("write notes.txt");
     std::fs::write(dir.join("second.txt"), "one two three\n").expect("write second.txt");
     dir
 }
@@ -285,7 +283,13 @@ async fn run_morpheus(proxy: &str, workdir: &Path, dir: &Path) {
                     lines.push(format!("TOOL_CALL {tool} {input}"));
                 }
                 HarnessEvent::ToolResult { output, .. } => {
-                    let first: String = output.lines().next().unwrap_or("").chars().take(160).collect();
+                    let first: String = output
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(160)
+                        .collect();
                     lines.push(format!("TOOL_RESULT {first}"));
                 }
                 HarnessEvent::ToolError { error, .. } => {
@@ -349,12 +353,7 @@ fn run_goose(proxy: &str, workdir: &Path, dir: &Path, api_key: &str) {
         .arg("run")
         .arg("-t")
         .arg(prompt())
-        .args([
-            "--no-session",
-            "-q",
-            "--max-turns",
-            "8",
-        ])
+        .args(["--no-session", "-q", "--max-turns", "8"])
         .output()
         .expect("spawn goose");
     let log = format!(
@@ -404,11 +403,17 @@ async fn ab_morpheus_vs_goose() {
     let dir = out_dir();
     let workdir = workdir();
     let api_key = gateway_key();
-    let upstream = std::env::var("MORPHEUS_AB_UPSTREAM")
-        .unwrap_or_else(|_| DEFAULT_UPSTREAM.to_string());
+    let upstream =
+        std::env::var("MORPHEUS_AB_UPSTREAM").unwrap_or_else(|_| DEFAULT_UPSTREAM.to_string());
 
     let phase: Phase = Arc::new(Mutex::new(String::from("idle")));
-    let address = spawn_proxy(upstream.clone(), api_key.clone(), dir.clone(), phase.clone()).await;
+    let address = spawn_proxy(
+        upstream.clone(),
+        api_key.clone(),
+        dir.clone(),
+        phase.clone(),
+    )
+    .await;
     println!("[ab] proxy on {address} -> {upstream}");
     println!("[ab] output dir {}", dir.display());
 

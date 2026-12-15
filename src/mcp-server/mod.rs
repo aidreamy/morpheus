@@ -509,7 +509,10 @@ impl ManagerTools {
                     .ok()
                     .flatten();
                 if !self.is_active()
-                    || self.registry.external_manager_workers(self.manager_id).is_none()
+                    || self
+                        .registry
+                        .external_manager_workers(self.manager_id)
+                        .is_none()
                 {
                     return Ok(tool_error("This coordination session has ended."));
                 }

@@ -4332,8 +4332,8 @@ async fn persistent_session_caches_chrome_and_drops_stray_content() {
     use agent_client_protocol::schema::v1::{
         AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, ContentBlock, ContentChunk,
         InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
-        PromptRequest, PromptResponse, SessionId, SessionNotification,
-        SessionUpdate, StopReason, TextContent,
+        PromptRequest, PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
+        TextContent,
     };
     use agent_client_protocol::{Agent as AgentRole, Channel, Responder};
     use std::sync::atomic::AtomicBool;

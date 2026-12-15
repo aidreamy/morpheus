@@ -145,11 +145,7 @@ impl<T: Copy> ContextMenu<T> {
     /// A left press/release outside dismisses; a right press outside is
     /// reported as [`ContextMenuOutcome::Dismissed`] too (the explorer
     /// reopens the menu at the new row).
-    pub fn handle_mouse(
-        &mut self,
-        mouse: &MouseEvent,
-        screen: Rect,
-    ) -> ContextMenuOutcome<T> {
+    pub fn handle_mouse(&mut self, mouse: &MouseEvent, screen: Rect) -> ContextMenuOutcome<T> {
         let rect = self.rect(screen);
         let inside = rect.contains((mouse.x, mouse.y).into());
         match mouse.event_type {
@@ -324,14 +320,7 @@ impl<T: Copy> ContextMenu<T> {
                 for x in rect.x + 1..rect.right() - 1 {
                     Self::paint(buf, x, rule_y, '\u{2500}', border, bg);
                 }
-                Self::paint(
-                    buf,
-                    rect.right() - 1,
-                    rule_y,
-                    '\u{2524}',
-                    border,
-                    bg,
-                );
+                Self::paint(buf, rect.right() - 1, rule_y, '\u{2524}', border, bg);
             }
 
             let is_selected = index == self.selected;
@@ -366,14 +355,7 @@ impl<T: Copy> ContextMenu<T> {
         }
     }
 
-    fn paint(
-        buf: &mut Buffer,
-        x: u16,
-        y: u16,
-        ch: char,
-        style: Style,
-        bg: ratatui::style::Color,
-    ) {
+    fn paint(buf: &mut Buffer, x: u16, y: u16, ch: char, style: Style, bg: ratatui::style::Color) {
         if let Some(cell) = buf.cell_mut((x, y)) {
             cell.set_char(ch);
             cell.set_style(style.bg(bg));
@@ -398,7 +380,9 @@ mod tests {
             vec![
                 ContextMenuItem::new("Alpha", TestAction::A),
                 ContextMenuItem::new("Beta beta", TestAction::B),
-                ContextMenuItem::new("Delete", TestAction::C).danger().separated(),
+                ContextMenuItem::new("Delete", TestAction::C)
+                    .danger()
+                    .separated(),
             ],
             anchor,
         )

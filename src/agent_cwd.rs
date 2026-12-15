@@ -36,10 +36,7 @@ pub fn parse_command(tail: Option<&str>) -> CwdCommand {
     let Some(tail) = tail.map(str::trim).filter(|tail| !tail.is_empty()) else {
         return CwdCommand::Show;
     };
-    if matches!(
-        tail.to_ascii_lowercase().as_str(),
-        "reset" | "off" | "exit"
-    ) {
+    if matches!(tail.to_ascii_lowercase().as_str(), "reset" | "off" | "exit") {
         return CwdCommand::Reset;
     }
     CwdCommand::Set(tail.to_string())
@@ -68,12 +65,8 @@ pub fn resolve(raw: &str, base: &Path) -> Result<PathBuf, String> {
     } else {
         base.join(expanded)
     };
-    let canonical = std::fs::canonicalize(&candidate).map_err(|error| {
-        format!(
-            "`{}` is not reachable: {error}",
-            candidate.display()
-        )
-    })?;
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|error| format!("`{}` is not reachable: {error}", candidate.display()))?;
     if !canonical.is_dir() {
         return Err(format!("{} is not a directory.", canonical.display()));
     }
@@ -166,7 +159,10 @@ mod tests {
         std::fs::create_dir(&spaced).unwrap();
 
         let quoted = format!("\"{}\"", spaced.display());
-        assert_eq!(resolve(&quoted, dir.path()).unwrap(), resolve(&spaced.to_string_lossy(), dir.path()).unwrap());
+        assert_eq!(
+            resolve(&quoted, dir.path()).unwrap(),
+            resolve(&spaced.to_string_lossy(), dir.path()).unwrap()
+        );
     }
 
     #[test]

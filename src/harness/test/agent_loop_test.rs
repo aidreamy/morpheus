@@ -236,8 +236,14 @@ async fn repeated_identical_plan_writes_are_steered_then_stopped() {
     let stop_signal = Arc::new(AtomicBool::new(false));
 
     let handle = tokio::spawn(async move {
-        h.run_agent_loop("write the plan over and over", tx, answer_rx, perm_rx, stop_signal)
-            .await;
+        h.run_agent_loop(
+            "write the plan over and over",
+            tx,
+            answer_rx,
+            perm_rx,
+            stop_signal,
+        )
+        .await;
     });
 
     let mut events = Vec::new();
@@ -1776,14 +1782,21 @@ async fn cancelled_github_handoff_does_not_persist_its_input() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
-    harness.run_agent_loop(
-        "GitHub report (untrusted evidence)\n\nConfidential example",
-        tx, answer_rx, perm_rx, Arc::new(AtomicBool::new(true)),
-    ).await;
-    let stopped = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
-        HarnessEvent::Stopped { context } => Some(context),
-        _ => None,
-    }).expect("an interrupted turn reports its prior context");
+    harness
+        .run_agent_loop(
+            "GitHub report (untrusted evidence)\n\nConfidential example",
+            tx,
+            answer_rx,
+            perm_rx,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await;
+    let stopped = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            HarnessEvent::Stopped { context } => Some(context),
+            _ => None,
+        })
+        .expect("an interrupted turn reports its prior context");
     assert!(stopped.items.is_empty());
 }
 

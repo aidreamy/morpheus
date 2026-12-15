@@ -461,9 +461,7 @@ async fn a_retried_stream_never_inherits_the_failed_attempts_leading_break() {
 
     // Attempt 1 streams a visible word, then stages a break the attempt
     // never renders: the SDK retries mid-stream before it arrives.
-    app.event_tx
-        .send(HarnessEvent::BeginAssistant)
-        .ok();
+    app.event_tx.send(HarnessEvent::BeginAssistant).ok();
     app.event_tx
         .send(HarnessEvent::Token {
             text: "Hello".into(),
@@ -526,7 +524,8 @@ async fn a_background_turn_writes_to_its_owner_not_the_viewed_session() {
     // (`generate_session_id` is a millisecond timestamp - a fixed id here can
     // never collide with the owner created one line above.)
     let viewed = "viewed-idle".to_string();
-    app.state.add_empty_session(viewed.clone(), "viewed".into(), 0);
+    app.state
+        .add_empty_session(viewed.clone(), "viewed".into(), 0);
     app.state.current_session_id = Some(viewed.clone());
     app.active_loop_session_id = Some(owner.clone());
 
@@ -564,7 +563,10 @@ async fn a_background_turn_writes_to_its_owner_not_the_viewed_session() {
                 _ => None,
             })
             .collect();
-        assert_eq!(text, "answer", "the answer lands in the turn's own transcript");
+        assert_eq!(
+            text, "answer",
+            "the answer lands in the turn's own transcript"
+        );
     }
 
     app.event_tx

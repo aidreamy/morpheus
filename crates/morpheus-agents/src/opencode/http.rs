@@ -409,12 +409,10 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .await
                 .unwrap();
-            let accepted = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                listener.accept(),
-            )
-            .await
-            .expect("the client reused the idle connection");
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("the client reused the idle connection");
             let (mut second, _) = accepted.unwrap();
             let _ = second.read(&mut buffer).await.unwrap();
             second

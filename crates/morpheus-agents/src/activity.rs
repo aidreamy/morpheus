@@ -24,7 +24,7 @@
 //!   implementation shared by both render surfaces that show an agent
 //!   conversation.
 
-use crate::events::{PlanEntry, SubagentEvent, ToolCallStatus, ToolKind, ToolDiffSummary};
+use crate::events::{PlanEntry, SubagentEvent, ToolCallStatus, ToolDiffSummary, ToolKind};
 use crate::turn_end::AgentCoworkerTurnEnd;
 
 /// One chronological entry of a running sub-agent's transcript (mini-chat):

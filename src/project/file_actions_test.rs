@@ -40,7 +40,10 @@ fn gitignore_appends_once_and_creates_the_file() {
         add_to_gitignore(&root, &file.join("main.rs")).unwrap(),
         GitignoreOutcome::AlreadyPresent
     );
-    assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), "src/main.rs\n");
+    assert_eq!(
+        fs::read_to_string(root.join(".gitignore")).unwrap(),
+        "src/main.rs\n"
+    );
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -52,7 +55,10 @@ fn gitignore_registers_directories_with_a_trailing_slash() {
 
     add_to_gitignore(&root, &dir).unwrap();
 
-    assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), "target/\n");
+    assert_eq!(
+        fs::read_to_string(root.join(".gitignore")).unwrap(),
+        "target/\n"
+    );
     fs::remove_dir_all(&root).unwrap();
 }
 

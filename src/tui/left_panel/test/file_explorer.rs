@@ -419,7 +419,10 @@ fn mouse_hit_test_resolves_the_row_under_the_pointer() {
         MouseModifiers::none(),
     );
     assert!(view.follow_hover(&hover, area));
-    assert_eq!(view.selected_entry().map(|e| &e.path), Some(&root.join("dir")));
+    assert_eq!(
+        view.selected_entry().map(|e| &e.path),
+        Some(&root.join("dir"))
+    );
     // A miss keeps the current row.
     let outside = MouseEvent::new(
         MouseEventType::Move,
@@ -429,7 +432,10 @@ fn mouse_hit_test_resolves_the_row_under_the_pointer() {
         MouseModifiers::none(),
     );
     assert!(!view.follow_hover(&outside, area));
-    assert_eq!(view.selected_entry().map(|e| &e.path), Some(&root.join("dir")));
+    assert_eq!(
+        view.selected_entry().map(|e| &e.path),
+        Some(&root.join("dir"))
+    );
 
     // Below the last row (or outside the panel) resolves to nothing.
     let empty = MouseEvent::new(

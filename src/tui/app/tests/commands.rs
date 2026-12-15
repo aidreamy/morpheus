@@ -5274,7 +5274,10 @@ async fn slash_worktree_add_pins_the_morpheus_pane() {
         crate::routes::session::agents_split::MORPHEUS_LABEL,
         "precondition: pane 0 is the manager"
     );
-    let pin = pane.worktree.as_ref().expect("the Morpheus pane got pinned");
+    let pin = pane
+        .worktree
+        .as_ref()
+        .expect("the Morpheus pane got pinned");
     assert_eq!(pin.branch, "feat-mgr");
     assert_eq!(pin.path, wt);
     assert_eq!(pin.assigned_by, morpheus::git::worktree::AssignedBy::User);

@@ -31,9 +31,7 @@ use crate::component::spinner::SpinnerState;
 
 use morpheus_agents::SubAgent;
 
-use morpheus_agents::events::{
-    PlanEntryStatus, SubagentEvent, ToolCallStatus, ToolKind,
-};
+use morpheus_agents::events::{PlanEntryStatus, SubagentEvent, ToolCallStatus, ToolKind};
 
 /// Heuristic over the embedded diff string: does it look like a unified
 /// diff the `DiffRenderable` can paint? Mirrors the chat's

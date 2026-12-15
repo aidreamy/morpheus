@@ -327,7 +327,16 @@ async fn tool_loop_detection_recovers_once_then_stops_on_the_second_firing() {
 #[tokio::test]
 async fn tool_loop_recovery_lets_the_chat_change_approach_and_finish() {
     let queries = [
-        "first", "second", "third", "fourth", "same", "same", "same", "same", "same", "same",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "same",
+        "same",
+        "same",
+        "same",
+        "same",
+        "same",
         "different",
     ];
     let mut streams = vec![Ok(vec![]); queries.len()];

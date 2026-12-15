@@ -201,13 +201,7 @@ fn render_entry(
                         cx.stop_propagation();
                         let position = event.position;
                         let _ = desktop.update(cx, |desktop, cx| {
-                            desktop.open_explorer_menu(
-                                path.clone(),
-                                is_dir,
-                                position,
-                                window,
-                                cx,
-                            );
+                            desktop.open_explorer_menu(path.clone(), is_dir, position, window, cx);
                         });
                     }
                 })

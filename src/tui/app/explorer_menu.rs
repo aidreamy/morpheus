@@ -81,8 +81,7 @@ impl App {
             }
             ContextMenuOutcome::Dismissed => {
                 self.explorer_menu = None;
-                !(mouse.button == MouseButton::Right
-                    && mouse.event_type == MouseEventType::Down)
+                !(mouse.button == MouseButton::Right && mouse.event_type == MouseEventType::Down)
             }
             ContextMenuOutcome::Unhandled => false,
         }
@@ -105,12 +104,10 @@ impl App {
                 self.add_explorer_path_to_gitignore(&menu.root, &menu.path);
             }
             FileMenuAction::Delete => {
-                let name = menu
-                    .path
-                    .file_name()
-                    .map_or_else(|| file_actions::path_text(&menu.path), |n| {
-                        n.to_string_lossy().into_owned()
-                    });
+                let name = menu.path.file_name().map_or_else(
+                    || file_actions::path_text(&menu.path),
+                    |n| n.to_string_lossy().into_owned(),
+                );
                 let kind = if menu.is_dir { "folder" } else { "file" };
                 self.pending_delete = Some(PendingSessionDelete::File(menu.path.clone()));
                 self.dialog.show(DialogType::Confirm {

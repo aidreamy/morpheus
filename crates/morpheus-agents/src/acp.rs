@@ -432,7 +432,10 @@ fn devin_acp_config_home() -> Option<String> {
     // Seed from the user's own config so model/theme preferences survive,
     // then force the ask rules on top.
     let mut config: serde_json::Value = std::fs::read_to_string(
-        std::path::PathBuf::from(&home).join(".config").join("devin").join("config.json"),
+        std::path::PathBuf::from(&home)
+            .join(".config")
+            .join("devin")
+            .join("config.json"),
     )
     .ok()
     .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -447,7 +450,10 @@ fn devin_acp_config_home() -> Option<String> {
         .get_mut("permissions")
         .and_then(|p| p.as_object_mut());
     if let Some(perms) = permissions {
-        perms.insert("ask".to_string(), serde_json::json!(["Write()", "Edit()", "exec", "Fetch()"]));
+        perms.insert(
+            "ask".to_string(),
+            serde_json::json!(["Write()", "Edit()", "exec", "Fetch()"]),
+        );
     } else {
         config["permissions"] = serde_json::json!({
             "allow": [],

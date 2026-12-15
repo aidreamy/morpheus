@@ -14,9 +14,7 @@ use super::computer_timing::ComputerTiming;
 use super::context::ContextManager;
 #[cfg(not(test))]
 use super::discovered_context_window;
-use super::limits::{
-    LOOP_DETECTION_MAX_REPEATS, PLAN_CHURN_NUDGE_AFTER, PLAN_CHURN_STOP_AFTER,
-};
+use super::limits::{LOOP_DETECTION_MAX_REPEATS, PLAN_CHURN_NUDGE_AFTER, PLAN_CHURN_STOP_AFTER};
 use super::{
     CONTEXT_WINDOW_MARKER, Harness, IMAGE_UNSUPPORTED_MARKER, INTERRUPTED_MARKER,
     ITERATION_RENEWALS, LOOP_DETECTION_WINDOW_SIZE, MAX_ITERATIONS, MAX_TOOL_RETRIES,
@@ -1992,7 +1990,8 @@ impl Harness {
                     let mut parts = interaction.splitn(3, '\u{0}');
                     let name = parts.next().unwrap_or_default();
                     let args = parts.next().unwrap_or_default();
-                    name.starts_with("plan_").then(|| format!("{name}\u{0}{args}"))
+                    name.starts_with("plan_")
+                        .then(|| format!("{name}\u{0}{args}"))
                 });
             if plan_sig.is_some() && plan_sig == plan_write_signature {
                 plan_churn_streak += 1;

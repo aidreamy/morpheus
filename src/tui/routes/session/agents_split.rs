@@ -3242,7 +3242,9 @@ mod tests {
     fn the_worktree_command_is_listed_in_every_pane_menu_including_the_manager() {
         let mut state = AgentsSplitState::new(vec![MORPHEUS_LABEL.into(), "claude".into()]);
         // Manager focused (pane 0, the fresh-split default).
-        let (entries, loading) = state.slash_source().expect("the Morpheus pane serves a list");
+        let (entries, loading) = state
+            .slash_source()
+            .expect("the Morpheus pane serves a list");
         assert!(!loading);
         assert!(
             entries.iter().any(|e| e.name == "worktree"),

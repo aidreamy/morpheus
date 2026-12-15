@@ -1081,8 +1081,7 @@ impl App {
                         // unfocuses every pane and restores the morpheus
                         // set), a switch the pane's list gives no hint of.
                         let agent_slash_menu = self.slash_menu.visible
-                            && self.slash_menu.source
-                                == crate::ui::slash_menu::Source::Agent
+                            && self.slash_menu.source == crate::ui::slash_menu::Source::Agent
                             && self
                                 .agents_split
                                 .as_ref()

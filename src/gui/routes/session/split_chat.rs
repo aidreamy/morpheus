@@ -588,7 +588,10 @@ impl Chat {
         let expandable = matches!(pane, Some(AgentPane::External(_)));
         let main_mode = self.prompt.read(cx).main_mode();
         let primary = self.primary_agent_name(main_mode);
-        let name = pane.map(|pane| pane.name(cx)).or(primary).unwrap_or("Morpheus");
+        let name = pane
+            .map(|pane| pane.name(cx))
+            .or(primary)
+            .unwrap_or("Morpheus");
         let logo = if pane.is_some() || primary.is_some() {
             agent_logo::display(theme, name, px(16.))
         } else {

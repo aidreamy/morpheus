@@ -97,24 +97,17 @@ impl Server {
             .stderr(Stdio::piped());
         // Force a permission-asking policy so Build surfaces requests
         // through the pane's permission box instead of auto-approving.
-        command.env(
-            "OPENCODE_PERMISSION",
-            r#"{"edit":"ask","bash":"ask"}"#,
-        );
-        command.env(
-            "KILO_PERMISSION",
-            r#"{"edit":"ask","bash":"ask"}"#,
-        );
-        let mut child = command.spawn()
-            .map_err(|error| {
-                format!(
-                    "failed to start `{} serve` in '{}': {error}. \
+        command.env("OPENCODE_PERMISSION", r#"{"edit":"ask","bash":"ask"}"#);
+        command.env("KILO_PERMISSION", r#"{"edit":"ask","bash":"ask"}"#);
+        let mut child = command.spawn().map_err(|error| {
+            format!(
+                "failed to start `{} serve` in '{}': {error}. \
                      Is the {} CLI installed and on PATH?",
-                    backend.name(),
-                    cwd.display(),
-                    backend.name(),
-                )
-            })?;
+                backend.name(),
+                cwd.display(),
+                backend.name(),
+            )
+        })?;
         let stderr = Arc::new(Mutex::new(VecDeque::new()));
         if let Some(stdout) = child.stdout.take() {
             spawn_log_reader(stdout, Arc::new(Mutex::new(VecDeque::new())));

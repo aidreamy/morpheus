@@ -492,6 +492,6 @@ Known limits:
 - One frontend per synthesis: a mixed-language answer is spoken with the
   selected language's phonemes throughout (code snippets and English
   identifiers included).
-- Model download is manual; the picker names only installed bundles.
+- Model bundles are downloaded from `/download` or installed manually; the speaker picker lists only installed bundles.
 - `speak-phonemize` is a compile-time choice; the daemon cannot switch to
   espeak-ng at runtime.

@@ -1,8 +1,9 @@
 # `subagent` data types
 
-The crate has exactly two data types: the call's input and its output. Both
-derive `Serialize` + `Deserialize`, so they round-trip through the tool-call
-JSON directly.
+The crate defines the call's input and output types. Both derive `Serialize`
++ `Deserialize`, so they round-trip through the tool-call JSON directly. In the
+live harness, `subagent_call` returns a task receipt instead of waiting for the
+output (see [background tasks](subagent.md#background-tasks-and-reports)).
 
 ---
 
@@ -26,6 +27,18 @@ pub struct SubAgentCallInput {
     /// has been called yet, an error is returned telling the caller to
     /// provide one.
     pub input: Option<String>,
+
+    /// Mark the task as a code review. The harness appends a severity
+    /// header contract to the prompt and enforces the header on the report.
+    pub code_review: bool,
+
+    /// Resume the external agent's most recent session (default `true`).
+    /// Set `false` to start a fresh session. Ignored for the internal agent.
+    pub continue_session: bool,
+
+    /// Short task description for the sub-agent list entry. Required for
+    /// non-review tasks; inferred for code reviews.
+    pub description: Option<String>,
 }
 ```
 
@@ -46,7 +59,22 @@ rejected by [`validate_agent`](acp.md#validate_agent) with a
 
 ---
 
-## `SubAgentCallOutput` - the result
+## Task receipt (what `subagent_call` returns now)
+
+The tool returns a JSON receipt, not the final report:
+
+```json
+{
+  "output": "Background sub-agent '<agent>' spawned (task_id: bg-1). Its final report will arrive as an [automated notification]. Use subagent_status to check progress.",
+  "stop_reason": "spawned",
+  "task_id": "bg-1"
+}
+```
+
+`stop_reason` is `spawned`; the real outcome arrives later as an automated
+notification or through `subagent_status`.
+
+## `SubAgentCallOutput` - the agent turn result
 
 ```rust
 pub struct SubAgentCallOutput {
@@ -63,7 +91,8 @@ pub struct SubAgentCallOutput {
 }
 ```
 
-The harness returns this as JSON after the sub-agent finishes. The two fields
+The ACP turn produces this value; the harness records it on the background
+task, and the background report carries `output`. The two fields
 tell the caller everything needed to judge the outcome:
 
 - `output` - the external ACP harness's FINAL message (the last message of

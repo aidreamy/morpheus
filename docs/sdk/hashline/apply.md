@@ -65,6 +65,9 @@ Balance-preserving edits are left strictly alone, and content lines are
 never moved or lost - only duplicated closers dropped or deleted closers
 spared.
 
+Set `MORPHEUS_HASHLINE_TRACE=1` to print the applier's decision trace to
+stderr, for example when comparing behavior against the upstream patcher.
+
 ## `PatchSection::apply_to` - the convenient path
 
 For callers who have already validated the file content and just want the

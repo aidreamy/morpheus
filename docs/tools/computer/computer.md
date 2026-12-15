@@ -14,7 +14,10 @@ on:
 | [`wait`](wait.md) | Block until an element reaches a state, a value lands, or an event arrives; time out with a diagnosis. |
 | [`act`](act.md) | Invoke an element's semantic action layer (press, toggle, set_value, …). |
 | [`control`](control.md) | Chain pointer and keyboard steps - real clicks, real typing. |
+| [`sequence`](sequence.md) | Run mixed steps with dialog transitions in one window-scoped call. |
+| [`routine`](sequence.md#computer_routine) | Learn, run and repair versioned desktop routines with typed parameters. |
 | [`surface`](surface.md) | Target the desktop itself: menu bar, taskbar, tray, flyouts. |
+| [`observation`](observation.md) | Session-scoped observed targets, guarded actions and recovery. |
 | [`errors`](errors.md) | How failures are rendered: every error teaches the next step. |
 
 ---
@@ -99,12 +102,15 @@ and is position-dependent, so [guardrails](#permissions) confine it.
 
 ## Permissions
 
-Read-only tools (`apps`, `snapshot`) are safe in every mode - they move
-nothing and hand back no coordinates. `screenshot` is the subtle one: its
-plain captures (full display / `region`) hand the model **pixel
-coordinates**, so Build mode denies them - while `annotate: true` captures
-are allowed (selector-grounded: the model acts via the legend's selectors,
-never via pixels). Input tools are gated by mode:
+Read-only tools (`apps`, `snapshot`, `computer_routine_list`) are safe in
+every mode - they move nothing and hand back no coordinates. `screenshot` is
+the subtle one: its plain captures (full display / `region`) hand the model
+**pixel coordinates**, so Build mode denies them - while `annotate: true`
+captures are allowed (selector-grounded: the model acts via the legend's
+selectors, never via pixels). Observed targets from a snapshot or annotated
+screenshot keep the same checks as their source; `computer_sequence` and
+`computer_routine` ask in Build mode with their resolved plan or window, and
+coordinate steps stay denied. Input tools are gated by mode:
 
 - **Build mode**: element-form chains are approved per call, naming their
   root; coordinate-form steps are denied outright (the approval dialog may
@@ -138,7 +144,15 @@ The source tree is the index:
 | `mouse.rs` | [mouse.md](mouse.md) | `cargo run --example computer-mouse` |
 | `keyboard.rs` | [keyboard.md](keyboard.md) | `cargo run --example computer-keyboard` |
 | `surface.rs` | [surface.md](surface.md) | `cargo run --example computer-surface` |
+| `sequence.rs` | [sequence.md](sequence.md) | none (fixture-driven tests) |
+| `routine/` | [sequence.md](sequence.md) | none (fixture-driven tests) |
+| `observation.rs`, `recovery.rs` | [observation.md](observation.md) | none (fixture-driven tests) |
 | `errors.rs` | [errors.md](errors.md) | `cargo run --example computer-errors` |
 
 Wire types live in `types.rs`; the [type reference](types.md) documents the
 input and output structures per tool.
+
+For development, set `MORPHEUS_COMPUTER_TIMING=1` to log per-turn timing
+counters (model rounds, dispatch, approval time, observation age) under the
+`morpheus::harness::computer_timing` log target. The counters never include
+tool arguments or screen content.

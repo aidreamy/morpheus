@@ -36,7 +36,7 @@ stores the API key; a provider the built-in list does not cover is added under
 | Desktop GUI | `morpheus-gui` | Desktop chat, tabs, agent panes and project settings. Enable the `gui` Cargo feature to build it. |
 | Terminal UI | `morpheus` | The main experience: chat, tools, sessions, `/agents` split panes, settings. |
 | WhatsApp | `morpheus whatsapp` | Talk to the agent from a phone. The terminal only links the device and reports events; messages are answered in the background. |
-| Command line | `morpheus <command>` | Start or resume a session, update, print storage paths, show help. |
+| Command line | `morpheus <command>` | Start or resume a session, update, print storage paths, run local workflows, show help. |
 | Hooks | `setup.json` → `hooks` | Shell commands around every tool call, to block, allow, rewrite or annotate. |
 
 Morpheus is also scriptable through the environment variables listed in

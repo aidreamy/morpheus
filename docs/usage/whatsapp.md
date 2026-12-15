@@ -61,7 +61,8 @@ command, so a path such as `/usr/bin` stays normal text.
 | --- | --- |
 | `/help` | List the commands available over WhatsApp. |
 | `/mode <mode>` | Switch between `build`, `ask`, `yolo`, `command` and `manager`. |
-| `/agent [ls \| ls all \| off \| reset <name> \| model <name> [<model>] \| <name>[,<name>…]]` | Select external ACP agents, reset one session, read or set a model. |
+| `/agent [ls \| ls all \| off \| reset <name> \| model <name> [<model>] \| <name>[,<name>…]]` | Select external ACP agents, reset one session, read or set a model. A chat selects at most 4 instances. |
+| `/confidence [<agent> [low\|medium\|high\|max\|reset]]` | List selected external agents with their ratings, or set one agent's confidence for its current model. |
 | `/human [on \| off]` | Turn simulated typing on or off for this chat (off by default; not used in the self-chat). |
 | `/stop` | Stop the turns running in this chat. |
 | `/cwd [<agent>\|all [<path>\|reset]]` | Move one selected external agent (or every selected one) to another working directory; bare `/cwd` lists them and `reset` returns one to the workspace. |
@@ -88,6 +89,10 @@ starts in the chat's workspace, and `/cwd claude /some/project` points it at
 any existing directory. The main agent never moves - `/cwd morpheus` is
 refused. A move closes that instance's live session; its next message opens a
 new one in the new directory, resuming the same conversation.
+
+Inbound image messages are downloaded and forwarded to the agent they address
+(the main agent, an `@name` agent, or every agent for `@all`). An image
+without text still reaches the agent.
 
 Mode, selected agents, their ACP sessions and working directories, the
 `/human` setting and the main agent's context are persisted per chat:

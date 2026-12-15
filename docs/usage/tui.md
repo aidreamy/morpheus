@@ -33,10 +33,12 @@ Type `/` to open the command menu and keep typing to filter it.
 | `/providers` | Add a provider and enter its API key. |
 | `/router` | Fallback chain and the fallback prompt corrector. |
 | `/settings` | Every persistent setting, grouped by section. |
+| `/download` | Download local model bundles: text-to-speech, decision (ONNX builds) and embedding (embed builds). |
 | `/issues` | Issue and review metrics dashboard for the current project. |
 | `/tools` | Enable or disable internal tools. |
 | `/toolcall` | How tool calls are sent: native structured calls, or inline JSON text. |
 | `/agents` | Split the chat into agent panes. |
+| `/confidence` | Rate an external agent pane: bare `/confidence` picks a pane and level; `/confidence <agent-id> [low\|medium\|high\|max\|reset]` sets it directly. Needs at least one `/agents` pane. |
 | `/harness` | Select the primary chat harness from the `Alt+0` prompt. |
 | `/manager` | Toggle coordination for the focused pane. Use `add` to create a scoped Manager and `edit` to change its worker assignments. |
 | `/worktree` | Bind the current agent to a git worktree: `add <branch>`, `add <path> <branch>`, `list`, `exit`. |
@@ -55,7 +57,27 @@ Type `/` to open the command menu and keep typing to filter it.
 
 With an `/agents` split open, the focused pane offers its own commands and
 Morpheus pane controls. `/harness` belongs to the primary prompt and
-`/manager` belongs to the focused pane.
+`/manager` belongs to the focused pane. While that pane's slash menu is open,
+the prompt footer shows `alt+0 main agent` to point back to the main agent.
+
+## Prompt controls
+
+A narrow control band sits directly above the prompt box. At rest it is a
+one-row strip. Hover the pointer over it to grow it to two rows and show its
+controls:
+
+| Control | Action |
+| --- | --- |
+| `/models` | Opens the model picker, the same as typing the command (in a focused pane, its own picker). |
+| `correct` | Corrects the whole prompt with the configured prompt-corrector route, the same as the right-button drag selection. An empty draft shows a toast. |
+| `shortcuts` | Opens the keyboard shortcuts panel (same as `Ctrl+K`). |
+
+The stippled prompt eye beside the prompt shows the current harness mode. Its
+gaze follows the pointer. Click it to cycle modes with the same rules as
+**Tab**. In Command mode the eye closes its lids and dust falls over it.
+
+Reasoning (Thought) blocks render collapsed by default. Press `Ctrl+T` to
+expand or collapse them.
 
 ## Primary harness and Managers
 
@@ -216,13 +238,41 @@ workflow. Run `morpheus` normally to return to live GitHub data.
 | `Ctrl+F` | File explorer; opens the selected file in the configured editor. |
 | `Ctrl+K` | Help. |
 | `Ctrl+R` | Cycle the model's reasoning effort. |
-| `Ctrl+T` | Toggle thinking blocks. |
+| `Ctrl+T` | Expand or collapse reasoning (Thought) blocks. They are collapsed by default. |
 | `Ctrl+D` | Toggle tool-call details in the main chat; hides the focused `/agents` pane. |
 | `Ctrl+E` | Toggle diagnostics blocks. |
 | `Ctrl+G` | Toggle raw output of generic tools. |
 | `Ctrl+C` | Conceal mode: masks answer text with blocks and dims the transcript, for screen sharing. |
 | `F1`–`F4` | Maximize the sub-agent, bash, TODO and mixed right-panel sections. |
 | `Ctrl+Up` / `Ctrl+Down` | Previous / next prompt from the input history. |
+
+## File explorer
+
+`Ctrl+F` opens the file explorer. Hovering the pointer over an entry selects
+it without expanding a directory or opening a file. Right-click a file or
+directory to open its context menu:
+
+| Item | Action |
+| --- | --- |
+| Open in editor | Files only: opens the file in the configured editor. |
+| Copy relative path | Copies the path relative to the project root. |
+| Copy absolute path | Copies the absolute path. |
+| Add to .gitignore | Adds the entry to the project's `.gitignore`. Directories get a trailing `/`; names with gitignore syntax characters are escaped. |
+| Delete | Deletes the file or the whole directory tree. Asks for confirmation first, with **No** selected by default. |
+
+Use the arrow keys, `j`/`k` or the mouse to choose an item, then `Enter` or a
+click to run it. `Esc` or a click outside dismisses the menu. The menu flips
+left or up when it would run off the screen. Deleting a symlink removes the
+link, not its target.
+
+## Tool execution
+
+Morpheus runs independent search and read tool calls in small concurrent
+batches. A local search can start as soon as its complete tool call arrives
+while the model is still streaming. Writes, approvals and matching hooks stay
+in sequence, so a later read sees the correct state. Tool calls, progress and
+results always appear in call order. Canceling or retrying a turn discards
+searches that have not started yet.
 
 ## Providers and models
 
@@ -273,6 +323,10 @@ Assign coordination from the shared prompt using
 A message goes to the focused pane or to the primary chat after **Alt+0**.
 An active Manager can plan and delegate to its assigned workers.
 
+Agent panes accept images like the main agent. An image attached to the
+prompt is sent to the focused pane, and the transcript records an image
+placeholder for it.
+
 Register a custom harness in `/settings` → Integrations → ACP agents as
 `name` + `command args`; it then appears in the picker. `/worktree` isolates one
 agent in its own checkout when two of them would otherwise fight over the same
@@ -305,11 +359,11 @@ model and session state.
 
 | Section | Contains |
 | --- | --- |
-| Automation | Summarization models, PreToolUse and PostToolUse hooks, termination checkup (ONNX builds). |
+| Automation | Summarization models, PreToolUse and PostToolUse hooks, termination checkup, decision model and checkup confidence (ONNX builds). |
 | Voice | Auto-generation, speaker, speech pace (voice builds). |
 | Models & caching | Anthropic and OpenAI cache retention, effective context budget. |
 | Environment | Editor, skill directories, language servers. |
-| Integrations | MCP servers, ACP agents, custom providers. |
+| Integrations | GitHub repository, account, approval switch and identity allowlist; MCP servers; ACP agents; custom providers; OpenCode and Kilo native transport switches. |
 | WhatsApp | Self-chat, allowed contacts, allowed groups, humanized replies. |
 | General | Telemetry. |
 

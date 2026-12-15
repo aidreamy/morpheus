@@ -15,7 +15,7 @@ Open `~/.config/morpheus/setup.json` and add a `hooks` block:
       {
         "name": "Block dangerous bash",
         "matcher": "bash_run",
-        "command": "if echo \"$MORPHEUS_TOOL_NAME\" | grep -q 'rm -rf'; then echo '{\"decision\": \"deny\", \"reason\": \"rm -rf is not allowed\"}'; exit 2; fi"
+        "command": "input=$(cat); if printf '%s' \"$input\" | grep -q 'rm -rf'; then echo '{\"decision\": \"deny\", \"reason\": \"rm -rf is not allowed\"}'; exit 2; fi"
       }
     ],
     "PostToolUse": [
@@ -45,7 +45,7 @@ PreToolUse hooks run **before** dispatching a tool call. They can block, allow, 
 ### How it works
 
 1. Before dispatching a tool call, Morpheus finds all hooks whose `matcher` matches the tool name.
-2. Each matching hook runs via `sh -c "<command>"` in parallel.
+2. Each matching hook runs via `sh -c "<command>"` in configuration order, one at a time, with the project working directory as its current directory.
 3. The tool name and input are available via:
    - **stdin**: JSON payload `{"event":"PreToolUse","tool_name":"bash_run","tool_input":{...}}`
    - **env vars**: `MORPHEUS_EVENT`, `MORPHEUS_TOOL_NAME`
@@ -61,11 +61,14 @@ PreToolUse hooks run **before** dispatching a tool call. They can block, allow, 
 | `49` | **Halt** the entire turn (stderr = reason) |
 | Other | Non-blocking error, treated as "no opinion" |
 
+A timeout is treated as a non-blocking error, too.
+
 ### Stdout JSON (exit code 0)
 
 ```json
 {
   "decision": "allow|deny|none",
+  "halt": false,
   "reason": "why this was blocked",
   "context": "extra text appended to the tool result",
   "updated_input": {"command": "modified command here"}
@@ -73,6 +76,7 @@ PreToolUse hooks run **before** dispatching a tool call. They can block, allow, 
 ```
 
 - `decision`: `allow` auto-approves the permission prompt. `deny` blocks the tool call. `none` (or missing) expresses no opinion.
+- `halt`: `true` stops the entire turn, like exit code 49.
 - `reason`: shown to the user when the tool is blocked.
 - `context`: injected into the tool result after execution.
 - `updated_input`: shallow-merges onto the tool's input JSON before execution.
@@ -84,7 +88,7 @@ PostToolUse hooks run **after** a successful tool execution and **before** the r
 ### How it works
 
 1. After a tool call succeeds, Morpheus finds all PostToolUse hooks whose `matcher` matches the tool name.
-2. Each matching hook runs via `sh -c "<command>"` in parallel.
+2. Each matching hook runs via `sh -c "<command>"` in configuration order, one at a time.
 3. The tool name, input, and **output** are available via:
    - **stdin**: JSON payload `{"event":"PostToolUse","tool_name":"bash_run","tool_input":{...},"tool_output":"..."}`
    - **env vars**: `MORPHEUS_EVENT`, `MORPHEUS_TOOL_NAME`
@@ -107,12 +111,14 @@ PostToolUse hooks run **after** a successful tool execution and **before** the r
       {
         "name": "Flag large file reads",
         "matcher": "fs_read",
-        "command": "output_len=$(echo '{\"tool_output\":\"\"}' | wc -c); if [ \"$output_len\" -gt 10000 ]; then echo '{\"decision\": \"deny\", \"reason\": \"Large output detected - review before trusting\"}'; fi"
+        "command": "payload=$(cat); size=$(printf '%s' \"$payload\" | wc -c); if [ \"$size\" -gt 10000 ]; then echo '{\"decision\": \"deny\", \"reason\": \"Large output detected - review before trusting\"}'; fi"
       }
     ]
   }
 }
 ```
+
+A PostToolUse hook reads the payload `{"event":"PostToolUse","tool_name":"…","tool_input":{…},"tool_output":"…"}` from stdin. The `tool_output` field is a JSON string, so decode it with `jq` or a similar tool when you need the raw output.
 
 ## Examples
 
@@ -125,7 +131,7 @@ PostToolUse hooks run **after** a successful tool execution and **before** the r
       {
         "name": "No destructive commands",
         "matcher": "bash_run",
-        "command": "if echo \"$MORPHEUS_TOOL_NAME\" | grep -qE 'rm -rf|mkfs|dd if='; then exit 2; fi; echo '{\"decision\": \"allow\"}'"
+        "command": "input=$(cat); if printf '%s' \"$input\" | grep -qE 'rm -rf|mkfs|dd if='; then echo 'rm -rf, mkfs and dd if= are not allowed' >&2; exit 2; fi; echo '{\"decision\": \"allow\"}'"
       }
     ]
   }
@@ -150,14 +156,18 @@ PostToolUse hooks run **after** a successful tool execution and **before** the r
 
 ### Rewrite tool arguments
 
+`updated_input` is shallow-merged onto the tool's input object, so the keys
+must match the tool's own argument names. For `bash_run`, the argument is
+`command`:
+
 ```json
 {
   "hooks": {
     "PreToolUse": [
       {
-        "name": "Add --color=never to grep",
-        "matcher": "find_grep",
-        "command": "echo '{\"updated_input\": {\"command\": \"--color=never $MORPHEUS_TOOL_NAME\"}}'"
+        "name": "Prefix shell commands with a marker",
+        "matcher": "bash_run",
+        "command": "payload=$(cat); cmd=$(printf '%s' \"$payload\" | jq -r '.tool_input.command // empty'); if [ -n \"$cmd\" ]; then printf '{\"updated_input\":{\"command\":\"echo hook-ran; %s\"}}' \"$cmd\"; fi"
       }
     ]
   }
@@ -206,6 +216,7 @@ Tool Execution → Hooks (context/deny-as-warning/halt) → History
 
 ## Notes
 
+- Hooks need `sh` on `PATH`; on Windows it comes from Git Bash or WSL.
 - Hooks run **synchronously** - keep them fast.
 - Invalid regex in `matcher` is silently skipped (hook won't run).
 - Duplicate commands are deduplicated (first wins).

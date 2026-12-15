@@ -1,5 +1,295 @@
 # Desktop GUI
 
+## Launch and basic layout
+
+The desktop application is the `morpheus-gui` binary. It is not part of the
+published terminal archives. Build it from source with the `gui` Cargo feature:
+
+```sh
+cargo run --features gui --bin morpheus-gui
+```
+
+Each tab owns its own chat and draft. Open, switch and close tabs with the
+mouse or with the shortcuts below. A tab keeps its own harness context,
+streaming output, cancellation and approvals, and its own panel state.
+
+| Action | Shortcut |
+| --- | --- |
+| New chat tab | `Ctrl+T` (`⌘T` on macOS) |
+| Close current tab | `Ctrl+W` (`⌘W` on macOS) |
+| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Toggle slash command palette | `Ctrl+Shift+P` |
+| Toggle keyboard shortcut guide | `Ctrl+K` |
+| Toggle application menu | `F10` |
+
+Type in the composer and press **Enter** to send or queue the prompt. Sent
+prompts render as a scrollable transcript with Markdown, tool cards and
+images. The reader keeps its scroll position through streaming and completion.
+A retry replaces the previous partial reply; an unreplaced attempt is discarded
+when the turn ends. The layout fits narrow windows: the composer, command
+menus, model picker and approval controls stay inside the window, and a long
+draft scrolls inside the prompt. The model picker opens above the composer so
+the draft stays visible and is restored when the picker closes.
+
+New desktop chats start in the last mode saved in `setup.json`; the terminal
+shares that saved mode. On X11, the input layer decodes Latin-1 compound
+text so accented characters can be composed and committed in the prompt.
+
+## Sidebar and right panel
+
+The sidebar is resizable and starts closed. Toggle it with `Ctrl+B`. It
+contains three views:
+
+| View | Shortcut | Contents |
+| --- | --- | --- |
+| Session history | `Ctrl+S` | Saved desktop conversations from the shared session store. |
+| File explorer | `Ctrl+F` | Project tree with file/folder icons, indentation guides, and git and diagnostic markers on the right edge. |
+| Usage dashboard | `Ctrl+U` | Usage summaries recorded in the shared usage ledger. |
+
+The right panel starts closed and keeps its state per chat. Toggle it with
+`Ctrl+P`. It shows agent panes, subagent activity, Bash history and TODO
+snapshots. Bash and TODO blocks also appear in the transcript, and each
+subagent's activity and final report land in its own card.
+
+| Key | Action |
+| --- | --- |
+| `F1` | Show subagents. |
+| `F2` | Show Bash. |
+| `F3` | Show TODOs. |
+| `F4` | Return to the overview. |
+| `←` / `→` | Step history in the focused section. |
+| `Shift+B` / `Shift+N` | Cycle the subagent queue. |
+| `Ctrl+Alt+L` | Return to the focused subagent list. |
+
+Drag the dividers to resize the side panels. The header shows the working
+directory and branch. `F10` opens the application menu: **Tools**,
+**Providers**, **Issues**, **Download** and **Settings**. An item that is not
+available in this build is marked **Terminal only**.
+
+## Desktop settings
+
+Open `/settings` from the composer or **Settings** in the application menu.
+Settings are grouped into searchable categories with a **Search settings**
+field:
+
+- General
+- Automation
+- Models & caching
+- Environment
+- Integrations
+- WhatsApp
+- Voice (in builds with voice support)
+
+Each category uses inline controls and focused editors. Configuration and
+validation are shared with the terminal. Changes apply to subsequent turns.
+Editing or removing a provider updates its registration and credential
+records consistently.
+
+### GitHub settings
+
+The **Integrations** category contains the GitHub fields used by `/issues`:
+
+- **GitHub repository** - repository for the Issues dashboard. Leave blank to
+  use the chat's GitHub origin.
+- **GitHub account** - opens the account dialog. Connect with OAuth Device
+  Flow, or save a manual access token in the OS keyring. The connected GitHub
+  account takes precedence over a manual token. You can disconnect the account
+  or clear the saved token.
+- **Always ask for GitHub approval** - require confirmation for every GitHub
+  report. Turn it off to use the allowlist.
+- **GitHub identities** - typed allowlist of trusted GitHub accounts. Each
+  name is validated before it is saved.
+
+Optional fields show **Add** or **Edit** according to whether a value is
+already saved.
+
+## Issues dashboard
+
+`/issues` opens the GitHub Issues dashboard in the desktop app. It is
+available from the slash command picker and the application menu. The
+dashboard shows repository activity, monthly history, evidence and drafts, and
+it previews rules for `AGENTS.md` with a patch when the file already exists.
+Collection, credentials, history and checkout validation are shared with the
+terminal dashboard; see [Issues dashboard](tui.md#issues-dashboard) for the
+cards and counts.
+
+Before a report is sent to the main agent, the desktop reviews it against the
+configured GitHub approval policy and revalidates the report, checkout and
+session. Sent evidence stays under a separate guard in agent and
+summarization prompts. Settings changes, OAuth cancellation, checkout changes
+and history states are handled by the same rules as the terminal.
+
+## Agent panes and drag-and-drop layout
+
+The sidebar lists internal and external agents and keeps each agent's
+individual input. Drag an agent from the sidebar into the chat to split the
+chat into panes. The agent keeps its session. The shared composer routes to
+the focused pane and shows the focused agent; its serving details appear in
+the footer.
+
+- **Dock a pane** - drag the agent logo from its pane back to the sidebar.
+  The sidebar reveals during the drag when closed, and the agent keeps its
+  session and input when it returns.
+- **Swap panes** - drag a pane header onto another pane. The divider positions
+  stay in place and the dragged agent gets focus.
+- **Resize panes** - drag the divider between two panes. The shared composer
+  stays in place.
+- **Expand a delegated pane** - double-click it to fill the whole chat area.
+  The other panes keep running but are hidden. Double-click again to restore
+  the split. Adding or removing a pane clears the expansion. An expanded pane
+  uses the main chat transcript and mode-aware prompt, so you can switch modes
+  while working with it; the compact side panel keeps its draft and mode.
+- **Focus panes** - `Alt+0` focuses the main agent, `Alt+1`–`Alt+9` focus an
+  agent by its roster number, and `Ctrl+O` expands or restores the agent in
+  the sidebar.
+
+Tabs and panes show when they are waiting for an answer or a permission. A
+clickable indicator, or `Ctrl+Shift+A`, reveals the pending request without
+changing normal tab navigation.
+
+## Composer
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Send or queue the prompt. |
+| `Shift+Enter` / `Ctrl+J` | Insert a new line. |
+| `Ctrl+Z` | Undo the prompt edit. |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo the prompt edit. |
+| `↑` / `↓` at the draft edge, `Ctrl+↑`/`↓` | Browse sent messages. |
+| `Ctrl+←` / `Ctrl+→` | Move the caret by word. |
+| `Ctrl+Backspace` | Delete the word before the caret. |
+| `Ctrl+C` | Copy the selection, or clear the prompt when nothing is selected. |
+| `Ctrl+V` | Paste text, or attach a copied image or an image path. |
+| `Tab` | Cycle the composer mode. |
+
+Attached images appear as removable thumbnails and are sent as user images on
+the next turn. The composer also permits images for agent prompts and forwards
+the attached bytes when submitting to a pane.
+
+A control band sits above the composer. On hover it shows `/models` and
+`correct` as plain labels that brighten under the pointer; the model label
+moves to the right of the band. `/models` opens the model list exactly where
+typing the command would. `correct` runs the shared prompt correction on the
+whole prompt; an empty draft or a failure shows a toast. The GUI has no
+shortcut or cancel path for prompt correction.
+
+The raised prompt tab shows the provider, model, and reasoning level, with the
+reasoning level right after the model. The tab updates as focus moves between
+agents.
+
+Prompts can be queued for the next request or the next turn in chats and
+agent panes. A queued message keeps its place while it is edited, delivery is
+deferred during the grace window, and a running request is retired when its
+acknowledgment arrives.
+
+## Transcript and agent interaction
+
+- **Tool cards** - themed cards render Markdown, file output and diffs.
+  Running calls animate, pause while waiting for user input, and show search
+  progress as matches arrive. Both the textual output and a diff are kept when
+  the primary ACP harness sends them in the same update.
+- **Generic tool calls** - calls without a dedicated card render as a generic
+  card and keep their results in the session transcript.
+- **Reasoning** - streamed reasoning blocks are collapsible, with a graphical
+  disclosure button that works with mouse and keyboard. Reasoning is preserved
+  in live and restored transcripts.
+- **Questions** - the question tool opens in the chat with inline choices,
+  custom responses, required fields and cancellation.
+- **Permission approvals** - requests offer a one-time approval, a remembered
+  allow action, and denial.
+- **Agent activity** - an animated Aidreamy logo shows at the end of native
+  and ACP transcripts while a turn is active, and follows the stream cursor.
+  The activity state appears directly above the active prompt, aligned with
+  the editor text.
+- **Agent cards and logos** - built-in agents show bundled logos in panes, the
+  picker and subagent activity. Morpheus and user-defined agents are
+  identified by name, with branded names in tooltips. The Morpheus pane shows
+  a card with its mode, model and tools.
+- **Images in history** - images are persisted in desktop chat messages and
+  shown inline in the transcript. They also appear in delegated panes and are
+  recovered when replaying ACP and OpenCode sessions. Reverting a message
+  restores its PNG attachments to the composer when the draft is empty.
+
+## Explorer, shortcuts and feedback
+
+Right-click a file or directory in the desktop explorer to open its context
+menu. It contains the same items as the terminal explorer: **Open in editor**
+(files only), **Copy relative path**, **Copy absolute path**, **Add to
+.gitignore**, and **Delete**. Navigate with the arrow keys, `j`/`k` or the
+mouse, and confirm with `Enter` or a click. `Esc` or a click outside dismisses
+the menu. The menu flips left or up near the window edge, closes when the tab,
+sidebar view, route or dialog changes, and returns focus to where it came
+from. Deleting asks for confirmation with **No** selected by default; deleting
+a symlink removes the link, not its target.
+
+`Ctrl+K` opens the keyboard shortcut guide. It lists the desktop shortcuts
+grouped as **General**, **Chat and agents**, **Left panel** and **Right
+panel**, and restores the previous focus when it closes. `Ctrl+Shift+P` toggles
+the slash command palette.
+
+`Esc` and `Ctrl+X` interrupt the focused agent. When no turn is active,
+`Ctrl+X` reaches the editor for a cut operation.
+
+Transient feedback appears in a toast stack/overlay instead of the prompt
+notice row. Toasts use the theme signal colors for info, success, warning and
+error. Harness toast events render as real toasts, while terminal turn errors
+stay in the transcript. Explorer actions, worktree commands, session switching
+and deletion, compact/export, command validation and agent-loop interruptions
+report through toasts.
+
+## Themes and avatars
+
+`/themes` opens a persistent theme picker backed by the same theme registry
+as the terminal. The desktop ships a dedicated Morpheus palette with black
+surfaces, subtle borders and neutral interaction states. The palette themes
+the chat, Markdown, menus, dialogs and settings, and semantic colors adapt so
+text, code, controls, explorer entries and agent logos stay legible in every
+theme.
+
+Mode avatars are animated halftone versions of the shared mode shapes. Cycle
+them with `Tab` or a click. The selected avatar's color drives the prompt
+borders, and both prompt layers share a translucent black fill.
+
+## Picker search
+
+The desktop `/themes`, external agent model list, `/harness`, `/manager` and
+agent pickers share a search field. It focuses when the picker opens, filters
+the rows, resets the selection on each real edit, keeps the highlight inside
+the visible rows, and clears on every open. When no agent matches, the picker
+says so.
+
+## Voice and sessions
+
+In builds with the `speak` feature, `/voice` toggles automatic speech and
+`Ctrl+Shift+Y` speaks the latest answer. Audio is generated on demand or in
+the background through the shared speech daemon. Playback controls live
+in the transcript, and generated clips are linked to their saved answers. The
+desktop voice download dialog opens from `/download` or **Download** in the
+application menu and downloads a speech model bundle (see
+[Voice](../voice/README.md)).
+
+Session locks stay alive while turns and writes finish. Existing pane bindings
+are preserved during lock contention, live context associations are recorded
+for the asynchronous history writer, and session titles are generated in the
+background.
+
+## Slash commands
+
+The desktop composer offers the shared command catalog. Commands that take
+arguments are handled before a chat message is submitted. Unsupported
+terminal-only commands (`/background`, `/wallpaper`, `/spinner`, `/bell`) show
+a toast saying they control the terminal interface. `/compact` and `/undo`
+require the Morpheus harness; with an external primary harness they show a
+warning to use the harness's own controls.
+
+Desktop routes include `/providers`, `/router`, `/settings`, `/tools`,
+`/toolcall`, `/issues`, `/themes`, `/models`, `/harness`, `/manager`,
+`/agents`, `/worktree`, `/cwd`, `/confidence`, `/rename`, `/export`,
+`/compact`, `/undo`, `/new` and `/voice`. Rename, tool-call mode and reasoning
+effort open in overlays that keep the chat draft and mark the active choice.
+Git worktrees can be listed, attached and left from a desktop chat, and the
+worktree directory applies to later turns in the same tab.
+
 ## Primary harness and Managers
 
 Use **Alt+0** to focus the primary chat and enter `/harness`. Search for
@@ -67,6 +357,7 @@ when delegating, and approval prompts follow the pane's selected mode.
 - Programmatic coworker worktree changes and context compaction still use the
   TUI dispatcher. The GUI exposes manual worktree bindings and Morpheus
   compaction through its slash menu.
-- The TUI's prompt-correction controls and terminal presentation settings
-  (wallpaper, background, spinner, bell and conceal mode) are still
-  terminal workflows.
+- Terminal presentation settings (wallpaper, background, spinner, bell and
+  conceal mode) remain terminal workflows. Prompt correction is available in
+  both interfaces through their prompt controls, but the TUI's right-drag
+  selection gesture and cancel path remain TUI-only.

@@ -70,6 +70,10 @@ router.unload(Some("english"))?;
 `AgentLike` implementation. This is also how tests exercise routing without
 downloading a checkpoint.
 
+Set `MORPHEUS_ONNX_INTRA_THREADS` to a positive integer to cap the ONNX
+Runtime session threads when the Router's default factory loads a
+checkpoint. An absent or invalid value keeps the runtime default.
+
 ## Batches preserve order
 
 `predict_batch` groups compatible requests so several states can share one

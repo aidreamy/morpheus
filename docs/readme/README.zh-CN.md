@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/aidreamy/morpheus/main/download.sh 
 
 语音模型未内置：请从 [sherpa-onnx 模型发布](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models)下载 Kokoro 包，并解压到 `~/.cache/morpheus/models/`（或将 `MORPHEUS_KOKORO_MODEL_DIR` 指向解压目录）——默认语音使用 v1.1，巴西葡萄牙语语音使用 v1.0。
 
-> **Windows:** 暂不支持语音输出。语音守护进程通过 Unix domain socket 通信，并使用 Unix 进程 API，因此 `slim-speak` 仅发布 Linux x64 和 macOS（x64 与 arm64）版本。Windows 提供 `slim` 和 `slim-embed`。
+> **Windows:** Windows 发布包不包含 `slim-speak`（提供 `slim` 和 `slim-embed`）。语音输出仅发布 Linux x64 和 macOS（x64 与 arm64）版本。使用 `speak` feature 从源码构建时，语音输出也可在 Windows 10（1803 或更高版本）上运行，守护进程使用 AF_UNIX 套接字。
 
 安装完成后，在终端运行 `morpheus`。如果安装目录不在你的 `PATH` 中，脚本会自动输出添加它的命令。安装过程中遇到任何问题，请提交 issue，我们会很乐意帮忙。
 

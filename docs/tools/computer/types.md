@@ -76,7 +76,9 @@ platform reports no element focus.
 
 `app: String`, `pid: Option<u32>`, `snapshot: String` (the rendered
 outline/JSON), `elements: usize` (rendered count - tells "small tree" from
-"truncated by `max_depth`").
+"truncated by `max_depth`"), `observation_id: Option<String>` (session-scoped
+reference for observed targets). Each tracked outline line prints
+`element_id=N`.
 
 ---
 
@@ -113,7 +115,7 @@ desktop = desktop_origin + image_coord × desktop_scale
 
 | Struct | Fields |
 |---|---|
-| `LegendEntryOutput` | `tag: String` (`"B7"`), `selector: String` (copy-ready), `role: String`, `name: Option<String>`, `color: [u8; 3]` (correlate box ↔ entry by eye) |
+| `LegendEntryOutput` | `tag: String` (`"B7"`), `selector: String` (copy-ready), `element_id: Option<u32>`, `role: String`, `name: Option<String>`, `color: [u8; 3]` (correlate box ↔ entry by eye) |
 | `OmissionOutput` | `selector: String`, `role: String`, `name: Option<String>`, `reason: String` (`no_bounds`, `zero_area` or `outside_capture`) |
 
 ---
@@ -264,6 +266,60 @@ ordinary [errors](errors.md).
 | `WindowBounds` | `x: i32`, `y: i32`, `width: u32`, `height: u32` (desktop pixels) |
 
 ---
+
+## Observed targets
+
+| Type | Fields |
+|---|---|
+| `ObservedElement` | `observation_id: String`, `element_id: u32` |
+| `ObservedPoint` | `observation_id: String`, `image_x: i32`, `image_y: i32` |
+
+### `ActGuard` (the `guard` field of `ComputerAct`)
+
+| Field | Type | Meaning |
+|---|---|---|
+| `precondition` | `Option<UiCondition>` | State required before input and before the primary action. |
+| `expect` | `Vec<UiCondition>` | Up to four alternative outcomes that confirm the action. |
+| `reopen` | `Option<ReopenTarget>` | Known reversible opener: `element_id`, `action` (`press`, `expand`, `show_menu`). |
+
+`UiCondition` - `selector: String`, optional `scope: ObservedElement`, and
+either `state: WaitState` or `value: String`. `GuardedStatus` - `not_dispatched`,
+`dispatched`, `confirmed`, `already_satisfied`, `uncertain`. `GuardedStep` adds
+`step`, `reopen_attempted` and optional `detail`/`snapshot`. See
+[observed targets](observation.md).
+
+## `sequence`, routines and list
+
+### Input - `ComputerSequence`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `observed` | `ObservedElement` | Reference in the window that owns the sequence. |
+| `timeout_ms` | `Option<u64>` | Shared deadline; default 10 000, max 30 000. |
+| `snapshot_depth` | `Option<usize>` | Snapshot depth on interruption; max 12. |
+| `steps` | `Vec<SequenceStep>` | 1–24 steps: `act`, `pointer`, `pointer_up`, `key`, `key_down`, `key_up`, `text`, `wait`, `enter_dialog`, `leave_dialog`. |
+
+`SequenceOutput` - `steps: Vec<GuardedStep>`, optional `app`,
+`stopped_at`, `snapshot`, plus `cleanup_errors`. See [sequence](sequence.md).
+
+### Input - `ComputerRoutine`
+
+Tagged by `operation`: `learn` (`observed`, `definition`, `parameters`,
+`app_version`), `run` (`id`, `parameters`), `repair` (`resume`, `steps`,
+`navigation`, `app_version`). `Parameters` is a map of name to value;
+`RoutineDefinition` holds `id`, `purpose`, `window`, `entry`, `parameters`
+(`text`/`integer`/`url`), `steps`, `navigation` and `timeout_ms`.
+
+### Input - `ComputerRoutineList`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `app` | `Option<String>` | Exact application name, case-insensitive. |
+
+`RoutineSummary` - `id`, `app`, `purpose`, `entry`, `parameters`, `revision`,
+`verified_on` (`platform`, `app_version`, `locale`). `RoutineOutput` - `id`,
+`verified`, `already_satisfied`, optional `saved_revision`, `catalog_error`,
+`resume` and `sequence`. See [sequence and routines](sequence.md).
 
 ## Error surfaces
 

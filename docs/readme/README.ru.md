@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/aidreamy/morpheus/main/download.sh 
 
 Модель речи не встроена: скачайте пакет Kokoro из [релизов моделей sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) и распакуйте в `~/.cache/morpheus/models/` (или укажите на распакованный каталог через `MORPHEUS_KOKORO_MODEL_DIR`) — v1.1 для голосов по умолчанию, v1.0 для бразильского португальского голоса.
 
-> **Windows:** голосовой вывод пока не поддерживается. Голосовой демон общается через Unix domain socket и использует Unix process API, поэтому `slim-speak` публикуется только для Linux x64 и macOS (x64 и arm64). В Windows доступны `slim` и `slim-embed`.
+> **Windows:** опубликованные архивы для Windows не включают `slim-speak` (доступны `slim` и `slim-embed`). Голосовой вывод публикуется для Linux x64 и macOS (x64 и arm64). При сборке из исходного кода с feature `speak` голосовой вывод также работает в Windows 10 (1803 или новее), где демон использует сокеты AF_UNIX.
 
 После установки запустите `morpheus` в терминале. Если каталог установки отсутствует в вашем `PATH`, скрипт сам выведет команду для его добавления. Если возникнут сложности с установкой, создайте issue, и мы будем рады помочь.
 

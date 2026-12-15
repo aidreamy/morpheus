@@ -181,6 +181,12 @@ limits. The destination is an HTTPS ingest endpoint configured by Morpheus
 distribution; the client uses a publishable key, not an administrative
 secret.
 
+Two variables control the sink. `MORPHEUS_TELEMETRY_ENDPOINT` overrides the
+ingest URL at runtime; an explicitly empty value disables the sink.
+`MORPHEUS_TELEMETRY_PUBLISHABLE_KEY` overrides the publishable key at runtime,
+and the release build embeds the same name from a build-time environment
+variable. A build without a publishable key never sends anything.
+
 This repository describes and tests client behavior. Retention, internal
 access, and deletion policy in the ingest service are not defined in this
 code, so the project must publish the server-side retention policy separately.

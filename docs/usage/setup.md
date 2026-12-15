@@ -44,9 +44,9 @@ sessions and caches; it does not change the location of `setup.json`.
 | `providers` | `/providers` | Local model-server URLs |
 | `custom_providers` | `/settings` → Integrations | OpenAI-compatible endpoints registered by URL |
 | `acp_agents` | `/settings` → Integrations | Custom ACP sub-agent harnesses |
-| `native_transport` | - | Force the generic ACP transport for OpenCode/Kilo (`"acp"`); empty keeps the native server path |
-| `voice` | `/settings` → Voice, voice builds only | Automatic speech output |
-| `effective_context` | `/settings` → Models & caching | Reduced context budget instead of the full window |
+| `native_transport` | `/settings` → Integrations | Force the generic ACP transport for OpenCode/Kilo (`"acp"`); empty keeps the native server path |
+| `agent_confidence` | `/confidence` | Confidence rating per external agent and serving model |
+| `effective_context` | `/settings` → Models & caching | Reduced context budget instead of the full window (default `false`) |
 | `model` | `/models` | Last selected provider/model |
 | `mode` | Session mode cycle | Last selected agent mode |
 | `cache` | `/settings` → Models & caching | Prompt-cache retention |
@@ -69,6 +69,7 @@ sessions and caches; it does not change the location of `setup.json`.
 | `spinner` | `bass` | Agent-loop spinner animation. `/spinner` picks another style; it is purely decorative. |
 | `transparent_background` | `false` | Uses the terminal's own background color for the TUI base. Panels keep their theme colors. |
 | `wallpaper` | `""` | `/wallpaper` choice. Empty/`"default"` uses the embedded artwork; `"off"` removes it; any other value is an image path. |
+| `right_panel_width` | `0` | Right panel width in columns after a drag. `0` keeps the built-in width. |
 
 The TUI commands `/background` and `/bell` edit the corresponding boolean
 fields, and `/spinner` writes `spinner`. `/wallpaper` accepts `default`
@@ -89,16 +90,13 @@ All chains are ordered: Morpheus tries the first entry, then the next one.
 
 | Field | Default | What it controls |
 |---|---:|---|
-| `fallbacks` | built-in chain | Provider/model fallback when the active model cannot answer. Edit in `/router`. |
+| `fallbacks` | `[]` | Provider/model fallback when the active model cannot answer. Edit in `/router`. |
 | `fallback_prompt_corrector` | `[]` | Ordered models or ACP agents used to correct a prompt. Edit in `/router` → Fallback Prompt Corrector. |
 | `summarization_models` | `[]` | Provider/model chain for context summarization. Empty uses the active agent model. Edit in `/settings` → Automation → Summarization models. |
 
-When `fallbacks` is empty or missing, the built-in order is:
-
-1. `nvidia` → `deepseek-ai/deepseek-v4-pro`
-2. `openrouter` → `deepseek/deepseek-v4-pro`
-3. `groq` → `openai/gpt-oss-120b`
-4. `charm` → `deepseek-ai/deepseek-v4-pro`
+Morpheus ships no built-in fallback chain. When `fallbacks` is empty or
+missing, `/auto` has no fallback entries; only the entries you add in
+`/router` are used.
 
 A model fallback entry is:
 
@@ -253,22 +251,9 @@ first source wins when names collide. A path beginning with `~` is expanded.
 | `ignore` | `[]` | Glob-style skill-name exclusions, such as `deprecated-*`. File only. |
 | `include` | `[]` | Exact skill-name allowlist. Empty allows all. File only. |
 
-`recursive`, `ignore`, and `include` currently have no TUI control; edit them
-directly in `setup.json` when needed.
-
-## `voice` (voice builds only)
-
-Only binaries built with the `speak` feature use this section; the shipped
-`slim-speak` variant is the one that has it. The keys are kept in the file even
-in builds without it, so switching builds never loses the choice.
-
-| Field | Default | What it controls |
-|---|---:|---|
-| `auto_generate` | `true` | Speak every final answer automatically. The **Speak** button on an answer works either way. |
-| `speaker` | `0` | Speaker id inside the loaded Kokoro bundle (`/settings` → Voice → Speaker). |
-| `speed` | `1.0` | Speech pace; `1.0` is natural. A zero or invalid value falls back to `1.0`. |
-| `language` | `""` | espeak-ng language for the external phonemizer, such as `pt-br`. Empty uses the model's own lexicon (English and Chinese). |
-| `model_dir` | `""` | Kokoro bundle directory. Empty uses `MORPHEUS_KOKORO_MODEL_DIR` or the default cache directory. |
+The **recursive** toggle is also available in `/settings` → Environment in the
+GUI. The terminal UI has no control for it. `ignore` and `include` have no UI
+control; edit them directly in `setup.json` when needed.
 
 ## `model_decision` (ONNX builds only)
 
@@ -303,7 +288,15 @@ name `checkup` is still accepted when reading, but Morpheus writes
 **Models** → **Decision**. An uncached checkpoint disables the audit until it
 is installed.
 
+ONNX builds spawn the resident `morpheus-decisiond` daemon on demand. One
+daemon serves every Morpheus process on the machine and exits after an idle
+timeout (default 300 seconds; set `MORPHEUS_DECISIOND_IDLE_SECS`).
+
 ## `voice` (speak builds only)
+
+Only binaries built with the `speak` feature use this section; the shipped
+`slim-speak` variant is the one that has it. The keys are kept in the file even
+in builds without it, so switching builds never loses the choice.
 
 Speaks the agent's final answer with a local Kokoro model. `/download` →
 **Models** → **Text-to-speech** lists the downloadable bundles. The full speaker
@@ -335,7 +328,7 @@ v1.0 bundle, the only release that contains those voices. The daemon reads
 this section at startup; after a manual edit, stop `morpheus-ttsd` so the next
 synthesis reloads it.
 
-## `lsp`, `mcp`, `editor`, and `telemetry`
+## `lsp`, `editor`, and `telemetry`
 
 | Setting | Default | TUI / behavior |
 |---|---:|---|
@@ -343,6 +336,17 @@ synthesis reloads it.
 | `editor` | `""` | `/settings` → Environment → Editor. Empty auto-detects `nvim`, then `vim`, then `nano`; otherwise use a command such as `nvim -u NONE` or `code -w`. |
 | `telemetry` | `true` | `/settings` → General → Telemetry. This is opt-out and applies on the next launch; `MORPHEUS_TELEMETRY=off` disables it. CI is always off. |
 | `telemetry_prompted` | `false` | Records that the one-time first-run telemetry consent box was answered. The box asks once; the answer is stored in `telemetry`. |
+
+## `github`
+
+`github` stores the Issues dashboard settings described above. Configure it in
+`/settings` → Integrations.
+
+| Field | Default | What it controls |
+|---|---:|
+| `repository` | `""` | `owner/repository` for `/issues`; empty uses the chat checkout's GitHub origin. |
+| `approval_mode` | `"always_ask"` | `"always_ask"` requires confirmation for every report; `"ask_unless_allowlisted"` skips confirmation when every source identity is approved. |
+| `allowlist` | `[]` | Approved GitHub identities (`app:ID`, `user:ID`, `bot:ID`). |
 
 ### GitHub
 
@@ -392,7 +396,14 @@ Turning the switch back on hides the list and preserves the saved IDs.
 See [Sending a report to the agent](tui.md#sending-a-report-to-the-agent) for
 the confirmation flow.
 
-### `mcp`
+## `agent_confidence`
+
+`agent_confidence` maps an external agent name to a map of model keys and
+confidence levels (`low`, `medium`, `high` or `max`). Edit it with `/confidence`
+or in the pane's slash menu. A rating for a pane whose model is not confirmed
+yet stays under that pane's own key until the model is revealed.
+
+## `mcp`
 
 Manage servers in `/settings` → Integrations → MCP servers. A server is
 enabled by default; disabling it skips it at startup.
@@ -522,6 +533,7 @@ These are convenience inputs, not additional JSON fields:
 | `MORPHEUS_ONNX_HUB_REPO` | ONNX mirror override in ONNX builds. |
 | `MORPHEUS_KOKORO_MODEL_DIR` | Kokoro bundle used when `voice.model_dir` is empty. |
 | `MORPHEUS_TTSD_IDLE_SECS` | Idle seconds before the voice daemon exits (default `300`). |
+| `MORPHEUS_DECISIOND_IDLE_SECS` | Idle seconds before the decision daemon exits in ONNX builds (default `300`). |
 
 For normal use, configure through the TUI and let Morpheus write the file. Edit
 `setup.json` directly for `skills` filters, custom decision checkpoints,

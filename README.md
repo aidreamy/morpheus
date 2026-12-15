@@ -67,7 +67,7 @@ The archive ships an extra `morpheus-ttsd` binary, which the app spawns as a sib
 
 The speech model is not bundled: download a Kokoro bundle from the [sherpa-onnx model releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) and extract it under `~/.cache/morpheus/models/` (or point `MORPHEUS_KOKORO_MODEL_DIR` at the extracted directory) - v1.1 for the default voices, v1.0 for the Brazilian Portuguese voice.
 
-> **Windows:** voice output is not supported yet. The voice daemon communicates over a Unix domain socket and uses Unix process APIs, so `slim-speak` is published for Linux x64 and macOS (x64 and arm64) only. Windows ships `slim` and `slim-embed`.
+> **Windows:** the published Windows archives do not include `slim-speak` (`slim` and `slim-embed` are available). Voice is published for Linux x64 and macOS (x64 and arm64). When built from source with the `speak` feature, voice output also works on Windows 10 (1803 or later), where the daemon uses AF_UNIX sockets.
 
 After installing, run `morpheus` in your terminal. If the install directory is not on your `PATH`, the script prints the command to add it. If anything goes wrong during installation, open an issue and we will be glad to help.
 

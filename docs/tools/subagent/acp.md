@@ -41,8 +41,7 @@ reason and the session id. `open_session` returns a [`SessionHandle`] whose
 supervisor thread keeps the process, the handshake and the session alive
 between turns; only the named rebuild causes (rewind, cwd change, harness
 death, rejected resume, protocol error, hidden/closed pane, restart) open a
-new one. The full guarantee contract is
-[acp-persistent-session-guarantees.md](acp-persistent-session-guarantees.md).
+new one. Those causes are the complete rebuild contract for a pane session.
 
 In both shapes `chunk_tx` receives typed events as they are produced (for the
 live TUI display); a `call` session runs on a dedicated current-thread runtime

@@ -79,7 +79,8 @@ in CI.
 
 `slim-speak` uses a sibling binary, `morpheus-ttsd`, which Morpheus spawns; keep
 both in the same directory. On Linux, playback needs one of `paplay`,
-`pw-play`, `aplay`, `play` or `ffplay`; macOS uses the built-in `afplay`.
+`pw-play`, `aplay`, `play` or `ffplay`; macOS uses the built-in `afplay`;
+Windows uses PowerShell `SoundPlayer`.
 
 The speech model is not bundled. Download a Kokoro bundle from the
 [sherpa-onnx model releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models)
@@ -90,7 +91,12 @@ voices and v1.0 for the Brazilian Portuguese voice.
 Voice is configured in `/settings` → Voice (auto-generate, speaker, speech
 pace), or in `setup.json` → `voice`. `/voice` toggles automatic generation of
 the final answer; a finished answer can also be spoken on demand with its
-**Speak** button. Voice output is not available on Windows.
+**Speak** button.
+
+The published Windows archives do not include the `slim-speak` variant, so
+voice output is not installed on Windows. The voice controls, the speech
+daemon and the local RPC daemons support Windows when you build from source
+with the `speak` feature.
 
 ## Updating
 
@@ -131,7 +137,7 @@ prints the directories Morpheus reads and writes, one per line:
 | --- | --- |
 | `data` | Sessions, usage cache and the telemetry queue |
 | `config` | `setup.json` and its lock |
-| `logs` | `stdout.log` and `laya.log` |
+| `logs` | `stdout.log` and `laya.log` in the OS temporary directory's `morpheus/log` folder (alongside MCP server stderr logs and scratch outputs). |
 | `sessions` | The session histories of the current directory |
 | `binary` | The running executable |
 

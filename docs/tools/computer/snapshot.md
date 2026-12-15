@@ -49,6 +49,12 @@ window name="Export…" active
 - **`actions`** lists the verbs the element declares: pass one of them to
   `computer_act`'s `perform_action` instead of guessing by role.
 
+The snapshot output also carries an `observation_id`, and each tracked line
+prints `element_id=N`. Pass both as `observed` to [`act`](act.md),
+[`control`](control.md) or [`sequence`](sequence.md): the tool resolves the
+element's live bounds and rejects a stale or ambiguous window. See
+[observed targets](observation.md).
+
 ## Edges
 
 - **A snapshot is a moment.** UI changes; re-read before acting on stale

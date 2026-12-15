@@ -18,8 +18,7 @@ morpheus-tui/src/solid/
 ├── reconciler.rs        - DOM-node insert/remove/property ops        → reconciler.md
 ├── scrollback.rs        - scrollback snapshot writer                 → scrollback.md
 ├── time_to_first_draw.rs - TTFD marker renderable                    → time_to_first_draw.md
-├── types/               - marker traits (props, constructors)        → types/elements.md
-└── utils/               - id_counter, debug logging                  → utils/utils.md
+└── types/               - marker traits (props, constructors)        → types/elements.md
 ```
 
 ## Port status - read this first
@@ -31,8 +30,7 @@ modules are at very different levels of completeness:
   (`create_component`, `register_component`, `SpanRenderable`,
   `LineBreakRenderable`, `LinkRenderable`), [`DynamicRenderable`](elements/extras.md),
   [`SlotRenderable`](elements/slot.md) / `TextSlotRenderable`, the
-  [`SlotRegistry`](plugins/slot.md), the [reconciler](reconciler.md) DOM ops,
-  and the [`utils`](utils/utils.md) helpers (`get_next_id`, debug logging).
+  [`SlotRegistry`](plugins/slot.md), and the [reconciler](reconciler.md) DOM ops.
 - **Scaffolded / placeholder:** the trait-based
   [`Renderer`](renderer/renderer.md), the [hooks](elements/hooks.md)
   (`on_keyboard`, `on_paste`, `on_focus`, … are empty stubs),

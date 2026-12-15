@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/aidreamy/morpheus/main/download.sh 
 
 音声モデルは同梱されていません。[sherpa-onnx のモデルリリース](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models)から Kokoro バンドルをダウンロードし、`~/.cache/morpheus/models/` に展開してください（または展開先ディレクトリを `MORPHEUS_KOKORO_MODEL_DIR` に指定）。デフォルト音声は v1.1、ブラジルポルトガル語音声は v1.0 を使用します。
 
-> **Windows:** 音声出力はまだサポートされていません。音声デーモンは Unix ドメインソケットで通信し、Unix プロセス API を使用するため、`slim-speak` は Linux x64 と macOS（x64 および arm64）のみで公開されています。Windows には `slim` と `slim-embed` が配布されます。
+> **Windows:** Windows 向けの公開アーカイブには `slim-speak` は含まれません（`slim` と `slim-embed` が利用可能です）。音声出力は Linux x64 と macOS（x64 および arm64）向けに公開されています。ソースから `speak` フィーチャー付きでビルドすると、音声出力は Windows 10（1803 以降）でも動作します。デーモンは AF_UNIX ソケットを使用します。
 
 インストール後、ターミナルで `morpheus` を実行してください。インストールディレクトリが `PATH` にない場合は、スクリプトが追加用のコマンドを表示します。インストールで問題があれば issue を作成してください。喜んでお手伝いします。
 

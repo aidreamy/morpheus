@@ -7,6 +7,7 @@ morpheus -s <id> | --session <id>    start in one specific session here
 morpheus update [version] [-y]       install the latest (or a pinned) release
 morpheus paths                       print the storage directories
 morpheus whatsapp                    answer WhatsApp messages with the agent
+morpheus workflow <action> ...       run a durable local workflow and verify Git patches
 morpheus -h | --help [command]       show help, or one command's page
 morpheus -v | --version              print the version
 morpheus --check-keyring             report API-key storage status
@@ -60,10 +61,40 @@ answers the allowed chats with the agent. No TUI is opened: the pairing QR code
 is printed, then the terminal only reports connection events while messages are
 handled in the background. See [WhatsApp](whatsapp.md).
 
+### `morpheus workflow <action> ...`
+
+Runs a durable local workflow over a state file and a JSON task plan. The state
+file is read and written atomically by every action, so separate invocations
+share the same progress.
+
+```text
+morpheus workflow init <state.json> <plan.json>
+morpheus workflow status <state.json>
+morpheus workflow claim <state.json> <task>
+morpheus workflow complete|fail <state.json> <task> <attempt> <report-file>
+morpheus workflow ack <state.json> <task> <attempt>
+morpheus workflow recover <state.json>
+morpheus workflow retry <state.json> <task>
+morpheus workflow verify <state.json> <task> <attempt> <commit>...
+```
+
+The plan is a JSON array of tasks with `id` and optional `input`, `dependencies`
+(task IDs) and `verification`. `claim` prints the attempt, the task and its
+dependency results as JSON. `complete` and `fail` record a report; `ack` clears
+a reported result from `status` while keeping it in history; `recover` releases
+running attempts left by stopped workers, and `retry` releases a failed task.
+
+A task that declares `verification` (for example
+`{ "base_ref": "refs/heads/main", "command": ["cargo", "test"] }`) needs a
+verified commit before it unblocks dependents. `verify` runs the plan's command
+in a temporary integration worktree of the current repository. On success it
+records the tested commit and pins it under `refs/morpheus/verified/` for
+review.
+
 ### `morpheus help [command]`
 
 Prints the top-level help, or the page of the named command (`update`, `paths`,
-`whatsapp`, `help`).
+`whatsapp`, `workflow`, `help`).
 
 ## Other flags
 
@@ -82,4 +113,5 @@ morpheus -c                   # continue where you left off
 morpheus -s 1788063765396     # reopen a specific session
 morpheus update               # install the latest release
 morpheus whatsapp             # chat with the agent from WhatsApp
+morpheus workflow status run.json  # inspect a local workflow state
 ```

@@ -29,6 +29,10 @@ A `ComputerAct` is ONE step of a pipeline. A semantic step carries:
 - **patience** - `timeout_ms` (default 3000) bounds the auto-wait for the
   app AND a visible+enabled match. Unlike [`snapshot`](snapshot.md)/
   [`screenshot`](screenshot.md), actions wait for actionability.
+- **observed target (optional)** - `observed` binds the step to a window
+  from a snapshot, and `guard` adds a precondition, expected outcomes and a
+  known `reopen` opener for recovery. Guarded steps return a status
+  (`confirmed`, `uncertain`, …). See [observed targets](observation.md).
 
 Steps chain via `then` with shell `&&` semantics: each next step runs only
 if the previous succeeded, and the output joins the per-step reports with
@@ -81,4 +85,6 @@ an element directly) or does its focus move with a real
 ## See also
 
 [`control`](control.md) for pointer pipelines · [`surface`](surface.md) for
-shell-level targets · `cargo run --example computer-act`
+shell-level targets · [`observation`](observation.md) for observed targets,
+guards and recovery · [`sequence`](sequence.md) for window-scoped chains ·
+`cargo run --example computer-act`

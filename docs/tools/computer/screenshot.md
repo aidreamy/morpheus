@@ -37,6 +37,13 @@ B7  button[name='Export']  button 'Export'
 That selector is copy-ready for [`act`](act.md) / [`control`](control.md) -
 visual grounding without ever doing pixel math.
 
+The capture output carries an `observation_id`. Annotated legend rows also
+carry an `element_id` for an observed target; a plain screenshot accepts
+the delivered image's `image_x`/`image_y` as an observed point. Pass these
+references to `act`/`control` so the tool rechecks the target against the
+live window and returns a fresh crop if it can no longer be verified. See
+[observed targets](observation.md).
+
 ## Keep the pixels: `save_path`
 
 Any capture form can ALSO write the PNG to disk - pass `save_path`

@@ -61,6 +61,11 @@ released (`release: ["all"]`).
   the time the click lands - so [guardrails](#permissions) deny it in Build
   mode entirely: the approval dialog may move the pointer between measure
   and click.
+- **Observed form** - an `observation_id` reference to an element from a
+  snapshot or annotated screenshot, or to a point on a plain screenshot
+  (`image_x`/`image_y`). The tool rechecks the live window before input; an
+  unverifiable point is rejected with `rejected` and a fresh `crop` for the
+  next decision. See [observed targets](observation.md).
 
 ## Pointer actions
 

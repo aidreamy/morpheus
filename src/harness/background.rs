@@ -526,6 +526,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::agent_coworkers::CoworkerRegistry;
 
     /// The registry is a process-global singleton, and the push/poll tests
     /// assert on the DRAIN side (`take_ready_notifications`) - parallel
@@ -587,15 +588,20 @@ mod tests {
 
     #[test]
     fn nested_background_calls_join_and_report_to_their_immediate_parent() {
-        run_nested_tree(false);
+        run_nested_tree(true, false);
+    }
+
+    #[test]
+    fn chat_waits_after_done_frame_for_nested_background_reports() {
+        run_nested_tree(false, false);
     }
 
     #[test]
     fn pane_stop_cancels_and_joins_a_nested_tree_before_reporting() {
-        run_nested_tree(true);
+        run_nested_tree(true, true);
     }
 
-    fn run_nested_tree(cancel: bool) {
+    fn run_nested_tree(is_pane: bool, cancel: bool) {
         let _guard = registry_lock();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -687,30 +693,58 @@ mod tests {
                     .with_model("glm-5.3-flash")
                     .with_tool_call_mode(ToolCallMode::Inline)
                     .with_retry(false);
-                let mut pane = Harness::new(connector, ".", Default::default())
-                    .with_mode(Mode::Yolo)
-                    .as_pane()
-                    .with_background_session("scope-test-pane".into());
-                pane.format_header_context();
+                let session_id = "scope-test-root";
+                let owner = Owner::Session(session_id.into());
+                let mut root = Harness::new(connector, ".", Default::default())
+                    .with_background_session(session_id.into());
+                if is_pane {
+                    root = root.with_mode(Mode::Yolo).as_pane();
+                } else {
+                    root = root.with_mode(Mode::Manager);
+                }
+                root.format_header_context();
                 let stop = Arc::new(AtomicBool::new(false));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let advance = async {
                     let mut levels = std::collections::BTreeSet::new();
                     while levels.len() <= LEAF {
                         levels.insert(advance_rx.recv().await.unwrap());
                     }
-                    // Every parent made another request while the leaf was blocked.
+                    // The leaf stays blocked until the root consumes its provisional stream.
+                    loop {
+                        match rx.recv().await {
+                            Some(HarnessEvent::Token { text })
+                                if text == "provisional answer at level 0" => break,
+                            Some(event) => assert!(
+                                !matches!(event, HarnessEvent::Done { .. } | HarnessEvent::Stopped { .. } | HarnessEvent::Error { .. }),
+                                "the root ended before its provisional reply: {event:?}",
+                            ),
+                            None => panic!("the root closed its event stream"),
+                        }
+                    }
+                    assert!(has_running_tasks_for_owner(&owner));
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(200), async {
+                            while let Some(event) = rx.recv().await {
+                                if matches!(event, HarnessEvent::Done { .. } | HarnessEvent::Stopped { .. } | HarnessEvent::Error { .. }) {
+                                    return;
+                                }
+                            }
+                        }).await.is_err(),
+                        "the root sent a terminal event while its child was running",
+                    );
                     if cancel {
                         stop.store(true, Ordering::Relaxed);
                     } else {
                         release_leaf.add_permits(1);
                     }
                 };
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let (_answer, answer_rx) = tokio::sync::mpsc::unbounded_channel();
                 let (_permission, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+                let coworkers = CoworkerRegistry::default();
                 tokio::time::timeout(Duration::from_secs(10), async {
                     tokio::join!(
-                        pane.run_agent_loop("scope-level-0", tx, answer_rx, perm_rx, stop.clone()),
+                        coworkers.run(root.run_agent_loop("scope-level-0", tx, answer_rx, perm_rx, stop.clone())),
                         advance,
                     );
                 })
@@ -722,8 +756,7 @@ mod tests {
                     .find(|event| matches!(event, HarnessEvent::Done { .. } | HarnessEvent::Stopped { .. }));
                 let state = registry().lock().unwrap();
                 let tasks: Vec<_> = state.tasks.iter().filter(|task| {
-                    task.owner == Owner::Session("scope-test-pane".into())
-                        || matches!(task.owner, Owner::Task(_))
+                    task.owner == owner || matches!(task.owner, Owner::Task(_))
                 }).collect();
                 assert_eq!(tasks.len(), 1, "completed worker scopes should be released");
                 if cancel {
@@ -732,7 +765,7 @@ mod tests {
                     assert!(tasks[0].error.as_deref().unwrap().contains("cancelled"));
                 } else {
                     assert!(matches!(terminal, Some(HarnessEvent::Done { .. })));
-                    assert_eq!(pane.context_manager.final_answer().as_deref(), Some("scope-report-0"));
+                    assert_eq!(root.context_manager.final_answer().as_deref(), Some("scope-report-0"));
                     assert_eq!(tasks[0].output.as_deref(), Some("scope-report-1"));
                     assert!(tasks[0].notified);
                 }
@@ -775,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_can_end_before_a_child_and_consumes_its_report_on_a_later_turn() {
+    fn chat_delivers_a_failed_child_report_before_done_and_ignores_other_sessions() {
         let _guard = registry_lock();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -786,49 +819,71 @@ mod tests {
                 use aiface::connector::Connector;
                 use std::time::Duration;
 
-                let session_id = "chat-that-can-end";
+                let session_id = "chat-waiting-for-failure";
                 let owner = Owner::Session(session_id.into());
                 let task = register_for_owner(&owner, "internal", "child", Some("call".into()));
-                for (reply, report_pending) in [("first answer", false), ("second answer", true)] {
-                    let mut chat =
-                        Harness::new(Connector::new("openai").unwrap(), ".", Default::default())
-                            .with_background_session(session_id.into())
-                            .with_mock_stream(Ok(vec![reply]));
-                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                    let (_answer, answer_rx) = tokio::sync::mpsc::unbounded_channel();
-                    let (_permission, perm_rx) = tokio::sync::mpsc::unbounded_channel();
-                    tokio::time::timeout(
-                        Duration::from_secs(4),
-                        chat.run_agent_loop(reply, tx, answer_rx, perm_rx, Arc::default()),
-                    )
-                    .await
-                    .expect("the chat should not wait for its background child");
-                    let mut delivered = false;
-                    while let Ok(event) = rx.try_recv() {
-                        match event {
-                            HarnessEvent::ToolOutput {
-                                tool,
-                                output,
-                                call_ref,
-                                ..
-                            } if tool == "subagent_status" => {
-                                assert!(!delivered);
-                                assert!(output.contains("child report"));
-                                assert_eq!(call_ref.as_deref(), Some("call"));
-                                delivered = true;
-                            }
-                            HarnessEvent::Done { .. } => break,
-                            _ => {}
-                        }
+                let other_owner = Owner::Session("other-chat".into());
+                let other_task = register_for_owner(&other_owner, "internal", "other child", None);
+                let mut chat =
+                    Harness::new(Connector::new("openai").unwrap(), ".", Default::default())
+                        .with_background_session(session_id.into())
+                        .with_mock_streams(vec![
+                            Ok(vec!["provisional reply"]),
+                            Ok(vec!["final reply"]),
+                        ]);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let (_answer, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (_permission, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+                {
+                    let coworkers = CoworkerRegistry::default();
+                    let turn = coworkers.run(chat.run_agent_loop(
+                        "work",
+                        tx,
+                        answer_rx,
+                        perm_rx,
+                        Arc::default(),
+                    ));
+                    let mut turn = std::pin::pin!(turn);
+                    tokio::select! {
+                        biased;
+                        () = &mut turn => panic!("the chat ended before the child reported"),
+                        () = tokio::time::sleep(Duration::from_millis(200)) => {}
                     }
-                    assert_eq!(delivered, report_pending);
-                    if !report_pending {
-                        assert!(has_running_tasks_for_owner(&owner));
-                        assert!(!task.stop.load(Ordering::Relaxed));
-                        complete(&task.id, Some("child report".into()), None);
+                    complete(
+                        &task.id,
+                        Some("partial child report".into()),
+                        Some("provider error".into()),
+                    );
+                    tokio::time::timeout(Duration::from_secs(4), turn)
+                        .await
+                        .expect("the chat should finish while the other session's child runs");
+                }
+                let mut delivered = false;
+                loop {
+                    match rx.try_recv().expect("the chat should emit Done") {
+                        HarnessEvent::ToolOutput {
+                            tool,
+                            output,
+                            call_ref,
+                            ..
+                        } if tool == "subagent_status" => {
+                            assert!(!delivered);
+                            assert!(output.contains("partial child report"));
+                            assert!(output.contains("provider error"));
+                            assert_eq!(call_ref.as_deref(), Some("call"));
+                            delivered = true;
+                        }
+                        HarnessEvent::Done { .. } => break,
+                        _ => {}
                     }
                 }
-                assert!(take_ready_notifications_for_owner(&owner).is_empty());
+                assert!(delivered);
+                assert_eq!(
+                    chat.context_manager.final_answer().as_deref(),
+                    Some("final reply")
+                );
+                assert!(has_running_tasks_for_owner(&other_owner));
+                assert!(!other_task.stop.load(Ordering::Relaxed));
             });
     }
 

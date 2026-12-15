@@ -25,8 +25,7 @@ use super::{
 /// What ended a pre-Done busy-guard wait (see `Harness::wait_for_outstanding`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitExit {
-    /// Nothing is outstanding any more: the reports/tasks landed, so the
-    /// caller injects their notes and continues.
+    /// A report is ready or there is no work left to wait for.
     Resolved,
     /// A user message is waiting in the shared queue. The caller must
     /// continue WITHOUT injecting notes (there are none to inject yet) so
@@ -38,9 +37,9 @@ enum WaitExit {
 
 impl Harness {
     /// Run the full agent loop: stream LLM response, dispatch tool calls,
-    /// feed results back to the LLM, and repeat - until the model finishes
-    /// without requesting tools, stop is called,
-    /// or `stop_signal` is set to `true`.
+    /// feed results back to the LLM, and repeat. Natural completion waits
+    /// for outstanding reports from delegated work. The caller can stop
+    /// the loop by setting `stop_signal` to `true`.
     ///
     /// Events are sent through `tx` so the caller (typically the TUI) can
     /// render tokens, tool calls, and results in real time.
@@ -98,7 +97,7 @@ impl Harness {
         stop_signal: Arc<AtomicBool>,
         queued_input: super::queued_input::QueuedInput,
     ) {
-        if !self.joins_background_children() {
+        if !self.joins_background_children_on_exit() {
             self.run_agent_loop_inner(input, tx, answer_rx, perm_rx, stop_signal, queued_input)
                 .await;
             self.drain_mcp().await;
@@ -2495,16 +2494,14 @@ impl Harness {
                         }
                     }
                 }
-                // Structured scopes wait for the next report. Chat sessions
-                // can finish while tasks run and receive their reports later.
-                let exit = if self.joins_background_children() {
-                    Self::wait_for_outstanding(&stop_signal, &queued_input, || {
-                        background::waiting_for_report(self.background_owner())
-                    })
-                    .await
-                } else {
-                    WaitExit::Resolved
-                };
+                // Every owner waits for its next report before ending the turn.
+                // A harness without Morpheus tools has no background scope.
+                let owner = self.background_owner();
+                let exit = Self::wait_for_outstanding(&stop_signal, &queued_input, || {
+                    !matches!(owner, background::Owner::Unscoped)
+                        && background::waiting_for_report(owner)
+                })
+                .await;
                 if check_stop!() {
                     break;
                 }

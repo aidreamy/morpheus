@@ -34,20 +34,17 @@ impl Plan {
             list: TodoList::default(),
             description_todo_write: serde_json::json!({
                 "name": "plan_todo_write",
-                "description": concat!(
-                    "Write the full TODO list. This replaces the previous list ",
-                    "entirely: send ALL tasks on every call, including unchanged ",
-                    "ones. To mark a task in_progress, completed, or cancelled, ",
-                    "rewrite the whole list with the updated status. Exactly one ",
-                    "task may be in_progress at a time. Ids (task-1..N) are ",
-                    "assigned in listed order; use the optional per-item `key` so ",
-                    "sibling tasks can reference each other in `depends_on` within ",
-                    "the same call. Call with an empty list to clear the plan.\n",
-                    "Example:\n",
-                    "{\"todos\": [{\"description\": \"install deps\", \"key\": \"deps\"}, ",
-                    "{\"description\": \"write tests\", \"status\": \"pending\", ",
-                    "\"depends_on\": [\"deps\"]}]}"
-                ),
+                "description": "Write the full TODO list. This replaces the previous list \
+                    entirely: send ALL tasks on every call, including unchanged ones. To mark a \
+                    task in_progress, completed, or cancelled, rewrite the whole list with the \
+                    updated status. Exactly one task may be in_progress at a time. Ids \
+                    (task-1..N) are assigned in listed order; use the optional per-item `key` so \
+                    sibling tasks can reference each other in `depends_on` within the same call. \
+                    Call with an empty list to clear the plan.\n\
+                    Example:\n\
+                    {\"todos\": [{\"description\": \"install deps\", \"key\": \"deps\"}, \
+                    {\"description\": \"write tests\", \"status\": \"pending\", \"depends_on\": \
+                    [\"deps\"]}]}",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

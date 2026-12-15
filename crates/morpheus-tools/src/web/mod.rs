@@ -53,11 +53,9 @@ impl Web {
             num_results: 10,
             description_fetch: serde_json::json!({
                 "name": "web_fetch",
-                "description": concat!(
-                    "Fetch a URL and return its content as clean, readable markdown. ",
-                    "Strips navigation, scripts, and boilerplate HTML to produce ",
-                    "LLM-friendly text."
-                ),
+                "description": "Fetch a URL and return its content as clean, readable markdown. \
+                    Strips navigation, scripts, and boilerplate HTML to produce LLM-friendly \
+                    text.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -71,12 +69,10 @@ impl Web {
             }),
             description_search: serde_json::json!({
                 "name": "web_search",
-                "description": concat!(
-                    "Search the web using a text query and return results as clean ",
-                    "markdown. Each result includes a title, snippet, and URL. ",
-                    "Use this to find current information, documentation, or ",
-                    "answers that are not available in the local codebase."
-                ),
+                "description": "Search the web using a text query and return results as clean \
+                    markdown. Each result includes a title, snippet, and URL. Use this to find \
+                    current information, documentation, or answers that are not available in the \
+                    local codebase.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

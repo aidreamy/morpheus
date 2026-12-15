@@ -103,20 +103,16 @@ pub struct SequenceOutput {
 pub(super) fn description() -> serde_json::Value {
     serde_json::json!({
         "name": TOOL,
-        "description": concat!(
-            "Run a bounded sequence in the window of an observed element. Selectors ",
-            "are relative to the active window and must uniquely match. Use act with ",
-            "set_value to replace an editable field. Mix semantic ",
-            "act, verified pointer, focused text/key and wait steps with one deadline. ",
-            "After a step that opens a modal, use enter_dialog with its unique selector, ",
-            "then act inside it. Use leave_dialog after dismissing it and verify the ",
-            "durable outcome with wait in the original window. A stopped_at response ",
-            "preserves earlier receipts. A mutating step can report uncertain after ",
-            "dispatch. Read the result before repeating it. A bounded fresh snapshot ",
-            "is included on interruption when the window can still be identified. ",
-            "Set snapshot_depth to request a fuller snapshot. Key and button holds ",
-            "belong to this call and are released when it ends."
-        ),
+        "description": "Run a bounded sequence in the window of an observed element. Selectors \
+            are relative to the active window and must uniquely match. Use act with set_value to \
+            replace an editable field. Mix semantic act, verified pointer, focused text/key and \
+            wait steps with one deadline. After a step that opens a modal, use enter_dialog with \
+            its unique selector, then act inside it. Use leave_dialog after dismissing it and \
+            verify the durable outcome with wait in the original window. A stopped_at response \
+            preserves earlier receipts. A mutating step can report uncertain after dispatch. Read \
+            the result before repeating it. A bounded fresh snapshot is included on interruption \
+            when the window can still be identified. Set snapshot_depth to request a fuller \
+            snapshot. Key and button holds belong to this call and are released when it ends.",
         "inputSchema": schemars::schema_for!(ComputerSequence),
     })
 }

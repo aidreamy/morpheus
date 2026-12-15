@@ -137,10 +137,8 @@ impl Bash {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": concat!(
-                            "The bash command to execute. Must not be an absolute path ",
-                            "and must not match dangerous security patterns."
-                        )
+                        "description": "The bash command to execute. Must not be an absolute path \
+                            and must not match dangerous security patterns."
                     }
                 },
                 "required": ["command"]

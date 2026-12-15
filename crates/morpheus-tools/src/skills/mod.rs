@@ -76,12 +76,9 @@ impl Skills {
             include: Vec::new(),
             description_list: serde_json::json!({
                 "name": "skills_list",
-                "description": concat!(
-                    "List all available skills from the configured sources. ",
-                    "Returns skill names and descriptions for every skill found ",
-                    "across all sources, respecting ignore/include filters and ",
-                    "recursion settings."
-                ),
+                "description": "List all available skills from the configured sources. Returns \
+                    skill names and descriptions for every skill found across all sources, \
+                    respecting ignore/include filters and recursion settings.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -90,12 +87,9 @@ impl Skills {
             }),
             description_read: serde_json::json!({
                 "name": "skills_read",
-                "description": concat!(
-                    "Read the full content of a named skill. Retrieves the ",
-                    "skill's metadata (name, description) and body content from ",
-                    "the first source that contains it (first-source-wins on ",
-                    "name collision)."
-                ),
+                "description": "Read the full content of a named skill. Retrieves the skill's \
+                    metadata (name, description) and body content from the first source that \
+                    contains it (first-source-wins on name collision).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -109,12 +103,9 @@ impl Skills {
             }),
             description_read_asset: serde_json::json!({
                 "name": "skills_read_asset",
-                "description": concat!(
-                    "Read an asset file from a named skill's directory. ",
-                    "Asset paths must be relative and must not traverse outside ",
-                    "the skill directory (path traversal is blocked). Returns ",
-                    "the raw asset content."
-                ),
+                "description": "Read an asset file from a named skill's directory. Asset paths \
+                    must be relative and must not traverse outside the skill directory (path \
+                    traversal is blocked). Returns the raw asset content.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -132,13 +123,10 @@ impl Skills {
             }),
             description_match_skills: serde_json::json!({
                 "name": "skills_match_skills",
-                "description": concat!(
-                    "Match skills against a set of active file paths. Skills ",
-                    "whose glob patterns match at least one path, or that have ",
-                    "`always_apply` set to true, are returned. Useful for ",
-                    "auto-activating relevant skills based on the current ",
-                    "workspace context."
-                ),
+                "description": "Match skills against a set of active file paths. Skills whose \
+                    glob patterns match at least one path, or that have `always_apply` set to \
+                    true, are returned. Useful for auto-activating relevant skills based on the \
+                    current workspace context.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

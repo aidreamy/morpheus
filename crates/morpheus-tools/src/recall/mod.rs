@@ -72,13 +72,10 @@ impl Default for Recall {
 }
 
 /// Default description for `recall_search` - short, self-contained, standalone.
-const DEFAULT_DESCRIPTION: &str = concat!(
-    "Search an active knowledge base for entries semantically similar to your query. ",
-    "Returns matching entries with their IDs and content. ",
-    "Read-only - never writes to the database. ",
-    "Use this to retrieve relevant context from stored knowledge. ",
-    "Only the database name and query text are needed."
-);
+const DEFAULT_DESCRIPTION: &str = "Search an active knowledge base for entries semantically \
+    similar to your query. Returns matching entries with their IDs and content. Read-only - never \
+    writes to the database. Use this to retrieve relevant context from stored knowledge. Only the \
+    database name and query text are needed.";
 
 impl Recall {
     /// Create a new `Recall` with the default tool description.

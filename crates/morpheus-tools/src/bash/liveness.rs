@@ -126,11 +126,9 @@ pub(crate) fn liveness_kill_message(quiescent_secs: u64) -> String {
 
 /// Diagnostic emitted when the caller escapes a stream whose main child
 /// exited but orphaned descendants keep the output channel open.
-pub(crate) const ORPHAN_ESCAPE_MESSAGE: &str = concat!(
-    "liveness watchdog: the command exited but orphaned child processes were still ",
-    "holding the output channel; detached them and returned the command's exit ",
-    "status."
-);
+pub(crate) const ORPHAN_ESCAPE_MESSAGE: &str = "liveness watchdog: the command exited but \
+    orphaned child processes were still holding the output channel; detached them and returned \
+    the command's exit status.";
 
 /// Handle to a running liveness-watchdog thread.
 ///

@@ -113,27 +113,19 @@ impl Lsp {
             settle_cap: Duration::from_secs(5),
             description_definitions: json_description(
                 "lsp_definitions",
-                concat!(
-                    "Go to the definition of the symbol at a given position. ",
-                    "Addressing is flexible: pass `position` (1-based line and ",
-                    "character), OR just `symbol` and the first whole-word match ",
-                    "in the file is used.\n\n",
-                    "Returns absolute paths with 1-based positions plus the ",
-                    "source line text, so you can jump straight to a read/edit ",
-                    "call afterwards."
-                ),
+                "Go to the definition of the symbol at a given position. Addressing is flexible: \
+                    pass `position` (1-based line and character), OR just `symbol` and the first \
+                    whole-word match in the file is used.\n\n\
+                    Returns absolute paths with 1-based positions plus the source line text, so \
+                    you can jump straight to a read/edit call afterwards.",
                 &location_schema(),
             ),
             description_references: json_description(
                 "lsp_references",
-                concat!(
-                    "Find all references to the symbol at a given position, ",
-                    "grouped by file. Same hybrid addressing as definitions: ",
-                    "`position` or bare `symbol`.\n\n",
-                    "Use to gauge blast radius before changing a signature or to ",
-                    "find every caller worth updating. Declaration inclusion can ",
-                    "be toggled."
-                ),
+                "Find all references to the symbol at a given position, grouped by file. Same \
+                    hybrid addressing as definitions: `position` or bare `symbol`.\n\n\
+                    Use to gauge blast radius before changing a signature or to find every caller \
+                    worth updating. Declaration inclusion can be toggled.",
                 &{
                     let mut schema = location_schema();
                     schema["properties"]["include_declaration"] = serde_json::json!({
@@ -150,13 +142,11 @@ impl Lsp {
             ),
             description_symbols: json_description(
                 "lsp_symbols",
-                concat!(
-                    "List document symbols (functions, structs, methods…) with ",
-                    "their kinds and positions, preserving hierarchy. Optional ",
-                    "substring `query` filters names.\n\n",
-                    "Cheaper than reading a whole file when you need its shape: ",
-                    "call this first, then read only the ranges you care about."
-                ),
+                "List document symbols (functions, structs, methods…) with their kinds and \
+                    positions, preserving hierarchy. Optional substring `query` filters \
+                    names.\n\n\
+                    Cheaper than reading a whole file when you need its shape: call this first, \
+                    then read only the ranges you care about.",
                 &serde_json::json!({
                     "type": "object",
                     "required": ["file_path"],
@@ -169,15 +159,11 @@ impl Lsp {
             ),
             description_restart: json_description(
                 "lsp_restart",
-                concat!(
-                    "Restart one language server (scoped to a file) or all of ",
-                    "them. Use when servers look wedged: diagnostics frozen, ",
-                    "queries timing out, or stale completions after config ",
-                    "changes.\n\n",
-                    "Scoped restarts re-open the touched file immediately; ",
-                    "workspace-wide restarts take effect the next time a file ",
-                    "is touched."
-                ),
+                "Restart one language server (scoped to a file) or all of them. Use when servers \
+                    look wedged: diagnostics frozen, queries timing out, or stale completions \
+                    after config changes.\n\n\
+                    Scoped restarts re-open the touched file immediately; workspace-wide restarts \
+                    take effect the next time a file is touched.",
                 &serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -187,17 +173,13 @@ impl Lsp {
             ),
             description_rename: json_description(
                 "lsp_rename",
-                concat!(
-                    "Rename a symbol across the workspace via the language ",
-                    "server. TWO-PHASE by design: the first call (confirm ",
-                    "omitted/false) returns the PLAN - files, edit counts, ",
-                    "preview lines - and changes nothing. Review it, then ",
-                    "re-call with confirm=true to write.\n\n",
-                    "Addressing matches definitions: position OR bare symbol ",
-                    "name. LSP errors on the touched files are reported ",
-                    "automatically after each fs write/edit, so rely on that ",
-                    "passive feedback to catch fallout."
-                ),
+                "Rename a symbol across the workspace via the language server. TWO-PHASE by \
+                    design: the first call (confirm omitted/false) returns the PLAN - files, edit \
+                    counts, preview lines - and changes nothing. Review it, then re-call with \
+                    confirm=true to write.\n\n\
+                    Addressing matches definitions: position OR bare symbol name. LSP errors on \
+                    the touched files are reported automatically after each fs write/edit, so \
+                    rely on that passive feedback to catch fallout.",
                 &{
                     let mut schema = location_schema();
                     schema["properties"]["new_name"] = serde_json::json!({
@@ -213,24 +195,17 @@ impl Lsp {
             ),
             description_hover: json_description(
                 "lsp_hover",
-                concat!(
-                    "Show type signature and documentation for the symbol at a ",
-                    "position. Same hybrid addressing as definitions (position ",
-                    "OR symbol).\n\n",
-                    "Use when you need the exact type or doc comment without ",
-                    "navigating away."
-                ),
+                "Show type signature and documentation for the symbol at a position. Same hybrid \
+                    addressing as definitions (position OR symbol).\n\n\
+                    Use when you need the exact type or doc comment without navigating away.",
                 &location_schema(),
             ),
             description_workspace_symbols: json_description(
                 "lsp_workspace_symbols",
-                concat!(
-                    "Search symbols across the whole workspace (functions, ",
-                    "structs, methods…) using the language server's index. ",
-                    "Substring query on names.\n\n",
-                    "Requires at least one server already running - touch any ",
-                    "project file first if servers have not started."
-                ),
+                "Search symbols across the whole workspace (functions, structs, methods…) using \
+                    the language server's index. Substring query on names.\n\n\
+                    Requires at least one server already running - touch any project file first \
+                    if servers have not started.",
                 &serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -241,13 +216,9 @@ impl Lsp {
             ),
             description_call_hierarchy: json_description(
                 "lsp_call_hierarchy",
-                concat!(
-                    "Incoming or outgoing calls around a symbol: what it calls ",
-                    "(outgoing) or what calls it (incoming). Same hybrid ",
-                    "addressing as definitions.\n\n",
-                    "Use to trace call chains before refactoring or to map a ",
-                    "code path end-to-end."
-                ),
+                "Incoming or outgoing calls around a symbol: what it calls (outgoing) or what \
+                    calls it (incoming). Same hybrid addressing as definitions.\n\n\
+                    Use to trace call chains before refactoring or to map a code path end-to-end.",
                 &{
                     let mut schema = location_schema();
                     schema["properties"]["direction"] = serde_json::json!({
@@ -265,14 +236,11 @@ impl Lsp {
             ),
             description_code_actions: json_description(
                 "lsp_code_actions",
-                concat!(
-                    "Quickfixes and refactoring suggestions for the error at ",
-                    "the given line. The language server knows how to fix its ",
-                    "own diagnostics - missing imports, wrong types, unused ",
-                    "variables.\n\n",
-                    "Two-phase: first call lists available actions. Re-call ",
-                    "with apply_index to apply one to disk."
-                ),
+                "Quickfixes and refactoring suggestions for the error at the given line. The \
+                    language server knows how to fix its own diagnostics - missing imports, wrong \
+                    types, unused variables.\n\n\
+                    Two-phase: first call lists available actions. Re-call with apply_index to \
+                    apply one to disk.",
                 &serde_json::json!({
                     "type": "object",
                     "required": ["file_path", "line"],

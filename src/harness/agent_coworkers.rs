@@ -412,6 +412,14 @@ struct PendingWait {
     tx: tokio::sync::oneshot::Sender<AgentCoworkerReport>,
 }
 
+/// Ask the frontend to signal a specific pane's running turn.
+pub struct StopOp {
+    pub coworker: String,
+    pub coworker_id: u64,
+    pub turn: Option<u64>,
+    pub response: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+
 #[derive(Default)]
 struct RegistryState {
     access: Option<CoordinationAccess>,
@@ -441,6 +449,9 @@ struct RegistryState {
     serving: HashMap<String, AgentCoworkerRequest>,
     /// Wait-mode requests whose answer has not arrived yet.
     waits: HashMap<String, PendingWait>,
+    stop_ops: VecDeque<StopOp>,
+    /// Turn generations reported by the TUI for panes with a running turn.
+    active_turns: HashMap<u64, u64>,
     /// Monotonic request-id counter.
     next_id: u64,
     /// Finished background deliveries awaiting their requester's drain.
@@ -544,17 +555,39 @@ impl CoworkerRegistry {
         session: Option<(&crate::session::store::SessionStore, &str)>,
     ) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match session {
+        let log = match session {
             Some((store, id))
                 if !state
                     .coordination_log
                     .as_ref()
                     .is_some_and(|log| log.matches(id)) =>
             {
-                state.coordination_log = Some(CoordinationLog::new(store.clone(), id.to_owned()));
+                Some(CoordinationLog::new(store.clone(), id.to_owned()))
             }
-            None => state.coordination_log = None,
-            Some(_) => {}
+            None if state.coordination_log.is_some() => None,
+            _ => return,
+        };
+        state.coordination_log = log;
+        state
+            .deliveries
+            .retain(|delivery| delivery.kind != DeliveryKind::Worktree);
+    }
+
+    /// Deliver a refusal whose read-only Git snapshot finished off the UI thread.
+    pub fn complete_busy_worktree_op(
+        &self,
+        session_id: Option<&str>,
+        op: &WorktreeOp,
+        note: String,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let same_session = match (&state.coordination_log, session_id) {
+            (Some(log), Some(id)) => log.matches(id),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_session {
+            state.deliveries.push(worktree_delivery(op, Err(note)));
         }
     }
 
@@ -961,6 +994,9 @@ pub fn set_coworkers_with_access(
         .map(|p| (p.id.clone(), p.coworker_id))
         .collect();
     let live_identities: HashSet<u64> = coworkers.iter().map(|p| p.coworker_id).collect();
+    state
+        .active_turns
+        .retain(|coworker_id, _| live_identities.contains(coworker_id));
     let new_label_of: HashMap<u64, String> = coworkers
         .iter()
         .map(|p| (p.coworker_id, p.id.clone()))
@@ -2330,8 +2366,8 @@ pub fn report_block(
              same broken path: report the failure to the user, or retry later."
             .to_string(),
         AgentCoworkerTurnEnd::Cancelled => "\n\n## The pane turn was cancelled\n\
-             The USER stopped this coworker's turn. Do not re-send the task automatically; wait \
-             for the user's direction."
+             This coworker's turn was explicitly interrupted. Do not re-send the task \
+             automatically; wait for further direction."
             .to_string(),
     };
     format!("{header}{guidance}")
@@ -2448,9 +2484,7 @@ pub fn enqueue_worktree_op(
     Ok(id)
 }
 
-/// Look at the OLDEST parked worktree op without consuming it - the App's
-/// drain needs the ask to DECIDE (supremacy check, modal availability)
-/// before popping. `None` when nothing is parked.
+/// Inspect the oldest parked worktree op without consuming it.
 #[must_use]
 pub fn peek_worktree_op() -> Option<WorktreeOp> {
     registry()
@@ -2461,11 +2495,8 @@ pub fn peek_worktree_op() -> Option<WorktreeOp> {
         .cloned()
 }
 
-/// Consume the OLDEST parked worktree op - after the App's decision is
-/// final (execute now, or the user's confirmation answered). The popped
-/// op pairs with [`complete_worktree_op`]'s outcome by its id. The App is
-/// the ONLY consumer; `None` when the registry head moved (nothing or
-/// someone else's drain).
+/// Take the oldest parked op when the App is ready to accept, refuse, or
+/// ask the user about it. The outcome is delivered under the op's id.
 #[must_use]
 pub fn pop_worktree_op() -> Option<WorktreeOp> {
     let registry = registry();
@@ -2483,7 +2514,11 @@ pub fn pop_worktree_op() -> Option<WorktreeOp> {
 pub fn complete_worktree_op(op: &WorktreeOp, outcome: Result<String, String>) {
     let registry = registry();
     let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
-    state.deliveries.push(AgentCoworkerDelivery {
+    state.deliveries.push(worktree_delivery(op, outcome));
+}
+
+fn worktree_delivery(op: &WorktreeOp, outcome: Result<String, String>) -> AgentCoworkerDelivery {
+    AgentCoworkerDelivery {
         coworker: op.coworker.clone(),
         coworker_id: op.coworker_id,
         request_id: op.id.clone(),
@@ -2492,7 +2527,64 @@ pub fn complete_worktree_op(op: &WorktreeOp, outcome: Result<String, String>) {
         output: outcome,
         kind: DeliveryKind::Worktree,
         end: AgentCoworkerTurnEnd::EndTurn,
-    });
+    }
+}
+
+/// Record a TUI pane's current turn generation for future stop requests.
+pub fn set_coworker_active_turn(coworker_id: u64, turn: Option<u64>) {
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(turn) = turn {
+        state.active_turns.insert(coworker_id, turn);
+    } else {
+        state.active_turns.remove(&coworker_id);
+    }
+}
+
+/// Ask the frontend to stop the turn currently running in the addressed pane.
+///
+/// # Errors
+///
+/// Returns an error if the pane is missing or outside the Manager's scope.
+pub fn enqueue_stop_op(
+    coworker: &str,
+) -> Result<tokio::sync::oneshot::Receiver<Result<String, String>>, String> {
+    let registry = CoworkerRegistry::current();
+    let (response, receiver) = tokio::sync::oneshot::channel();
+    {
+        let mut state = registry.state.lock().unwrap_or_else(|p| p.into_inner());
+        let target = state
+            .coworkers
+            .iter()
+            .find(|pane| pane.id == coworker)
+            .ok_or_else(|| format!("No pane '{coworker}' in this session's /agents split."))?;
+        let coworker_id = target.coworker_id;
+        if state
+            .access
+            .as_ref()
+            .is_some_and(|access| !access.permits(None, coworker_id))
+        {
+            return Err("This Manager cannot stop that pane in the current scope.".into());
+        }
+        let turn = state.active_turns.get(&coworker_id).copied();
+        state.stop_ops.push_back(StopOp {
+            coworker: coworker.to_owned(),
+            coworker_id,
+            turn,
+            response,
+        });
+    }
+    registry.wake_dispatch();
+    Ok(receiver)
+}
+
+#[must_use]
+pub fn pop_stop_op() -> Option<StopOp> {
+    registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .stop_ops
+        .pop_front()
 }
 
 /// Park one `agents_compact` ask - the mirror of [`enqueue_worktree_op`]'s
@@ -3377,6 +3469,9 @@ pub fn agents_worktree_tool() -> super::core::HarnessTool {
              - `clear`: drop the binding - the pane returns to the session's working directory. The \
              worktree and its branch stay on disk.\n\
              ## Rules\n\
+             - Wait until the pane is idle before changing its worktree. If it is busy, the \
+             refusal includes its latest reported TODOs and checkout status. Let it finish, or \
+             use `agents_stop` and wait for the turn to end before retrying.\n\n\
              - One agent, one worktree: `assign` once when you hand the agent its work and keep \
              that binding for the agent's whole life. Never create a worktree per task.\n\
              - `assign` to a different branch, `sync` and `reset` refuse a worktree with uncommitted \
@@ -3411,6 +3506,31 @@ pub fn agents_worktree_tool() -> super::core::HarnessTool {
                 },
             },
             "required": ["pane", "action"],
+        }),
+    }
+}
+
+/// The primary Manager can explicitly request cancellation of a pane's turn.
+#[must_use]
+pub fn agents_stop_tool() -> super::core::HarnessTool {
+    let (pane_list, pane_enum) = coworker_schema_parts();
+    super::core::HarnessTool {
+        name: "agents_stop".into(),
+        description: format!(
+            "Request cancellation of the running turn in one /agents pane ({pane_list}). \
+             Make this call only when you intend to interrupt that pane. Its partial work stays \
+             in its current checkout. Wait until the turn has ended before changing its worktree."
+        ),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pane": {
+                    "type": "string",
+                    "enum": pane_enum,
+                    "description": "The pane whose current turn to interrupt."
+                }
+            },
+            "required": ["pane"]
         }),
     }
 }
@@ -3520,6 +3640,69 @@ pub fn agents_task_list_tool() -> super::core::HarnessTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_progress_stays_with_the_requesting_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::session::store::SessionStore::with_dir(
+            directory.path().to_path_buf(),
+            "worktree-progress".into(),
+        );
+        let registry = CoworkerRegistry::default();
+        registry.scope(|| {
+            registry.set_coordination_history(Some((&store, "first-session")));
+            set_coworkers(vec![with_identity("claude", "claude", 10)]);
+            enqueue_worktree_op("claude", WorktreeAction::Clear, None, MAIN).unwrap();
+            let op = pop_worktree_op().unwrap();
+
+            registry.complete_busy_worktree_op(Some("first-session"), &op, "first report".into());
+            assert!(take_ready_worktree_delivery(MAIN, &op.id).is_some());
+            registry.complete_busy_worktree_op(Some("first-session"), &op, "queued report".into());
+            registry.set_coordination_history(Some((&store, "second-session")));
+            registry.complete_busy_worktree_op(Some("first-session"), &op, "late report".into());
+            assert!(take_ready_deliveries(MAIN).is_empty());
+        });
+    }
+
+    #[tokio::test]
+    async fn agents_stop_awaits_frontend_receipt_for_the_addressed_pane() {
+        use crate::harness::{Harness, Mode};
+        use morpheus_sdk::extract_action::ToolCallData;
+        use serde_json::json;
+
+        let registry = CoworkerRegistry::default();
+        registry
+            .run(async {
+                set_coworkers(vec![with_identity("claude", "claude", 10)]);
+                set_coworker_active_turn(10, Some(5));
+                assert!(enqueue_stop_op("missing").is_err());
+                assert!(pop_stop_op().is_none());
+                let mut harness = Harness::new_test().with_mode(Mode::Manager);
+                harness.push_tool_call(ToolCallData {
+                    id: "stop-claude".into(),
+                    name: "agents_stop".into(),
+                    arguments: json!({"pane": "claude"}),
+                    thought_signature: String::new(),
+                });
+
+                let signal = async {
+                    registry.dispatch_ready().await;
+                    let op = pop_stop_op().expect("the frontend received the stop request");
+                    assert_eq!(op.coworker, "claude");
+                    assert_eq!(op.coworker_id, 10);
+                    assert_eq!(op.turn, Some(5));
+                    assert!(op.response.send(Ok("stop requested".into())).is_ok());
+                };
+                let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    tokio::join!(harness.dispatch_next(), signal)
+                })
+                .await
+                .expect("the stop tool returns after the frontend responds");
+                assert_eq!(result.unwrap(), "stop requested");
+                assert!(pop_stop_op().is_none());
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn agents_call_queues_three_panes_before_any_report() {
@@ -5006,7 +5189,11 @@ mod tests {
             AgentCoworkerTurnEnd::Cancelled,
         );
         assert!(stop.contains("[failed: cancelled]"), "{stop}");
-        assert!(stop.contains("USER stopped"), "{stop}");
+        assert!(stop.contains("explicitly interrupted"), "{stop}");
+        assert!(
+            stop.contains("Do not re-send the task automatically"),
+            "{stop}"
+        );
 
         let empty = report_block(
             "kilo",

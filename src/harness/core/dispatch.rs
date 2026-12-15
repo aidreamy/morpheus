@@ -395,6 +395,31 @@ impl Harness {
             }
         }
 
+        if tool_name == "agents_stop" {
+            self.tool_issuer.pop_front();
+            if self.own_coworker_id.is_some()
+                || self.coworkers_requester != super::agent_coworkers::MAIN
+            {
+                return Err("`agents_stop` is only available to the primary Manager.".into());
+            }
+            let coworker = args_map
+                .get("pane")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|pane| !pane.is_empty())
+                .ok_or("`agents_stop` requires a non-empty `pane`.")?;
+            let response = super::agent_coworkers::enqueue_stop_op(coworker)?;
+            return tokio::select! {
+                biased;
+                () = wait_for_stop_signal(self.stop_signal.clone()) => {
+                    Err("The requesting turn stopped before receiving the stop result.".into())
+                }
+                outcome = response => {
+                    outcome.unwrap_or_else(|_| Err("The frontend did not handle the stop request.".into()))
+                }
+            };
+        }
+
         // The /agents compaction ask (`agents_compact`): park the op in the
         // coworker registry, then PAUSE this dispatch until the App drain
         // resolves it - the App runs the actual compaction (the SAME

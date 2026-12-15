@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use morpheus_agents::events::{
     AgentCommand, AgentConfigOption, AgentPermissionOption, AgentSessionMode, PanePermissionAnswer,
@@ -152,6 +152,8 @@ pub struct AgentPane {
     pub activity: SubagentActivity,
     /// Whether a sub-agent turn is currently running in this pane.
     pub running: bool,
+    /// Turn workers can still use the checkout after a forced UI close.
+    active_turn_workers: Arc<AtomicUsize>,
     /// A cold-restore replay pass is IN FLIGHT for this pane (its bound
     /// session is being rehydrated through `session/load`). While set, a
     /// user prompt is refused with a toast (the pane's history is still
@@ -390,7 +392,24 @@ impl PaneModelSelection {
     }
 }
 
+pub(crate) struct PaneTurnWorker(Arc<AtomicUsize>);
+
+impl Drop for PaneTurnWorker {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl AgentPane {
+    pub(crate) fn worktree_busy(&self) -> bool {
+        self.running || self.rehydrating || self.active_turn_workers.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn track_turn_worker(&self) -> PaneTurnWorker {
+        self.active_turn_workers.fetch_add(1, Ordering::AcqRel);
+        PaneTurnWorker(self.active_turn_workers.clone())
+    }
+
     pub fn stable_instance_id(&self) -> String {
         self.instance_id.clone().unwrap_or_else(|| {
             format!(
@@ -410,6 +429,7 @@ impl AgentPane {
             instance_id: None,
             activity: SubagentActivity::default(),
             running: false,
+            active_turn_workers: Arc::default(),
             stop_signal: None,
             session_id: None,
             acp_session: None,

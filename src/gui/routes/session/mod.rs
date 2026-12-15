@@ -90,6 +90,7 @@ const CONTENT_PADDING: f32 = 24.;
 pub(super) const UNAVAILABLE_TOOLS: &[&str] = &[
     "agents_compact",
     "agents_worktree",
+    "agents_stop",
     #[cfg(feature = "embed")]
     "recall_search",
 ];

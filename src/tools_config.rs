@@ -144,6 +144,10 @@ pub fn internal_tools() -> &'static [(&'static str, &'static str)] {
             "Move a /agents coworker into/out of a git worktree (User-bound: needs approval)",
         ),
         (
+            "agents_stop",
+            "Request cancellation of the active turn in a /agents pane",
+        ),
+        (
             "agents_compact",
             "Compact a /agents coworker's context ahead of the automatic trigger",
         ),

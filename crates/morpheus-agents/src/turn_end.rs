@@ -16,7 +16,8 @@
 /// report block its requester reads. Two invariants this type exists to
 /// enforce:
 ///
-/// - **`cancelled` means THE USER stopped the turn** (Esc / Ctrl+X). It is
+/// - **`cancelled` means an explicit interruption** (e.g. the user's Ctrl+X
+///   or the Manager's `agents_stop`). It is
 ///   never a bucket for "the loop gave up". A turn that ended on its own
 ///   without a report is [`Self::Incomplete`] - a defect to surface, not a
 ///   cancellation to hide behind. The old code collapsed both into one
@@ -48,7 +49,7 @@ pub enum AgentCoworkerTurnEnd {
     Incomplete,
     /// The turn failed (connector error, spawn failure, panic).
     Error,
-    /// The USER stopped the turn (Esc / Ctrl+X, coworker removed).
+    /// The turn was explicitly interrupted or the coworker was removed.
     Cancelled,
 }
 

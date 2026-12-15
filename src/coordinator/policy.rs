@@ -46,14 +46,13 @@
 //!   a pane has no confirmed focus. Listings, snapshots and captures stay: they
 //!   are how a delegated agent inspects a UI it was asked about.
 //! - `stop_agent_loop` - the pane's deliverable IS its final report, and the
-//!   close classifier reads a stop as "the user stopped this turn". The harness
+//!   close classifier reserves cancellation for an explicit interrupt. The harness
 //!   already strips it for the coworker ROLE (`harness::core::build`,
 //!   `with_own_coworker_id`); it is repeated here as belt-and-braces because the
 //!   invariant is load-bearing, not cosmetic.
 //!
-//! `agents_call`, `agents_worktree` and `agents_compact` are deliberately
-//! ABSENT: the harness strips them by role for every coworker, and listing them
-//! again here would suggest a pane could keep them if this list changed.
+//! The harness controls access to `agents_call`, `agents_worktree`, `agents_stop`
+//! and `agents_compact` based on the coworker's role.
 
 use std::collections::HashSet;
 

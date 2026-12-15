@@ -1931,9 +1931,31 @@ impl ContextManager {
 
     // Rendering & persistence
 
-    /// Render the whole conversation as provider-ready messages. One pass over
-    /// the items (O(n) once per request); each item maps 1:1 to a message, so
-    /// positions are preserved.
+    /// Visit visible checkpoints before the raw tail, preserving order within
+    /// each group. A restored history can begin with orphaned tool results,
+    /// which some providers reject directly after the system message.
+    fn for_each_projected_item(&self, render: impl FnMut(&ContextItem)) {
+        let visible: Vec<_> = self
+            .items
+            .iter()
+            .filter(|item| !self.is_hidden(item))
+            .collect();
+        visible
+            .iter()
+            .copied()
+            .filter(|item| matches!(item, ContextItem::Compaction { .. }))
+            .chain(
+                visible
+                    .iter()
+                    .copied()
+                    .filter(|item| !matches!(item, ContextItem::Compaction { .. })),
+            )
+            .skip_while(|item| matches!(item, ContextItem::ToolResult { .. }))
+            .for_each(render);
+    }
+
+    /// Render the projected conversation as provider-ready messages, followed
+    /// by the current request's steering and context blocks.
     ///
     /// `current_input` is the harness's per-iteration steering message (e.g.
     /// "please continue with the tool results"): it is appended as a final
@@ -2004,29 +2026,7 @@ impl ContextManager {
                 largest_tool_result,
             );
         }
-        // Visibility filter FIRST (O(1) per item - boundary compare + hash
-        // lookup): pre-compaction and individually hidden items never reach
-        // the model. Then skip leading tool results - a `tool` message right
-        // after `system` is rejected by some providers (e.g. Mistral).
-        // Orphans should not exist thanks to chain-aware hiding, but a
-        // restored snapshot could still hold them.
-        let visible: Vec<&ContextItem> =
-            self.items.iter().filter(|it| !self.is_hidden(it)).collect();
-        // Checkpoints are append-only timeline items, but semantically form
-        // the handoff prefix for the raw recent window. Compose them first;
-        // retain chronological order within checkpoints and within raw items.
-        let projected = visible
-            .iter()
-            .copied()
-            .filter(|it| matches!(it, ContextItem::Compaction { .. }))
-            .chain(
-                visible
-                    .iter()
-                    .copied()
-                    .filter(|it| !matches!(it, ContextItem::Compaction { .. })),
-            )
-            .skip_while(|it| matches!(it, ContextItem::ToolResult { .. }));
-        for item in projected {
+        self.for_each_projected_item(|item| {
             match item {
                 ContextItem::User { original, .. } => {
                     // User prompts are rendered verbatim.
@@ -2140,7 +2140,7 @@ impl ContextManager {
                 // of the model-facing conversation.
                 ContextItem::UserCommand { .. } => {}
             }
-        }
+        });
         // Append the harness steering input unless it duplicates the trailing
         // user turn (the user prompt already owns it in the CM).
         if !current_input.is_empty()
@@ -2226,21 +2226,8 @@ impl ContextManager {
     /// TODO/correction tail blocks are per-request scaffolding, not
     /// transcript, and are left out.
     pub fn export_markdown(&self) -> String {
-        let visible: Vec<&ContextItem> =
-            self.items.iter().filter(|it| !self.is_hidden(it)).collect();
-        let projected = visible
-            .iter()
-            .copied()
-            .filter(|it| matches!(it, ContextItem::Compaction { .. }))
-            .chain(
-                visible
-                    .iter()
-                    .copied()
-                    .filter(|it| !matches!(it, ContextItem::Compaction { .. })),
-            )
-            .skip_while(|it| matches!(it, ContextItem::ToolResult { .. }));
         let mut out = String::new();
-        for item in projected {
+        self.for_each_projected_item(|item| {
             match item {
                 ContextItem::User { original, .. } => {
                     push_section(&mut out, "## User", original);
@@ -2288,7 +2275,7 @@ impl ContextManager {
                 // model, so the export of the agent's view skips it too.
                 ContextItem::UserCommand { .. } => {}
             }
-        }
+        });
         out
     }
 

@@ -121,13 +121,17 @@ fn tool_call_thinking_blocks_round_trip_through_messages() {
 }
 
 #[test]
-fn leading_orphaned_tool_results_are_skipped_in_messages() {
+fn restored_history_omits_leading_orphaned_results_in_both_outputs() {
     let mut cm = cm(10_000);
     cm.add_tool_result("orphan", "no call");
     cm.add_user("real");
-    let msgs = cm.build_messages("");
+    let mut restored = ContextManager::new(10_000);
+    restored.restore_state(&cm.save_state());
+    let msgs = restored.build_messages("");
     assert_eq!(msgs.len(), 1, "the orphaned tool result is skipped");
     assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[0].content.as_deref(), Some("real"));
+    assert_eq!(restored.export_markdown(), "## User\n\nreal\n\n");
 }
 
 #[test]
@@ -1458,24 +1462,56 @@ fn export_markdown_hides_swept_and_masked_items_like_build_messages() {
 }
 
 #[test]
-fn export_markdown_composes_checkpoints_before_the_raw_tail() {
+fn restored_history_projects_checkpoints_and_raw_items_in_both_outputs() {
     let mut cm = cm(10_000);
     cm.add_user("old prompt");
     cm.add_assistant("old answer", true);
-    cm.begin_manual_compaction();
-    assert!(cm.apply_llm_summary("## Objective\n- summarized".to_string()));
     cm.add_user("new prompt");
+    cm.add_assistant("hidden draft", false);
+    let hidden_id = cm.items.back().unwrap().id();
+    cm.hidden.insert(hidden_id);
+    cm.add_tool_call("call-1", "fs_read", "{}");
+    cm.add_tool_result("call-1", "private payload");
+    let masked_id = cm.mask_newest_tool_result().unwrap();
+    cm.add_error("display-only error");
+    assert!(cm.apply_summary_to_source("summary".into(), &[0, 1]));
+    assert!(matches!(
+        cm.items.back(),
+        Some(ContextItem::Compaction { .. })
+    ));
 
-    let md = cm.export_markdown();
-    let checkpoint = md.find("## Compaction checkpoint").unwrap();
-    let raw_tail = md.find("new prompt").unwrap();
-    assert!(
-        checkpoint < raw_tail,
-        "checkpoints lead, raw tail follows: {md}"
+    let serialized = serde_json::to_vec(&cm.save_state()).unwrap();
+    let mut restored = ContextManager::new(10_000);
+    restored.restore_state(&serde_json::from_slice(&serialized).unwrap());
+
+    let messages = restored.build_messages("");
+    let [summary, prompt, call, result] = messages.as_slice() else {
+        panic!("expected checkpoint, prompt, call and result, got {messages:?}");
+    };
+    assert_eq!(
+        (summary.role.as_str(), summary.content.as_deref()),
+        ("assistant", Some("summary"))
     );
-    // The folded sources are hidden behind the checkpoint coverage.
-    assert!(!md.contains("old prompt"));
-    assert!(!md.contains("old answer"));
+    assert_eq!(
+        (prompt.role.as_str(), prompt.content.as_deref()),
+        ("user", Some("new prompt"))
+    );
+    assert_eq!(call.role, "assistant");
+    assert_eq!(call.tool_calls.as_ref().unwrap()[0].id, "call-1");
+    assert_eq!(result.role, "tool");
+    assert_eq!(result.tool_call_id.as_deref(), Some("call-1"));
+    let mask = format!(
+        "[Historical tool result masked from the active view; source context item #{masked_id} remains in the immutable session history.]"
+    );
+    assert_eq!(result.content.as_deref(), Some(mask.as_str()));
+    assert_eq!(
+        restored.export_markdown(),
+        format!(
+            "## Compaction checkpoint\n\nsummary\n\n## User\n\nnew prompt\n\n\
+             ### Tool call: `fs_read`\n\n```json\n{{}}\n```\n\n\
+             ### Tool result\n\n```text\n{mask}\n```\n\n"
+        )
+    );
 }
 
 #[test]

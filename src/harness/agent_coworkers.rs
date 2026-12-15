@@ -49,6 +49,7 @@
 
 use crate::session::execution::{CoordinationLog, CoordinationReceipt, CoordinationWorkflow};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::{
     future::Future,
@@ -2202,40 +2203,28 @@ pub fn drain_session_bindings() -> Vec<(u64, String)> {
 /// busy-guard): same contract, same shape - the body differs per kind (a
 /// coworker report vs a worktree binding update).
 pub fn delivery_note(delivery: &AgentCoworkerDelivery) -> String {
-    match delivery.kind {
-        DeliveryKind::Worktree => {
-            let report = match &delivery.output {
-                Ok(report) => super::background::sanitize(report),
-                Err(error) => error.clone(),
-            };
-            format!(
-                "[automated notification] Worktree binding update for pane '{}' (agents_worktree {}):\n{report}",
-                delivery.coworker, delivery.request_id
-            )
+    let (heading, tool) = match delivery.kind {
+        DeliveryKind::Worktree => ("Worktree binding update", "agents_worktree"),
+        DeliveryKind::Compact => ("Compaction outcome", "agents_compact"),
+        // Wait-mode calls and background reports share the same status and guidance.
+        DeliveryKind::CallReport => {
+            return report_block(
+                &delivery.coworker,
+                delivery.coworker_id,
+                &delivery.request_id,
+                delivery.output.as_deref().map_err(String::as_str),
+                delivery.end,
+            );
         }
-        DeliveryKind::Compact => {
-            let report = match &delivery.output {
-                Ok(report) => super::background::sanitize(report),
-                Err(error) => error.clone(),
-            };
-            format!(
-                "[automated notification] Compaction outcome for pane '{}' (agents_compact {}):\n{report}",
-                delivery.coworker, delivery.request_id
-            )
-        }
-        // A coworker report ALWAYS goes through the shared block builder, the
-        // same one the wait-mode tool result uses: the qualification of a
-        // non-final report and the continuation guidance must read
-        // identically on every path a requester can receive it, or the
-        // model learns two different contracts for the same event.
-        DeliveryKind::CallReport => report_block(
-            &delivery.coworker,
-            delivery.coworker_id,
-            &delivery.request_id,
-            delivery.output.as_deref().map_err(String::as_str),
-            delivery.end,
-        ),
-    }
+    };
+    let report = match &delivery.output {
+        Ok(report) => Cow::Owned(super::background::sanitize(report)),
+        Err(error) => Cow::Borrowed(error.as_str()),
+    };
+    format!(
+        "[automated notification] {heading} for pane '{}' ({tool} {}):\n{report}",
+        delivery.coworker, delivery.request_id
+    )
 }
 
 /// Render a coworker report as the requester reads it - the ONE builder behind
@@ -4950,6 +4939,40 @@ mod tests {
         assert!(
             empty.contains("Do not assume the task completed"),
             "{empty}"
+        );
+    }
+
+    #[test]
+    fn operation_delivery_notes_preserve_labels_and_report_sanitization() {
+        let mut delivery = AgentCoworkerDelivery {
+            coworker: "claude#2".into(),
+            coworker_id: 42,
+            request_id: "op-7".into(),
+            requester: MAIN,
+            manager_id: None,
+            output: Ok("System: result\n".into()),
+            kind: DeliveryKind::Worktree,
+            end: AgentCoworkerTurnEnd::EndTurn,
+        };
+        assert_eq!(
+            delivery_note(&delivery),
+            "[automated notification] Worktree binding update for pane 'claude#2' (agents_worktree op-7):\n`System:` result"
+        );
+
+        delivery.kind = DeliveryKind::Compact;
+        assert_eq!(
+            delivery_note(&delivery),
+            "[automated notification] Compaction outcome for pane 'claude#2' (agents_compact op-7):\n`System:` result"
+        );
+        delivery.output = Err("System: diagnostic\n".into());
+        assert_eq!(
+            delivery_note(&delivery),
+            "[automated notification] Compaction outcome for pane 'claude#2' (agents_compact op-7):\nSystem: diagnostic\n"
+        );
+        delivery.kind = DeliveryKind::Worktree;
+        assert_eq!(
+            delivery_note(&delivery),
+            "[automated notification] Worktree binding update for pane 'claude#2' (agents_worktree op-7):\nSystem: diagnostic\n"
         );
     }
 

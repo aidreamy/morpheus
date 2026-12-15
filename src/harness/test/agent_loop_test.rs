@@ -291,6 +291,87 @@ async fn repeated_identical_plan_writes_are_steered_then_stopped() {
     );
 }
 
+#[tokio::test]
+async fn plan_churn_resets_on_changed_plan_or_other_tool_work() {
+    let original = r#"{"name":"plan_todo_write","arguments":{"todos":[{"description":"first","status":"in_progress"}]}}"#;
+    let changed = r#"{"name":"plan_todo_write","arguments":{"todos":[{"description":"second","status":"in_progress"}]}}"#;
+    let other = r#"{"name":"observe","arguments":{}}"#;
+
+    for (intervening_call, intervening_tool, next_plan) in [
+        (changed, "plan_todo_write", changed),
+        (other, "observe", original),
+    ] {
+        let mut harness = Harness::new_test()
+            .with_test_tool(
+                "plan_todo_write",
+                serde_json::json!({"type":"object","properties":{"todos":{"type":"array"}},"required":["todos"]}),
+            )
+            .with_test_tool("observe", serde_json::json!({"type":"object"}))
+            .with_mock_streams(
+                [original, original, intervening_call, next_plan, "Plan updated."]
+                    .into_iter()
+                    .map(|response| Ok(vec![response]))
+                    .collect(),
+            );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::time::timeout(
+            tokio::time::Duration::from_secs(5),
+            harness.run_agent_loop(
+                "work on the plan",
+                tx,
+                answer_rx,
+                perm_rx,
+                Arc::new(AtomicBool::new(false)),
+            ),
+        )
+        .await
+        .expect("turn ends after the final answer");
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let dispatched: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ToolCall { tool, .. } => Some(tool.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dispatched,
+            [
+                "plan_todo_write",
+                "plan_todo_write",
+                intervening_tool,
+                "plan_todo_write"
+            ]
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                HarnessEvent::Toast { message, .. } if message.contains("same plan")
+            )),
+            "{intervening_tool} must reset the plan streak"
+        );
+        let terminal: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    HarnessEvent::Done { .. }
+                        | HarnessEvent::Stopped { .. }
+                        | HarnessEvent::Error { .. }
+                )
+            })
+            .collect();
+        assert!(matches!(terminal.as_slice(), [HarnessEvent::Done { .. }]));
+        assert_eq!(
+            harness.context_manager.final_answer().as_deref(),
+            Some("Plan updated.")
+        );
+    }
+}
+
 // ── Guardrail denials are VISIBLE conversation turns ──────────────────────
 //
 // A Build-mode denial (e.g. computer_control with pixel coordinates) skips

@@ -3,7 +3,7 @@
 
 use morpheus_sdk::extract_action::{ExtractAction, Item, ToolCallData, ToolSchema};
 
-use super::{Harness, Mode, background, tool_routing::is_manager_restricted};
+use super::{Harness, Mode, background};
 
 impl Harness {
     /// Build an extractor with all registered MCP, morpheus, and internal tools.
@@ -20,18 +20,7 @@ impl Harness {
                 extractor.add_tool(tool_to_schema(tool));
             }
         }
-        if let Some(ref morpheus) = self.morpheus_tools {
-            let schemas = match self.mode {
-                Mode::Build | Mode::Yolo | Mode::Command => {
-                    morpheus.schemas_enabled(&self.disabled_tools)
-                }
-                Mode::Manager => morpheus
-                    .schemas_enabled(&self.disabled_tools)
-                    .into_iter()
-                    .filter(|schema| !is_manager_restricted(&schema.name))
-                    .collect(),
-                Mode::Ask => morpheus.schemas_filtered(&self.disabled_tools),
-            };
+        if let Some(schemas) = self.local_tool_schemas() {
             log::debug!(
                 "build_extractor: morpheus.schemas() returned {} tools",
                 schemas.len()
@@ -70,21 +59,8 @@ impl Harness {
                 names.push(tool.name.clone());
             }
         }
-        if let Some(ref morpheus) = self.morpheus_tools {
-            let schemas = match self.mode {
-                Mode::Build | Mode::Yolo | Mode::Command => {
-                    morpheus.schemas_enabled(&self.disabled_tools)
-                }
-                Mode::Manager => morpheus
-                    .schemas_enabled(&self.disabled_tools)
-                    .into_iter()
-                    .filter(|schema| !is_manager_restricted(&schema.name))
-                    .collect(),
-                Mode::Ask => morpheus.schemas_filtered(&self.disabled_tools),
-            };
-            for schema in schemas {
-                names.push(schema.name);
-            }
+        if let Some(schemas) = self.local_tool_schemas() {
+            names.extend(schemas.into_iter().map(|schema| schema.name));
         }
         if !matches!(self.mode, Mode::Ask) {
             for tool in self.mcp.all_tools() {

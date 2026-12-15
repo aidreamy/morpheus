@@ -44,6 +44,36 @@ pub(super) enum LoopGuardVerdict {
     Stopped,
 }
 
+/// Counts consecutive iterations whose only tool interaction is the same
+/// plan call. Compare arguments to detect rewrites even when results differ.
+#[derive(Default)]
+pub(super) struct PlanWriteStreak {
+    signature: Option<String>,
+    count: usize,
+}
+
+impl PlanWriteStreak {
+    pub(super) fn observe(&mut self, interactions: &[String]) -> usize {
+        let signature = match interactions {
+            [interaction] => {
+                let mut parts = interaction.splitn(3, '\u{0}');
+                let name = parts.next().unwrap_or_default();
+                let args = parts.next().unwrap_or_default();
+                name.starts_with("plan_")
+                    .then(|| format!("{name}\u{0}{args}"))
+            }
+            _ => None,
+        };
+        if signature.is_some() && signature == self.signature {
+            self.count += 1;
+        } else {
+            self.signature = signature;
+            self.count = usize::from(self.signature.is_some());
+        }
+        self.count
+    }
+}
+
 impl Harness {
     /// Hash one iteration's tool interactions (name, arguments, result - in
     /// dispatch order) into a stable signature for loop detection, mirroring

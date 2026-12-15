@@ -2,6 +2,7 @@
 //! connector's tool definitions and interpreting dispatch rejections.
 
 use aiface::connector::ToolDefinition;
+use morpheus_sdk::extract_action::ToolSchema;
 
 use super::{Harness, Mode, looks_like_argument_error};
 use crate::harness::tools::{Tools, is_tool_disabled, native_tool_definition};
@@ -260,6 +261,20 @@ const BUILD_RUNNERS: &[&str] = &[
 ];
 
 impl Harness {
+    /// Select schemas from the local tool catalog for extraction and diagnostics.
+    pub(super) fn local_tool_schemas(&self) -> Option<Vec<ToolSchema>> {
+        let tools = self.morpheus_tools.as_ref()?;
+        Some(match self.mode {
+            Mode::Build | Mode::Yolo | Mode::Command => tools.schemas_enabled(&self.disabled_tools),
+            Mode::Manager => tools
+                .schemas_enabled(&self.disabled_tools)
+                .into_iter()
+                .filter(|schema| !is_manager_restricted(&schema.name))
+                .collect(),
+            Mode::Ask => tools.schemas_filtered(&self.disabled_tools),
+        })
+    }
+
     // Populate the connector's native tool definitions once.
     pub(super) fn init_native_tools(&mut self) {
         use aiface::connector::ToolFunction as TFunc;
@@ -386,21 +401,10 @@ impl Harness {
         )
     }
 
-    /// The tool's input schema, from the same mode-filtered, disabled-aware
-    /// set the model was registered with (never a hidden tool's schema).
+    /// Resolve the schema for argument diagnostics. Check local schemas first,
+    /// followed by enabled MCP tools outside Ask mode.
     pub(super) fn schema_input(&self, tool_name: &str) -> Option<serde_json::Value> {
-        if let Some(morpheus) = &self.morpheus_tools {
-            let schemas = match self.mode {
-                Mode::Build | Mode::Yolo | Mode::Command => {
-                    morpheus.schemas_enabled(&self.disabled_tools)
-                }
-                Mode::Manager => morpheus
-                    .schemas_enabled(&self.disabled_tools)
-                    .into_iter()
-                    .filter(|schema| !is_manager_restricted(&schema.name))
-                    .collect(),
-                Mode::Ask => morpheus.schemas_filtered(&self.disabled_tools),
-            };
+        if let Some(schemas) = self.local_tool_schemas() {
             for schema in schemas {
                 if schema.name == tool_name {
                     return Some(schema.input_schema);
@@ -416,5 +420,156 @@ impl Harness {
             .find(|tool| tool.name.as_ref() == tool_name)
             .filter(|tool| !self.disabled_tools.contains(tool.name.as_ref()))
             .map(|tool| serde_json::Value::Object((*tool.input_schema).clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aiface::connector::{Connector, ToolCallMode};
+    use morpheus_sdk::extract_action::NativeToolCall;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn local_schema_selection_tracks_mode_and_tool_omissions() {
+        for (mode, can_write) in [
+            (Mode::Ask, false),
+            (Mode::Build, true),
+            (Mode::Command, true),
+            (Mode::Manager, false),
+            (Mode::Yolo, true),
+        ] {
+            let connector = Connector::new("openai")
+                .unwrap()
+                .with_tool_call_mode(ToolCallMode::Inline);
+            let mut harness = Harness::new(connector, ".", ["fs_read".into(), "web".into()].into())
+                .with_mode(mode);
+            harness.format_header_context();
+            let names = harness.effective_tool_names();
+            let extractor = harness.build_extractor();
+
+            assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+            let absent_call = NativeToolCall {
+                id: "call-0".into(),
+                name: "unregistered".into(),
+                arguments: "{}".into(),
+                thought_signature: String::new(),
+            };
+            let initial_tools = match mode {
+                Mode::Ask => "find_glob, find_grep",
+                Mode::Manager => "bash_run, fs_rollback",
+                _ => "bash_run, fs_write",
+            };
+            assert!(
+                extractor
+                    .validate_native_call(&absent_call)
+                    .unwrap_err()
+                    .contains(&format!("Available tools: {initial_tools}"))
+            );
+            for (name, arguments, visible) in [
+                ("fs_read", json!({"path": "src/lib.rs"}), false),
+                ("web_search", json!({"query": "rust"}), false),
+                ("find_glob", json!({"pattern": "*.rs", "path": "src"}), true),
+                (
+                    "fs_write",
+                    json!({"path": "new.rs", "content": ""}),
+                    can_write,
+                ),
+            ] {
+                let call = NativeToolCall {
+                    id: "call-1".into(),
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                    thought_signature: String::new(),
+                };
+                let result = extractor.validate_native_call(&call);
+                assert_eq!(result.is_ok(), visible, "{mode:?} {name}: {result:?}");
+                assert_eq!(
+                    harness.schema_input(name).is_some(),
+                    visible,
+                    "{mode:?} {name}"
+                );
+                assert_eq!(
+                    names.iter().any(|entry| entry == name),
+                    visible,
+                    "{mode:?} {name}"
+                );
+                assert_eq!(
+                    harness.header_context.contains(&format!("- **{name}**:")),
+                    visible,
+                    "{mode:?} {name}"
+                );
+            }
+
+            if can_write {
+                let input = harness.schema_input("fs_write").unwrap();
+                assert_eq!(input["required"], json!(["path", "content"]));
+                let call = NativeToolCall {
+                    id: "call-2".into(),
+                    name: "fs_write".into(),
+                    arguments: r#"{"path":"new.rs"}"#.into(),
+                    thought_signature: String::new(),
+                };
+                assert!(
+                    extractor
+                        .validate_native_call(&call)
+                        .unwrap_err()
+                        .contains("Expected `fs_write` arguments")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ask_extractor_and_error_schema_keep_existing_lsp_exposure() {
+        let connector = Connector::new("openai")
+            .unwrap()
+            .with_tool_call_mode(ToolCallMode::Inline);
+        let mut harness = Harness::new(connector, ".", Default::default()).with_mode(Mode::Ask);
+        harness
+            .morpheus_tools
+            .as_mut()
+            .unwrap()
+            .set_lsp_for_test(Arc::new(morpheus_tools::lsp::Lsp::new(".")));
+        harness.format_header_context();
+
+        let name = "lsp_code_actions";
+        let call = NativeToolCall {
+            id: "call-1".into(),
+            name: name.into(),
+            arguments: r#"{"file_path":"src/lib.rs","line":1}"#.into(),
+            thought_signature: String::new(),
+        };
+        assert!(
+            harness
+                .build_extractor()
+                .validate_native_call(&call)
+                .is_ok()
+        );
+        assert_eq!(
+            harness.schema_input(name).unwrap()["required"],
+            json!(["file_path", "line"])
+        );
+        assert!(
+            harness
+                .effective_tool_names()
+                .iter()
+                .any(|entry| entry == name)
+        );
+
+        let native_descriptions = harness
+            .morpheus_tools
+            .as_ref()
+            .unwrap()
+            .tool_descriptions_filtered(&harness.disabled_tools);
+        assert!(
+            native_descriptions
+                .iter()
+                .any(|desc| desc["name"] == "lsp_definitions")
+        );
+        assert!(native_descriptions.iter().all(|desc| desc["name"] != name));
+        assert!(!harness.header_context.contains("- **lsp_definitions**:"));
+        assert!(!harness.header_context.contains("- **lsp_code_actions**:"));
     }
 }

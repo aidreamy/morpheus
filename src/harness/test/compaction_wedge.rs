@@ -1,49 +1,15 @@
-//! Reproducer for the "silent summarization death" report: the budget
-//! crosses 100% (way past the 80% trigger) and the LLM compaction never
-//! runs again; `/compact` is equally dead; only an app reboot restores it.
+//! Regression tests for automatic and manual compaction after interruption.
 //!
-//! Two coupled mechanisms, both proven here:
+//! A failed automatic compaction latches for the rest of the turn. Tool
+//! dispatches can keep growing the context above the trigger until a new turn.
+//! An already-set stop signal ends the agent turn before input ingestion or
+//! automatic compaction. Manual compaction clears a stale signal on entry.
 //!
-//! 1. THE TURN LATCH. Any single failed compaction attempt - including the
-//!    silent `Interrupted` classification - sets
-//!    `automatic_compaction_failed` in `run_agent_loop_inner`, which skips
-//!    the 80% trigger for the REST OF THE TURN. Tool dispatches keep growing
-//!    the context every iteration, so the budget climbs past 80%, 85% … and
-//!    over 100% with zero further summarization attempts.
-//! 2. THE ESC-WEDGED STOP FLAG. The TUI flips the shared `stop_signal` on
-//!    ESC/Interrupt and the harness side never cleared it - only
-//!    `start_agent_loop` did, on the direct-send path. `/compact` cloned
-//!    the flag WITHOUT clearing it (`start_manual_compaction` →
-//!    `compact_on_demand`), so a flag wedged by an earlier ESC handed the
-//!    manual pass a still-set signal. Every summarizer entry point races
-//!    that flag BEFORE connecting (`tokio::select!` against
-//!    `wait_for_stop_signal`, 50 ms poll): an already-set flag won the race
-//!    immediately → `CompactionErr::Interrupted` → the manual pass failed no
-//!    matter how often it was retried. A REBOOT created a fresh flag -
-//!    exactly why the mechanism came back after restarting the app.
-//!
-//!    THE FIX, covered here: both sides of the handoff now clear the flag
-//!    before the compaction starts - the TUI in `start_manual_compaction`
-//!    (its own copy) and the harness in `compact_on_demand` (whatever
-//!    arrives through the API), mirroring the `start_agent_loop` contract.
-//!    `fixed_compact_on_demand_clears_the_wedged_flag` proves the manual
-//!    pass now survives a flag wedged by an earlier ESC.
-//!
-//! The race is proven against the REAL SDK streaming path (a local
-//! HTTP/SSE server): the test-only mock response short-circuits before the
-//! select, so mocks cannot reproduce it - production always can, because
-//! the connect future is pending while the wait arm is ready on first poll.
-//!
-//! `repro_summarizer_dies_silently_to_orphan_stop_signal` proves the wedged
-//! loop entry; `repro_budget_climbs_past_100pct_after_one_silent_death`
-//! proves the latch half of the budget blowout;
-//! `fixed_compact_on_demand_clears_the_wedged_flag` proves the `/compact`
-//! fix; `repro_fresh_flag_after_reboot_revives_summarization`
-//! proves a cleared flag (the reboot) is all it takes to revive everything.
+//! Recovery cases drive the SDK streaming path with a local HTTP/SSE server.
 
+use super::super::context::{ContextItem, ContextManager, RunOutcome};
 use super::super::core::{Harness, INTERRUPTED_MARKER, ManualCompactionOutcome};
 use super::super::events::HarnessEvent;
-use crate::harness::context::{ContextItem, ContextManager};
 use crate::harness::events::LlmCompactionEvent;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -62,10 +28,7 @@ fn over_trigger_harness() -> Harness {
     h
 }
 
-/// A real local HTTP/SSE summarizer endpoint. The response is delayed so the
-/// `wait_for_stop_signal` arm of the pre-connect `tokio::select!` - ready on
-/// FIRST poll when the shared flag is already set - deterministically wins
-/// the race, exactly like a wedged production session.
+/// A local HTTP/SSE summarizer endpoint with a delayed response.
 async fn streaming_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -108,7 +71,6 @@ async fn streaming_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()
                         Ok(n) => bytes.extend_from_slice(&buffer[..n]),
                     }
                 }
-                // The wedge wins the race before this delay elapses.
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 let body = "data: {\"choices\":[{\"delta\":{\"content\":\"## Objective\\n- compacted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                 let _ = socket
@@ -137,89 +99,49 @@ fn local_connector(address: std::net::SocketAddr) -> aiface::connector::Connecto
         .with_tool_call_mode(aiface::connector::ToolCallMode::Inline)
 }
 
-/// PROVES the ESC-wedged loop entry: with the shared stop flag ALREADY SET,
-/// the summarizer request is aborted at the pre-connect race (the real SDK
-/// path, no mocks), classified `Interrupted`, gets NO toast and no
-/// explanation, and the turn ends with the context still pinned over the
-/// trigger and no checkpoint committed.
 #[tokio::test]
-async fn repro_summarizer_dies_silently_to_orphan_stop_signal() {
-    let (address, server) = streaming_server().await;
-    let mut h = over_trigger_harness();
-    h = h.with_connector(local_connector(address));
-    h = h.with_mock_stream(Ok(vec!["final answer"]));
-
-    // The ESC wedge: the flag was flipped and never cleared by the harness.
-    let stop_signal = Arc::new(AtomicBool::new(true));
+async fn a_pre_stopped_turn_preserves_over_budget_history() {
+    let mut h = over_trigger_harness()
+        .with_mock_chat(Err(INTERRUPTED_MARKER))
+        .with_mock_stream(Ok(vec!["final answer"]));
+    assert!(matches!(
+        h.context_manager.run(),
+        RunOutcome::NeedsLlmCompaction
+    ));
+    let before = serde_json::to_value(h.context_manager.save_state()).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        h.run_agent_loop("hi", tx, answer_rx, perm_rx, stop_signal),
+        h.run_agent_loop(
+            "cancelled input",
+            tx,
+            answer_rx,
+            perm_rx,
+            Arc::new(AtomicBool::new(true)),
+        ),
     )
     .await
     .expect("the agent loop must terminate");
 
-    let mut events = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        events.push(event);
-    }
-    server.abort();
-
-    // Silent death: the summarizer never produced a response (no tokens were
-    // streamed to the TUI - the call died before the server ever answered)…
-    assert!(
-        !events.iter().any(|e| matches!(
-            e,
-            HarnessEvent::LlmCompaction {
-                event: LlmCompactionEvent::Finished
-            }
-        )),
-        "the wedged flag must abort the summarizer call before any response; events={events:?}"
-    );
-    // …the attempt opened the Summarizing box and failed silently…
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            HarnessEvent::LlmCompaction {
-                event: LlmCompactionEvent::Started
-            }
-        )),
-        "the attempt was started; events={events:?}"
-    );
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            HarnessEvent::LlmCompaction {
-                event: LlmCompactionEvent::Failed
-            }
-        )),
-        "and died at the race; events={events:?}"
-    );
-    // …and NOTHING tells the user why: no toast of any variant. That is the
-    // "sem motivo óbvio" of the report - an Interrupted classification emits
-    // no toast on the automatic path.
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, HarnessEvent::Toast { .. })),
-        "the death must be unexplained - that is the bug; events={events:?}"
-    );
-    // The turn does not recover the context: still over the trigger, no
-    // checkpoint committed.
-    assert!(
-        !h.context_manager
-            .items_snapshot()
-            .iter()
-            .any(|item| matches!(item, ContextItem::Compaction { .. })),
-        "no summary may be committed while wedged"
-    );
-    assert!(
-        h.context_manager.display_info().budget_pct >= 80,
-        "the context remains pinned at/over the trigger (budget_pct={})",
-        h.context_manager.display_info().budget_pct
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| {
+            !matches!(
+                event,
+                HarnessEvent::LspServers { .. } | HarnessEvent::McpStatus { .. }
+            )
+        })
+        .collect();
+    let [HarnessEvent::Stopped { context }] = events.as_slice() else {
+        panic!("expected only Stopped after startup snapshots, got {events:?}");
+    };
+    assert!(h.mock_compaction_calls().is_empty());
+    assert_eq!(serde_json::to_value(context).unwrap(), before);
+    assert_eq!(
+        serde_json::to_value(h.context_manager.save_state()).unwrap(),
+        before
     );
 }
 
@@ -434,47 +356,5 @@ async fn repro_fresh_flag_after_reboot_revives_summarization() {
     assert!(
         h.context_manager.display_info().budget_pct < 80,
         "the budget drops back under the trigger"
-    );
-}
-
-/// PROVES the harness contract that makes the TUI wedge dangerous: ANY loop
-/// or compaction entry that starts with the shared flag already set runs
-/// summarizer-dead from its first millisecond - no user keypress anywhere
-/// near it. Today `start_manual_compaction` is exactly such an entry (it
-/// clones the flag without clearing it); the contract pins what every entry
-/// point must guarantee.
-#[tokio::test]
-async fn repro_entry_born_with_the_flag_set_is_summarizer_dead() {
-    let (address, server) = streaming_server().await;
-    let mut h = over_trigger_harness();
-    h = h.with_connector(local_connector(address));
-    h = h.with_mock_stream(Ok(vec!["final answer"]));
-
-    // The previous interaction left the flag set; this entry does not clear
-    // it before running.
-    let stop_signal = Arc::new(AtomicBool::new(true));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
-
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        h.run_agent_loop("queued follow-up", tx, answer_rx, perm_rx, stop_signal),
-    )
-    .await
-    .expect("the agent loop must terminate");
-    while let Ok(_event) = rx.try_recv() {}
-    server.abort();
-
-    assert!(
-        !h.context_manager
-            .items_snapshot()
-            .iter()
-            .any(|item| matches!(item, ContextItem::Compaction { .. })),
-        "an entry born with the flag set has a dead summarizer from the start"
-    );
-    assert!(
-        h.context_manager.display_info().budget_pct >= 80,
-        "the entry runs its whole lifetime over the trigger with no relief"
     );
 }

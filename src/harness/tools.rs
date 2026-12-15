@@ -376,6 +376,11 @@ impl MorpheusTools {
         self.lsp.as_ref()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_lsp_for_test(&mut self, lsp: Arc<Lsp>) {
+        self.lsp = Some(lsp);
+    }
+
     /// Resolve the effective input message for a sub-agent call (external
     /// CLI or internal agent): reuse the last message when `input` is
     /// omitted/empty, error when nothing is stored yet.

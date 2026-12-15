@@ -15,6 +15,7 @@ use super::context::ContextManager;
 #[cfg(not(test))]
 use super::discovered_context_window;
 use super::limits::{LOOP_DETECTION_MAX_REPEATS, PLAN_CHURN_NUDGE_AFTER, PLAN_CHURN_STOP_AFTER};
+use super::loop_state::PlanWriteStreak;
 use super::{
     CONTEXT_WINDOW_MARKER, Harness, IMAGE_UNSUPPORTED_MARKER, INTERRUPTED_MARKER,
     ITERATION_RENEWALS, LOOP_DETECTION_WINDOW_SIZE, MAX_ITERATIONS, MAX_TOOL_RETRIES,
@@ -332,17 +333,8 @@ impl Harness {
         // stuck repetition.
         let mut loop_window: VecDeque<String> = VecDeque::with_capacity(LOOP_DETECTION_WINDOW_SIZE);
 
-        // No-op plan churn: a model can get stuck rewriting the SAME plan
-        // (`plan_*` tool, byte-identical arguments) instead of acting on it -
-        // observed in the field as dozens of identical `plan_todo_write`
-        // calls, each preceded by reasoning that never becomes a real tool
-        // call. The exact-signature window above eventually catches it, but
-        // only after the interleaved real calls (a stray grep/read) dilute
-        // the window; this counter watches the plan alone. A nudge is granted
-        // once, then the loop stops visibly (see `PLAN_CHURN_*`).
-        let mut plan_write_signature: Option<String> = None;
-        let mut plan_churn_streak: usize = 0;
-        let mut plan_churn_nudge_left: bool = true;
+        let mut plan_writes = PlanWriteStreak::default();
+        let mut plan_churn_nudge_left = true;
 
         // Textual-output repetition detection: the tool-signature window
         // above is blind to a model stuck repeating the same THOUGHT with no
@@ -1978,27 +1970,7 @@ impl Harness {
                 break;
             }
 
-            // No-op plan churn (see the locals above): count CONSECUTIVE
-            // iterations whose only tool work was a byte-identical `plan_*`
-            // write. Any different tool - or a genuinely changed plan - resets
-            // the streak, so a model that alternates planning with real work
-            // is never touched.
-            let plan_sig = tool_interactions
-                .first()
-                .filter(|_| tool_interactions.len() == 1)
-                .and_then(|interaction| {
-                    let mut parts = interaction.splitn(3, '\u{0}');
-                    let name = parts.next().unwrap_or_default();
-                    let args = parts.next().unwrap_or_default();
-                    name.starts_with("plan_")
-                        .then(|| format!("{name}\u{0}{args}"))
-                });
-            if plan_sig.is_some() && plan_sig == plan_write_signature {
-                plan_churn_streak += 1;
-            } else {
-                plan_write_signature = plan_sig;
-                plan_churn_streak = usize::from(plan_write_signature.is_some());
-            }
+            let plan_churn_streak = plan_writes.observe(&tool_interactions);
             if plan_churn_streak > PLAN_CHURN_NUDGE_AFTER
                 && plan_churn_nudge_left
                 && self.stop_nudges_left > 0

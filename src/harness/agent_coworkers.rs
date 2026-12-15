@@ -120,12 +120,10 @@ pub struct AgentCoworkerDescriptor {
 /// How a request's answer reaches the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyMode {
-    /// The `agents_call` blocks until the coworker's turn finishes and returns
-    /// its report as the tool result.
+    /// Give the caller a receiver for the coworker's final report.
     Wait,
-    /// The `agents_call` returns a receipt immediately; the report is
-    /// delivered later as an automated notification in the requester's
-    /// next loop drain.
+    /// Return a receipt and deliver the report to the requester's
+    /// notification queue.
     Background,
 }
 
@@ -306,6 +304,7 @@ impl AgentCoworkerReport {
 /// Give up an inline wait for user input. Closing first makes it mutually
 /// exclusive with the sender: a prior send is readable here and a later
 /// send returns its report to the registry.
+#[cfg(test)]
 pub(crate) fn close_report_wait(
     receiver: &mut tokio::sync::oneshot::Receiver<AgentCoworkerReport>,
 ) -> Option<AgentCoworkerReport> {
@@ -1595,7 +1594,7 @@ fn resolve_request_route(
     // reaches `complete_request`).
     // Background calls are non-blocking and safe - they are the intended
     // coordination path for a planner/implementer pair - so only `Wait` is
-    // refused, with a pointer to `run_in_background`. (The separate self-call
+    // refused, with a pointer to background delivery. (The separate self-call
     // guard in `Harness` also refuses a background call a coworker makes to its
     // OWN id: that request could only run after the current turn, which the
     // busy-guard keeps alive.) A morpheus pane may still `Wait` on an ACP coworker: an
@@ -1604,8 +1603,8 @@ fn resolve_request_route(
         return Err(format!(
             "`agents_call` to the morpheus pane '{coworker}' cannot block: morpheus panes run \
              their own loop, and a pane turn cannot finish while waiting on a peer coworker - two of \
-             them waiting on each other would deadlock. Re-run with \
-             `run_in_background: true`: the report then arrives as an [automated notification]."
+             them waiting on each other would deadlock. Send the request in the background \
+             with `agents_call` to receive its report as an [automated notification]."
         ));
     }
     let participant = target.map_or("primary", |pane| {
@@ -1966,10 +1965,7 @@ pub fn fail_coworker(coworker: &str, error: String) {
     }
 }
 
-/// Cancel every outstanding request from `requester` whose wait is still
-/// unresolved: the coworker queue entries are dropped and the waiters resolve
-/// with the failure. Called on the requester loop's stop (Esc) - a stopped
-/// turn must never leave a wait-mode `agents_call` blocked forever.
+/// Drop the requester's queued work on Esc and resolve any inline waiters.
 pub fn cancel_requester(requester: &'static str) {
     let manager_id = current_pane_manager();
     let registry = registry();
@@ -2232,7 +2228,7 @@ pub fn delivery_note(delivery: &AgentCoworkerDelivery) -> String {
 ///
 /// - the background / wake-promise route ([`delivery_note`], injected as an
 ///   `[automated notification]` user turn), and
-/// - the wait-mode `agents_call` tool result (`dispatch.rs`).
+/// - the legacy inline `agents_call` tool result (`dispatch.rs`).
 ///
 /// The old code had only the first, so a requester that BLOCKED on
 /// `agents_call` received the raw report with no qualification at all -
@@ -3278,7 +3274,7 @@ fn coworker_schema_parts() -> (String, Vec<serde_json::Value>) {
 
 /// The `agents_call` harness tool, built against the CURRENT coworker set:
 /// the description lists the addressable ids (the model never guesses)
-/// and the schema's `coworker` enum carries the same ids. Called by the
+/// and the schema's `pane` enum carries the same ids. Called by the
 /// harness builder only when coworkers exist - with none, the tool is never
 /// registered and no context carries it.
 #[must_use]
@@ -3296,17 +3292,22 @@ pub fn agents_call_tool() -> super::core::HarnessTool {
             }
         }
     }
+    // Legacy tool guidance:
+    // - Set `run_in_background: true` to keep working while the coworker runs:
+    //   the call returns a receipt immediately and the coworker's report arrives
+    //   later as an [automated notification]. Prefer this for parallel work.
+    // - Omit `run_in_background` (default): the call blocks until the pane
+    //   finishes and its report IS the tool result.
     super::core::HarnessTool {
         name: "agents_call".into(),
         description: format!(
             "Send a message to one of this session's /agents panes and coordinate its work.\n\
-             `coworker` is the addressable coworker id ({pane_list}); `input` is the message the coworker receives as its next turn.\n\
+             `pane` is the addressable coworker id ({pane_list}); `input` is the message the coworker receives as its next turn.\n\
              A coworker that is busy (the user's turn, an earlier request) receives your message AFTER its current work - it is queued, never interleaved.\n\
              ## When to use\n\
              - Delegate a task to a coworker with everything it needs to act WITHOUT asking you back: the coworkers are independent agents and do NOT see your conversation.\n\
-             - Set `run_in_background: true` to keep working while the coworker runs: the call returns a receipt immediately and the coworker's report arrives later as an [automated notification]. Prefer this for parallel work.\n\
-             - Set `manager_task: true` when requesting an outcome from another active Manager. The peer works in its own scope and reports asynchronously.\n\
-             - Omit `run_in_background` (default): the call blocks until the pane finishes and its report IS the tool result."
+             - The call returns a receipt immediately. Dispatch independent tasks to different panes before waiting for their reports, which arrive as [automated notification] messages.\n\
+             - Set `manager_task: true` when requesting an outcome from another active Manager. The peer works in its own scope and reports asynchronously."
         ),
         input_schema: serde_json::json!({
             "type": "object",
@@ -3320,10 +3321,10 @@ pub fn agents_call_tool() -> super::core::HarnessTool {
                     "type": "string",
                     "description": "The message to send to the pane as its next turn.",
                 },
-                "run_in_background": {
-                    "type": "boolean",
-                    "description": "Set true to send WITHOUT blocking: the call returns a receipt and the pane's report arrives later as an [automated notification]. Omitted or false (default): the call blocks until the pane finishes and returns its report directly.",
-                },
+                // "run_in_background": {
+                //     "type": "boolean",
+                //     "description": "Set true to send WITHOUT blocking: the call returns a receipt and the pane's report arrives later as an [automated notification]. Omitted or false (default): the call blocks until the pane finishes and returns its report directly.",
+                // },
                 "manager_task": {
                     "type": "boolean",
                     "description": "Set true to request a scoped result from a different active Manager. The request runs asynchronously and gives you a receipt."
@@ -3519,6 +3520,85 @@ pub fn agents_task_list_tool() -> super::core::HarnessTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agents_call_queues_three_panes_before_any_report() {
+        use crate::harness::{Harness, Mode};
+        use morpheus_sdk::extract_action::ToolCallData;
+        use serde_json::json;
+        use std::time::Duration;
+
+        let registry = CoworkerRegistry::default();
+        registry
+            .run(async {
+                let panes = [("devin", 10), ("opencode", 11), ("morpheus", 12)];
+                set_coworkers(
+                    panes
+                        .into_iter()
+                        .map(|(pane, id)| with_identity(pane, pane, id))
+                        .collect(),
+                );
+                let schema = agents_call_tool();
+                assert!(
+                    schema.input_schema["properties"]
+                        .get("run_in_background")
+                        .is_none()
+                );
+                assert!(!schema.description.contains("run_in_background"));
+
+                let mut harness = Harness::new_test().with_mode(Mode::Manager);
+                for ((pane, _), legacy_flag) in
+                    panes.into_iter().zip([None, Some(false), Some(true)])
+                {
+                    let mut arguments = json!({"pane": pane, "input": format!("Task for {pane}")});
+                    if let Some(flag) = legacy_flag {
+                        arguments["run_in_background"] = json!(flag);
+                    }
+                    harness.push_tool_call(ToolCallData {
+                        id: format!("delegate-{pane}"),
+                        name: "agents_call".into(),
+                        arguments,
+                        thought_signature: String::new(),
+                    });
+                    let receipt =
+                        tokio::time::timeout(Duration::from_secs(2), harness.dispatch_next())
+                            .await
+                            .expect("delegation must return before the pane reports")
+                            .unwrap();
+                    assert!(receipt.contains(&format!("'{pane}' in the background")));
+                }
+
+                for (pane, _) in panes {
+                    let request = pop_next_request(pane).expect("each pane can start now");
+                    assert_eq!(request.mode, ReplyMode::Background);
+                    assert_eq!(request.text, format!("Task for {pane}"));
+                }
+                assert!(take_ready_deliveries(MAIN).is_empty());
+                for (pane, _) in panes {
+                    assert_eq!(
+                        complete_request(
+                            pane,
+                            AgentCoworkerReport::new(
+                                Ok(format!("Finished {pane}")),
+                                AgentCoworkerTurnEnd::EndTurn,
+                            ),
+                        ),
+                        Some(MAIN),
+                    );
+                }
+                let reports = take_ready_deliveries(MAIN);
+                assert_eq!(reports.len(), 3);
+                for (pane, _) in panes {
+                    assert!(
+                        reports
+                            .iter()
+                            .any(|report| delivery_note(report)
+                                .contains(&format!("Finished {pane}")))
+                    );
+                }
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn desktop_chats_keep_overlapping_pane_names_isolated() {
@@ -4346,7 +4426,7 @@ mod tests {
             Ok(_) => panic!("morpheus→morpheus wait must be refused"),
         };
         assert!(err.contains("cannot block"), "{err}");
-        assert!(err.contains("run_in_background"), "suggests the fix: {err}");
+        assert!(err.contains("background"), "suggests the fix: {err}");
 
         let handle = enqueue("morpheus#2", "plan", PANE, ReplyMode::Background)
             .expect("background morpheus→morpheus is the supported path");

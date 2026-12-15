@@ -154,15 +154,9 @@ impl Harness {
             .map(|result| result.to_string());
         }
 
-        // The /agents coworker tool (`agents_call`): enqueue the message in the
-        // coworker registry and either await the coworker's report (wait mode,
-        // raced against the stop signal so Esc unblocks the tool) or
-        // return the receipt immediately (background mode - the report
-        // arrives later as an automated notification in THIS loop's drain;
-        // the other loop never sees it). The queue itself IS the race
-        // handling: a coworker busy with the user's turn (or an earlier
-        // request) receives the message after its current work - the
-        // registry holds it, the App dispatches it when the coworker frees.
+        // Queue the message and return a receipt immediately. The report
+        // arrives as a notification in the requesting loop. Each busy pane
+        // receives its requests in order after its current work completes.
         if tool_name == "agents_call" {
             self.tool_issuer.pop_front();
             let coworker = args_map
@@ -189,17 +183,15 @@ impl Harness {
             }
             // Self-call guard (deadlock): a PANE loop runs INSIDE its own
             // coworker, so asking that same coworker to run a turn would queue behind
-            // the turn making the call - the `wait` could never resolve and
-            // the background busy-guard would spin forever. This refuses
-            // BOTH modes for the coworker's OWN id; the cross-coworker `Wait` case
-            // (a pane targeting ANOTHER morpheus coworker) is refused inside
-            // `agent_coworkers::enqueue` with a pointer to background mode. Sibling
-            // morpheus coworkers reached in background stay addressable.
+            // the turn making the call, which keeps waiting for its own
+            // report before it can finish.
             if self.own_coworker_id.as_deref() == Some(coworker.as_str()) {
                 return Err(format!(
                     "`agents_call` cannot target this coworker's own session ('{coworker}'): the pane is already running in it, so the request could never be served. Address a different coworker."
                 ));
             }
+            // Preserve the legacy flag and wait path for reference.
+            /*
             let background = args_map
                 .get("run_in_background")
                 .and_then(|v| v.as_bool())
@@ -209,6 +201,8 @@ impl Harness {
             } else {
                 super::agent_coworkers::ReplyMode::Wait
             };
+            */
+            let mode = super::agent_coworkers::ReplyMode::Background;
             let peer = args_map
                 .get("manager_task")
                 .and_then(|v| v.as_bool())
@@ -237,6 +231,7 @@ impl Harness {
                 Ok(handle) => handle,
                 Err(error) => return Err(error),
             };
+            /*
             if let Some(mut rx) = handle.receiver {
                 // Wait mode: the report IS the tool result. Esc unblocks:
                 // the stop wait wins the race and the tool returns the stop
@@ -301,6 +296,7 @@ impl Harness {
                     answer.end,
                 ));
             }
+            */
             return Ok(format!(
                 "Message sent to coworker '{coworker}' in the background (request {}). \
                  Its report arrives as an [automated notification] when the coworker's turn ends.",

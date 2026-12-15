@@ -168,12 +168,8 @@ pub struct Harness {
     /// ref, so the TUI can pair a window's input echo with ITS OWN stream
     /// and report - the last-Running-window guess could cross-pair them.
     active_call_ref: Option<String>,
-    /// The CURRENT loop's queued-input handle (`None` outside a running
-    /// loop). Set at every `run_agent_loop*` entry so a blocking dispatch
-    /// arm (the `agents_call` wait) can wake when the user queues a message
-    /// - the queue belongs to the LOOP, not the harness, and a harness
-    /// reused across loops must never read a previous loop's queue.
-    loop_queued_input: Option<queued_input::QueuedInput>,
+    // Used by the legacy inline `agents_call` wait to wake on queued input.
+    // loop_queued_input: Option<queued_input::QueuedInput>,
     /// Internal worker with its own background scope and no coworker access.
     nested: bool,
     /// Which loop this harness drives for the /agents coworker bridge

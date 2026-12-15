@@ -49,7 +49,7 @@ impl Harness {
             stop: false,
             tool_issuer: VecDeque::new(),
             active_call_ref: None,
-            loop_queued_input: None,
+            // loop_queued_input: None,
             nested: false,
             coworkers_requester: super::agent_coworkers::MAIN,
             own_coworker_id: None,

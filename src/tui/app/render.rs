@@ -113,7 +113,7 @@ impl App {
             || self
                 .agents_split
                 .as_ref()
-                .is_some_and(|split| split.pill_animating());
+                .is_some_and(|split| split.pill_animating() || split.voice_animating());
         // A speaking voice drives the equalizer every frame (and a pending
         // synthesis must be polled); without this the bars would freeze
         // between unrelated input events.

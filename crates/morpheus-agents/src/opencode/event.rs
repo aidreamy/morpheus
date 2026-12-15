@@ -299,13 +299,22 @@ impl Mapper {
     pub fn observe_part(&mut self, part: &Part, delta: Option<&str>) -> Vec<SubagentEvent> {
         match part {
             Part::Text(text) => {
+                // Synthetic and ignored parts are server-injected progress
+                // (Kilo's "Initializing snapshot…" spinner is a synthetic
+                // part replaced on every tick) or context-only material.
+                // They are not conversation content: emitting them would
+                // leak the spinner into the transcript and, because each
+                // replacement is emitted whole, repeat it in a loop.
+                if text.synthetic || text.ignored {
+                    return Vec::new();
+                }
                 let role = self
                     .roles
                     .get(&text.message_id)
                     .map(String::as_str)
                     .unwrap_or("assistant");
                 if role == "user" {
-                    if !self.emit_user || text.synthetic || text.ignored {
+                    if !self.emit_user {
                         return Vec::new();
                     }
                     return vec![SubagentEvent::UserMessage {
@@ -684,6 +693,42 @@ mod tests {
         // A repeated full snapshot adds nothing.
         let (events, _) = mapper.map(&update(text_part("prt_1", "Hello world")), "ses_1");
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn synthetic_assistant_text_is_not_emitted() {
+        let mut mapper = Mapper::new(false);
+        register_assistant(&mut mapper);
+        // Kilo injects a synthetic progress part while a snapshot runs and
+        // replaces its text with a new spinner frame on every tick.
+        let mut progress = text_part("prt_progress", "⠋ Initializing snapshot…");
+        progress["synthetic"] = json!(true);
+        let (events, _) = mapper.map(&update(progress), "ses_1");
+        assert!(events.is_empty(), "{events:?}");
+
+        let mut next = text_part("prt_progress", "⠙ Initializing snapshot…");
+        next["synthetic"] = json!(true);
+        let (events, _) = mapper.map(&update(next), "ses_1");
+        assert!(events.is_empty(), "{events:?}");
+
+        // The real answer that follows still streams normally.
+        let (events, _) = mapper.map(&update(text_part("prt_answer", "Olá!")), "ses_1");
+        assert_eq!(
+            events,
+            vec![SubagentEvent::Message {
+                text: "Olá!".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn ignored_assistant_text_is_not_emitted() {
+        let mut mapper = Mapper::new(false);
+        register_assistant(&mut mapper);
+        let mut ignored = text_part("prt_ignored", "internal note");
+        ignored["ignored"] = json!(true);
+        let (events, _) = mapper.map(&update(ignored), "ses_1");
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]

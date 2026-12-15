@@ -2352,11 +2352,12 @@ impl App {
                                         // it has something to restore; at the
                                         // end of the edit history the same
                                         // key replays the tail's audio.
-                                        if !self.prompt_view.can_redo() && self.speech.is_visible()
+                                        if self.prompt_view.can_redo() {
+                                            self.prompt_redo();
+                                        } else if !self.speak_agents_pane_tail()
+                                            && self.speech.is_visible()
                                         {
                                             self.speak_tail();
-                                        } else {
-                                            self.prompt_redo();
                                         }
                                         return Ok(false);
                                     }

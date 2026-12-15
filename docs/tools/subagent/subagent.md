@@ -122,8 +122,8 @@ indefinitely).
 
 ## Background tasks and reports
 
-`subagent_call` no longer waits for the sub-agent to finish. It registers the
-claim and returns a JSON receipt immediately:
+`subagent_call` starts the sub-agent in the background and immediately
+returns a JSON receipt.
 
 ```json
 {
@@ -133,15 +133,12 @@ claim and returns a JSON receipt immediately:
 }
 ```
 
-How the report returns:
+The creating agent's turn stays active while its sub-agents run. Each
+completion enters the conversation as an `[automated notification]` with the
+final report or the last partial output on failure. Internal workers and
+Morpheus panes receive their children's reports before sending their own final
+report to their requester.
 
-- **Main chat**: the completion arrives later as an `[automated notification]`
-  injected into the conversation, with the final report (or the last partial
-  output on failure). The chat can finish its turn while a task runs and
-  receive the report on a later turn.
-- **Internal workers and Morpheus panes**: they wait for their children before
-  publishing their own final report, then pass each child's report up to the
-  immediate parent.
 - **Scope**: reports stay with the task's owner. A session owns its top-level
   calls; each internal worker owns its children. Canceling a parent cancels
   its task tree.

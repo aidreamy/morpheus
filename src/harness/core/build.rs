@@ -426,7 +426,8 @@ impl Harness {
         self
     }
 
-    pub(super) fn joins_background_children(&self) -> bool {
+    /// Panes and workers settle their children even when a turn exits early.
+    pub(super) fn joins_background_children_on_exit(&self) -> bool {
         self.nested || self.coworkers_requester == super::agent_coworkers::PANE
     }
 

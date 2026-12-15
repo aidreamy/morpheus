@@ -4421,6 +4421,153 @@ async fn slash_worktree_pane_promotes_to_bound_with_its_worktree() {
     assert_eq!(pin.path, wt);
 }
 
+#[tokio::test]
+async fn agents_stop_keeps_the_parked_pane_running_until_its_done_event() {
+    use morpheus::harness::{agent_coworkers, events::HarnessEvent};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = worktree_split_app(temp.path());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (pane_id, turn, worker) = {
+        let split = app.agents_split.as_mut().unwrap();
+        split.set_running(0, true);
+        split.set_stop_signal(0, Some(stop.clone()));
+        let turn = split.begin_turn(0);
+        let pane = &split.panes[0];
+        (pane.id, turn, pane.track_turn_worker())
+    };
+    app.park_agents_split();
+    agent_coworkers::set_coworker_active_turn(pane_id, Some(turn));
+
+    let completion = agent_coworkers::enqueue_stop_op("claude").unwrap();
+    app.serve_agents_pane_stop_ops();
+    let receipt = completion.await.unwrap().unwrap();
+    assert!(receipt.contains("Wait for the turn to end"), "{receipt}");
+    assert!(stop.load(Ordering::Relaxed));
+    let pane = &app.parked_agents_split.as_ref().unwrap().panes[0];
+    assert!(pane.running);
+    assert_eq!(pane.turn_id, turn);
+
+    app.event_tx
+        .send(HarnessEvent::AgentsPaneDone {
+            pane: 0,
+            pane_id,
+            epoch: app.agents_pane_epoch,
+            turn,
+            output: "cancelled after stop request".into(),
+            stop_reason: "cancelled".into(),
+            session: None,
+        })
+        .unwrap();
+    app.poll_events();
+
+    let pane = &app.parked_agents_split.as_ref().unwrap().panes[0];
+    assert!(!pane.running);
+    assert!(pane.stop_signal.is_none());
+    let completion = agent_coworkers::enqueue_stop_op("claude").unwrap();
+    app.serve_agents_pane_stop_ops();
+    let receipt = completion.await.unwrap().unwrap();
+    assert!(receipt.contains("still winding down"), "{receipt}");
+
+    drop(worker);
+    let completion = agent_coworkers::enqueue_stop_op("claude").unwrap();
+    app.serve_agents_pane_stop_ops();
+    let receipt = completion.await.unwrap().unwrap();
+    assert!(receipt.contains("already idle"), "{receipt}");
+}
+
+#[tokio::test]
+async fn agents_stop_does_not_cancel_a_later_turn_in_the_same_pane() {
+    use morpheus::harness::{agent_coworkers, events::HarnessEvent};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = worktree_split_app(temp.path());
+    let (pane_id, first_turn) = {
+        let split = app.agents_split.as_mut().unwrap();
+        split.set_running(0, true);
+        let turn = split.begin_turn(0);
+        (split.panes[0].id, turn)
+    };
+    agent_coworkers::set_coworker_active_turn(pane_id, Some(first_turn));
+    let previous_stop = agent_coworkers::enqueue_stop_op("claude").unwrap();
+
+    app.event_tx
+        .send(HarnessEvent::AgentsPaneDone {
+            pane: 0,
+            pane_id,
+            epoch: app.agents_pane_epoch,
+            turn: first_turn,
+            output: "the first task completed".into(),
+            stop_reason: "end_turn".into(),
+            session: None,
+        })
+        .unwrap();
+    app.poll_events();
+
+    // A stop request made between turns must also leave the next task alone.
+    let idle_stop = agent_coworkers::enqueue_stop_op("claude").unwrap();
+    let new_signal = Arc::new(AtomicBool::new(false));
+    let split = app.agents_split.as_mut().unwrap();
+    split.set_running(0, true);
+    split.set_stop_signal(0, Some(new_signal.clone()));
+    let second_turn = split.begin_turn(0);
+    agent_coworkers::set_coworker_active_turn(pane_id, Some(second_turn));
+
+    for receipt in [previous_stop, idle_stop] {
+        app.serve_agents_pane_stop_ops();
+        let error = receipt.await.unwrap().unwrap_err();
+        assert!(error.contains("started a different turn"), "{error}");
+        assert!(!new_signal.load(Ordering::Relaxed));
+    }
+
+    let active_stop = agent_coworkers::enqueue_stop_op("claude").unwrap();
+    app.serve_agents_pane_stop_ops();
+    assert!(active_stop.await.unwrap().is_ok());
+    assert!(new_signal.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn agents_stop_does_not_target_a_replacement_pane_with_the_same_label() {
+    use morpheus::harness::agent_coworkers;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = worktree_split_app(temp.path());
+    app.sync_agents_pane_registry();
+    let completion = agent_coworkers::enqueue_stop_op("claude").unwrap();
+
+    app.agents_split = Some(crate::routes::session::agents_split::AgentsSplitState::new(
+        vec!["claude".into()],
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let split = app.agents_split.as_mut().unwrap();
+    split.set_running(0, true);
+    split.set_stop_signal(0, Some(stop.clone()));
+    app.sync_agents_pane_registry();
+    app.serve_agents_pane_stop_ops();
+
+    let error = completion.await.unwrap().unwrap_err();
+    assert!(error.contains("no longer exists"), "{error}");
+    assert!(!stop.load(Ordering::Relaxed));
+}
+
 // ── agents_worktree (Phase 4): the main agent asks, the App supervises ──
 
 /// The agent-driven assign: the parked op executes on the frame drain with
@@ -4691,13 +4838,24 @@ async fn agents_worktree_reset_always_asks_the_user() {
     assert!(deliveries[0].output.is_err());
 }
 
-/// A live turn OWNS the pane's checkout: the drain must not merge into it
-/// while the pane runs (`require_clean` only proves the tree was clean when
-/// it ran - it cannot stop the agent writing files mid-merge). The ask stays
-/// PARKED and executes on the first frame the pane is idle: it never fails,
-/// and it never prompts the user about a pane that cannot run the op yet.
+async fn worktree_refusal(op_id: &str) -> String {
+    use morpheus::harness::agent_coworkers::{MAIN, take_ready_worktree_delivery};
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(delivery) = take_ready_worktree_delivery(MAIN, op_id) {
+                break delivery
+                    .output
+                    .expect_err("worktree change must be refused");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Manager must receive the refusal without waiting for the pane")
+}
+
 #[tokio::test]
-async fn agents_worktree_sync_waits_for_the_pane_turn_to_end() {
+async fn agents_worktree_sync_requires_a_new_request_after_the_pane_finishes() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
@@ -4737,7 +4895,7 @@ async fn agents_worktree_sync_waits_for_the_pane_turn_to_end() {
     }
 
     app.agents_split.as_mut().unwrap().panes[0].running = true;
-    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+    let op_id = morpheus::harness::agent_coworkers::enqueue_worktree_op(
         "claude",
         morpheus::harness::agent_coworkers::WorktreeAction::Sync,
         None,
@@ -4750,17 +4908,21 @@ async fn agents_worktree_sync_waits_for_the_pane_turn_to_end() {
         !pin.path.join("landed.txt").exists(),
         "a running pane's checkout must not be merged under it"
     );
-    assert!(
-        morpheus::harness::agent_coworkers::take_ready_deliveries(
-            morpheus::harness::agent_coworkers::MAIN
-        )
-        .is_empty(),
-        "the ask is still parked, not failed"
-    );
+    let refusal = worktree_refusal(&op_id).await;
+    assert!(refusal.contains("still working"), "{refusal}");
     assert!(!app.permission_dialog.visible, "no box for a busy pane");
 
-    // The turn ends: the parked ask runs on the next drain.
     app.agents_split.as_mut().unwrap().panes[0].running = false;
+    app.serve_agents_pane_worktree_ops();
+    assert!(!pin.path.join("landed.txt").exists(), "no automatic retry");
+
+    morpheus::harness::agent_coworkers::enqueue_worktree_op(
+        "claude",
+        morpheus::harness::agent_coworkers::WorktreeAction::Sync,
+        None,
+        morpheus::harness::agent_coworkers::MAIN,
+    )
+    .expect("the Manager can retry once the pane is idle");
     app.serve_agents_pane_worktree_ops();
 
     assert!(
@@ -4775,41 +4937,122 @@ async fn agents_worktree_sync_waits_for_the_pane_turn_to_end() {
     assert!(note.contains("Merged"), "{note}");
 }
 
-/// The idle gate is NARROW: an `assign` that lands on a worktree the repo
-/// already has (adopting it) or creates a fresh one never touches the
-/// pane's own checkout, so it runs immediately even while the pane is busy.
-/// Only the in-place branch switch has to wait.
 #[tokio::test]
-async fn agents_worktree_assign_that_creates_proceeds_while_the_pane_runs() {
+async fn agents_worktree_assign_reports_busy_pane_progress_without_rebinding() {
+    use morpheus::harness::agent_coworkers::{MAIN, WorktreeAction, enqueue_worktree_op};
+    use morpheus_agents::events::{
+        PlanEntry, PlanEntryPriority, PlanEntryStatus, SubagentEvent, ToolCallStatus,
+        ToolDiffSummary, ToolKind, ToolOutputBlock,
+    };
+
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let (_dir, repo) = worktree_test_repo();
-    let app_repo = repo.clone();
-    let mut app = worktree_split_app(&app_repo);
+    let mut app = worktree_split_app(&repo);
     app.sync_agents_pane_registry();
-    app.agents_split.as_mut().unwrap().panes[0].running = true;
+    std::fs::write(
+        repo.join("progress.txt"),
+        "work accumulated on the main checkout",
+    )
+    .unwrap();
+    let pane = &mut app.agents_split.as_mut().unwrap().panes[0];
+    pane.running = true;
+    pane.activity.apply(&SubagentEvent::ToolCall {
+        id: "edit-1".into(),
+        title: "Edit pane-owned.txt".into(),
+        kind: ToolKind::Edit,
+        status: ToolCallStatus::InProgress,
+        raw_input: None,
+        tool: None,
+    });
+    pane.activity.apply(&SubagentEvent::ToolCallUpdate {
+        id: "edit-1".into(),
+        title: None,
+        status: Some(ToolCallStatus::Completed),
+        raw_output: None,
+        content: ToolOutputBlock {
+            diff: Some(ToolDiffSummary {
+                path: "pane-owned.txt".into(),
+                added: 1,
+                removed: 0,
+                unified: None,
+            }),
+            ..Default::default()
+        },
+    });
+    pane.activity.apply(&SubagentEvent::Plan {
+        entries: [
+            ("Locate the bug", PlanEntryStatus::Completed),
+            ("Implement the fix", PlanEntryStatus::InProgress),
+            ("Run tests", PlanEntryStatus::Pending),
+        ]
+        .into_iter()
+        .map(|(content, status)| PlanEntry {
+            content: content.into(),
+            priority: PlanEntryPriority::Medium,
+            status,
+        })
+        .collect(),
+    });
 
     let branch = format!("agent-busy-new-{}", std::process::id());
-    morpheus::harness::agent_coworkers::enqueue_worktree_op(
-        "claude",
-        morpheus::harness::agent_coworkers::WorktreeAction::Assign,
-        Some(&branch),
-        morpheus::harness::agent_coworkers::MAIN,
-    )
-    .expect("the ask parks");
+    let op_id = enqueue_worktree_op("claude", WorktreeAction::Assign, Some(&branch), MAIN)
+        .expect("the ask parks");
     app.serve_agents_pane_worktree_ops();
 
     let pane = &app.agents_split.as_ref().unwrap().panes[0];
-    assert_eq!(
-        pane.worktree.as_ref().expect("the pane got pinned").branch,
-        branch,
-        "a fresh worktree touches no live checkout, so it does not wait"
+    assert!(pane.worktree.is_none());
+    assert!(!pane.worktree_handoff_pending);
+    assert!(pane.running);
+    assert!(
+        !morpheus::git::worktree::list(&repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some(branch.as_str()))
     );
-    let deliveries = morpheus::harness::agent_coworkers::take_ready_deliveries(
-        morpheus::harness::agent_coworkers::MAIN,
-    );
-    assert_eq!(deliveries.len(), 1);
-    assert!(deliveries[0].output.is_ok());
+    let refusal = worktree_refusal(&op_id).await;
+    for expected in [
+        "progress.txt",
+        "pane-owned.txt",
+        "[completed] Locate the bug",
+        "[in progress] Implement the fix",
+        "[pending] Run tests",
+        "agents_stop",
+    ] {
+        assert!(refusal.contains(expected), "{refusal}");
+    }
+}
+
+#[tokio::test]
+async fn agents_worktree_rechecks_busy_state_after_user_approval() {
+    use crate::routes::session::permission::PermissionAction;
+    use morpheus::harness::agent_coworkers::{MAIN, WorktreeAction, enqueue_worktree_op};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let (_dir, repo) = worktree_test_repo();
+    let mut app = worktree_split_app(&repo);
+    let checkout = repo.join("approval-checkout");
+    app.prompt_view.input = format!("/worktree add {} feat-approval", checkout.display());
+    app.run_slash_command(&slash_cmd("worktree"));
+    app.sync_agents_pane_registry();
+
+    let op_id = enqueue_worktree_op("claude", WorktreeAction::Clear, None, MAIN).unwrap();
+    app.serve_agents_pane_worktree_ops();
+    assert!(app.permission_dialog.visible);
+    let pane = &app.agents_split.as_ref().unwrap().panes[0];
+    // A forced UI close may leave the task still using its checkout.
+    let worker = pane.track_turn_worker();
+    assert!(!pane.running);
+    app.resolve_pending_worktree_permission(PermissionAction::Allow);
+
+    assert!(!app.permission_dialog.visible);
+    assert!(!app.worktree_agent_grant());
+    let pane = &app.agents_split.as_ref().unwrap().panes[0];
+    assert_eq!(pane.worktree.as_ref().unwrap().path, checkout);
+    assert!(worktree_refusal(&op_id).await.contains("still working"));
+    drop(worker);
+    assert!(!pane.worktree_busy());
 }
 
 /// The SUPREMACY rule: the pane's binding was `AssignedBy::User`, so the

@@ -49,7 +49,7 @@ impl Harness {
             stop: false,
             tool_issuer: VecDeque::new(),
             active_call_ref: None,
-            loop_queued_input: None,
+            // loop_queued_input: None,
             nested: false,
             coworkers_requester: super::agent_coworkers::MAIN,
             own_coworker_id: None,
@@ -152,6 +152,9 @@ impl Harness {
             harness
                 .harness_tools
                 .push(super::agent_coworkers::agents_worktree_tool());
+            harness
+                .harness_tools
+                .push(super::agent_coworkers::agents_stop_tool());
             // The compaction ask is coordination tooling like the two above:
             // registered with them, stripped with them (`with_own_coworker_id`).
             harness
@@ -406,6 +409,7 @@ impl Harness {
             name,
             "agents_call"
                 | "agents_worktree"
+                | "agents_stop"
                 | "agents_compact"
                 | "agents_task_create"
                 | "agents_task_list"
@@ -441,7 +445,7 @@ impl Harness {
             // rebinds itself or a peer (same supremacy invariant as the
             // stripped `agents_call`).
             self.harness_tools
-                .retain(|tool| tool.name != "agents_worktree");
+                .retain(|tool| !matches!(tool.name.as_str(), "agents_worktree" | "agents_stop"));
             // Compaction belongs to the TOP-LEVEL coordinator alone: a coworker
             // must never compact a sibling's context (the same
             // anti-replication invariant that strips the two tools above -

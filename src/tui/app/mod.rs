@@ -1261,6 +1261,7 @@ impl App {
             // pane freed (or idled all along) dispatch here - the frame tick
             // is the only guaranteed heartbeat, so a request can never wait
             // on a pane event that never comes while every pane idles.
+            self.serve_agents_pane_stop_ops();
             if self.agents_split.is_some() || self.parked_agents_split.is_some() {
                 self.serve_agents_pane_worktree_ops();
                 self.serve_agents_pane_compact_ops();

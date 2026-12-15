@@ -19,8 +19,9 @@ use morpheus::coordinator::turn::{
 };
 use morpheus::git::worktree::{WorktreeCommand, parse_worktree_command};
 use morpheus::harness::events::HarnessEvent;
-use morpheus_agents::events::{SubagentEvent, ToolCallStatus, ToolOutputBlock};
+use morpheus_agents::events::{PlanEntryStatus, SubagentEvent, ToolCallStatus, ToolOutputBlock};
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -230,7 +231,15 @@ pub(super) fn route_agent_slash_command(
 /// persists through the session metadata write-back. A SUCCESS is silent:
 /// the pane's badge and the outcome text carry it, only refusals toast.
 pub(super) fn apply_worktree_command(app: &mut App, tail: Option<&str>) {
-    match parse_worktree_command(tail) {
+    let command = parse_worktree_command(tail);
+    if matches!(
+        command,
+        Some(WorktreeCommand::Add { .. } | WorktreeCommand::Exit)
+    ) && refuse_user_workspace_change(app)
+    {
+        return;
+    }
+    match command {
         Some(WorktreeCommand::Add { path, branch }) => {
             assign_focused_pane_worktree(app, path.as_deref(), &branch);
         }
@@ -251,6 +260,23 @@ pub(super) fn apply_worktree_command(app: &mut App, tail: Option<&str>) {
         // worktree_command`), so "malformed" means the same thing for both.
         None => worktree_usage_toast(app),
     }
+}
+
+fn refuse_user_workspace_change(app: &mut App) -> bool {
+    let busy = app
+        .agents_split
+        .as_ref()
+        .and_then(AgentsSplitState::focused_pane)
+        .is_some_and(AgentPane::worktree_busy);
+    if busy {
+        app.toast_state.show(ToastOptions {
+            title: Some("Workspace".into()),
+            message: "This pane is still working. Wait for it to finish or interrupt it and wait for it to stop before changing its workspace.".into(),
+            variant: ToastVariant::Warning,
+            duration_ms: 8000,
+        });
+    }
+    busy
 }
 
 /// Render `/worktree list`: every worktree of the session repo, one row per
@@ -367,6 +393,13 @@ fn show_worktree_list(app: &mut App, bound: Option<&std::path::Path>) {
 pub(super) fn apply_cwd_command(app: &mut App, tail: Option<&str>) {
     use morpheus::agent_cwd::{CwdCommand, display, parse_command, resolve};
 
+    let command = parse_command(tail);
+    if matches!(command, CwdCommand::Set(_) | CwdCommand::Reset)
+        && refuse_user_workspace_change(app)
+    {
+        return;
+    }
+
     // Snapshot what the reply and the resolution need, then drop the borrow:
     // the apply below mutates the split and re-syncs the registry.
     let Some((pane_index, pane_id, base, agent, had_override)) =
@@ -386,7 +419,7 @@ pub(super) fn apply_cwd_command(app: &mut App, tail: Option<&str>) {
     };
     let label = format!("Pane {} ({agent})", pane_index + 1);
 
-    let (message, variant, changed, is_error) = match parse_command(tail) {
+    let (message, variant, changed, is_error) = match command {
         CwdCommand::Show => (
             format!("{label} works in {}.", display(&base)),
             ToastVariant::Info,
@@ -1087,25 +1120,28 @@ impl App {
         let pane_index = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.pane_index_by_id(op.coworker_id));
         let outcome = match (approved, pane_index) {
+            (true, Some(pane_index)) if self.refuse_busy_worktree_op(pane_index, &op) => None,
             (true, Some(pane_index)) => {
                 // The session-wide grant latches ONLY on a real approval of
                 // an executable ask: a target that vanished grants nothing.
                 if action == PermAction::Allow {
                     self.worktree_agent_grant = true;
                 }
-                self.run_pane_worktree_op(pane_index, &op)
+                Some(self.run_pane_worktree_op(pane_index, &op))
             }
-            (true, None) => Err(format!(
+            (true, None) => Some(Err(format!(
                 "pane '{}' no longer exists - the binding cannot change",
                 op.coworker
-            )),
-            (false, _) => Err(format!(
+            ))),
+            (false, _) => Some(Err(format!(
                 "the user DECLINED this ask - pane '{}' keeps its current worktree binding; \
                  do not retry the same ask",
                 op.coworker
-            )),
+            ))),
         };
-        morpheus::harness::agent_coworkers::complete_worktree_op(&op, outcome);
+        if let Some(outcome) = outcome {
+            morpheus::harness::agent_coworkers::complete_worktree_op(&op, outcome);
+        }
         if !self.permission_dialog.visible {
             self.prompt_view.focus();
         }
@@ -1390,6 +1426,7 @@ impl App {
         if let Some(signal) = &p.stop_signal {
             signal.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        morpheus::harness::agent_coworkers::set_coworker_active_turn(p.id, None);
         p.running = false;
         p.stop_signal = None;
         // The stopped turn's steering handle dies with it, and its terminal
@@ -1552,6 +1589,53 @@ impl App {
             return;
         };
         self.force_close_pane(focused, "interrupted by the user (Ctrl+X)");
+    }
+
+    pub(super) fn serve_agents_pane_stop_ops(&mut self) {
+        let Some(op) = morpheus::harness::agent_coworkers::pop_stop_op() else {
+            return;
+        };
+        if op.response.is_closed() {
+            return;
+        }
+        let target = either_split_mut(&mut self.agents_split, &mut self.parked_agents_split)
+            .and_then(|split| {
+                let index = split.pane_index_by_id(op.coworker_id)?;
+                Some((split, index))
+            });
+        let outcome = match target {
+            None => Err(format!("Pane '{}' no longer exists.", op.coworker)),
+            Some((split, index)) => {
+                let pane = &split.panes[index];
+                if !pane.running && pane.worktree_busy() {
+                    Ok(format!(
+                        "Pane '{}' is still winding down or restoring its session. Wait until it is idle before changing its worktree.",
+                        op.coworker
+                    ))
+                } else if !pane.running {
+                    Ok(format!("Pane '{}' is already idle.", op.coworker))
+                } else if op.turn != Some(pane.turn_id) {
+                    Err(format!(
+                        "Pane '{}' has started a different turn since this stop request. Its current turn is still running.",
+                        op.coworker
+                    ))
+                } else if let Some(signal) = &pane.stop_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                    split.clear_permission(index);
+                    // The terminal event releases the pane after its transport unwinds.
+                    Ok(format!(
+                        "Stop requested for pane '{}'. Wait for the turn to end before changing its worktree.",
+                        op.coworker
+                    ))
+                } else {
+                    Err(format!(
+                        "Pane '{}' is running, but its stop signal is unavailable.",
+                        op.coworker
+                    ))
+                }
+            }
+        };
+        let _ = op.response.send(outcome);
     }
 
     /// Send a submitted prompt to the FOCUSED pane of the active split -
@@ -2017,12 +2101,16 @@ impl App {
             .and_then(|split| split.panes.get(pane))
             .map(|p| p.id)
             .unwrap_or_default();
+        morpheus::harness::agent_coworkers::set_coworker_active_turn(pane_id, Some(turn));
         // Dispatch-time split-slot generation: stamped into every event of
         // THIS turn, so a slot swap while it runs (fresh confirm, switch,
         // close) invalidates its terminal delivery - the handler drops
         // stale-epoch events instead of binding them into a replacement.
         let epoch = self.agents_pane_epoch;
         let event_tx = self.event_tx.clone();
+        let worker = either_split(&self.agents_split, &self.parked_agents_split)
+            .and_then(|split| split.panes.get(pane))
+            .map(AgentPane::track_turn_worker);
         if is_morpheus_pane {
             // The morpheus pane: the MAIN agent itself, running delegated work
             // on its OWN morpheus session - a real, persisted session (visible
@@ -2082,6 +2170,7 @@ impl App {
                 None
             };
             std::thread::spawn(move || {
+                let _worker = worker;
                 // The pane's ONE assembly: the assembly's inputs, with the
                 // pane's declared deviations from the main loop - the
                 // mode's normal prompt minus the self-review loop, the
@@ -2304,6 +2393,7 @@ impl App {
             }
             let live = live.expect("the live session was opened above");
             tokio_handle.spawn(async move {
+                let _worker = worker;
                 let (chunk_tx, mut chunk_rx) =
                     tokio::sync::mpsc::unbounded_channel::<SubagentEvent>();
                 let turn_future = live.run_turn(
@@ -2805,41 +2895,35 @@ impl App {
         }
     }
 
-    /// Whether `op` would rewrite the checkout a RUNNING turn is using:
-    /// `sync`/`reset` run git inside the pane's bound worktree, and `assign`
-    /// can switch that same worktree to another branch (the reuse ladder's
-    /// third rung). Adopting an existing worktree or creating a fresh one
-    /// never touches the pane's own tree, so those asks run immediately even
-    /// while the pane is busy.
-    ///
-    /// A classification failure (invalid name, git refusal) is not a reason
-    /// to hold the ask: the op runs and the engine reports that same failure
-    /// as its outcome.
-    fn worktree_op_touches_live_checkout(
+    /// Refuse the request before changing Git or the pane's binding. Check
+    /// again after confirmation, since the pane can start while the box is open.
+    fn refuse_busy_worktree_op(
         &self,
         pane_index: usize,
         op: &morpheus::harness::agent_coworkers::WorktreeOp,
     ) -> bool {
-        use morpheus::harness::agent_coworkers::WorktreeAction;
+        use morpheus::harness::agent_coworkers::CoworkerRegistry;
+
         let Some(pane) = either_split(&self.agents_split, &self.parked_agents_split)
             .and_then(|split| split.panes.get(pane_index))
+            .filter(|pane| pane.worktree_busy())
         else {
             return false;
         };
-        match op.action {
-            WorktreeAction::Sync | WorktreeAction::Reset => pane.worktree.is_some(),
-            WorktreeAction::Assign => {
-                let repo = std::path::PathBuf::from(&self.state.working_directory);
-                morpheus::git::worktree::would_switch_own_checkout(
-                    &repo,
-                    op.branch.as_deref().unwrap_or_default(),
-                    pane.worktree.as_ref(),
-                )
-                .unwrap_or(false)
-            }
-            // `clear` drops a binding; nothing on disk moves.
-            WorktreeAction::Clear => false,
-        }
+        let cwd = pane_effective_cwd(pane, &self.state.working_directory);
+        let note = busy_worktree_note(pane, op, &cwd);
+        let registry = CoworkerRegistry::current();
+        let session_id = self.state.current_session_id.clone();
+        let op = op.clone();
+        self.tokio_handle.spawn(async move {
+            let status = checkout_progress(&cwd).await;
+            registry.complete_busy_worktree_op(
+                session_id.as_deref(),
+                &op,
+                format!("{note}{status}"),
+            );
+        });
+        true
     }
 
     /// The `agents_worktree` op drain - the App-side half of the tool: pops
@@ -2850,10 +2934,8 @@ impl App {
     /// worktree the USER assigned opens the session permission box (Allow /
     /// Allow Once / Deny) - the user's supremacy over their own binding
     /// holds even in Yolo mode - and the drain parks until the box resolves
-    /// it (`pending_worktree_confirmation`). Any other ask executes
-    /// immediately - unless the pane is mid-turn and the op would run git
-    /// inside the checkout that turn is using, in which case the ask stays
-    /// parked and retries when the pane frees (the compact drain's rule).
+    /// it (`pending_worktree_confirmation`). A busy pane refuses any change
+    /// with its current progress so the Manager can decide whether to retry.
     /// The paused tool call consumes the outcome itself
     /// (`take_ready_worktree_delivery`), so it becomes the tool result; a
     /// Worktree-kind delivery (`complete_worktree_op`) is only the fallback
@@ -2871,7 +2953,7 @@ impl App {
         if self.dialog.visible() || self.permission_dialog.visible {
             return;
         }
-        let Some(op) = morpheus::harness::agent_coworkers::peek_worktree_op() else {
+        let Some(op) = morpheus::harness::agent_coworkers::pop_worktree_op() else {
             return;
         };
         // Resolve the target pane by registry id (the tool speaks ids, the
@@ -2906,26 +2988,16 @@ impl App {
                 {
                     needs_confirmation = false;
                 }
-                Some((index, pane.running, needs_confirmation))
+                Some((index, needs_confirmation))
             });
-        let Some((pane_index, running, needs_confirmation)) = resolved else {
-            let op = morpheus::harness::agent_coworkers::pop_worktree_op();
-            if let Some(op) = op {
-                morpheus::harness::agent_coworkers::complete_worktree_op(
-                    &op,
-                    Err(format!("pane '{}' no longer exists", op.coworker)),
-                );
-            }
+        let Some((pane_index, needs_confirmation)) = resolved else {
+            morpheus::harness::agent_coworkers::complete_worktree_op(
+                &op,
+                Err(format!("pane '{}' no longer exists", op.coworker)),
+            );
             return;
         };
-        // A live turn OWNS the pane's checkout, and these ops run git inside
-        // it: `require_clean` only proves the tree was clean when it ran, so
-        // it cannot stop the agent from writing files in the middle of a
-        // merge/reset (nor a turn that starts halfway through one). Do NOT
-        // pop - the ask stays parked and this drain retries on a later frame,
-        // running it once the pane frees. The permission box waits too: asking
-        // the user about a pane that cannot run the op yet is noise.
-        if running && self.worktree_op_touches_live_checkout(pane_index, &op) {
+        if self.refuse_busy_worktree_op(pane_index, &op) {
             return;
         }
         if needs_confirmation {
@@ -2977,18 +3049,9 @@ impl App {
             // Default to "Allow Once" (index 1), same default as the
             // harness permission requests.
             self.permission_dialog.selected = 1;
-            let op = morpheus::harness::agent_coworkers::pop_worktree_op();
-            if let Some(op) = op {
-                // The index was only the resolution vehicle - the op's
-                // registry id is the durable handle (re-resolved at
-                // answer time, issue 1 of the review).
-                self.pending_worktree_confirmation = Some(op);
-            }
+            self.pending_worktree_confirmation = Some(op);
             return;
         }
-        let Some(op) = morpheus::harness::agent_coworkers::pop_worktree_op() else {
-            return;
-        };
         let outcome = self.run_pane_worktree_op(pane_index, &op);
         morpheus::harness::agent_coworkers::complete_worktree_op(&op, outcome);
     }
@@ -3626,6 +3689,124 @@ pub(super) fn pane_effective_cwd(pane: &AgentPane, session_cwd: &str) -> PathBuf
         pane.worktree.as_ref().map(|w| w.path.as_path()),
         session_cwd,
     )
+}
+
+const WORKTREE_PROGRESS_LIMIT: usize = 20;
+
+fn busy_worktree_note(
+    pane: &AgentPane,
+    op: &morpheus::harness::agent_coworkers::WorktreeOp,
+    cwd: &std::path::Path,
+) -> String {
+    let mut note = format!(
+        "Worktree {} refused for pane '{}': the agent is still working in {}. \
+         Changing the worktree now could compromise its in-progress work. \
+         Wait for the task to finish, or explicitly call `agents_stop` for this pane \
+         and wait for it to stop before retrying. The change was not queued.\n",
+        op.action.as_str(),
+        op.coworker,
+        cwd.display(),
+    );
+    let timeline = pane.activity.timeline.iter().rev();
+    if let Some(entries) = timeline
+        .clone()
+        .find_map(|entry| match entry {
+            SubagentTimelineEntry::Plan { entries } => Some(entries),
+            _ => None,
+        })
+        .filter(|entries| !entries.is_empty())
+    {
+        note.push_str("\nLatest TODOs:\n");
+        for entry in entries.iter().take(WORKTREE_PROGRESS_LIMIT) {
+            let status = match entry.status {
+                PlanEntryStatus::Pending => "pending",
+                PlanEntryStatus::InProgress => "in progress",
+                PlanEntryStatus::Completed => "completed",
+                PlanEntryStatus::Unknown => "unknown",
+            };
+            let content = entry
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let end = content.floor_char_boundary(240);
+            let _ = writeln!(note, "- [{status}] {}", &content[..end]);
+        }
+        if entries.len() > WORKTREE_PROGRESS_LIMIT {
+            let _ = writeln!(
+                note,
+                "- … {} more TODOs",
+                entries.len() - WORKTREE_PROGRESS_LIMIT
+            );
+        }
+    } else {
+        note.push_str("\nNo TODOs reported by the pane.\n");
+    }
+    let mut edited = HashSet::new();
+    for (index, path) in timeline
+        .take_while(|entry| {
+            !matches!(
+                entry,
+                SubagentTimelineEntry::UserMessage { .. }
+                    | SubagentTimelineEntry::AgentMessage { .. }
+            )
+        })
+        .filter_map(|entry| match entry {
+            SubagentTimelineEntry::Tool(call) if call.status == ToolCallStatus::Completed => {
+                call.diff.as_ref().map(|diff| diff.path.as_str())
+            }
+            _ => None,
+        })
+        .filter(|path| edited.insert(*path))
+        .take(WORKTREE_PROGRESS_LIMIT)
+        .enumerate()
+    {
+        if index == 0 {
+            note.push_str("\nFile edits reported by the pane this turn:\n");
+        }
+        let _ = writeln!(note, "- {path:?}");
+    }
+    note
+}
+
+async fn checkout_progress(cwd: &std::path::Path) -> String {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::process::Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = output else {
+        return "\nGit status for the current checkout is unavailable.".into();
+    };
+    if !output.status.success() {
+        return "\nGit status for the current checkout is unavailable.".into();
+    }
+    if output.stdout.is_empty() {
+        return "\nGit reports no uncommitted changes in the current checkout.".into();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut changes = text.lines();
+    let mut note =
+        String::from("\nUncommitted files in the current checkout (may include other work):\n");
+    for change in changes.by_ref().take(WORKTREE_PROGRESS_LIMIT) {
+        let _ = writeln!(note, "- {change}");
+    }
+    let omitted = changes.count();
+    if omitted > 0 {
+        let _ = writeln!(note, "- … {omitted} more paths");
+    }
+    note
 }
 
 /// One Morpheus-pane turn: the pane's harness assembled through the ONE

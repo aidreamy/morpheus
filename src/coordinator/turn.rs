@@ -51,9 +51,9 @@ pub fn effective_cwd(worktree: Option<&Path>, session_cwd: &str) -> PathBuf {
 pub enum TerminalKind {
     /// The loop closed by itself (`HarnessEvent::Done`).
     Done,
-    /// The loop observed a stop request (`HarnessEvent::Stopped`). For a pane
-    /// this is the USER's stop and nothing else: the coworker role has no
-    /// `stop_agent_loop`, so the model cannot stop its own loop.
+    /// The loop observed a stop request (`HarnessEvent::Stopped`). For a pane,
+    /// a user or Manager explicitly interrupted this turn. The pane itself
+    /// cannot invoke `stop_agent_loop`.
     Stopped,
     /// The loop closed on an error (`HarnessEvent::Error`).
     Error,
@@ -80,8 +80,7 @@ pub struct TerminalCause {
 ///    why; that is a harness defect, not a result.
 /// 3. **`HarnessEvent::Error`** → `error`, carrying the real message. The
 ///    report IS the failure text (a requester must see it).
-/// 4. **`HarnessEvent::Stopped`** → `cancelled`. The single legitimate
-///    `cancelled`: only the user stops a pane turn.
+/// 4. **`HarnessEvent::Stopped`** → `cancelled`, an explicit interruption.
 /// 5. **`Done` without a closure, but the model wrote something** → `partial`:
 ///    the turn's real last text, marked as not necessarily final.
 /// 6. **`Done` with nothing written at all** → `incomplete`, naming the guard
@@ -114,7 +113,7 @@ pub fn close_pane_turn(
             AgentCoworkerTurnEnd::Error,
         ),
         Some(TerminalKind::Stopped) => (
-            "The user stopped this pane turn.".to_string(),
+            "This pane turn was explicitly interrupted.".to_string(),
             AgentCoworkerTurnEnd::Cancelled,
         ),
         Some(TerminalKind::Done) => match fallback {
@@ -324,10 +323,10 @@ mod tests {
         let (_, end) = close_pane_turn(Some(&done), None, Some("   ".to_string()));
         assert_eq!(end, AgentCoworkerTurnEnd::Incomplete);
 
-        // 4. `Stopped` is the USER's stop and the ONLY legitimate
-        // `cancelled` - for a pane the model cannot stop its own loop.
-        let (_, end) = close_pane_turn(Some(&stopped), None, Some("half done".to_string()));
+        // 4. `Stopped` records an explicit interruption.
+        let (text, end) = close_pane_turn(Some(&stopped), None, Some("half done".to_string()));
         assert_eq!(end, AgentCoworkerTurnEnd::Cancelled);
+        assert!(text.contains("explicitly interrupted"), "{text}");
 
         // 5. An error carries its real message as the report.
         let (text, end) = close_pane_turn(Some(&errored), None, Some("partial".to_string()));

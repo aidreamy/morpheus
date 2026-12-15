@@ -100,10 +100,8 @@ impl Harness {
                 self.background_owner(),
                 tc.arguments.get("task_id").and_then(|v| v.as_str()),
             )),
-            // `agents_call` is an ASYNC harness tool: its `wait` mode awaits
-            // the pane's report (and `dispatch_next` races it against the
-            // stop signal), so it must NOT resolve here - returning `None`
-            // queues it into the tool issuer for the async dispatch arm.
+            // Queue `agents_call` for the dispatcher, which applies the
+            // delegation rules before handing it to the coworker registry.
             // The explicit arm also keeps the catch-all below from
             // swallowing the call with an empty result.
             "agents_call" => None,
@@ -114,6 +112,7 @@ impl Harness {
             // a stop-interrupted ask is left parked for a later-turn
             // Worktree delivery.
             "agents_worktree" => None,
+            "agents_stop" => None,
             // `agents_compact` is async the same way: the ask must reach the
             // dispatch arm, never resolve inline. There the tool pauses
             // until the App drain runs (or refuses) the pane session's

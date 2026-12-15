@@ -268,11 +268,8 @@ impl Harness {
         queued_input: super::queued_input::QueuedInput,
     ) {
         use super::events::{HarnessEvent, ToastVariant};
-        // The queue belongs to THIS loop: publish the handle so a blocking
-        // dispatch arm (the `agents_call` wait) can wake when the user queues
-        // a message mid-wait. Overwritten at every loop entry - a harness
-        // reused across loops must never read a previous loop's queue.
-        self.loop_queued_input = Some(queued_input.clone());
+        // Legacy inline `agents_call` wait kept a handle to this turn's queue.
+        // self.loop_queued_input = Some(queued_input.clone());
         self.context_manager.set_binding_sender(tx.clone());
         use super::guardrails::{PermissionCheck, check_tool_permission_async};
         use morpheus_tools::question::types::{QuestionInput, QuestionOutput};

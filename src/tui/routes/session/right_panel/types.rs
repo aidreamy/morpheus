@@ -344,13 +344,19 @@ pub(crate) fn activity_lines(
             }
             SubagentTimelineEntry::Tool(call) => {
                 let name = tool_row_name(call);
-                let detail = call.detail.clone().unwrap_or_else(|| call.title.clone());
+                let detail = call.detail.as_deref().or_else(|| {
+                    let title = call.title.trim();
+                    // The event source may use the tool name as its title.
+                    (!title.is_empty() && !title.eq_ignore_ascii_case(name)).then_some(title)
+                });
+                let label =
+                    detail.map_or_else(|| name.to_owned(), |detail| format!("{name} {detail}"));
                 // The marker/spinner occupies the leading 2 columns and the
                 // text starts at x+2 on EVERY row - wrap at the indented
                 // width so continuation rows fit their drawing area.
                 out.push(SubagentActivityLine::Tool {
                     id: call.id.clone(),
-                    rows: wrap_chars(&format!("{name} {detail}"), wrap_w.saturating_sub(2)),
+                    rows: wrap_chars(&label, wrap_w.saturating_sub(2)),
                     status: call.status,
                 });
                 if let Some(diff) = &call.diff {
@@ -5803,6 +5809,50 @@ mod tests {
                 rows: vec!["exec Doing something".to_string()],
                 status: ToolCallStatus::InProgress,
             }
+        );
+    }
+
+    #[test]
+    fn activity_lines_omit_repeated_tool_titles_and_keep_details() {
+        let mut activity = SubagentActivity::default();
+        for (tool, title, input) in [
+            ("bash", "Bash", None),
+            (
+                "agents_call",
+                "agents_call",
+                Some(serde_json::json!({"pane": "opencode", "input": "run tests"})),
+            ),
+            (
+                "bash",
+                "bash",
+                Some(serde_json::json!({"command": "cargo test"})),
+            ),
+            ("bash", "Run the tests", None),
+        ] {
+            activity.apply(&SubagentEvent::ToolCall {
+                id: format!("call-{}", activity.timeline.len()),
+                title: title.into(),
+                kind: ToolKind::Execute,
+                status: ToolCallStatus::InProgress,
+                raw_input: input,
+                tool: Some(tool.into()),
+            });
+        }
+        let labels: Vec<_> = activity_lines(&activity, 60)
+            .into_iter()
+            .filter_map(|line| match line {
+                SubagentActivityLine::Tool { rows, .. } => Some(rows.join(" ")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "bash",
+                "agents_call",
+                "bash cargo test",
+                "bash Run the tests"
+            ]
         );
     }
 

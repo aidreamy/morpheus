@@ -645,9 +645,7 @@ impl App {
                     let binding = session;
                     // How the turn ended, parsed ONCE from the wire spelling
                     // and shared by every consumer below (the pane timeline,
-                    // the registry delivery, the mirror). Parsing here - not
-                    // at each use - is what keeps `cancelled` meaning "the
-                    // user stopped it" everywhere: the pane produces the
+                    // the registry delivery, the mirror). The pane produces the
                     // reason from its own terminal event now, so a guard stop
                     // or a cut stream arrives as `incomplete`/`partial` and
                     // can never be mistaken for a deliberate interrupt.
@@ -664,6 +662,10 @@ impl App {
                     let target =
                         either_split_mut(&mut self.agents_split, &mut self.parked_agents_split);
                     if let Some(split) = target {
+                        morpheus::harness::agent_coworkers::set_coworker_active_turn(
+                            split.panes[pane].id,
+                            None,
+                        );
                         split.set_running(pane, false);
                         split.set_stop_signal(pane, None);
                         // The turn is over: any still-pending permission

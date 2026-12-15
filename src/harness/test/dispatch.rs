@@ -1094,6 +1094,7 @@ async fn nested_workers_cannot_use_coworker_tools() {
     for name in [
         "agents_call",
         "agents_worktree",
+        "agents_stop",
         "agents_compact",
         "agents_task_create",
         "agents_task_list",
@@ -1113,6 +1114,24 @@ async fn nested_workers_cannot_use_coworker_tools() {
             "{name}: {error}"
         );
     }
+}
+
+#[tokio::test]
+async fn agents_stop_is_refused_from_a_pane_loop() {
+    let mut harness = Harness::new_test()
+        .as_pane()
+        .with_own_coworker_id(Some("morpheus".into()));
+    harness.push_tool_call(ToolCallData {
+        id: "stop-coworker".into(),
+        name: "agents_stop".into(),
+        arguments: json!({"pane": "claude"}),
+        thought_signature: String::new(),
+    });
+    let error = harness.dispatch_next().await.unwrap_err();
+    assert!(
+        error.contains("only available to the primary Manager"),
+        "{error}"
+    );
 }
 
 /// A pane loop (any harness with its own pane id bound) NEVER coordinates

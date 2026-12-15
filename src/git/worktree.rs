@@ -513,36 +513,8 @@ pub fn attach(
     Ok((create(repo, branch, None, assigned_by)?, Binding::Created))
 }
 
-/// Whether [`attach`] would move the pane's OWN checkout to `branch`: no
-/// worktree of the repo is on that branch yet, so the third rung (switch in
-/// place) is the one that would run.
-///
-/// The App's worktree drain asks this to hold the ask while the pane's turn
-/// is live: a branch switch edits the very directory the running agent is
-/// reading, and `require_clean` cannot prevent a turn that starts halfway
-/// through it. Answers `false` for a pane with no checkout to switch - the
-/// remaining outcomes (`Adopted`, `Created`) never touch a live tree.
-///
-/// # Errors
-///
-/// An invalid name, or any git refusal from listing the worktrees.
-pub fn would_switch_own_checkout(
-    repo: &Path,
-    branch: &str,
-    current: Option<&PaneWorktree>,
-) -> Result<bool, WorktreeError> {
-    validate_name(branch)?;
-    if worktree_on(repo, branch)?.is_some() {
-        return Ok(false);
-    }
-    Ok(current.is_some_and(|bound| bound.path.is_dir() && !same_path(&bound.path, repo)))
-}
-
 /// The worktree of `repo` checked out on `branch`, if any. Never the MAIN
 /// checkout: a pane there would share the session's own working tree.
-///
-/// One lookup, shared by [`attach`] and [`would_switch_own_checkout`], so
-/// "is there already a checkout for this branch?" cannot answer two ways.
 fn worktree_on(repo: &Path, branch: &str) -> Result<Option<WorktreeEntry>, WorktreeError> {
     Ok(list(repo)?.into_iter().find(|entry| {
         !entry.is_main && !same_path(&entry.path, repo) && entry.branch.as_deref() == Some(branch)

@@ -61,6 +61,7 @@ mod map_reduce;
 mod map_reduce_test;
 #[cfg(test)]
 mod mock_support;
+mod parallel;
 mod prefix_cache;
 mod prompt_context;
 mod prompts;
@@ -582,6 +583,23 @@ impl Harness {
         // would otherwise keep calling tools from its previous repertoire
         // and accumulate confusing failures.
         let current = self.effective_tool_names();
+        if let Some(tools) = &self.morpheus_tools {
+            let parallel: Vec<_> = current
+                .iter()
+                .filter(|name| {
+                    self.permits_parallel_read(name) && tools.parallel_read(name).is_some()
+                })
+                .map(String::as_str)
+                .collect();
+            if !parallel.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "\nRequest independent searches with {} in the same response. \
+                     Wait for results before making a call that depends on them.\n",
+                    parallel.join(", ")
+                );
+            }
+        }
         if let Some(prior) = self.context_manager.last_tool_set().map(<[String]>::to_vec) {
             let removed: Vec<&String> = prior.iter().filter(|n| !current.contains(n)).collect();
             let added: Vec<&String> = current.iter().filter(|n| !prior.contains(n)).collect();

@@ -73,6 +73,7 @@ use types::Grep as GrepConfig;
 /// Holds configuration for both [`glob`] and [`grep`] searches. Fields
 /// that are not set via builder methods remain `None`, deferring to each
 /// tool's internal default.
+#[derive(Clone)]
 pub struct Find {
     file_type: Option<String>,
     recursive: Option<bool>,

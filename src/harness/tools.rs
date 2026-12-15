@@ -134,11 +134,75 @@ impl StreamBatcher {
     }
 }
 
+/// Run a blocking filesystem scan while its caller relays match batches.
+async fn run_search<T: Send + 'static>(
+    tool: &'static str,
+    events: Option<tokio::sync::mpsc::UnboundedSender<HarnessEvent>>,
+    search: impl FnOnce(Option<Arc<Mutex<StreamBatcher>>>) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    // Retain the permit in the worker even if the turn is cancelled while
+    // the underlying scan is still finishing.
+    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = WORKERS.acquire().await.map_err(|error| error.to_string())?;
+    let (tx, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let batcher = events
+        .as_ref()
+        .map(|_| Arc::new(Mutex::new(StreamBatcher::new(tx, tool))));
+    let mut task = spawn_search(permit, batcher, search);
+
+    relay_tool_events(&mut task, &mut progress, events.as_ref())
+        .await
+        .map_err(|error| format!("{tool} task failed: {error}"))?
+}
+
+fn spawn_search<T: Send + 'static>(
+    permit: tokio::sync::SemaphorePermit<'static>,
+    batcher: Option<Arc<Mutex<StreamBatcher>>>,
+    search: impl FnOnce(Option<Arc<Mutex<StreamBatcher>>>) -> Result<T, String> + Send + 'static,
+) -> tokio_util::task::AbortOnDropHandle<Result<T, String>> {
+    tokio_util::task::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let result = search(batcher.clone());
+        if let Some(batcher) = batcher {
+            batcher
+                .lock()
+                .expect("stream batcher lock poisoned")
+                .flush();
+        }
+        result
+    }))
+}
+
+/// Drain a private tool stream into its current dispatch slot. Dropping this
+/// future leaves the worker without a route to the turn's event channel.
+pub(super) async fn relay_tool_events<T>(
+    task: &mut tokio_util::task::AbortOnDropHandle<T>,
+    progress: &mut tokio::sync::mpsc::UnboundedReceiver<HarnessEvent>,
+    events: Option<&tokio::sync::mpsc::UnboundedSender<HarnessEvent>>,
+) -> Result<T, tokio::task::JoinError> {
+    let result = loop {
+        tokio::select! {
+            result = &mut *task => break result,
+            Some(event) = progress.recv() => {
+                if let Some(events) = events {
+                    let _ = events.send(event);
+                }
+            }
+        }
+    };
+    if let Some(events) = events {
+        while let Ok(event) = progress.try_recv() {
+            let _ = events.send(event);
+        }
+    }
+    result
+}
+
 pub struct MorpheusTools {
     bash: Bash,
     fs: Fs,
-    find: Find,
-    web: Web,
+    find: Arc<Find>,
+    web: Arc<Web>,
     plan: Mutex<Plan>,
     question: Question,
     lsp: Option<Arc<morpheus_tools::lsp::Lsp>>,
@@ -218,8 +282,8 @@ impl MorpheusTools {
             // runtime cap (Bash::new default) bounds progress-making runs.
             bash: Bash::new().cwd(cwd).pty(true),
             fs,
-            find: Find::new().cwd(cwd),
-            web: Web::new(),
+            find: Arc::new(Find::new().cwd(cwd)),
+            web: Arc::new(Web::new()),
             plan: Mutex::new(Plan::new()),
             question: Question::new(),
             lsp,
@@ -294,7 +358,7 @@ impl MorpheusTools {
 
     /// Add a path to the find tools allowlist.
     pub fn add_find_allowlist_path(&mut self, path: std::path::PathBuf) {
-        self.find.add_allowlist_path(path);
+        Arc::make_mut(&mut self.find).add_allowlist_path(path);
     }
 
     /// Remove a path from the file-system write allowlist (for AllowOnce cleanup).
@@ -304,7 +368,7 @@ impl MorpheusTools {
 
     /// Remove a path from the find tools allowlist (for AllowOnce cleanup).
     pub fn remove_find_allowlist_path(&mut self, path: &std::path::Path) {
-        self.find.remove_allowlist_path(path);
+        Arc::make_mut(&mut self.find).remove_allowlist_path(path);
     }
 
     /// Set the event sender for streaming tool output.
@@ -942,6 +1006,146 @@ impl MorpheusTools {
     }
 }
 
+/// Local observations whose execution does not change the workspace.
+/// Tool output is relayed only when this call owns the dispatch slot.
+pub(super) enum ParallelRead {
+    Glob(Arc<Find>),
+    Grep(Arc<Find>),
+    WebSearch(Arc<Web>),
+}
+
+impl ParallelRead {
+    pub(super) async fn run(
+        self,
+        args: serde_json::Value,
+        events: Option<tokio::sync::mpsc::UnboundedSender<HarnessEvent>>,
+    ) -> Result<String, String> {
+        match self {
+            Self::Glob(find) => {
+                let pattern = args["pattern"]
+                    .as_str()
+                    .ok_or_else(|| "missing 'pattern'".to_string())?
+                    .to_string();
+                let mut path = args.get("path").and_then(|v| v.as_str()).map(String::from);
+                let paths = args.get("paths").and_then(|v| v.as_array()).map(|list| {
+                    list.iter()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect::<Vec<String>>()
+                });
+                if path.is_none() && paths.as_ref().is_none_or(Vec::is_empty) {
+                    // Default to the workspace root (CWD) so a single pattern
+                    // never needs an explicit `path`.
+                    path = Some(".".to_string());
+                }
+                let max_results =
+                    match args.get("max_results") {
+                        Some(v) => Some(
+                            u32::try_from(v.as_u64().ok_or_else(|| {
+                                "max_results must be a positive integer".to_string()
+                            })?)
+                            .map_err(|_| "max_results must be a positive integer".to_string())?,
+                        ),
+                        None => None,
+                    };
+                let format = args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let file_type = args
+                    .get("file_type")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let hidden = args.get("hidden").and_then(|v| v.as_bool());
+                let gitignore = args.get("gitignore").and_then(|v| v.as_bool());
+                let sort_by_mtime = args.get("sort_by_mtime").and_then(|v| v.as_bool());
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok());
+                let result = run_search("find_glob", events, move |batcher| {
+                    let on_match: Option<Arc<GlobMatchCallback>> = batcher.map(|batcher| {
+                        Arc::new(move |item: &GlobMatch| {
+                            batcher
+                                .lock()
+                                .expect("stream batcher lock poisoned")
+                                .push(item.path.clone());
+                        }) as Arc<GlobMatchCallback>
+                    });
+                    find.glob_full(
+                        &pattern,
+                        path,
+                        paths,
+                        GlobCallOptions {
+                            file_type,
+                            hidden,
+                            gitignore,
+                            max_results,
+                            format,
+                            sort_by_mtime,
+                            timeout_ms,
+                        },
+                        on_match,
+                    )
+                })
+                .await?;
+                serde_json::to_string(&result).map_err(|e| e.to_string())
+            }
+            Self::Grep(find) => {
+                let pattern = args["pattern"]
+                    .as_str()
+                    .ok_or_else(|| "missing 'pattern'".to_string())?
+                    .to_string();
+                let path = args.get("path").and_then(|v| v.as_str()).map(String::from);
+                let paths = args.get("paths").and_then(|v| v.as_array()).map(|list| {
+                    list.iter()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect::<Vec<String>>()
+                });
+                if path.is_none() && paths.as_ref().is_none_or(Vec::is_empty) {
+                    return Err("missing 'path' or 'paths'".to_string());
+                }
+                let skip = args
+                    .get("skip")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok());
+                let line_range = args
+                    .get("line_range")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let result = run_search("find_grep", events, move |batcher| {
+                    let on_match: Option<Arc<GrepMatchCallback>> = batcher.map(|batcher| {
+                        Arc::new(move |item: &GrepMatch| {
+                            batcher
+                                .lock()
+                                .expect("stream batcher lock poisoned")
+                                .push(item.path.clone());
+                        }) as Arc<GrepMatchCallback>
+                    });
+                    find.grep_with_streaming(&pattern, path, paths, skip, line_range, on_match)
+                })
+                .await?;
+                serde_json::to_string(&result).map_err(|e| e.to_string())
+            }
+            Self::WebSearch(web) => {
+                let input: WebSearchInput =
+                    serde_json::from_value(args).map_err(|e| e.to_string())?;
+                web.search(&input.query).await
+            }
+        }
+    }
+}
+
+impl MorpheusTools {
+    pub(super) fn parallel_read(&self, name: &str) -> Option<ParallelRead> {
+        match name {
+            "find_glob" => Some(ParallelRead::Glob(Arc::clone(&self.find))),
+            "find_grep" => Some(ParallelRead::Grep(Arc::clone(&self.find))),
+            "web_search" => Some(ParallelRead::WebSearch(Arc::clone(&self.web))),
+            _ => None,
+        }
+    }
+}
+
 impl Tools for MorpheusTools {
     fn write_tool_descriptions(&self, out: &mut String) {
         // This trait method always renders the full schema (the harness uses
@@ -1091,6 +1295,9 @@ impl Tools for MorpheusTools {
     }
 
     async fn dispatch(&self, name: &str, args: serde_json::Value) -> Result<String, String> {
+        if let Some(read) = self.parallel_read(name) {
+            return read.run(args, self.event_tx()).await;
+        }
         match name {
             "bash_run" => {
                 let input: BashRunInput =
@@ -1318,141 +1525,6 @@ impl Tools for MorpheusTools {
                 serde_json::to_string(&result).map_err(|e| e.to_string())
             }
 
-            "find_glob" => {
-                let pattern = args["pattern"]
-                    .as_str()
-                    .ok_or_else(|| "missing 'pattern'".to_string())?;
-                let mut path = args.get("path").and_then(|v| v.as_str()).map(String::from);
-                let paths = args.get("paths").and_then(|v| v.as_array()).map(|list| {
-                    list.iter()
-                        .filter_map(|p| p.as_str().map(String::from))
-                        .collect::<Vec<String>>()
-                });
-                if path.is_none() && paths.as_ref().is_none_or(Vec::is_empty) {
-                    // Default to the workspace root (CWD) so a single pattern
-                    // never needs an explicit `path`.
-                    path = Some(".".to_string());
-                }
-                let max_results =
-                    match args.get("max_results") {
-                        Some(v) => Some(
-                            u32::try_from(v.as_u64().ok_or_else(|| {
-                                "max_results must be a positive integer".to_string()
-                            })?)
-                            .map_err(|_| "max_results must be a positive integer".to_string())?,
-                        ),
-                        None => None,
-                    };
-                let format = args
-                    .get("format")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let file_type = args
-                    .get("file_type")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let hidden = args.get("hidden").and_then(|v| v.as_bool());
-                let gitignore = args.get("gitignore").and_then(|v| v.as_bool());
-                let sort_by_mtime = args.get("sort_by_mtime").and_then(|v| v.as_bool());
-                let timeout_ms = args
-                    .get("timeout_ms")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| u32::try_from(v).ok());
-                // Stream each match live to the TUI while the scan runs,
-                // batched so a huge tree does not flood the event channel.
-                let batcher = self
-                    .event_tx
-                    .clone()
-                    .map(|tx| Arc::new(Mutex::new(StreamBatcher::new(tx, "find_glob"))));
-                let on_match: Option<Arc<GlobMatchCallback>> = batcher.as_ref().map(|batcher| {
-                    let batcher = batcher.clone();
-                    let cb: Arc<GlobMatchCallback> = Arc::new(move |m: &GlobMatch| {
-                        batcher
-                            .lock()
-                            .expect("stream batcher lock poisoned")
-                            .push(m.path.clone());
-                    });
-                    cb
-                });
-                let result = self.find.glob_full(
-                    pattern,
-                    path,
-                    paths,
-                    GlobCallOptions {
-                        file_type,
-                        hidden,
-                        gitignore,
-                        max_results,
-                        format,
-                        sort_by_mtime,
-                        timeout_ms,
-                    },
-                    on_match,
-                );
-                // Flush the tail even on error so the last streamed matches are
-                // not lost when the scan fails at the very end.
-                if let Some(batcher) = batcher {
-                    batcher
-                        .lock()
-                        .expect("stream batcher lock poisoned")
-                        .flush();
-                }
-                let result = result?;
-                serde_json::to_string(&result).map_err(|e| e.to_string())
-            }
-
-            "find_grep" => {
-                let pattern = args["pattern"]
-                    .as_str()
-                    .ok_or_else(|| "missing 'pattern'".to_string())?;
-                let path = args.get("path").and_then(|v| v.as_str()).map(String::from);
-                let paths = args.get("paths").and_then(|v| v.as_array()).map(|list| {
-                    list.iter()
-                        .filter_map(|p| p.as_str().map(String::from))
-                        .collect::<Vec<String>>()
-                });
-                if path.is_none() && paths.as_ref().is_none_or(Vec::is_empty) {
-                    return Err("missing 'path' or 'paths'".to_string());
-                }
-                let skip = args
-                    .get("skip")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| u32::try_from(v).ok());
-                let line_range = args
-                    .get("line_range")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                // Stream each match live to the TUI while the search runs,
-                // batched so a huge tree does not flood the event channel.
-                let batcher = self
-                    .event_tx
-                    .clone()
-                    .map(|tx| Arc::new(Mutex::new(StreamBatcher::new(tx, "find_grep"))));
-                let on_match: Option<Arc<GrepMatchCallback>> = batcher.as_ref().map(|batcher| {
-                    let batcher = batcher.clone();
-                    let cb: Arc<GrepMatchCallback> = Arc::new(move |m: &GrepMatch| {
-                        batcher
-                            .lock()
-                            .expect("stream batcher lock poisoned")
-                            .push(m.path.clone());
-                    });
-                    cb
-                });
-                let result = self
-                    .find
-                    .grep_with_streaming(pattern, path, paths, skip, line_range, on_match);
-                // Flush the tail even on error so the last streamed matches are
-                // not lost when the search fails at the very end.
-                if let Some(batcher) = batcher {
-                    batcher
-                        .lock()
-                        .expect("stream batcher lock poisoned")
-                        .flush();
-                }
-                let result = result?;
-                serde_json::to_string(&result).map_err(|e| e.to_string())
-            }
-
             "web_fetch" => {
                 let input: WebFetch = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let text = self.web.fetch(input).await?;
@@ -1461,12 +1533,6 @@ impl Tools for MorpheusTools {
                 // log - see `truncate`); normal articles pass through whole.
                 let truncated = truncate_tool_output_with_budget(&text, WEB_FETCH_MAX_TOKENS);
                 Ok(truncated.text)
-            }
-
-            "web_search" => {
-                let input: WebSearchInput =
-                    serde_json::from_value(args).map_err(|e| e.to_string())?;
-                self.web.search(&input.query).await
             }
 
             "plan_todo_write" => {
@@ -2021,9 +2087,51 @@ mod skills_sources_tests {
 
 #[cfg(test)]
 mod stream_batcher_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
     use tokio::sync::mpsc;
 
     use super::HarnessEvent;
+
+    #[test]
+    fn stop_aborts_a_search_queued_on_the_blocking_pool() {
+        static PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            ready.await.unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let running = Arc::clone(&ran);
+            let search = super::spawn_search(PERMIT.acquire().await.unwrap(), None, move |_| {
+                running.store(true, Ordering::Release);
+                Ok(())
+            });
+            let handle = search.abort_handle();
+            drop(search);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !handle.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!ran.load(Ordering::Acquire));
+        });
+    }
 
     #[test]
     fn flush_drains_tail_into_single_event() {

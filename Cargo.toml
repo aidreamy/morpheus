@@ -233,6 +233,10 @@ default-features = false
 [dependencies.tokio-stream]
 version = "0.1"
 
+[dependencies.tokio-util]
+version = "0.7"
+features = ["rt"]
+
 [dependencies.xxhash-rust]
 version = "0.8"
 features = ["xxh3", "xxh32", "xxh64"]

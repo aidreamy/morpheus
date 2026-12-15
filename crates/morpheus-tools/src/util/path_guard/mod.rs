@@ -60,6 +60,7 @@ pub enum GuardResult {
 /// in Build/Ask modes - the guard alone no longer blocks them.
 pub const HARNESS_SCRATCH_DIR: &str = "morpheus";
 
+#[derive(Clone)]
 pub struct PathGuard {
     root: PathBuf,
     allowlist: Option<Vec<PathBuf>>,

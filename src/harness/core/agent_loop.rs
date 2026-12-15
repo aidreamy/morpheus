@@ -19,7 +19,7 @@ use super::loop_state::PlanWriteStreak;
 use super::{
     CONTEXT_WINDOW_MARKER, Harness, IMAGE_UNSUPPORTED_MARKER, INTERRUPTED_MARKER,
     ITERATION_RENEWALS, LOOP_DETECTION_WINDOW_SIZE, MAX_ITERATIONS, MAX_TOOL_RETRIES,
-    PrefixCacheProbe, RunOutcome, StreamEvent, background,
+    PrefixCacheProbe, RunOutcome, StreamEvent, background, wait_for_stop_signal,
 };
 
 /// What ended a pre-Done busy-guard wait (see `Harness::wait_for_outstanding`).
@@ -274,7 +274,7 @@ impl Harness {
         // reused across loops must never read a previous loop's queue.
         self.loop_queued_input = Some(queued_input.clone());
         self.context_manager.set_binding_sender(tx.clone());
-        use super::guardrails::{PermissionCheck, check_tool_permission};
+        use super::guardrails::{PermissionCheck, check_tool_permission_async};
         use morpheus_tools::question::types::{QuestionInput, QuestionOutput};
 
         let mut computer_timing = ComputerTiming::enabled();
@@ -1052,13 +1052,16 @@ impl Harness {
                 } else {
                     assistant_response.clone()
                 };
-                match self.check_repetition_detection(
-                    &turn_text,
-                    &mut identical_text_streak,
-                    &mut last_output_signature,
-                    &stop_signal,
-                    &tx,
-                ) {
+                match self
+                    .check_repetition_detection(
+                        &turn_text,
+                        &mut identical_text_streak,
+                        &mut last_output_signature,
+                        &stop_signal,
+                        &tx,
+                    )
+                    .await
+                {
                     super::loop_state::RepetitionVerdict::Clear => {}
                     super::loop_state::RepetitionVerdict::Stopped => break,
                     // The turn owes a report and nobody asked it to stop:
@@ -1096,6 +1099,7 @@ impl Harness {
             // second terminal event (the TUI would receive Done+Stopped or
             // Error+Stopped).
             let mut terminal_sent = false;
+            let mut parallel_reads = VecDeque::new();
 
             while self.has_pending_tools() {
                 // Safety: stop the loop if we've exceeded the maximum
@@ -1141,7 +1145,7 @@ impl Harness {
                             target: "morpheus::harness",
                             "guard stop: MAX_ITERATIONS={MAX_ITERATIONS} reached (stuck={stuck}) - dropping {dropped} queued tool call(s)"
                         );
-                        let verdict = self.review_guard_stop("max-iterations");
+                        let verdict = self.review_guard_stop("max-iterations").await;
                         let _ = tx.send(HarnessEvent::Toast {
                             message: format!(
                                 "Agent stopped: the {MAX_ITERATIONS}-iteration safety limit \
@@ -1172,6 +1176,10 @@ impl Harness {
                 if stop_signal.load(Ordering::Relaxed) {
                     break;
                 }
+
+                // Match a started read to this queue slot even if a later
+                // permission check rejects the call before dispatch.
+                let mut scheduled_read = parallel_reads.pop_front();
 
                 // Peek at tool info before consuming the item. The Gemini 3.x
                 // thought signature is captured alongside so it survives the
@@ -1318,10 +1326,18 @@ impl Harness {
                     let tool_input_str = info
                         .as_ref()
                         .map_or("{}".to_string(), |(_, _, a)| a.to_string());
-                    let hook_result = self
-                        .hook_runner
-                        .as_ref()
-                        .map(|r| r.run_pre(&tool_name_str, &tool_input_str));
+                    let hook_result = if let Some(runner) = self.hook_runner.as_ref() {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_stop_signal(Some(stop_signal.clone())) => {
+                                self.interrupt_dispatch(scheduled_read.take(), traced_id.as_deref(), &tool_name_str, &mut parallel_reads, &tx).await;
+                                break;
+                            }
+                            result = runner.run_pre(&tool_name_str, &tool_input_str) => Some(result),
+                        }
+                    } else {
+                        None
+                    };
 
                     if let Some(hr) = &hook_result
                         && hr.decision != super::hooks::HookDecision::Deny
@@ -1393,12 +1409,15 @@ impl Harness {
                         // a second push this iteration would consume the
                         // stop on the same evidence the recovery just
                         // steered away from.
-                        match self.check_loop_detection(
-                            &tool_interactions,
-                            &mut loop_window,
-                            &stop_signal,
-                            &tx,
-                        ) {
+                        match self
+                            .check_loop_detection(
+                                &tool_interactions,
+                                &mut loop_window,
+                                &stop_signal,
+                                &tx,
+                            )
+                            .await
+                        {
                             super::loop_state::LoopGuardVerdict::Clear => {}
                             super::loop_state::LoopGuardVerdict::Stopped => {
                                 terminal_sent = true;
@@ -1413,7 +1432,7 @@ impl Harness {
                             let msg = format!(
                                 "{MAX_TOOL_RETRIES} consecutive tool call failures. Agent loop interrupted."
                             );
-                            let verdict = self.review_guard_stop("max-tool-retries");
+                            let verdict = self.review_guard_stop("max-tool-retries").await;
                             self.emit_terminal_error(&tx, msg, verdict);
                             terminal_sent = true;
                             break;
@@ -1428,7 +1447,7 @@ impl Harness {
                     let mut computer_call = computer_timing.as_mut().and_then(|timing| {
                         timing.call(info.as_ref().map_or("", |(_, name, _)| name.as_str()))
                     });
-                    let mut perm_check = check_tool_permission(
+                    let permission = check_tool_permission_async(
                         info.as_ref().map_or("?", |(_, n, _)| n.as_str()),
                         info.as_ref()
                             .map_or(&serde_json::Value::Null, |(_, _, a)| a),
@@ -1437,6 +1456,14 @@ impl Harness {
                             .as_ref()
                             .map(|ct| ct.project_root().as_path()),
                     );
+                    let mut perm_check = tokio::select! {
+                        biased;
+                        _ = wait_for_stop_signal(Some(stop_signal.clone())) => {
+                            self.interrupt_dispatch(scheduled_read.take(), traced_id.as_deref(), &tool_name_str, &mut parallel_reads, &tx).await;
+                            break;
+                        }
+                        result = permission => result,
+                    };
 
                     let mut prepared_routine = None;
                     if let PermissionCheck::NeedsApproval(req) = &mut perm_check
@@ -1501,12 +1528,15 @@ impl Harness {
                             // with the steering (same rationale as the hook
                             // arm above: the firing is already counted, a
                             // second push this iteration would stop on it).
-                            match self.check_loop_detection(
-                                &tool_interactions,
-                                &mut loop_window,
-                                &stop_signal,
-                                &tx,
-                            ) {
+                            match self
+                                .check_loop_detection(
+                                    &tool_interactions,
+                                    &mut loop_window,
+                                    &stop_signal,
+                                    &tx,
+                                )
+                                .await
+                            {
                                 super::loop_state::LoopGuardVerdict::Clear => {}
                                 super::loop_state::LoopGuardVerdict::Stopped => {
                                     terminal_sent = true;
@@ -1521,7 +1551,7 @@ impl Harness {
                                 let msg = format!(
                                     "{MAX_TOOL_RETRIES} consecutive tool call failures. Agent loop interrupted."
                                 );
-                                let verdict = self.review_guard_stop("max-tool-retries");
+                                let verdict = self.review_guard_stop("max-tool-retries").await;
                                 self.emit_terminal_error(&tx, msg, verdict);
                                 terminal_sent = true;
                                 break;
@@ -1754,14 +1784,29 @@ impl Harness {
                         if let Some(morpheus) = self.morpheus_tools.as_ref() {
                             morpheus.set_active_call_ref(dispatch_call_ref.clone());
                         }
-                        let dispatch_fut = self.dispatch_with_routine(prepared_routine);
+                        let dispatch_fut = async {
+                            if stop_signal.load(Ordering::Relaxed) {
+                                return DispatchOut::Stopped;
+                            }
+                            if scheduled_read.is_none()
+                                && prepared_routine.is_none()
+                                && allow_once_paths.is_empty()
+                            {
+                                parallel_reads = self.start_parallel_reads();
+                                scheduled_read = parallel_reads.pop_front();
+                            }
+                            match self
+                                .dispatch_with_routine(prepared_routine, scheduled_read.as_mut())
+                                .await
+                            {
+                                Ok(output) => DispatchOut::Ok(output),
+                                Err(error) => DispatchOut::Err(error),
+                            }
+                        };
                         tokio::pin!(dispatch_fut);
 
                         tokio::select! {
-                            result = &mut dispatch_fut => match result {
-                                Ok(output) => DispatchOut::Ok(output),
-                                Err(e) => DispatchOut::Err(e),
-                            },
+                            result = &mut dispatch_fut => result,
                             _ = async {
                                 loop {
                                     if stop_signal.load(Ordering::Relaxed) {
@@ -1823,7 +1868,11 @@ impl Harness {
                                 let tool_input_str = info
                                     .as_ref()
                                     .map_or("{}".to_string(), |(_, _, a)| a.to_string());
-                                let post = runner.run_post(tool_name_str, &tool_input_str, &output);
+                                let post = tokio::select! {
+                                    biased;
+                                    _ = wait_for_stop_signal(Some(stop_signal.clone())) => Default::default(),
+                                    result = runner.run_post(tool_name_str, &tool_input_str, &output) => result,
+                                };
                                 if post.halt {
                                     let reason = if post.reason.is_empty() {
                                         "Turn halted by post-tool hook".to_string()
@@ -1930,7 +1979,7 @@ impl Harness {
                                     "{MAX_TOOL_RETRIES} consecutive tool call \
                                      failures. Agent loop interrupted."
                                 );
-                                let verdict = self.review_guard_stop("max-tool-retries");
+                                let verdict = self.review_guard_stop("max-tool-retries").await;
                                 self.emit_terminal_error(&tx, msg, verdict);
                                 terminal_sent = true;
                                 break;
@@ -1942,13 +1991,14 @@ impl Harness {
                             // The call was pre-recorded: close its chain with the
                             // interruption, or the next request carries an orphaned
                             // tool_call the providers reject.
-                            if let Some((_, ref name, _)) = info {
-                                self.record_tool_result(
-                                    traced_id.as_deref().unwrap_or(""),
-                                    name,
-                                    "The tool call was interrupted by the user before it produced a result.",
-                                );
-                            }
+                            self.interrupt_dispatch(
+                                scheduled_read.take(),
+                                traced_id.as_deref(),
+                                &tool_name_str,
+                                &mut parallel_reads,
+                                &tx,
+                            )
+                            .await;
                             self.context_manager.close_loop();
                             background::cancel_children(self.background_owner());
                             let _ = tx.send(HarnessEvent::Stopped {
@@ -1959,6 +2009,12 @@ impl Harness {
                     }
                 }
             }
+
+            if stop_signal.load(Ordering::Relaxed) {
+                self.settle_interrupted_reads(None, &mut parallel_reads, &tx)
+                    .await;
+            }
+            drop(parallel_reads);
 
             if terminal_sent {
                 // A terminal event was already emitted by the dispatch guards;
@@ -2002,7 +2058,7 @@ impl Harness {
                     "plan churn stop: the model ignored the steering and rewrote the same \
                      plan {plan_churn_streak} times"
                 );
-                let verdict = self.review_guard_stop("plan-churn");
+                let verdict = self.review_guard_stop("plan-churn").await;
                 self.context_manager.close_loop();
                 let _ = tx.send(HarnessEvent::Toast {
                     message: "Agent stopped: the model kept rewriting the same plan without \
@@ -2018,7 +2074,9 @@ impl Harness {
                 break;
             }
 
-            match self.check_loop_detection(&tool_interactions, &mut loop_window, &stop_signal, &tx)
+            match self
+                .check_loop_detection(&tool_interactions, &mut loop_window, &stop_signal, &tx)
+                .await
             {
                 super::loop_state::LoopGuardVerdict::Clear => {}
                 super::loop_state::LoopGuardVerdict::Stopped => break,
@@ -2049,7 +2107,7 @@ impl Harness {
                             ),
                             variant: ToastVariant::Warning,
                         });
-                        let verdict = self.review_guard_stop("max-iterations");
+                        let verdict = self.review_guard_stop("max-iterations").await;
                         self.context_manager.close_loop();
                         let _ = tx.send(self.lsp_snapshot_event());
                         let _ = tx.send(HarnessEvent::Done {
@@ -2104,7 +2162,7 @@ impl Harness {
                             ),
                             variant: ToastVariant::Warning,
                         });
-                        let verdict = self.review_guard_stop("max-iterations");
+                        let verdict = self.review_guard_stop("max-iterations").await;
                         self.context_manager.close_loop();
                         let _ = tx.send(self.lsp_snapshot_event());
                         let _ = tx.send(HarnessEvent::Done {
@@ -2280,8 +2338,8 @@ impl Harness {
                     // intentional: an explicit user refusal is user-directed
                     // work, and user intent is never reviewed by the model.
                     && tools_ran
+                    && let Some(verdict) = super::checkup::review_async(checkup, assistant_response.clone(), Some(stop_signal.clone())).await
                 {
-                    let verdict = checkup.review_termination(&assistant_response);
                     // Observability: every natural-stop review lands in
                     // `laya.log`, including the ones that do NOT veto -
                     // a low-confidence `NotTerminated` (or a `Terminated`)

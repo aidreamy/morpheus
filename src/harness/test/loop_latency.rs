@@ -13,11 +13,8 @@
 //!    (instructions + every tool schema, pretty-printed) re-sent on **every**
 //!    loop iteration.
 //!
-//! Two behaviors here are correct-by-design and are asserted only as facts:
-//! write/execute tools gate on a user permission dialog (the loop blocks until
-//! the human answers - the intended contract), and multiple tool calls from
-//! one response are dispatched sequentially (preserves the agent's intent).
-//! Neither is a defect; both are measured only to characterise the wall clock.
+//! Tools that need user approval await the permission reply. Independent
+//! searches can overlap, with results delivered in the model's call order.
 
 use crate::harness::context::{ContextManager, MAX_CONTEXT_TOKENS};
 use crate::harness::core::{Harness, Mode, StreamEvent};

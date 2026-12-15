@@ -3,6 +3,9 @@
 
 use std::collections::VecDeque;
 
+pub(super) const INTERRUPTED_TOOL_RESULT: &str =
+    "The tool call was interrupted by the user before it produced a result.";
+
 use super::{
     Harness,
     limits::{
@@ -112,7 +115,7 @@ impl Harness {
     /// per iteration (deny arm + end-of-iteration), so repeated denials
     /// fill the window in half the iterations - detection still lands
     /// safely inside the retry budget.
-    pub(super) fn check_loop_detection(
+    pub(super) async fn check_loop_detection(
         &mut self,
         tool_interactions: &[String],
         loop_window: &mut VecDeque<String>,
@@ -156,7 +159,7 @@ impl Harness {
             }
             // Heuristic guard: the stop stands, but the decision model
             // audits it so an improper stop is never silent.
-            let verdict = self.review_guard_stop("loop-detection");
+            let verdict = self.review_guard_stop("loop-detection").await;
             self.context_manager.close_loop();
             let _ = tx.send(super::events::HarnessEvent::Toast {
                 message: "Agent stopped: repeated identical tool calls \
@@ -198,7 +201,7 @@ impl Harness {
     /// dispatched tools is progress, and a single different text proves the
     /// model is still moving, so only an unbroken streak of verbatim repeats
     /// counts.
-    pub(super) fn check_repetition_detection(
+    pub(super) async fn check_repetition_detection(
         &mut self,
         text: &str,
         identical_text_streak: &mut usize,
@@ -247,7 +250,7 @@ impl Harness {
             }
             // Heuristic guard: the stop stands, but the decision model
             // audits it so an improper stop is never silent.
-            let verdict = self.review_guard_stop("repetition-detection");
+            let verdict = self.review_guard_stop("repetition-detection").await;
             self.context_manager.close_loop();
             let _ = tx.send(super::events::HarnessEvent::Toast {
                 message: concat!(
@@ -372,6 +375,13 @@ impl Harness {
             result_is_useless(name, result),
             std::mem::take(&mut self.pending_images),
         );
+    }
+
+    pub(super) fn interrupt_tool_call(&mut self, tool_id: Option<&str>, name: &str) {
+        self.tool_issuer.clear();
+        if let Some(id) = tool_id {
+            self.record_tool_result(id, name, INTERRUPTED_TOOL_RESULT);
+        }
     }
 
     /// Monotonic id generator for synthetic tool_call ids (inline JSON calls

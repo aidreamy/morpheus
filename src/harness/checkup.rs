@@ -43,6 +43,39 @@ pub trait Checkup: Send + Sync {
     fn review_termination(&self, final_text: &str) -> TerminationVerdict;
 }
 
+/// Run the synchronous review model outside the agent runtime.
+pub(super) async fn review_async(
+    checkup: &std::sync::Arc<dyn Checkup>,
+    text: String,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<TerminationVerdict> {
+    if stop
+        .as_ref()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return None;
+    }
+    let checkup = std::sync::Arc::clone(checkup);
+    let mut task =
+        tokio_util::task::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+            checkup.review_termination(&text)
+        }));
+    let result = tokio::select! {
+        biased;
+        _ = super::core::wait_for_stop_signal(stop) => {
+            return None;
+        }
+        result = &mut task => result,
+    };
+    match result {
+        Ok(verdict) => Some(verdict),
+        Err(error) => {
+            log::warn!("Termination checkup task failed: {error}");
+            None
+        }
+    }
+}
+
 /// Whether the reviewed text terminates the agent loop.
 ///
 /// `NotTerminated` (not "running"): the model judges whether the text
@@ -315,5 +348,68 @@ mod tests {
                  the benchmark no longer scores what the checkup asks"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod async_review_tests {
+    use super::*;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct BlockingCheckup {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Checkup for BlockingCheckup {
+        fn review_termination(&self, _: &str) -> TerminationVerdict {
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(4));
+            TerminationVerdict {
+                decision: TerminationDecision::Terminated,
+                confidence: 1.0,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_resumes_the_turn_while_a_review_is_running() {
+        let (started, waiting) = oneshot::channel();
+        let (release, receiver) = mpsc::channel();
+        let checkup: Arc<dyn Checkup> = Arc::new(BlockingCheckup {
+            started: Mutex::new(Some(started)),
+            release: Mutex::new(receiver),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = async {
+            waiting.await.unwrap();
+            stop.store(true, Ordering::Relaxed);
+        };
+        let (verdict, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                review_async(&checkup, "finished".into(), Some(stop.clone())),
+                signal
+            )
+        })
+        .await
+        .expect("stop wakes the turn before the inference thread is released");
+        assert!(verdict.is_none());
+        release.send(()).unwrap();
     }
 }

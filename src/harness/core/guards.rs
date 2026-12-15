@@ -226,13 +226,14 @@ impl Harness {
     ///
     /// The review runs over the most recent assistant text in the context
     /// manager (the last thing the model said before the guard fired).
-    pub(super) fn review_guard_stop(&self, guard: &str) -> Option<String> {
+    pub(super) async fn review_guard_stop(&self, guard: &str) -> Option<String> {
         let checkup = self.checkup.as_ref()?;
         let last_text = self
             .context_manager
             .last_assistant_text()
             .unwrap_or_default();
-        let verdict = checkup.review_termination(&last_text);
+        let verdict =
+            super::checkup::review_async(checkup, last_text, self.stop_signal.clone()).await?;
         use super::checkup::TerminationDecision;
         let label = match verdict.decision {
             TerminationDecision::Terminated => "terminated",

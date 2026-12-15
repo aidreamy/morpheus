@@ -111,6 +111,9 @@ fn is_scratch_log_path(path: &Path) -> bool {
 /// root (and is not under the harness scratch dir), the tool needs user
 /// approval.
 fn needs_path_approval(paths: &[String], project_root: Option<&Path>) -> Option<(String, String)> {
+    if !paths.iter().any(|path| Path::new(path).is_absolute()) {
+        return None;
+    }
     let root_canon = project_root.and_then(|root| root.canonicalize().ok());
     for p in paths {
         let path = Path::new(p);
@@ -647,6 +650,35 @@ pub fn check_tool_permission(
     // Everything else passes through - path validation is handled by
     // PathGuard::resolve() inside the tool itself.
     PermissionCheck::Allowed
+}
+
+/// Resolve permissions that may canonicalize an absolute path on the blocking
+/// pool. Relative paths still use the regular tool guard at execution time.
+pub(super) async fn check_tool_permission_async(
+    tool_name: &str,
+    args: &Value,
+    mode: Mode,
+    project_root: Option<&Path>,
+) -> PermissionCheck {
+    if !permission_needs_io(tool_name, args, mode) {
+        return check_tool_permission(tool_name, args, mode, project_root);
+    }
+    let tool = tool_name.to_owned();
+    let args = args.clone();
+    let root = project_root.map(Path::to_path_buf);
+    tokio_util::task::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        check_tool_permission(&tool, &args, mode, root.as_deref())
+    }))
+    .await
+    .unwrap_or_else(|error| PermissionCheck::Denied(format!("Permission check failed: {error}")))
+}
+
+/// Whether approval may require canonicalizing an absolute path.
+pub(super) fn permission_needs_io(tool_name: &str, args: &Value, mode: Mode) -> bool {
+    !matches!(mode, Mode::Yolo | Mode::Command | Mode::Manager)
+        && extract_paths_from_args(tool_name, args)
+            .iter()
+            .any(|path| Path::new(path).is_absolute())
 }
 
 /// Returns `true` for tools that are restricted in Ask mode (write/execute/external).

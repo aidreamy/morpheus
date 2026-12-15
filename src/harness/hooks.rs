@@ -26,8 +26,10 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -406,21 +408,28 @@ impl HookRunner {
         self.pre.is_empty() && self.post.is_empty()
     }
 
+    pub(super) fn applies_to(&self, tool_name: &str) -> bool {
+        self.pre
+            .iter()
+            .chain(&self.post)
+            .any(|hook| hook.matches(tool_name))
+    }
+
     /// Run all matching PreToolUse hooks for the given tool call.
-    pub fn run_pre(&self, tool_name: &str, tool_input: &str) -> AggregateResult {
+    pub async fn run_pre(&self, tool_name: &str, tool_input: &str) -> AggregateResult {
         let matching: Vec<&CompiledHook> =
             self.pre.iter().filter(|h| h.matches(tool_name)).collect();
         if matching.is_empty() {
             return AggregateResult::default();
         }
         let payload = build_payload(HookEvent::PreToolUse, tool_name, tool_input, None);
-        self.execute(&matching, &payload, tool_input)
+        self.execute(&matching, &payload, tool_input).await
     }
 
     /// Run all matching PostToolUse hooks for a completed tool call. The
     /// raw tool output is exposed to scripts as `tool_output` in the stdin
     /// payload.
-    pub fn run_post(
+    pub async fn run_post(
         &self,
         tool_name: &str,
         tool_input: &str,
@@ -437,25 +446,25 @@ impl HookRunner {
             tool_input,
             Some(tool_output),
         );
-        self.execute(&matching, &payload, tool_input)
+        self.execute(&matching, &payload, tool_input).await
     }
 
-    fn execute(&self, hooks: &[&CompiledHook], payload: &str, orig_input: &str) -> AggregateResult {
-        let results: Vec<(HookConfig, HookResult)> = hooks
-            .iter()
-            .map(|h| {
-                let result = self.run_one(&h.config, payload);
-                (h.config.clone(), result)
-            })
-            .collect();
+    async fn execute(
+        &self,
+        hooks: &[&CompiledHook],
+        payload: &str,
+        orig_input: &str,
+    ) -> AggregateResult {
+        let mut results = Vec::with_capacity(hooks.len());
+        // Commands may depend on effects produced by earlier configured hooks.
+        for hook in hooks {
+            let result = self.run_one(&hook.config, payload).await;
+            results.push((hook.config.clone(), result));
+        }
         aggregate(&results, orig_input)
     }
 
-    fn run_one(&self, config: &HookConfig, payload: &str) -> HookResult {
-        use std::io::Write;
-        use std::process::Stdio;
-        use std::time::Instant;
-
+    async fn run_one(&self, config: &HookConfig, payload: &str) -> HookResult {
         let timeout = config.timeout_duration();
         let tool_name = extract_tool_name_from_payload(payload);
 
@@ -463,104 +472,64 @@ impl HookRunner {
         cmd.arg("-c")
             .arg(&config.command)
             .current_dir(&self.cwd)
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("MORPHEUS_EVENT", payload_event(payload))
             .env("MORPHEUS_TOOL_NAME", &tool_name);
 
-        // Own process group so a timeout kill takes grandchildren (jq, cargo,
-        // …) down together with the `sh` wrapper.
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        cmd.process_group(0);
 
         let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("Hook failed to execute: {} ({e})", config.command);
+            Ok(child) => child,
+            Err(error) => {
+                log::warn!("Hook failed to execute: {} ({error})", config.command);
                 return HookResult::default();
             }
         };
+        #[cfg(unix)]
+        let mut process_group = HookProcessGroup(child.id());
 
-        // Deliver the JSON payload on its own thread, AFTER the stdout/stderr
-        // readers exist: a payload larger than the pipe buffer (64 KiB -
-        // realistic for PostToolUse, which embeds tool_output) must never
-        // block the timeout loop below. Dropping the handle closes stdin so
-        // scripts reading to EOF (`jq`, `grep`, …) terminate.
-        if let Some(mut stdin) = child.stdin.take() {
-            let owned = payload.to_string();
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(owned.as_bytes());
-                // Drop closes the pipe.
-            });
-        }
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let send_payload = async {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(payload.as_bytes()).await;
+            }
+        };
 
-        // Read stdout/stderr in parallel before wait (avoids deadlock when
-        // the pipe buffer fills while we wait).
-        let stdout_handle = child.stdout.take().map(|mut out| {
-            std::thread::spawn(move || {
-                let mut buf = String::new();
-                use std::io::Read;
-                let _ = out.read_to_string(&mut buf);
-                buf
-            })
-        });
-        let stderr_handle = child.stderr.take().map(|mut err| {
-            std::thread::spawn(move || {
-                let mut buf = String::new();
-                use std::io::Read;
-                let _ = err.read_to_string(&mut buf);
-                buf
-            })
-        });
-
-        // Poll for completion instead of parking a killer thread: no fixed
-        // latency for fast hooks, kill fires only when actually overdue.
-        let deadline = Instant::now() + timeout;
-        let mut timed_out = false;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        #[cfg(unix)]
-                        let _ = std::process::Command::new("kill")
-                            .arg("-9")
-                            .arg(format!("-{}", child.id())) // negative PID = group
-                            .output();
-                        #[cfg(not(unix))]
-                        let _ = child.kill();
-                        break child.wait();
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+        // Bound the entire exchange, including a descendant holding a pipe
+        // after the shell exits. Drain both pipes while writing the payload.
+        let exchange = async {
+            let ((), stdout, stderr) = tokio::join!(
+                send_payload,
+                read_hook_output(stdout),
+                read_hook_output(stderr),
+            );
+            // Keep the group leader's PID reserved until its pipes close,
+            // so a timeout only signals the group owned by this hook.
+            (child.wait().await, stdout, stderr)
+        };
+        let (exit_code, stdout, stderr) = match tokio::time::timeout(timeout, exchange).await {
+            Ok((Ok(status), stdout, stderr)) => {
+                #[cfg(unix)]
+                {
+                    process_group.0 = None;
                 }
-                Err(e) => break Err(e),
+                (status.code().unwrap_or(-1), stdout, stderr)
             }
-        };
-
-        if timed_out {
-            log::warn!("Hook timed out after {timeout:?}: {}", config.command,);
-            return HookResult::default();
-        }
-
-        let exit_code = match status {
-            Ok(s) => s.code().unwrap_or(-1),
-            Err(e) => {
-                log::warn!("Hook wait failed: {} ({e})", config.command);
+            Ok((Err(error), ..)) => {
+                log::warn!("Hook wait failed: {} ({error})", config.command);
+                return HookResult::default();
+            }
+            Err(_) => {
+                log::warn!("Hook timed out after {timeout:?}: {}", config.command);
                 return HookResult::default();
             }
         };
-
-        let stdout = stdout_handle
-            .map(|h| h.join().unwrap_or_default())
-            .unwrap_or_default();
-        let stderr = stderr_handle
-            .map(|h| h.join().unwrap_or_default())
-            .unwrap_or_default();
         match exit_code {
             0 => parse_stdout(&stdout),
             2 => {
@@ -592,6 +561,28 @@ impl HookRunner {
                 log::warn!("Hook failed with non-blocking error: exit={exit_code} stderr={stderr}");
                 HookResult::default()
             }
+        }
+    }
+}
+
+async fn read_hook_output(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+    let mut output = String::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_string(&mut output).await;
+    }
+    output
+}
+
+#[cfg(unix)]
+struct HookProcessGroup(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for HookProcessGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: the child was spawned as leader of its own process group.
+            // A negative PID targets that group so the hook's descendants exit.
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
         }
     }
 }
@@ -642,6 +633,49 @@ fn payload_event(payload: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_io_yields_to_the_turn_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"cat > payload; while [ ! -f release ]; do sleep 0.01; done; printf '%s' '{"decision":"allow"}'"#;
+        let config = HookConfig {
+            name: "wait for runtime".into(),
+            matcher: String::new(),
+            command: script.into(),
+            timeout: Some(3),
+        };
+        let runner = HookRunner::new(&[], &[config], dir.path().to_str().unwrap());
+        let payload = "x".repeat(128 * 1024);
+        let release = async {
+            tokio::task::yield_now().await;
+            tokio::fs::write(dir.path().join("release"), "")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(runner.run_post("fs_read", "{}", &payload), release);
+        assert_eq!(result.decision, HookDecision::Allow);
+        let received = tokio::fs::read(dir.path().join("payload")).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&received).unwrap();
+        assert_eq!(json["tool_output"], payload);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_covers_pipes_held_after_the_hook_shell_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HookConfig {
+            name: "background descendant".into(),
+            matcher: String::new(),
+            command: "sleep 5 & printf '%s' '{\"decision\":\"allow\"}'".into(),
+            timeout: Some(1),
+        };
+        let runner = HookRunner::new(&[config], &[], dir.path().to_str().unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(3), runner.run_pre("fs_read", "{}"))
+            .await
+            .expect("descendant must not hold the hook open");
+        assert_eq!(result.decision, HookDecision::None);
+    }
 
     #[test]
     fn aggregate_empty() {

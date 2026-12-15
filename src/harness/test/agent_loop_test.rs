@@ -1881,6 +1881,67 @@ async fn cancelled_github_handoff_does_not_persist_its_input() {
     assert!(stopped.items.is_empty());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_pre_tool_hook_closes_the_call_and_drops_the_rest_of_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = [crate::harness::HookConfig {
+        name: "wait until stopped".into(),
+        matcher: String::new(),
+        command: "touch hook-started; sleep 10".into(),
+        timeout: Some(15),
+    }];
+    let call = r#"{"name":"observe","arguments":{}}"#;
+    let mut harness = Harness::new_test()
+        .with_test_tool("observe", serde_json::json!({"type": "object"}))
+        .with_mock_stream(Ok(vec![call, call]))
+        .with_hooks(&hooks, &[], dir.path().to_str().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_answer, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_perm, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let stop_during_hook = async {
+        while !dir.path().join("hook-started").exists() {
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+    };
+    tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+        tokio::join!(
+            harness.run_agent_loop("Observe", tx, answer_rx, perm_rx, stop.clone()),
+            stop_during_hook,
+        );
+    })
+    .await
+    .expect("the pre-tool hook yields to user cancellation");
+
+    let state = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            HarnessEvent::Stopped { context } => Some(context),
+            _ => None,
+        })
+        .expect("stopped event");
+    let tool_items: Vec<_> = state
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ContextItem::ToolCall { .. } | ContextItem::ToolResult { .. }
+            )
+        })
+        .collect();
+    assert!(matches!(
+        tool_items.as_slice(),
+        [
+            ContextItem::ToolCall { call_id: started, .. },
+            ContextItem::ToolResult { call_id: interrupted, content, .. }
+        ] if started == interrupted && content.contains("interrupted by the user")
+    ));
+    assert!(!harness.has_pending_tools());
+}
+
 /// ESC pressed MID-STREAM must stop the agent loop - never complete the
 /// truncated turn. Regression: the streaming chunk loop used to `break` on
 /// the stop signal and fall through to `Ok("done")`, so `run_agent_loop`

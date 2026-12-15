@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use morpheus_agents::types::SubAgentCallInput;
 
+use super::parallel::ReadTask;
 use super::{Harness, Mode, background, wait_for_stop_signal};
 use crate::harness::tools::{Tools, is_tool_disabled};
 
@@ -21,12 +22,13 @@ impl Harness {
     /// Returns an error if the queue is empty, the tool is unknown,
     /// arguments are not a JSON object, or the execution fails.
     pub async fn dispatch_next(&mut self) -> Result<String, String> {
-        self.dispatch_with_routine(None).await
+        self.dispatch_with_routine(None, None).await
     }
 
     pub(super) async fn dispatch_with_routine(
         &mut self,
         prepared_routine: Option<morpheus_tools::computer::PreparedRoutine>,
+        read: Option<&mut ReadTask>,
     ) -> Result<String, String> {
         let (tool_name, args_map) = {
             let tc = self
@@ -584,9 +586,10 @@ impl Harness {
             // surface on an unrelated tool result.
             let _ = morpheus.take_pending_images();
             let args = serde_json::Value::Object(args_map.clone());
-            let result = match prepared_routine {
-                Some(plan) => morpheus.dispatch_computer_routine(plan).await,
-                None => morpheus.dispatch(&tool_name, args).await,
+            let result = match (prepared_routine, read) {
+                (Some(plan), _) => morpheus.dispatch_computer_routine(plan).await,
+                (None, Some(task)) => task.result(morpheus.event_tx().as_ref()).await,
+                (None, None) => morpheus.dispatch(&tool_name, args).await,
             };
             match result {
                 Ok(result) => {

@@ -1,7 +1,7 @@
 //! LLM streaming: one model turn end-to-end - chunk dispatch, tool-call
 //! extraction funnels and mid-stream retry handling.
 
-use std::sync::atomic::Ordering;
+use std::{collections::VecDeque, sync::atomic::Ordering};
 
 use tokio::time::Duration;
 
@@ -10,6 +10,7 @@ use aiface::connector::ChatMessage;
 use aiface::connector::ConnectorError;
 use morpheus_sdk::extract_action::{ExtractAction, StreamAction, ToolCallData};
 
+use super::parallel::ReadTask;
 use super::{
     CONTEXT_WINDOW_MARKER, Harness, IMAGE_UNSUPPORTED_MARKER, INTERRUPTED_MARKER, StreamEvent,
     ToolCallMode,
@@ -32,6 +33,17 @@ impl Harness {
         &mut self,
         system: &str,
         messages: &[ChatMessage],
+        on_event: impl FnMut(StreamEvent),
+    ) -> Result<String, String> {
+        self.stream_chat_with_reads(system, messages, None, on_event)
+            .await
+    }
+
+    pub(super) async fn stream_chat_with_reads(
+        &mut self,
+        system: &str,
+        messages: &[ChatMessage],
+        mut scheduled: Option<&mut VecDeque<ReadTask>>,
         mut on_event: impl FnMut(StreamEvent),
     ) -> Result<String, String> {
         // Reset the truncation signal and the thinking-block stash for this
@@ -75,7 +87,7 @@ impl Harness {
                     // Simulate the SDK's mid-stream retry marker: the consumer
                     // must discard any partial content and restart.
                     if self.mock_stream_resets.pop_front() == Some(true) {
-                        self.handle_mid_stream_reset(&mut extractor);
+                        self.handle_mid_stream_reset(&mut extractor, scheduled.as_deref_mut());
                         on_event(StreamEvent::Reset);
                         // The RETRIED segment streams its own reasoning: emit
                         // the next queue entry AFTER the marker, riding the
@@ -107,14 +119,26 @@ impl Harness {
                             tokio::time::sleep(Duration::from_millis(self.mock_stream_delay_ms))
                                 .await;
                         }
-                        self.dispatch_chunk(token, None, &mut extractor, &mut on_event);
+                        self.dispatch_chunk(
+                            token,
+                            None,
+                            &mut extractor,
+                            scheduled.as_deref_mut(),
+                            &mut on_event,
+                        );
                     }
                     // Test-only: route structured native tool calls through the
                     // same funnel the real-stream branch uses (a provider
                     // emitting `tool_calls`/`tool_use`/`functionCall` parts).
                     if let Some(calls) = self.mock_native_stream_queue.pop_front() {
                         for call in calls {
-                            self.process_native_tool_call(&call, &extractor);
+                            self.dispatch_chunk(
+                                "",
+                                Some(&call),
+                                &mut extractor,
+                                scheduled.as_deref_mut(),
+                                &mut on_event,
+                            );
                         }
                     }
                     // Tests can simulate a provider-side truncation by queueing
@@ -240,11 +264,17 @@ impl Harness {
             // rendered, so the retried response restarts clean.
             if chunk.is_reset() {
                 log::debug!("stream_chat_with_messages RESET after retry");
-                self.handle_mid_stream_reset(&mut extractor);
+                self.handle_mid_stream_reset(&mut extractor, scheduled.as_deref_mut());
                 on_event(StreamEvent::Reset);
                 continue;
             }
-            self.dispatch_chunk(token, chunk.tool_call(), &mut extractor, &mut on_event);
+            self.dispatch_chunk(
+                token,
+                chunk.tool_call(),
+                &mut extractor,
+                scheduled.as_deref_mut(),
+                &mut on_event,
+            );
             // Stream reasoning/thinking deltas to the TUI so the user sees the
             // model "think" while it works (never echoed back to the model).
             // The same deltas accumulate on `attempt_reasoning` so the loop
@@ -334,14 +364,21 @@ impl Harness {
         token: &str,
         native: Option<&NativeToolCall>,
         extractor: &mut ExtractAction,
+        scheduled: Option<&mut VecDeque<ReadTask>>,
         on_event: &mut dyn FnMut(StreamEvent),
     ) {
+        let queued = self.tool_issuer.len();
         if let Some(native) = native {
             self.process_native_tool_call(native, extractor);
         } else if self.connector.tool_call_mode() == ToolCallMode::Inline {
             self.process_stream_chunk(token, extractor, on_event);
         } else {
             on_event(StreamEvent::Token(token.to_string()));
+        }
+        if self.tool_issuer.len() > queued
+            && let Some(scheduled) = scheduled
+        {
+            self.start_stream_read(scheduled);
         }
     }
 
@@ -388,14 +425,18 @@ impl Harness {
 
     /// Drop every trace of a failed stream attempt when the SDK emits a
     /// mid-stream retry marker: the extractor's half-parsed buffer, stashed
-    /// thinking blocks, any tool calls already queued from the failed
-    /// attempt, and the finish reason it carried. The retried response
-    /// restarts from the beginning, so the failed attempt's tool calls must
-    /// not be dispatched (or duplicated) alongside it.
-    fn handle_mid_stream_reset(&mut self, extractor: &mut ExtractAction) {
+    /// thinking blocks, queued calls, private read tasks and the finish reason.
+    fn handle_mid_stream_reset(
+        &mut self,
+        extractor: &mut ExtractAction,
+        scheduled: Option<&mut VecDeque<ReadTask>>,
+    ) {
         extractor.reset_stream_state();
         self.pending_thinking_blocks.clear();
         self.tool_issuer.clear();
+        if let Some(scheduled) = scheduled {
+            scheduled.clear();
+        }
         self.last_finish_reason = None;
         // The retried attempt restarts clean: the discarded partial content
         // takes its reasoning with it (the TUI drops the streaming message's
@@ -462,7 +503,7 @@ impl Harness {
                 Ok(tokens) => {
                     let mut extractor = self.build_extractor();
                     for token in &tokens {
-                        self.dispatch_chunk(token, None, &mut extractor, &mut on_event);
+                        self.dispatch_chunk(token, None, &mut extractor, None, &mut on_event);
                     }
                     // Tests can simulate a provider-side truncation by queueing
                     // a finish_reason per stream (consumed one at a time).
@@ -574,11 +615,17 @@ impl Harness {
             // the retried response restarts clean (see
             // [`Self::stream_chat_with_messages`]).
             if chunk.is_reset() {
-                self.handle_mid_stream_reset(&mut extractor);
+                self.handle_mid_stream_reset(&mut extractor, None);
                 on_event(StreamEvent::Reset);
                 continue;
             }
-            self.dispatch_chunk(token, chunk.tool_call(), &mut extractor, &mut on_event);
+            self.dispatch_chunk(
+                token,
+                chunk.tool_call(),
+                &mut extractor,
+                None,
+                &mut on_event,
+            );
             // Stream reasoning/thinking deltas to the TUI so the user sees the
             // model "think" while it works (never echoed back to the model).
             // The same deltas accumulate on `attempt_reasoning` so the loop
@@ -603,5 +650,77 @@ impl Harness {
         // log::debug!("stream_chat DONE total_tokens={token_count}");
         self.emit_usage(&mut stream).await;
         Ok("done".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{Mode, MorpheusTools};
+
+    #[tokio::test]
+    async fn a_local_read_completes_inside_the_stream_and_reset_discards_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("first.txt"), "").unwrap();
+        std::fs::write(dir.path().join("retry.txt"), "").unwrap();
+        let mut harness = Harness::new_test().with_mode(Mode::Yolo);
+        harness.morpheus_tools = Some(MorpheusTools::new(dir.path().to_str().unwrap()));
+        let mut extractor = harness.build_extractor();
+        let mut scheduled = VecDeque::new();
+        let mut events = Vec::new();
+        let mut on_event = |event| events.push(event);
+        let call = |pattern| NativeToolCall {
+            id: "call-1".into(),
+            name: "find_glob".into(),
+            arguments: serde_json::json!({"pattern": pattern}).to_string(),
+            thought_signature: String::new(),
+        };
+
+        // The complete item is delivered while the provider still has text
+        // to send. The read can finish before that next stream item.
+        harness.dispatch_chunk(
+            "",
+            Some(&call("first*.txt")),
+            &mut extractor,
+            Some(&mut scheduled),
+            &mut on_event,
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            scheduled
+                .front_mut()
+                .expect("read started on the item")
+                .result(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.contains("first.txt"));
+        assert!(harness.context_manager.items_snapshot().is_empty());
+
+        harness.handle_mid_stream_reset(&mut extractor, Some(&mut scheduled));
+        assert!(scheduled.is_empty());
+        assert!(harness.tool_issuer.is_empty());
+
+        harness.dispatch_chunk(
+            "",
+            Some(&call("retry*.txt")),
+            &mut extractor,
+            Some(&mut scheduled),
+            &mut on_event,
+        );
+        assert_eq!(harness.tool_issuer.front().unwrap().id, "call-1");
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            scheduled
+                .front_mut()
+                .expect("retry started a new read")
+                .result(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.contains("retry.txt"));
+        assert!(events.is_empty());
     }
 }

@@ -2,7 +2,9 @@
 //! dispatch loop still publishes each call and result in queue order.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 
+use morpheus_sdk::extract_action::ToolCallData;
 use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -11,7 +13,7 @@ use super::{Harness, MAX_TOOL_RETRIES};
 use crate::harness::guardrails::{PermissionCheck, check_tool_permission, permission_needs_io};
 use crate::harness::{
     HarnessEvent,
-    tools::{is_tool_disabled, relay_tool_events},
+    tools::{ParallelRead, is_tool_disabled, relay_tool_events},
 };
 
 const MAX_PARALLEL_READS: usize = 4;
@@ -22,6 +24,10 @@ pub(super) struct ReadTask {
 }
 
 impl ReadTask {
+    fn start(read: ParallelRead, arguments: serde_json::Value) -> Self {
+        Self::spawn(|events| read.run(arguments, Some(events)))
+    }
+
     fn spawn<F>(read: impl FnOnce(mpsc::UnboundedSender<HarnessEvent>) -> F) -> Self
     where
         F: Future<Output = Result<String, String>> + Send + 'static,
@@ -135,61 +141,87 @@ impl Harness {
             .is_none_or(|hooks| !hooks.applies_to(name))
     }
 
-    pub(super) fn start_parallel_reads(&self) -> VecDeque<ReadTask> {
-        let Some(tools) = self.morpheus_tools.as_ref() else {
-            return VecDeque::new();
-        };
-        if self.tool_issuer.len() < 2 {
-            return VecDeque::new();
-        }
-
+    fn parallel_read_limit(&self) -> usize {
         // Even if every read fails, do not start work beyond the retry guard.
-        let limit =
-            MAX_PARALLEL_READS.min(MAX_TOOL_RETRIES.saturating_sub(self.tool_failure_count));
-        if limit < 2 {
-            return VecDeque::new();
-        }
-        let mut reads = Vec::new();
-        for call in self.tool_issuer.iter().take(limit) {
-            let Some(read) = tools.parallel_read(&call.name) else {
-                break;
-            };
-            #[cfg(test)]
-            if self
-                .test_tools
-                .iter()
-                .any(|schema| schema.name == call.name)
-            {
-                break;
-            }
-            if !call.arguments.is_object()
-                || !self.permits_parallel_read(&call.name)
-                // Resolve filesystem permissions in the active slot. A slow
-                // path later in the queue must not delay an admitted search.
-                || permission_needs_io(&call.name, &call.arguments, self.mode)
-                || is_tool_disabled(&call.name, &self.disabled_tools)
-                || !matches!(
-                    check_tool_permission(
-                        &call.name,
-                        &call.arguments,
-                        self.mode,
-                        Some(tools.project_root()),
-                    ),
-                    PermissionCheck::Allowed
-                )
-            {
-                break;
-            }
-            reads.push((read, call.arguments.clone()));
-        }
+        MAX_PARALLEL_READS.min(MAX_TOOL_RETRIES.saturating_sub(self.tool_failure_count))
+    }
 
-        if reads.len() < 2 {
-            return VecDeque::new();
+    fn parallel_read_for(&self, call: &ToolCallData) -> Option<ParallelRead> {
+        let tools = self.morpheus_tools.as_ref()?;
+        let read = tools.parallel_read(&call.name)?;
+        #[cfg(test)]
+        if self
+            .test_tools
+            .iter()
+            .any(|schema| schema.name == call.name)
+        {
+            return None;
         }
-        reads
-            .into_iter()
-            .map(|(read, args)| ReadTask::spawn(|events| read.run(args, Some(events))))
-            .collect()
+        // Resolve filesystem permissions in the active slot. A slow
+        // path later in the queue must not delay an admitted search.
+        if !call.arguments.is_object()
+            || !self.permits_parallel_read(&call.name)
+            || permission_needs_io(&call.name, &call.arguments, self.mode)
+            || is_tool_disabled(&call.name, &self.disabled_tools)
+            || !matches!(
+                check_tool_permission(
+                    &call.name,
+                    &call.arguments,
+                    self.mode,
+                    Some(tools.project_root()),
+                ),
+                PermissionCheck::Allowed
+            )
+        {
+            return None;
+        }
+        Some(read)
+    }
+
+    /// Start the next validated local read while the provider is still
+    /// streaming. Each task owns a private channel until its dispatch slot.
+    pub(super) fn start_stream_read(&self, scheduled: &mut VecDeque<ReadTask>) {
+        if self.tool_issuer.len() != scheduled.len() + 1
+            || scheduled.len() >= self.parallel_read_limit()
+            || self
+                .stop_signal
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        let call = self
+            .tool_issuer
+            .back()
+            .expect("one more call than started reads");
+        // A failed attempt can be replayed. Only local searches can run
+        // before acceptance without repeating an external request.
+        if let Some(read @ (ParallelRead::Glob(_) | ParallelRead::Grep(_))) =
+            self.parallel_read_for(call)
+        {
+            scheduled.push_back(ReadTask::start(read, call.arguments.clone()));
+        }
+    }
+
+    pub(super) fn extend_parallel_reads(&self, scheduled: &mut VecDeque<ReadTask>) {
+        let limit = self.tool_issuer.len().min(self.parallel_read_limit());
+        if limit < 2 || scheduled.len() >= limit {
+            return;
+        }
+        let reads: Vec<_> = self
+            .tool_issuer
+            .iter()
+            .take(limit)
+            .skip(scheduled.len())
+            .map_while(|call| Some((self.parallel_read_for(call)?, &call.arguments)))
+            .collect();
+        if scheduled.len() + reads.len() >= 2 {
+            scheduled.extend(
+                reads
+                    .into_iter()
+                    .map(|(read, args)| ReadTask::start(read, args.clone())),
+            );
+        }
     }
 }
 
@@ -197,7 +229,6 @@ impl Harness {
 mod tests {
     use super::*;
     use crate::harness::{ContextManager, Mode, MorpheusTools, context::ContextItem};
-    use morpheus_sdk::extract_action::ToolCallData;
     use serde_json::json;
     use std::sync::{Arc, atomic::AtomicBool};
     use std::time::Duration;
@@ -393,7 +424,12 @@ mod tests {
         ] {
             harness.push_tool_call(read(path));
         }
-        assert_eq!(harness.start_parallel_reads().len(), 2);
+        let scheduled_count = |harness: &Harness| {
+            let mut scheduled = VecDeque::new();
+            harness.extend_parallel_reads(&mut scheduled);
+            scheduled.len()
+        };
+        assert_eq!(scheduled_count(&harness), 2);
         let hook = crate::harness::HookConfig {
             name: "match tool".into(),
             matcher: "^fs_write$".into(),
@@ -402,7 +438,7 @@ mod tests {
         };
         let root = dir.path().to_str().unwrap();
         harness = harness.with_hooks(&[], std::slice::from_ref(&hook), root);
-        assert_eq!(harness.start_parallel_reads().len(), 2);
+        assert_eq!(scheduled_count(&harness), 2);
         harness = harness.with_hooks(
             &[crate::harness::HookConfig {
                 matcher: "^find_glob$".into(),
@@ -411,22 +447,106 @@ mod tests {
             &[],
             root,
         );
-        assert!(harness.start_parallel_reads().is_empty());
+        assert_eq!(scheduled_count(&harness), 0);
         harness.hook_runner = None;
         harness.tool_failure_count = MAX_TOOL_RETRIES - 1;
-        assert!(harness.start_parallel_reads().is_empty());
+        assert_eq!(scheduled_count(&harness), 0);
         harness.tool_failure_count = 0;
         harness.disabled_tools.insert("find".into());
-        assert!(harness.start_parallel_reads().is_empty());
+        assert_eq!(scheduled_count(&harness), 0);
     }
 
     #[tokio::test]
-    async fn read_batches_keep_results_paired_and_wait_for_writes() {
+    async fn stream_prefix_extends_after_acceptance_without_crossing_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = Harness::new_test();
+        harness.morpheus_tools = Some(MorpheusTools::new(dir.path().to_str().unwrap()));
+        let mut scheduled = VecDeque::new();
+        let local_read = read(std::path::Path::new("."));
+        harness.push_tool_call(local_read.clone());
+        harness.start_stream_read(&mut scheduled);
+        assert_eq!(scheduled.len(), 1);
+
+        for (name, arguments) in [
+            ("web_search", json!({"query": "query"})),
+            ("find_glob", local_read.arguments.clone()),
+            ("fs_write", json!({"path": "file.txt", "content": "new"})),
+            ("find_glob", local_read.arguments),
+        ] {
+            harness.push_tool_call(ToolCallData {
+                id: String::new(),
+                name: name.into(),
+                arguments,
+                thought_signature: String::new(),
+            });
+            harness.start_stream_read(&mut scheduled);
+            assert_eq!(scheduled.len(), 1);
+        }
+        harness.extend_parallel_reads(&mut scheduled);
+        assert_eq!(scheduled.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn stop_during_stream_discards_private_tool_events() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), "").unwrap();
+        let mut h = Harness::new_test()
+            .with_mock_stream(Ok(vec![
+                "Hello",
+                r#"{"name":"find_glob","arguments":{"pattern":"*.txt"}}"#,
+                " world",
+                " more",
+                " done",
+            ]))
+            .with_mock_stream_delay_ms(25);
+        h.morpheus_tools = Some(MorpheusTools::new(dir.path().to_str().unwrap()));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_answer_tx, answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop_signal = Arc::new(AtomicBool::new(false));
+
+        let stop_for_loop = stop_signal.clone();
+        let handle = tokio::spawn(async move {
+            h.run_agent_loop("hi", tx, answer_rx, perm_rx, stop_for_loop)
+                .await;
+            h
+        });
+
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    // The read has been parsed, and the provider has more text.
+                    HarnessEvent::Token { text } if text == " world" => {
+                        stop_signal.store(true, Ordering::Relaxed);
+                    }
+                    HarnessEvent::Stopped { .. } => return,
+                    HarnessEvent::Done { .. }
+                    | HarnessEvent::Error { .. }
+                    | HarnessEvent::ToolCall { .. }
+                    | HarnessEvent::ToolOutput { .. }
+                    | HarnessEvent::ToolResult { .. }
+                    | HarnessEvent::ToolError { .. } => panic!("unexpected event: {event:?}"),
+                    _ => {}
+                }
+            }
+            panic!("stream ended without Stopped");
+        })
+        .await
+        .unwrap();
+        let h = handle.await.unwrap();
+        assert!(!h.has_pending_tools());
+    }
+
+    #[tokio::test]
+    async fn read_batches_preserve_text_order_and_wait_for_writes() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("existing.txt"), "original").unwrap();
         let mut harness = Harness::new_test().with_mode(Mode::Yolo).with_mock_streams(vec![
             Ok(vec![
+                "Vou conferir ",
                 r#"{"name":"find_glob","arguments":{"pattern":"existing*.txt"}}"#,
+                "os arquivos.",
                 r#"{"name":"find_glob","arguments":{"pattern":"created*.txt"}}"#,
                 r#"{"name":"fs_write","arguments":{"path":"created.txt","content":"after write"}}"#,
                 r#"{"name":"find_glob","arguments":{"pattern":"created*.txt"}}"#,
@@ -451,12 +571,29 @@ mod tests {
         .await
         .unwrap();
 
+        let mut rendered_text = String::new();
+        let mut tool_events = 0;
         let terminal = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|event| match event {
+                HarnessEvent::Token { text } if tool_events == 0 => {
+                    rendered_text.push_str(&text);
+                    None
+                }
+                HarnessEvent::ToolCall { .. } => {
+                    assert_eq!(rendered_text, "Vou conferir os arquivos.");
+                    tool_events += 1;
+                    None
+                }
+                HarnessEvent::ToolOutput { .. } | HarnessEvent::ToolResult { .. } => {
+                    assert!(tool_events > 0, "tool output appeared before any call");
+                    None
+                }
+                HarnessEvent::ToolError { error, .. } => panic!("tool failed: {error}"),
                 HarnessEvent::Done { context, .. } => Some(context),
                 _ => None,
             })
             .expect("turn completed");
+        assert_eq!(tool_events, 5);
         let mut restored = ContextManager::new(10_000);
         restored.restore_state(&terminal);
         let items = restored.items_snapshot();

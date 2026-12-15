@@ -613,7 +613,7 @@ impl Harness {
             // Bounded recovery for a request the provider rejected because it
             // carries images the model cannot read.
             let mut image_recoveries = 0usize;
-            let result = loop {
+            let (result, mut stream_reads) = loop {
                 // Attempt boundary: the TUI scopes its discard-on-reset to the
                 // message(s) opened after this point - a reset can then never
                 // eat the PREVIOUS iteration's transcript.
@@ -648,8 +648,10 @@ impl Harness {
                         &messages,
                     ));
                 let model_start = computer_timing.as_ref().map(|_| std::time::Instant::now());
+                let mut stream_reads = VecDeque::new();
+                let scheduled = (iteration < MAX_ITERATIONS).then_some(&mut stream_reads);
                 let attempt = self
-                    .stream_chat_with_messages(&system_context, &messages, |event| {
+                    .stream_chat_with_reads(&system_context, &messages, scheduled, |event| {
                         match event {
                             // The SDK retried a mid-stream failure: drop the
                             // partial assistant text accumulated so far and
@@ -669,6 +671,12 @@ impl Harness {
                 if let (Some(timing), Some(start)) = (&mut computer_timing, model_start) {
                     timing.model_finished(start.elapsed());
                 }
+                if attempt.is_err() {
+                    // Only an accepted response can transfer its calls to
+                    // dispatch. Dropping their private tasks exposes nothing.
+                    stream_reads.clear();
+                    self.tool_issuer.clear();
+                }
                 if let Err(ref e) = attempt
                     && e == CONTEXT_WINDOW_MARKER
                     && overflow_recoveries < 2
@@ -680,12 +688,15 @@ impl Harness {
                     // the overflow is stuck - surface the (throttled) warning
                     // and fall through to the normal error handling with a
                     // HUMAN-readable message.
-                    if matches!(self.context_manager.run(), RunOutcome::Resolved)
-                        && self.context_manager.display_info().total_tokens < tokens_before_attempt
-                    {
-                        continue;
-                    }
-                    if self.checkpoint_context(&tx).await {
+                    let history_reduced =
+                        matches!(self.context_manager.run(), RunOutcome::Resolved)
+                            && self.context_manager.display_info().total_tokens
+                                < tokens_before_attempt;
+                    if history_reduced || self.checkpoint_context(&tx).await {
+                        if !assistant_response.is_empty() || !self.attempt_reasoning.is_empty() {
+                            assistant_response.clear();
+                            let _ = tx.send(HarnessEvent::ClearAssistant);
+                        }
                         continue;
                     }
                     self.notify_context_overflow(&tx);
@@ -739,12 +750,11 @@ impl Harness {
                     // rejection, so the retry restarts clean (the same
                     // contract the SDK's mid-stream reset follows).
                     assistant_response.clear();
-                    self.tool_issuer.clear();
                     let _ = tx.send(HarnessEvent::ClearAssistant);
                     system_context = self.build_chat_context();
                     continue;
                 }
-                break attempt;
+                break (attempt, stream_reads);
             };
             log::debug!(
                 "run_agent_loop PHASE1_END iteration={} result_ok={}",
@@ -783,15 +793,6 @@ impl Harness {
                             Some(&reasoning),
                         );
                     }
-                    // The stop can land mid-stream or during connect; the
-                    // `is_empty()` guard above covers the no-output case.
-                    // Any calls still queued belong to a response that never
-                    // completed. A queued call has NO context item yet
-                    // (items are recorded at dispatch), so dropping it
-                    // leaves no orphan behind - but leaving it in
-                    // `tool_issuer` would replay it on the NEXT turn,
-                    // running tools the user just cancelled.
-                    self.tool_issuer.clear();
                     self.context_manager.close_loop();
                     background::cancel_children(self.background_owner());
                     let _ = tx.send(HarnessEvent::Stopped {
@@ -846,7 +847,6 @@ impl Harness {
                         break;
                     }
                     assistant_response.clear();
-                    self.tool_issuer.clear();
                     let _ = tx.send(HarnessEvent::ClearAssistant);
                     continue;
                 }
@@ -947,7 +947,6 @@ impl Harness {
                                     );
                                 }
                             }
-                            self.tool_issuer.clear();
                             log::debug!("switched to fallback: {provider}/{model}");
                             switched = true;
                             break;
@@ -1177,8 +1176,10 @@ impl Harness {
                     break;
                 }
 
-                // Match a started read to this queue slot even if a later
-                // permission check rejects the call before dispatch.
+                // Read tasks from the stream belong to the first slot. They
+                // remain private until it reaches dispatch, including on Esc.
+                let prefetched_reads = std::mem::take(&mut stream_reads);
+                // Match a started read from the dispatch batch to this slot.
                 let mut scheduled_read = parallel_reads.pop_front();
 
                 // Peek at tool info before consuming the item. The Gemini 3.x
@@ -1792,7 +1793,8 @@ impl Harness {
                                 && prepared_routine.is_none()
                                 && allow_once_paths.is_empty()
                             {
-                                parallel_reads = self.start_parallel_reads();
+                                parallel_reads = prefetched_reads;
+                                self.extend_parallel_reads(&mut parallel_reads);
                                 scheduled_read = parallel_reads.pop_front();
                             }
                             match self
@@ -2010,6 +2012,7 @@ impl Harness {
                 }
             }
 
+            drop(stream_reads);
             if stop_signal.load(Ordering::Relaxed) {
                 self.settle_interrupted_reads(None, &mut parallel_reads, &tx)
                     .await;

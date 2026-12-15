@@ -2,22 +2,16 @@ use super::super::core::Harness;
 use super::super::events::HarnessEvent;
 use crate::harness::context::ContextManager;
 use crate::harness::events::LlmCompactionEvent;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// Exercise the real SDK stream and completion validation. This provider has
-/// ample input space, but needs more than 2,000 output tokens for the handoff.
-async fn output_limited_summarizer(
-    required_output: u64,
-) -> (
-    aiface::connector::Connector,
-    tokio::sync::mpsc::UnboundedReceiver<Option<u64>>,
-    tokio::task::JoinHandle<()>,
-) {
+async fn sse_provider(
+    mut respond: impl FnMut(Value) -> String + Send + 'static,
+) -> (aiface::connector::Connector, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -41,26 +35,7 @@ async fn output_limited_summarizer(
                     }
                 }
             };
-            let limit = request["max_tokens"].as_u64();
-            tx.send(limit).unwrap();
-            let complete =
-                required_output != u64::MAX && limit.is_none_or(|limit| limit >= required_output);
-            let summary = if complete {
-                format!(
-                    "## Objective\n{}\n## Next Move\n- Run integration tests.",
-                    "- Preserve verified evidence.\n".repeat(4_000)
-                )
-            } else {
-                format!(
-                    "## Objective\n{}",
-                    "- Preserve verified evidence.\n".repeat(250)
-                )
-            };
-            let chunk = serde_json::json!({"choices":[{
-                "delta":{"content":summary},
-                "finish_reason":if complete { "stop" } else { "length" }
-            }]});
-            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let body = respond(request);
             socket.write_all(format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
             ).as_bytes()).await.unwrap();
@@ -73,9 +48,44 @@ async fn output_limited_summarizer(
             .with_api_key("test-only")
             .with_model("glm-5.3-flash")
             .with_tool_call_mode(aiface::connector::ToolCallMode::Inline),
-        rx,
         server,
     )
+}
+
+/// Exercise the real SDK stream and completion validation. This provider has
+/// ample input space, but needs more than 2,000 output tokens for the handoff.
+async fn output_limited_summarizer(
+    required_output: u64,
+) -> (
+    aiface::connector::Connector,
+    tokio::sync::mpsc::UnboundedReceiver<Option<u64>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (connector, server) = sse_provider(move |request| {
+        let limit = request["max_tokens"].as_u64();
+        tx.send(limit).unwrap();
+        let complete =
+            required_output != u64::MAX && limit.is_none_or(|limit| limit >= required_output);
+        let summary = if complete {
+            format!(
+                "## Objective\n{}\n## Next Move\n- Run integration tests.",
+                "- Preserve verified evidence.\n".repeat(4_000)
+            )
+        } else {
+            format!(
+                "## Objective\n{}",
+                "- Preserve verified evidence.\n".repeat(250)
+            )
+        };
+        let chunk = json!({"choices":[{
+            "delta":{"content":summary},
+            "finish_reason":if complete { "stop" } else { "length" }
+        }]});
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    })
+    .await;
+    (connector, rx, server)
 }
 
 fn queue_small_work(h: &mut Harness) {
@@ -130,6 +140,62 @@ fn work_harness(budget: usize) -> Harness {
     h.context_manager.close_loop();
     queue_small_work(&mut h);
     h
+}
+
+#[tokio::test]
+async fn context_overflow_during_stream_discards_text_and_reads_before_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file.txt"), "").unwrap();
+    let mut first_attempt = true;
+    let (connector, server) = sse_provider(move |_| {
+        if std::mem::take(&mut first_attempt) {
+            let partial = json!({"choices":[{"delta":{"content":"Discarded draft"}}]});
+            let read = json!({"choices":[{"delta":{"content":
+                r#"{"name":"find_glob","arguments":{"pattern":"*.txt"}}"#
+            }}]});
+            let overflow = json!({"error":{
+                "message":"This model's maximum context length is 16000 tokens."
+            }});
+            format!("data: {partial}\n\ndata: {read}\n\ndata: {overflow}\n\n")
+        } else {
+            let done = json!({"choices":[{"delta":{"content":"Recovered answer"},
+                "finish_reason":"stop"}]});
+            format!("data: {done}\n\ndata: [DONE]\n\n")
+        }
+    })
+    .await;
+    let mut harness = Harness::new_test()
+        .with_connector(connector.with_retry(false))
+        .with_mock_chat(Ok("PASS"))
+        .with_history(&[
+            ("user".into(), "u ".repeat(7_000)),
+            ("assistant".into(), "a ".repeat(7_000)),
+        ]);
+    harness.context_manager.close_loop();
+    harness.morpheus_tools = Some(super::MorpheusTools::new(dir.path().to_str().unwrap()));
+
+    let events = run_small_work(&mut harness).await;
+    server.abort();
+    let transcript: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::Token { text } => Some(Some(text.as_str())),
+            HarnessEvent::ClearAssistant => Some(None),
+            HarnessEvent::ToolCall { .. }
+            | HarnessEvent::ToolOutput { .. }
+            | HarnessEvent::ToolResult { .. }
+            | HarnessEvent::ToolError { .. } => panic!("unexpected tool event: {event:?}"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        transcript,
+        [Some("Discarded draft"), None, Some("Recovered answer")]
+    );
+    assert_eq!(
+        harness.context_manager.final_answer().as_deref(),
+        Some("Recovered answer")
+    );
 }
 
 #[tokio::test]

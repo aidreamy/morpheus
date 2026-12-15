@@ -59,6 +59,9 @@ pub(super) struct AgentsSplit {
     pub(super) zoomed: bool,
     pub(super) picking: bool,
     pub(super) picker_agents: Vec<&'static str>,
+    /// Search bar for the `/agents` picker, created on first open. It is the
+    /// same `Prompt` field the other filter views use.
+    pub(super) picker_filter: Option<Entity<Prompt>>,
 }
 
 impl AgentsSplit {
@@ -1366,6 +1369,17 @@ impl Chat {
             self.agents.picking = !self.agents.picking;
             if self.agents.picking {
                 self.agents.picker_agents = acp::installed_agents_snapshot();
+                let filter = self.agents.picker_filter.get_or_insert_with(|| {
+                    let field =
+                        cx.new(|cx| Prompt::field("Search agents", String::new(), false, cx));
+                    cx.observe(&field, |_, _, cx| cx.notify()).detach();
+                    field
+                });
+                // Every open starts from a clean filter, like the TUI picker.
+                filter.update(cx, |field, cx| field.clear_field(cx));
+                filter.read(cx).focus(window);
+            } else {
+                self.focus_prompt(window, cx);
             }
             cx.notify();
         } else {

@@ -15,6 +15,15 @@ pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Conte
     let roster_height = px((chat.agents.panes.len() as f32 * 34.).min(102.));
     let detail_height =
         (window.viewport_size().height - px(170.) - roster_height).clamp(px(155.), px(380.));
+    let picker_query = chat
+        .agents
+        .picker_filter
+        .as_ref()
+        .map_or_else(String::new, |field| field.read(cx).value().to_lowercase());
+    let picker_agents: Vec<&'static str> = std::iter::once(MORPHEUS)
+        .chain(chat.agents.picker_agents.iter().copied())
+        .filter(|agent| picker_query.is_empty() || agent.to_lowercase().contains(&picker_query))
+        .collect();
     div()
         .flex()
         .flex_col()
@@ -37,37 +46,45 @@ pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Conte
             },
         ))
         .when(chat.agents.picking, |section| {
-            section.child(
-                div()
-                    .id("agent-picker")
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .max_h(px(136.))
-                    .overflow_y_scroll()
-                    .children(
-                        std::iter::once(MORPHEUS)
-                            .chain(chat.agents.picker_agents.iter().copied())
-                            .map(|agent| {
-                                draggable(
-                                    agent_logo::with_tooltip(
-                                        agent,
-                                        button_with_content(
-                                            theme,
-                                            SharedString::from(format!("agent-choice-{agent}")),
-                                            agent_logo::display(theme, agent, px(18.)),
-                                        ),
-                                    ),
-                                    DragSource::Picker(agent),
+            section
+                .children(chat.agents.picker_filter.clone())
+                .when(picker_agents.is_empty(), |picker| {
+                    picker.child(
+                        div()
+                            .px(px(4.))
+                            .py(px(6.))
+                            .text_size(px(12.))
+                            .text_color(theme.muted)
+                            .child("No matching agents"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("agent-picker")
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .max_h(px(136.))
+                        .overflow_y_scroll()
+                        .children(picker_agents.into_iter().map(|agent| {
+                            draggable(
+                                agent_logo::with_tooltip(
                                     agent,
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    move |chat, _, window, cx| chat.add_agent(agent, window, cx),
-                                ))
-                            }),
-                    ),
-            )
+                                    button_with_content(
+                                        theme,
+                                        SharedString::from(format!("agent-choice-{agent}")),
+                                        agent_logo::display(theme, agent, px(18.)),
+                                    ),
+                                ),
+                                DragSource::Picker(agent),
+                                agent,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |chat, _, window, cx| chat.add_agent(agent, window, cx),
+                            ))
+                        })),
+                )
         })
         .when(!chat.agents.panes.is_empty(), |section| {
             section.child(

@@ -252,8 +252,16 @@ fn try_lock(file: &std::fs::File) -> bool {
 }
 
 /// The daemon binary that belongs next to the running app (`morpheus-ttsd`).
+///
+/// `with_file_name` replaces the whole file name, extension included, so the
+/// platform executable suffix has to be appended explicitly - otherwise a
+/// Windows build looks for `morpheus-ttsd` while Cargo produces
+/// `morpheus-ttsd.exe`.
 fn sibling_path(exe: &Path, name: &str) -> PathBuf {
-    exe.with_file_name(format!("morpheus-{name}d"))
+    exe.with_file_name(format!(
+        "morpheus-{name}d{}",
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
 /// The cargo features the daemon's own `[[bin]]` requires, spelled the way a
@@ -358,13 +366,14 @@ mod tests {
     #[test]
     fn the_daemon_sits_next_to_the_app() {
         let exe = Path::new("/opt/morpheus/bin/morpheus");
+        let suffix = std::env::consts::EXE_SUFFIX;
         assert_eq!(
             sibling_path(exe, "tts"),
-            Path::new("/opt/morpheus/bin/morpheus-ttsd")
+            PathBuf::from(format!("/opt/morpheus/bin/morpheus-ttsd{suffix}"))
         );
         assert_eq!(
             sibling_path(exe, "decision"),
-            Path::new("/opt/morpheus/bin/morpheus-decisiond")
+            PathBuf::from(format!("/opt/morpheus/bin/morpheus-decisiond{suffix}"))
         );
     }
 
@@ -393,7 +402,10 @@ mod tests {
         let message = error.to_string();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(
-            message.contains("/tmp/build/target/debug/morpheus-ttsd"),
+            message.contains(&format!(
+                "/tmp/build/target/debug/morpheus-ttsd{}",
+                std::env::consts::EXE_SUFFIX
+            )),
             "{message}"
         );
         assert!(

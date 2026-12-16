@@ -447,6 +447,7 @@ pub(super) struct ExternalPane {
     session_id: Option<String>,
     activity: Activity,
     scroll: ScrollHandle,
+    scroll_follow: transcript::Follow,
     turn: Option<ExternalTurn>,
     queue: Queue,
     generation: usize,
@@ -514,6 +515,7 @@ impl ExternalPane {
             session_id: None,
             activity: Activity::default(),
             scroll: ScrollHandle::new(),
+            scroll_follow: transcript::Follow::new(),
             turn: None,
             queue: Queue::default(),
             generation: 0,
@@ -600,7 +602,7 @@ impl ExternalPane {
                         activity.finish(false);
                         pane.activity = activity;
                         pane.observation = observation;
-                        pane.scroll.scroll_to_bottom();
+                        pane.scroll_follow.jump_to_live(&pane.scroll);
                     }
                     Ok(Err(error)) => pane.result = Some(error),
                     Err(error) => pane.result = Some(error.to_string()),
@@ -839,7 +841,7 @@ impl ExternalPane {
                 .collect(),
         );
         self.result = None;
-        self.scroll.scroll_to_bottom();
+        self.scroll_follow.jump_to_live(&self.scroll);
         self.generation += 1;
         let generation = self.generation;
         let stop = Arc::new(AtomicBool::new(false));
@@ -973,7 +975,7 @@ impl ExternalPane {
     }
 
     fn receive(&mut self, generation: usize, event: SubagentEvent, cx: &mut Context<Self>) {
-        let following = self.scroll.offset().y + self.scroll.max_offset().height <= px(24.);
+        let following = self.scroll_follow.following();
         let Some(turn) = self
             .turn
             .as_mut()
@@ -1048,7 +1050,7 @@ impl ExternalPane {
                     return;
                 }
                 if transcript_changed && following {
-                    self.scroll.scroll_to_bottom();
+                    self.scroll_follow.jump_to_live(&self.scroll);
                 }
             }
         }
@@ -1140,6 +1142,27 @@ impl ExternalPane {
             }
             cx.notify();
         }
+    }
+
+    /// The pane's scroll-to-bottom pill, when the reader is away from the
+    /// live tail. Clicking it jumps back to the newest content and re-engages
+    /// auto-follow.
+    fn scroll_pill(
+        &self,
+        theme: &theme::Theme,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        self.scroll_follow.pill_visible(&self.scroll).then(|| {
+            transcript::scroll_pill(
+                theme,
+                id,
+                cx.listener(|pane, _, _, cx| {
+                    pane.scroll_follow.jump_to_live(&pane.scroll);
+                    cx.notify();
+                }),
+            )
+        })
     }
 }
 
@@ -1282,12 +1305,24 @@ impl Render for ExternalPane {
                     )
             });
         if expanded {
+            let transcript = transcript::frame(
+                theme,
+                &self.scroll,
+                &self.scroll_follow,
+                self.activity.render_chat(theme, true, self.turn.is_some()),
+            );
+            let pill = self.scroll_pill(theme, "external-transcript-scroll-pill", cx);
             return body
-                .child(transcript::frame(
-                    theme,
-                    &self.scroll,
-                    self.activity.render_chat(theme, true, self.turn.is_some()),
-                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(transcript)
+                        .children(pill),
+                )
                 .child(composer_frame(false, |footer| {
                     footer
                         .children(permission)
@@ -1308,25 +1343,41 @@ impl Render for ExternalPane {
                         .children((!split).then(|| self.prompt.clone()))
                 }));
         }
+        self.scroll_follow.sync(&self.scroll);
+        let pill = self.scroll_pill(theme, "external-activity-scroll-pill", cx);
         body.children(permission)
             .children(self.render_queue(theme, cx))
             .child(
                 div()
-                    .id("agent-activity")
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(7.))
-                            .when(self.turn.is_some(), |body| {
-                                body.pr(turn_activity::INLINE_LOGO_GUTTER)
-                            })
-                            .children(self.activity.render_chat(theme, false, self.turn.is_some())),
-                    ),
+                            .id("agent-activity")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .on_scroll_wheel(self.scroll_follow.wheel_listener(&self.scroll))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(7.))
+                                    .when(self.turn.is_some(), |body| {
+                                        body.pr(turn_activity::INLINE_LOGO_GUTTER)
+                                    })
+                                    .children(self.activity.render_chat(
+                                        theme,
+                                        false,
+                                        self.turn.is_some(),
+                                    )),
+                            ),
+                    )
+                    .children(pill),
             )
             .children(
                 self.result

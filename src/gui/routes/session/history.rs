@@ -102,7 +102,7 @@ impl Chat {
             }
             config.reasoning.clone_from(&self.session.reasoning);
         }
-        self.transcript_scroll.scroll_to_bottom();
+        self.transcript_follow.jump_to_live(&self.transcript_scroll);
     }
 
     pub(super) fn restore_pane(&mut self, reference: &AgentPaneRef, cx: &mut Context<Self>) {
@@ -368,7 +368,7 @@ impl Chat {
         self.subagents = super::right_panel::Subagents::default();
         #[cfg(feature = "speak")]
         self.restore_audio();
-        self.transcript_scroll.scroll_to_bottom();
+        self.transcript_follow.jump_to_live(&self.transcript_scroll);
         if let Some(store) = &self.session_store {
             store.save_session_async(&self.session);
         }

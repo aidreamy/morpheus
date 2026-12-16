@@ -116,6 +116,7 @@ pub(crate) struct Chat {
     title_task: Option<gpui::Task<()>>,
     context: Option<ContextManagerState>,
     transcript_scroll: ScrollHandle,
+    transcript_follow: transcript::Follow,
     transcript_cache: transcript::Cache,
     right_panel: right_panel::RightPanelState,
     subagents: right_panel::Subagents,
@@ -262,6 +263,7 @@ impl Chat {
             title_task: None,
             context: None,
             transcript_scroll: ScrollHandle::new(),
+            transcript_follow: transcript::Follow::new(),
             transcript_cache: transcript::Cache::new(),
             right_panel: right_panel::RightPanelState::new(cx),
             subagents: right_panel::Subagents::default(),
@@ -670,7 +672,7 @@ impl Chat {
             agent: None,
             model: None,
         });
-        self.transcript_scroll.scroll_to_bottom();
+        self.transcript_follow.jump_to_live(&self.transcript_scroll);
     }
 
     pub(crate) fn attention(&self) -> Option<Attention> {
@@ -1243,6 +1245,7 @@ impl Render for Chat {
             &theme,
             &self.session.messages,
             &self.transcript_scroll,
+            &self.transcript_follow,
             &mut self.transcript_cache,
             #[cfg(feature = "speak")]
             &self.speech,
@@ -1251,6 +1254,27 @@ impl Render for Chat {
             waiting,
             self.turn.as_ref().and_then(Turn::streaming_message_id),
         );
+        let pill = self
+            .transcript_follow
+            .pill_visible(&self.transcript_scroll)
+            .then(|| {
+                transcript::scroll_pill(
+                    &theme,
+                    "transcript-scroll-pill",
+                    cx.listener(|chat, _, _, cx| {
+                        chat.transcript_follow.jump_to_live(&chat.transcript_scroll);
+                        cx.notify();
+                    }),
+                )
+            });
+        let transcript = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(transcript)
+            .children(pill);
         let queue = self.render_queue(&theme, cx);
         let feedback = |footer: Div| {
             footer

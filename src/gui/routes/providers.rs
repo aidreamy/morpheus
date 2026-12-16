@@ -102,8 +102,8 @@ impl Providers {
         }
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &gpui::App) {
-        self.filter.read(cx).focus(window);
+    pub(crate) fn focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
+        self.filter.read(cx).focus_handle(cx)
     }
 
     fn matching_names(&self, query: &str) -> impl Iterator<Item = &'static str> {
@@ -145,7 +145,7 @@ impl Providers {
             }
         })
         .detach();
-        field.read(cx).focus(window);
+        field.read(cx).focus_handle(cx).focus(window, cx);
         self.editing = Some((provider, field));
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.feedback = None;

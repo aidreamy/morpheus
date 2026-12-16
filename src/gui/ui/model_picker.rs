@@ -262,7 +262,7 @@ impl ModelPicker {
                     .w_full()
                     .min_h(ROW_HEIGHT)
                     .h(list_height)
-                    .track_scroll(self.scroll.clone()),
+                    .track_scroll(&self.scroll),
                 )
             })
             .child(

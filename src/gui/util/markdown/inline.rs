@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, FontStyle, FontWeight, HighlightStyle, InteractiveText, IntoElement,
+    AnyElement, FontStyle, FontWeight, HighlightStyle, InteractiveText, IntoElement, SharedString,
     StrikethroughStyle, StyledText, TextAlign, UnderlineStyle, px,
 };
 use pulldown_cmark::{Event, Tag};
@@ -18,25 +18,26 @@ pub(super) struct Text {
 }
 
 impl Text {
-    pub(super) fn from_nodes(theme: &Theme, nodes: &[Node<'_>]) -> Self {
+    pub(super) fn from_nodes(theme: &Theme, nodes: &[Node]) -> Self {
         let mut text = Self::default();
         text.append(theme, nodes, HighlightStyle::default(), true);
         text
     }
 
     pub(super) fn render(
-        self,
+        &self,
         id: usize,
         end: Option<&mut Option<TextEnd>>,
         alignment: TextAlign,
     ) -> AnyElement {
         let index = self.text.trim_end().len();
-        let text = StyledText::new(self.text).with_highlights(self.highlights);
+        let text = StyledText::new(SharedString::new(self.text.as_str()))
+            .with_highlights(self.highlights.iter().cloned());
         track_end(end, &text, index, alignment);
         if self.links.is_empty() {
             return text.into_any_element();
         }
-        let (ranges, targets): (Vec<_>, Vec<_>) = self.links.into_iter().unzip();
+        let (ranges, targets): (Vec<_>, Vec<_>) = self.links.iter().cloned().unzip();
         InteractiveText::new(("markdown-text", id), text)
             .on_click(ranges, move |index, _, cx| cx.open_url(&targets[index]))
             .into_any_element()
@@ -45,7 +46,7 @@ impl Text {
     fn append(
         &mut self,
         theme: &Theme,
-        nodes: &[Node<'_>],
+        nodes: &[Node],
         style: HighlightStyle,
         links_enabled: bool,
     ) {
@@ -81,7 +82,7 @@ impl Text {
         &mut self,
         theme: &Theme,
         destination: &str,
-        nodes: &[Node<'_>],
+        nodes: &[Node],
         mut style: HighlightStyle,
         enabled: bool,
     ) {
@@ -142,10 +143,18 @@ mod tests {
     use super::*;
     use crate::util::markdown::parse;
 
+    fn nodes(markdown: &str) -> Vec<Node> {
+        parse(markdown)
+            .unwrap()
+            .nodes
+            .into_iter()
+            .map(|(_, node)| node)
+            .collect()
+    }
+
     #[test]
     fn keeps_link_and_style_ranges_on_utf8_boundaries() {
-        let nodes =
-            parse("Olá **[*ação*](https://example.com)** e `猫`.\nPróxima  \nlinha").unwrap();
+        let nodes = nodes("Olá **[*ação*](https://example.com)** e `猫`.\nPróxima  \nlinha");
         let text = Text::from_nodes(&crate::theme::morpheus(), &nodes);
         assert_eq!(text.text, "Olá ação e 猫. Próxima\nlinha");
         let (range, target) = &text.links[0];
@@ -158,7 +167,7 @@ mod tests {
 
     #[test]
     fn displays_unsafe_links_and_raw_html_as_text() {
-        let nodes = parse("[local](file:///tmp/document) <b>trecho</b>").unwrap();
+        let nodes = nodes("[local](file:///tmp/document) <b>trecho</b>");
         let text = Text::from_nodes(&crate::theme::morpheus(), &nodes);
         assert_eq!(text.text, "local <b>trecho</b>");
         assert!(text.links.is_empty());

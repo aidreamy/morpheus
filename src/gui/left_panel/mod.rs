@@ -66,8 +66,8 @@ impl LeftPanel {
         }
     }
 
-    pub(crate) fn focus_mode(&self, window: &mut Window) {
-        self.mode_focus[self.mode as usize].focus(window);
+    pub(crate) fn focus_mode(&self, window: &mut Window, cx: &mut gpui::App) {
+        self.mode_focus[self.mode as usize].focus(window, cx);
     }
 
     pub(crate) fn render(

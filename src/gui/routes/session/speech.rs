@@ -169,6 +169,9 @@ impl Chat {
         self.speech
             .tracks
             .insert(id.clone(), Track::new(text.to_owned(), closure, path));
+        if let Some(index) = self.session.messages.len().checked_sub(1) {
+            self.transcript.get_mut().invalidate(index);
+        }
         if self.config.voice_auto_generate {
             self.generate_audio(&id, cx);
         }
@@ -196,6 +199,7 @@ impl Chat {
         let id = id.to_owned();
         let generation = self.speech.generation;
         track.audio = Audio::Generating;
+        self.invalidate_transcript_message(&id);
         let worker = agent_runtime().spawn_blocking(move || {
             let _lease = store;
             std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
@@ -212,6 +216,7 @@ impl Chat {
                 if chat.speech.generation != generation {
                     return;
                 }
+                chat.invalidate_transcript_message(&id);
                 let Some(track) = chat.speech.tracks.get_mut(&id) else {
                     return;
                 };
@@ -225,7 +230,7 @@ impl Chat {
                         if track.closure.is_some()
                             && let Some(state) = chat.context.clone()
                         {
-                            chat.persist(Some(state));
+                            chat.persist(Some((*state).clone()));
                         }
                         if play {
                             chat.play_clip(id, path, cx);
@@ -280,7 +285,10 @@ impl Chat {
                 .and_then(|result| result.map_err(|error| error.to_string()));
             let playing = chat.update(cx, |chat, cx| {
                 match result {
-                    Ok(playback) => chat.speech.active = Some((id, playback)),
+                    Ok(playback) => {
+                        chat.invalidate_transcript_message(&id);
+                        chat.speech.active = Some((id, playback));
+                    }
                     Err(error) => {
                         chat.toast(Toast::new(error, ToastVariant::Warning).title("Voice"), cx)
                     }
@@ -302,7 +310,9 @@ impl Chat {
                         .as_mut()
                         .is_some_and(|(_, playback)| playback.is_finished())
                     {
-                        chat.speech.active = None;
+                        if let Some((id, _)) = chat.speech.active.take() {
+                            chat.invalidate_transcript_message(&id);
+                        }
                         cx.notify();
                     }
                     chat.speech.active.is_some()
@@ -331,7 +341,9 @@ impl Chat {
     fn stop_speech(&mut self) {
         self.speech.play_when_ready = None;
         self.speech.playback_task = None;
-        self.speech.active = None;
+        if let Some((id, _)) = self.speech.active.take() {
+            self.invalidate_transcript_message(&id);
+        }
     }
 }
 
@@ -362,6 +374,7 @@ pub(super) fn control(
             "Pause"
         };
         let chat = chat.clone();
+        let id = id.to_owned();
         return Some(
             container
                 .child(
@@ -373,6 +386,7 @@ pub(super) fn control(
                                 } else {
                                     playback.pause();
                                 }
+                                chat.invalidate_transcript_message(&id);
                                 cx.notify();
                             }
                         });

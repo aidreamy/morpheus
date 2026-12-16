@@ -6,8 +6,8 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, ClickEvent, Context, DispatchPhase, MouseExitEvent, MouseMoveEvent, RenderImage,
-    Window, canvas, div, point, prelude::*, px,
+    App, Bounds, ClickEvent, Context, DispatchPhase, MouseExitEvent, MouseMoveEvent, Pixels,
+    RenderImage, WeakEntity, Window, canvas, div, point, prelude::*, px,
 };
 use image::{Frame, Rgba, RgbaImage};
 use morpheus::{
@@ -24,30 +24,24 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 pub(super) struct PreviewState {
     motion: EyeMotion,
     pointer_inside: Option<bool>,
-    frame: Option<(Instant, Mode, Arc<RenderImage>)>,
+    frame: Option<(Mode, Arc<RenderImage>)>,
 }
 
 impl PreviewState {
     pub(super) fn release(&mut self, cx: &mut App) {
-        if let Some((_, _, image)) = self.frame.take() {
+        if let Some((_, image)) = self.frame.take() {
             cx.drop_image(image, None);
         }
     }
 
-    fn image(
+    fn sample(
         &mut self,
         mode: Mode,
-        bounds: Bounds<gpui::Pixels>,
+        bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Arc<RenderImage> {
+    ) -> bool {
         let now = Instant::now();
-        if let Some((at, previous_mode, image)) = &self.frame
-            && mode == *previous_mode
-            && now.duration_since(*at) < FRAME_INTERVAL
-        {
-            return image.clone();
-        }
         let mouse = window.mouse_position();
         let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         let pointer = (self.pointer_inside.unwrap_or(true)
@@ -62,11 +56,22 @@ impl PreviewState {
             )
         });
         let eye = self.motion.frame(now, pointer, mode == Mode::Command);
-        let image = texture(&eye, pupil_color(mode));
-        if let Some((_, _, previous)) = self.frame.replace((now, mode, image.clone())) {
+        let pixels = texture(&eye, pupil_color(mode));
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|(_, image)| image.as_bytes(0) == Some(pixels.as_raw().as_slice()))
+        {
+            if let Some((current_mode, _)) = &mut self.frame {
+                *current_mode = mode;
+            }
+            return false;
+        }
+        let image = Arc::new(RenderImage::new(vec![Frame::new(pixels)]));
+        if let Some((_, previous)) = self.frame.replace((mode, image)) {
             cx.drop_image(previous, Some(window));
         }
-        image
+        true
     }
 }
 
@@ -93,10 +98,22 @@ pub(super) fn render(
     state: Rc<RefCell<PreviewState>>,
     mode: Mode,
     compact: bool,
+    window: &mut Window,
+    cx: &mut App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let side = px(if compact { 62. } else { 80. });
-    let painting = painting(state, mode, side);
+    let eye = window.use_keyed_state("mode-eye", cx, |_, _| EyeView {
+        state,
+        mode,
+        side,
+        bounds: Bounds::default(),
+        pending: false,
+    });
+    eye.update(cx, |eye, _| {
+        eye.mode = mode;
+        eye.side = side;
+    });
 
     div()
         .id("mode-preview")
@@ -109,7 +126,7 @@ pub(super) fn render(
         .cursor_pointer()
         .tooltip(move |_, cx| cx.new(|_| PreviewTooltip(mode)).into())
         .on_click(on_click)
-        .child(painting)
+        .child(eye)
 }
 
 struct PreviewTooltip(Mode);
@@ -130,41 +147,109 @@ impl Render for PreviewTooltip {
     }
 }
 
-fn painting(state: Rc<RefCell<PreviewState>>, mode: Mode, side: gpui::Pixels) -> impl IntoElement {
-    let paint_state = state.clone();
-    canvas(
-        move |bounds, window, cx| state.borrow_mut().image(mode, bounds, window, cx),
-        move |bounds, image, window, _| {
-            let moved = paint_state.clone();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
-                if phase == DispatchPhase::Capture {
-                    moved.borrow_mut().pointer_inside = Some(true);
-                }
-            });
-            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
-                if phase == DispatchPhase::Capture {
-                    paint_state.borrow_mut().pointer_inside = Some(false);
-                }
-            });
-            if let Err(err) = window.paint_image(bounds, Default::default(), image, 0, false) {
-                log::debug!("could not paint prompt eye: {err:#}");
-            }
-            window.request_animation_frame();
-        },
-    )
-    .size(side)
+struct EyeView {
+    state: Rc<RefCell<PreviewState>>,
+    mode: Mode,
+    side: Pixels,
+    bounds: Bounds<Pixels>,
+    pending: bool,
 }
 
-fn texture(eye: &Eye, pupil: u32) -> Arc<RenderImage> {
+impl Render for EyeView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        let state = self.state.clone();
+        let pointer = self.state.clone();
+        let mode = self.mode;
+        canvas(
+            move |bounds, window, cx| {
+                let mut state = state.borrow_mut();
+                if state
+                    .frame
+                    .as_ref()
+                    .is_none_or(|(previous, _)| *previous != mode)
+                {
+                    state.sample(mode, bounds, window, cx);
+                }
+                state.frame.as_ref().map(|(_, image)| image.clone())
+            },
+            move |bounds, image, window, cx| {
+                let entered = pointer.clone();
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture {
+                        entered.borrow_mut().pointer_inside = Some(true);
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture {
+                        pointer.borrow_mut().pointer_inside = Some(false);
+                    }
+                });
+                if let Some(image) = image
+                    && let Err(err) =
+                        window.paint_image(bounds, bounds, Default::default(), image, 0, false)
+                {
+                    log::debug!("could not paint prompt eye: {err:#}");
+                }
+                if window.content_mask().bounds.intersects(&bounds) {
+                    schedule_eye(&view, bounds, window, cx);
+                }
+            },
+        )
+        .size(self.side)
+    }
+}
+
+fn schedule_eye(view: &WeakEntity<EyeView>, bounds: Bounds<Pixels>, window: &Window, cx: &mut App) {
+    let should_start = view
+        .update(cx, |eye, _| {
+            eye.bounds = bounds;
+            !std::mem::replace(&mut eye.pending, true)
+        })
+        .unwrap_or(false);
+    if !should_start {
+        return;
+    }
+    let view = view.clone();
+    window
+        .spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor().timer(FRAME_INTERVAL).await;
+                let keep_sampling = cx
+                    .update(|window, cx| {
+                        view.update(cx, |eye, cx| {
+                            if eye
+                                .state
+                                .borrow_mut()
+                                .sample(eye.mode, eye.bounds, window, cx)
+                            {
+                                eye.pending = false;
+                                cx.notify();
+                                false
+                            } else {
+                                true
+                            }
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !keep_sampling {
+                    break;
+                }
+            }
+        })
+        .detach();
+}
+
+fn texture(eye: &Eye, pupil: u32) -> RgbaImage {
     let pixel = 2. / RESOLUTION as f32;
-    let image = RgbaImage::from_fn(RESOLUTION, RESOLUTION, |x, y| {
+    RgbaImage::from_fn(RESOLUTION, RESOLUTION, |x, y| {
         let x = (x as f32 + 0.5) * pixel - 1.;
         let y = (y as f32 + 0.5) * pixel - 1.;
         let paint = eye.sample(x, y, pixel);
         let [r, g, b] = paint.color(pupil);
         Rgba([b, g, r, (paint.opacity * 255.).round() as u8])
-    });
-    Arc::new(RenderImage::new(vec![Frame::new(image)]))
+    })
 }
 
 #[cfg(test)]

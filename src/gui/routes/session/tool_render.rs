@@ -1,11 +1,8 @@
-use std::{
-    f32::consts::TAU,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Div, HighlightStyle, Hsla, PathBuilder, Pixels, RenderOnce, SharedString,
-    StyledText, Window, canvas, div, point, prelude::*, px,
+    AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, StyledText, TimedTransformation,
+    Transformation, div, prelude::*, px, svg,
 };
 use morpheus::types::{Message, MessageRole, Part, ToolPart, ToolStatus, now_ms};
 use serde_json::Value;
@@ -50,27 +47,6 @@ pub(super) fn record(
         agent: None,
         model: None,
     });
-}
-
-pub(super) fn running<'a>(
-    messages: &'a mut [Message],
-    call_ref: Option<&str>,
-    tool: Option<&str>,
-) -> Option<&'a mut ToolPart> {
-    messages
-        .iter_mut()
-        .rev()
-        .flat_map(|message| message.parts.iter_mut().rev())
-        .find_map(|part| match part {
-            Part::Tool(part)
-                if part.status == ToolStatus::Running
-                    && call_ref.is_none_or(|id| part.tool_call_id.as_deref() == Some(id))
-                    && tool.is_none_or(|tool| part.tool == tool) =>
-            {
-                Some(part)
-            }
-            _ => None,
-        })
 }
 
 pub(super) fn is_bash(tool: &str) -> bool {
@@ -296,72 +272,21 @@ pub(super) fn indicator(label: impl Into<SharedString>, color: Hsla, running: bo
         .items_center()
         .gap(px(6.))
         .text_color(color)
-        .children(running.then_some(Spinner { color }))
+        .children(running.then(|| {
+            svg()
+                .path("tool-spinner.svg")
+                .size(px(13.))
+                .text_color(color)
+                .flex_shrink_0()
+                .with_timed_transformation(
+                    TimedTransformation::rotation(
+                        Duration::from_millis(850),
+                        Transformation::default(),
+                    )
+                    .with_max_fps(1000. / 60.),
+                )
+        }))
         .child(label)
-}
-
-#[derive(IntoElement)]
-struct Spinner {
-    color: Hsla,
-}
-
-struct SpinnerClock {
-    start: Instant,
-    redraw_pending: bool,
-}
-
-impl RenderOnce for Spinner {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let clock = window.use_keyed_state("tool-spinner", cx, |_, _| SpinnerClock {
-            start: Instant::now(),
-            redraw_pending: false,
-        });
-        let color = self.color;
-        canvas(
-            move |bounds, window, cx| {
-                let visible = window.content_mask().bounds.intersects(&bounds);
-                if visible && !clock.read(cx).redraw_pending {
-                    // Each tick rebuilds the parent view. Keep the cadence low
-                    // and leave clipped cards idle until they scroll into view.
-                    clock.update(cx, |clock, cx| {
-                        clock.redraw_pending = true;
-                        cx.spawn(async move |clock, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(60))
-                                .await;
-                            let _ = clock.update(cx, |clock, cx| {
-                                clock.redraw_pending = false;
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    });
-                }
-                clock.read(cx).start.elapsed().as_secs_f32()
-            },
-            move |bounds, elapsed, window, _| {
-                let center = bounds.center();
-                let radius = px(5.);
-                let phase = (elapsed / 0.85).fract() * TAU;
-                let position =
-                    |angle: f32| center + point(radius * angle.cos(), radius * angle.sin());
-                let mut arc = PathBuilder::stroke(px(1.5));
-                arc.move_to(position(phase));
-                arc.arc_to(
-                    point(radius, radius),
-                    px(0.),
-                    true,
-                    true,
-                    position(phase + TAU * 0.75),
-                );
-                if let Ok(arc) = arc.build() {
-                    window.paint_path(arc, color);
-                }
-            },
-        )
-        .size(px(13.))
-        .flex_shrink_0()
-    }
 }
 
 pub(super) fn failure(theme: &Theme, status: &ToolStatus) -> Option<Div> {
@@ -477,6 +402,7 @@ fn body_panel(theme: &Theme, id: &'static str, height: Pixels) -> gpui::Stateful
 
 #[cfg(test)]
 mod tests {
+    use super::super::tool_index::ToolIndex;
     use super::*;
 
     #[test]
@@ -489,13 +415,31 @@ mod tests {
             Some("shell".into()),
         );
         record(&mut messages, TODO.into(), Value::Null, Some("plan".into()));
-        assert!(running(&mut messages, Some("plan"), Some(BASH)).is_none());
-        assert!(running(&mut messages, Some("missing"), None).is_none());
-        let plan = running(&mut messages, Some("plan"), None).unwrap();
+        let mut index = ToolIndex::new(&messages);
+        assert!(
+            index
+                .find_running(&messages, Some("plan"), Some(BASH))
+                .is_none()
+        );
+        assert!(
+            index
+                .find_running(&messages, Some("missing"), None)
+                .is_none()
+        );
+        let location = index.find_running(&messages, Some("plan"), None).unwrap();
+        let plan = location.get_mut(&mut messages);
         assert_eq!(plan.tool, TODO);
         plan.status = ToolStatus::Completed;
-        assert!(running(&mut messages, Some("plan"), None).is_none());
-        assert_eq!(running(&mut messages, None, None).unwrap().tool, BASH);
+        index.complete(location, plan);
+        assert!(index.find_running(&messages, Some("plan"), None).is_none());
+        assert_eq!(
+            index
+                .find_running(&messages, None, None)
+                .unwrap()
+                .get(&messages)
+                .tool,
+            BASH
+        );
     }
 
     #[test]
@@ -509,7 +453,11 @@ mod tests {
                 Some(id.into()),
             );
         }
-        let first = running(&mut messages, Some("first"), Some("find_grep")).unwrap();
+        let index = ToolIndex::new(&messages);
+        let first = index
+            .find_running(&messages, Some("first"), Some("find_grep"))
+            .unwrap()
+            .get_mut(&mut messages);
         let long_match = format!("{}\n", "é".repeat(MAX_OUTPUT));
         append_output(first, &long_match);
         append_output(first, "last match\n");
@@ -518,8 +466,10 @@ mod tests {
         assert!(output.ends_with("last match\n"));
         assert!(output.len() <= MAX_OUTPUT);
         assert!(
-            running(&mut messages, Some("second"), None)
+            index
+                .find_running(&messages, Some("second"), None)
                 .unwrap()
+                .get(&messages)
                 .output
                 .is_none()
         );

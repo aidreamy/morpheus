@@ -99,7 +99,7 @@ impl Explorer {
                     })
                     .collect::<Vec<_>>()
             })
-            .track_scroll(self.scroll.clone())
+            .track_scroll(&self.scroll)
             .flex_1()
             .min_h_0(),
         )

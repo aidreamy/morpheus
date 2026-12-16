@@ -16,7 +16,7 @@ use morpheus::session::{
     external::{ExternalPrimary, ExternalPrompt},
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
-use morpheus::types::{AgentActivity, Message, MessageRole, Part, ToolPart, ToolStatus};
+use morpheus::types::{AgentActivity, MessageRole, Part, ToolPart, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -112,38 +112,57 @@ pub(super) enum TurnInput {
     GitHub(Box<(GitHubTurnTarget, ReportHandoff)>),
 }
 
-pub(super) fn waiting_tool<'a>(
-    turn: Option<&Turn>,
-    messages: &'a [Message],
-) -> Option<(&'a ToolPart, &'static str)> {
-    let turn = turn.filter(|turn| !turn.stopping)?;
-    let (tool, label) = if turn.question.is_some() {
-        ("ask_questions", "Waiting for answers")
-    } else if let Some(approval) = &turn.approval {
-        (approval.tool.as_str(), "Waiting for approval")
-    } else {
-        return None;
-    };
-    let mut open = messages
-        .iter()
-        .rev()
-        .flat_map(|message| message.parts.iter().rev())
-        .filter_map(|part| match part {
-            Part::Tool(part) if part.status == ToolStatus::Running => Some(part),
-            _ => None,
-        })
-        .peekable();
-    let latest = open.next()?;
-    let tool_part =
-        if latest.tool == tool || (turn.external_start.is_some() && open.peek().is_none()) {
-            latest
-        } else {
-            open.find(|part| part.tool == tool)?
-        };
-    Some((tool_part, label))
-}
-
 impl Chat {
+    pub(super) fn waiting_tool(&self) -> Option<(&ToolPart, &'static str)> {
+        let turn = self.turn.as_ref().filter(|turn| !turn.stopping)?;
+        let (tool, label) = if turn.question.is_some() {
+            ("ask_questions", "Waiting for answers")
+        } else if let Some(approval) = &turn.approval {
+            (approval.tool.as_str(), "Waiting for approval")
+        } else {
+            return None;
+        };
+        let mut open = self
+            .tool_index
+            .running()
+            .map(|location| location.get(&self.session.messages))
+            .peekable();
+        let latest = open.next()?;
+        let tool_part =
+            if latest.tool == tool || (turn.external_start.is_some() && open.peek().is_none()) {
+                latest
+            } else {
+                open.find(|part| part.tool == tool)?
+            };
+        Some((tool_part, label))
+    }
+
+    fn reply_changed(&mut self, index: Option<usize>, previous_len: usize) {
+        let len = self.session.messages.len();
+        if len < previous_len {
+            if let Some(index) = index {
+                self.transcript.get_mut().remove_message(index);
+            }
+            self.rebuild_message_indices();
+        } else {
+            for index in previous_len..len {
+                self.index_message(index);
+            }
+            if let Some(index) = index {
+                self.transcript.get_mut().invalidate(index);
+            }
+        }
+    }
+
+    fn finish_reply(&mut self) {
+        if let Some(turn) = &mut self.turn {
+            let index = turn.reply.message_index(&self.session);
+            let previous_len = self.session.messages.len();
+            turn.reply.finish(&mut self.session);
+            self.reply_changed(index, previous_len);
+        }
+    }
+
     fn prepare_external(
         &mut self,
         mode: Mode,
@@ -255,7 +274,7 @@ impl Chat {
             .unwrap_or_default();
         let dispatching_report = matches!(input, TurnInput::GitHub(_));
         let has_report =
-            dispatching_report || context.as_ref().is_some_and(issues::has_report_context);
+            dispatching_report || context.as_deref().is_some_and(issues::has_report_context);
         let (prepare_report, prepared_report) = oneshot::channel();
         let queued_input = (!has_report
             && selected_mode != Mode::Command
@@ -331,6 +350,9 @@ impl Chat {
                 }
                 return;
             }
+            // The harness takes ownership of its context. Copy it on the
+            // agent runtime so opening a turn does not copy it on the UI thread.
+            let context = context.map(Arc::unwrap_or_clone);
             if selected_mode == morpheus::harness::Mode::Command
                 && let TurnInput::Composer { text, .. } = input
             {
@@ -533,24 +555,40 @@ impl Chat {
         };
         match event {
             HarnessEvent::Token { text } => {
+                let previous_len = self.session.messages.len();
                 if turn.reply.append(&text, &mut self.session) == ReplyEffect::Unchanged {
                     return false;
                 }
                 turn.activity = AgentActivity::Working;
+                let index = turn.reply.message_index(&self.session);
+                self.reply_changed(index, previous_len);
+                self.stream_redraw.schedule(cx);
+                return false;
             }
             HarnessEvent::BeginAssistant => {
+                let index = turn.reply.message_index(&self.session);
                 turn.reply.begin(&mut self.session);
+                if let Some(index) = index {
+                    self.transcript.get_mut().invalidate(index);
+                    self.stream_redraw.schedule(cx);
+                }
                 return false;
             }
             HarnessEvent::ClearAssistant => {
                 turn.reply.retry();
+                self.stream_redraw.schedule(cx);
                 return false;
             }
             HarnessEvent::Reasoning { text } => {
+                let previous_len = self.session.messages.len();
                 if turn.reply.reasoning(&text, &mut self.session) == ReplyEffect::Unchanged {
                     return false;
                 }
                 turn.activity = AgentActivity::Pondering;
+                let index = turn.reply.message_index(&self.session);
+                self.reply_changed(index, previous_len);
+                self.stream_redraw.schedule(cx);
+                return false;
             }
             HarnessEvent::PermissionRequest {
                 tool,
@@ -598,12 +636,19 @@ impl Chat {
             } => {
                 // A tool call ends the attempt: a retried partial whose
                 // replacement arrived as this call is discarded now.
+                let index = turn.reply.message_index(&self.session);
+                let previous_len = self.session.messages.len();
                 turn.reply.tool_call(&mut self.session);
+                turn.activity = AgentActivity::for_tool(&tool);
+                self.reply_changed(index, previous_len);
                 if tool == tool_render::SUBAGENT {
                     self.subagents.start(&input, call_ref.clone());
                 }
-                turn.activity = AgentActivity::for_tool(&tool);
+                let index = self.session.messages.len();
                 tool_render::record(&mut self.session.messages, tool, input, call_ref);
+                self.index_message(index);
+                self.tool_index
+                    .add_message(index, &self.session.messages[index]);
             }
             HarnessEvent::ToolResult { output, call_ref } => {
                 turn.activity = AgentActivity::Working;
@@ -614,10 +659,12 @@ impl Chat {
                 self.complete_tool(call_ref.as_deref(), Err(error));
             }
             HarnessEvent::ToolDiagnostics { tool, notes } => {
-                if let Some(part) =
-                    tool_render::running(&mut self.session.messages, None, Some(&tool))
+                if let Some(location) =
+                    self.tool_index
+                        .find_running(&self.session.messages, None, Some(&tool))
                 {
-                    part.lsp_notes = Some(notes);
+                    location.get_mut(&mut self.session.messages).lsp_notes = Some(notes);
+                    self.transcript.get_mut().invalidate(location.0);
                 }
             }
             event @ (HarnessEvent::ToolOutput { .. } | HarnessEvent::SubagentEvent { .. }) => {
@@ -625,8 +672,10 @@ impl Chat {
                 return false;
             }
             HarnessEvent::UserMessageInjected { text } => {
-                turn.reply.finish(&mut self.session);
-                turn.reply.reset();
+                self.finish_reply();
+                if let Some(turn) = &mut self.turn {
+                    turn.reply.reset();
+                }
                 self.acknowledge_request(&text, cx);
             }
             HarnessEvent::ContextItemRecorded {
@@ -644,17 +693,9 @@ impl Chat {
                             .find(|(_, ids)| ids.contains(&call_id))
                             .map(|(id, _)| id.clone())
                     } else if let Some(tool) = tool_name {
-                        self.session
-                            .messages
-                            .iter()
-                            .rev()
-                            .find(|message| {
-                                message.parts.iter().any(|part| {
-                                    matches!(part, Part::Tool(part)
-                                if part.tool == tool && part.status == ToolStatus::Running)
-                                })
-                            })
-                            .map(|message| message.id.clone())
+                        self.tool_index
+                            .find_running(&self.session.messages, None, Some(&tool))
+                            .map(|location| self.session.messages[location.0].id.clone())
                     } else if user {
                         self.session
                             .messages
@@ -697,8 +738,8 @@ impl Chat {
                 // finish it, or the prompt stays busy forever.
                 let start = turn.external_start;
                 let turn_mode = turn.mode;
-                turn.reply.finish(&mut self.session);
                 let coworker = turn.coworker.take();
+                self.finish_reply();
                 if let (Some(start), PrimaryHarness::External { agent, .. }) = (start, &harness) {
                     if stop_reason != "error"
                         && !output.trim().is_empty()
@@ -771,15 +812,20 @@ impl Chat {
                         Toast::new(verdict, toast::ToastVariant::Info).title("Termination checkup"),
                     ));
                 }
-                turn.reply.finish(&mut self.session);
-                let streamed_text = turn
-                    .reply
-                    .message_id()
-                    .and_then(|id| self.session.messages.iter().find(|m| m.id == id))
-                    .is_some_and(|m| m.parts.iter().any(|part| matches!(part, Part::Text(_))));
                 let mode = turn.mode;
                 let config = turn.config.clone();
                 let stopping = turn.stopping;
+                self.finish_reply();
+                let streamed_text = self
+                    .turn
+                    .as_ref()
+                    .and_then(|turn| turn.reply.message_index(&self.session))
+                    .is_some_and(|index| {
+                        self.session.messages[index]
+                            .parts
+                            .iter()
+                            .any(|part| matches!(part, Part::Text(_)))
+                    });
                 if mode != Mode::Command && !streamed_text
                     && let Some(ContextItem::Closure { content, .. }) = context.items.back()
                     && !content.trim().is_empty()
@@ -827,9 +873,13 @@ impl Chat {
     }
 
     fn complete_tool(&mut self, call_ref: Option<&str>, result: Result<String, String>) {
-        let Some(part) = tool_render::running(&mut self.session.messages, call_ref, None) else {
+        let Some(location) = self
+            .tool_index
+            .find_running(&self.session.messages, call_ref, None)
+        else {
             return;
         };
+        let part = location.get_mut(&mut self.session.messages);
         if part.tool == tool_render::SUBAGENT {
             let agent = part.input["agent"]
                 .as_str()
@@ -854,25 +904,30 @@ impl Chat {
             }
             Err(error) => part.status = ToolStatus::Failed(error),
         }
+        self.tool_index.complete(location, part);
+        self.transcript.get_mut().invalidate(location.0);
         if part.tool == tool_render::TODO && todo::is_snapshot(part) {
-            let mut snapshots = self
+            let mut newest = true;
+            for (index, message) in self
                 .session
                 .messages
                 .iter_mut()
+                .enumerate()
                 .rev()
-                .take_while(|message| message.role != MessageRole::User)
-                .flat_map(|message| &mut message.parts)
-                .filter_map(|part| match part {
-                    Part::Tool(part)
-                        if part.tool == tool_render::TODO && todo::is_snapshot(part) =>
+                .take_while(|(_, message)| message.role != MessageRole::User)
+            {
+                for part in &mut message.parts {
+                    if let Part::Tool(part) = part
+                        && part.tool == tool_render::TODO
+                        && todo::is_snapshot(part)
                     {
-                        Some(part)
+                        if std::mem::replace(&mut newest, false) {
+                            continue;
+                        }
+                        part.output = None;
+                        self.transcript.get_mut().invalidate(index);
                     }
-                    _ => None,
-                });
-            snapshots.next();
-            for previous in snapshots {
-                previous.output = None;
+                }
             }
         }
     }
@@ -897,14 +952,18 @@ impl Chat {
                     self.subagents.notification(call_ref.as_deref(), &output)
                 }
                 tool if main_turn && tool_render::streams_output(tool) => {
-                    let Some(part) = tool_render::running(
-                        &mut self.session.messages,
+                    let Some(location) = self.tool_index.find_running(
+                        &self.session.messages,
                         call_ref.as_deref(),
                         Some(tool),
                     ) else {
                         return;
                     };
-                    tool_render::append_output(part, &output);
+                    tool_render::append_output(
+                        location.get_mut(&mut self.session.messages),
+                        &output,
+                    );
+                    self.transcript.get_mut().invalidate(location.0);
                     true
                 }
                 _ => false,
@@ -912,7 +971,7 @@ impl Chat {
             _ => false,
         };
         if changed {
-            cx.notify();
+            self.stream_redraw.schedule(cx);
         }
     }
 
@@ -924,8 +983,8 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let had_attention = self.attention().is_some();
+        self.finish_reply();
         let stopping = self.turn.take().is_some_and(|mut turn| {
-            turn.reply.finish(&mut self.session);
             if let Some(coworker) = turn.coworker.take() {
                 coworker.complete(super::coworkers::morpheus_report(
                     context.as_ref(),
@@ -946,18 +1005,11 @@ impl Chat {
         }
         let interrupted = error.as_deref().unwrap_or("Interrupted");
         self.subagents.interrupt(interrupted);
-        for part in self
-            .session
-            .messages
-            .iter_mut()
-            .flat_map(|message| &mut message.parts)
-        {
-            if let Part::Tool(part) = part
-                && part.status == ToolStatus::Running
-            {
-                part.status = ToolStatus::Failed(interrupted.to_owned());
-            }
+        for location in self.tool_index.running() {
+            self.transcript.get_mut().invalidate(location.0);
         }
+        self.tool_index
+            .interrupt(&mut self.session.messages, interrupted);
         if let Some(error) = error.filter(|_| !stopping) {
             self.error(error);
         }

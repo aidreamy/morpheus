@@ -169,7 +169,7 @@ impl Render for Settings {
                 let key = &event.keystroke;
                 if this.dialog.is_none()
                     && key.key == "f"
-                    && key.modifiers == Modifiers::secondary_key()
+                    && key.modifiers == Modifiers::secondary_key(cx)
                 {
                     this.focus(window, cx);
                     cx.stop_propagation();
@@ -187,9 +187,9 @@ impl Render for Settings {
                             })
                 {
                     if key.modifiers.shift {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                     this.reveal_focused_field(window, cx);
                     cx.stop_propagation();

@@ -98,8 +98,8 @@ impl Router {
         }
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &gpui::App) {
-        self.filter.read(cx).focus(window);
+    pub(crate) fn focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
+        self.filter.read(cx).focus_handle(cx)
     }
 
     fn entries(&self) -> &[FallbackEntry] {

@@ -1,4 +1,4 @@
-use gpui::{Action, App, EntityId, KeyBinding, actions};
+use gpui::{Action, App, EntityId, KeyBinding, KeyBindingContextPredicate, actions};
 use morpheus::{ModelEntry, commands::Command};
 
 use crate::{left_panel, routes::session::PanelView};
@@ -149,9 +149,17 @@ pub(crate) fn bind(cx: &mut App) {
         SpeakLatest,
         Some("Session"),
     )]);
+    let desktop = std::rc::Rc::new(KeyBindingContextPredicate::parse("Desktop").unwrap());
+    let tab_bindings = [
+        ("secondary-t", Box::new(NewTab) as Box<dyn Action>),
+        ("secondary-w", Box::new(CloseTab)),
+    ]
+    .map(|(key, action)| {
+        KeyBinding::load(key, action, Some(desktop.clone()), false, None, cx)
+            .expect("the desktop tab shortcut is valid")
+    });
+    cx.bind_keys(tab_bindings);
     cx.bind_keys([
-        KeyBinding::new("secondary-t", NewTab, Some("Desktop")),
-        KeyBinding::new("secondary-w", CloseTab, Some("Desktop")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Desktop")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Desktop")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("Desktop")),
@@ -192,11 +200,13 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("escape", Cancel, Some("ApplicationMenu")),
         KeyBinding::new("escape", Cancel, Some("CommandDialog")),
     ]);
-    cx.bind_keys((0..=9).map(|index| {
-        KeyBinding::new(
-            &format!("alt-{index}"),
-            FocusAgentPane(index),
-            Some("Desktop"),
-        )
-    }));
+    cx.bind_keys(
+        [
+            "alt-0", "alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8",
+            "alt-9",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| KeyBinding::new(key, FocusAgentPane(index), Some("Desktop"))),
+    );
 }

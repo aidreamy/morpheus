@@ -220,7 +220,7 @@ pub(super) trait QueueOwner: Sized + 'static {
     fn pending(&self) -> &Queue;
     fn pending_mut(&mut self) -> &mut Queue;
     fn pump(&mut self, cx: &mut Context<Self>);
-    fn focus_composer(&self, window: &mut Window, cx: &gpui::App);
+    fn focus_composer(&self, window: &mut Window, cx: &mut gpui::App);
     fn queue_busy(&self) -> bool;
     fn accepts_request(&self, entry: &Entry) -> bool;
 
@@ -279,7 +279,7 @@ pub(super) trait QueueOwner: Sized + 'static {
             field.set_text(text, cx);
             field
         });
-        prompt.read(cx).focus(window);
+        prompt.read(cx).focus_handle(cx).focus(window, cx);
         let submission = cx.subscribe_in(
             &prompt,
             window,
@@ -504,7 +504,7 @@ impl QueueOwner for Chat {
         self.pump_queue(cx);
     }
 
-    fn focus_composer(&self, window: &mut Window, cx: &gpui::App) {
+    fn focus_composer(&self, window: &mut Window, cx: &mut gpui::App) {
         self.focus_prompt(window, cx);
     }
 

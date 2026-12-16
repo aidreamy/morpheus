@@ -81,10 +81,10 @@ impl Chat {
             prompt.set_primary_harness(external, Some(mode));
             prompt.set_primary_manager_available(manager_available);
         });
-        self.transcript_cache = super::transcript::Cache::new();
+        self.reset_transcript();
         self.session_store = Some(Self::watch_store(store, cx));
         self.pending_pane_session = None;
-        self.context = context;
+        self.context = context.map(Arc::new);
         #[cfg(feature = "speak")]
         self.restore_audio();
         if let Some(worktree) = &self.session.main_agent_worktree {
@@ -102,7 +102,6 @@ impl Chat {
             }
             config.reasoning.clone_from(&self.session.reasoning);
         }
-        self.transcript_scroll.scroll_to_bottom();
     }
 
     pub(super) fn restore_pane(&mut self, reference: &AgentPaneRef, cx: &mut Context<Self>) {
@@ -237,6 +236,7 @@ impl Chat {
         let context = context.map(|state| {
             #[cfg(feature = "speak")]
             let state = self.speech.with_audio_links(state);
+            let state = Arc::new(state);
             self.context = Some(state.clone());
             state
         });
@@ -253,7 +253,7 @@ impl Chat {
         self.session.model.clone_from(&self.config.model);
         self.session.reasoning.clone_from(&self.config.reasoning);
         if let Some(context) = context {
-            store.save_session_async_with_context(&mut self.session, context);
+            store.save_session_async_with_shared_context(&mut self.session, context);
         } else {
             store.save_session_async(&self.session);
         }
@@ -264,8 +264,8 @@ impl Chat {
     pub(crate) fn has_checkpoint(&self, message: &str) -> bool {
         self.session_store.is_some()
             && !self.is_busy()
-            && self.session.messages.iter().any(|entry| {
-                entry.id == message && entry.role == morpheus::types::MessageRole::User
+            && self.message_index(message).is_some_and(|index| {
+                self.session.messages[index].role == morpheus::types::MessageRole::User
             })
     }
 
@@ -287,12 +287,10 @@ impl Chat {
         if !self.has_checkpoint(message) {
             return Err("The message is unavailable while the session is working.");
         }
-        let entry = self
-            .session
-            .messages
-            .iter()
-            .find(|entry| entry.id == message)
+        let index = self
+            .message_index(message)
             .ok_or("The message is unavailable.")?;
+        let entry = &self.session.messages[index];
         let draft = entry
             .parts
             .iter()
@@ -362,13 +360,12 @@ impl Chat {
             .clone_from(&self.session.main_agent_worktree);
         self.title_task = None;
         self.session = session;
-        self.context = context;
+        self.context = context.map(Arc::new);
         cx.emit(super::TitleChanged);
-        self.transcript_cache = super::transcript::Cache::new();
+        self.reset_transcript();
         self.subagents = super::right_panel::Subagents::default();
         #[cfg(feature = "speak")]
         self.restore_audio();
-        self.transcript_scroll.scroll_to_bottom();
         if let Some(store) = &self.session_store {
             store.save_session_async(&self.session);
         }

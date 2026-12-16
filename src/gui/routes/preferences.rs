@@ -34,8 +34,8 @@ impl Preferences {
         }
     }
 
-    pub(crate) fn focus(&self, window: &mut Window) {
-        self.focus.focus(window);
+    pub(crate) fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
+        self.focus.clone()
     }
 
     fn change_scope(&mut self, cx: &mut Context<Self>) {

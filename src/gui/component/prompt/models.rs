@@ -27,7 +27,7 @@ impl Prompt {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus(window);
+        self.focus(window, cx);
         if self.model_draft.is_some() {
             return;
         }
@@ -94,7 +94,7 @@ impl Prompt {
         cx: &mut Context<Self>,
     ) {
         if self.close_models() {
-            self.focus(window);
+            self.focus(window, cx);
             window.dispatch_action(Box::new(ChooseModel(model, cx.entity_id())), cx);
             cx.notify();
         }
@@ -126,7 +126,7 @@ impl Prompt {
                 MouseButton::Left,
                 cx.listener(|prompt, _, window, cx| {
                     prompt.close_models();
-                    prompt.focus(window);
+                    prompt.focus(window, cx);
                     cx.notify();
                 }),
             )

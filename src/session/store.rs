@@ -83,7 +83,7 @@ fn revert_prompt_preview(message: &crate::types::Message) -> String {
 /// model-facing state.
 struct SaveJob {
     session: Box<crate::types::Session>,
-    context: Option<ContextManagerState>,
+    context: Option<Arc<ContextManagerState>>,
 }
 
 enum StoreJob {
@@ -283,7 +283,7 @@ impl SessionStore {
         self.enqueue_job(
             StoreJob::Save(Box::new(SaveJob {
                 session: Box::new(session),
-                context: Some(context.clone()),
+                context: Some(Arc::new(context.clone())),
             })),
             true,
         );
@@ -314,6 +314,15 @@ impl SessionStore {
         &self,
         session: &mut crate::types::Session,
         context: ContextManagerState,
+    ) {
+        self.save_session_async_with_shared_context(session, Arc::new(context));
+    }
+
+    /// Enqueue a context snapshot also held by the caller without copying it.
+    pub fn save_session_async_with_shared_context(
+        &self,
+        session: &mut crate::types::Session,
+        context: Arc<ContextManagerState>,
     ) {
         Self::update_ctx_ids(session, &context);
         self.enqueue_job(
@@ -430,7 +439,7 @@ impl SessionStore {
                 );
                 append_events(&path, &contents, &[event]).is_ok()
             }
-            StoreJob::Save(job) => self.persist(&job.session, job.context.as_ref()),
+            StoreJob::Save(job) => self.persist(&job.session, job.context.as_deref()),
             StoreJob::Title { session_id, title } => self.append_title(&session_id, &title),
             StoreJob::Tombstone { session_id } => self.append_tombstone(&session_id),
             StoreJob::Revert {

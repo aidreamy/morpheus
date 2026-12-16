@@ -1,11 +1,13 @@
+mod cache;
 mod inline;
 
 use gpui::{
-    AnyElement, FontWeight, HighlightStyle, Pixels, Point, StyledText, TextAlign, TextLayout, div,
-    prelude::*, px,
+    AnyElement, FontWeight, HighlightStyle, Pixels, Point, SharedString, StyledText, TextAlign,
+    TextLayout, div, prelude::*, px,
 };
 use morpheus_sdk::tree_sitter::highlight::{HighlightCategory, highlight};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use std::ops::Range;
 
 use crate::theme::Theme;
 
@@ -17,12 +19,13 @@ pub(crate) const CODE_FONT: &str = if cfg!(target_os = "macos") {
     "DejaVu Sans Mono"
 };
 
-enum Node<'a> {
-    Element(Tag<'a>, Vec<Node<'a>>),
-    Leaf(Event<'a>),
+#[cfg_attr(test, derive(Debug, PartialEq))]
+enum Node {
+    Element(Tag<'static>, Vec<Node>),
+    Leaf(Event<'static>),
 }
 
-impl Node<'_> {
+impl Node {
     fn is_block(&self) -> bool {
         matches!(
             self,
@@ -41,59 +44,50 @@ impl Node<'_> {
     }
 }
 
-fn parse(markdown: &str) -> Option<Vec<Node<'_>>> {
+const MAX_DEPTH: usize = 64;
+
+struct Parsed {
+    nodes: Vec<(Range<usize>, Node)>,
+    contextual: bool,
+}
+
+fn parse(markdown: &str) -> Option<Parsed> {
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES;
-    let mut root = Vec::new();
-    let mut stack: Vec<(Tag<'_>, Vec<Node<'_>>)> = Vec::new();
-    for event in Parser::new_ext(markdown, options) {
-        let node = match event {
+    let parser = Parser::new_ext(markdown, options);
+    let mut contextual = parser.reference_definitions().iter().next().is_some();
+    let mut nodes = Vec::new();
+    let mut stack = Vec::new();
+    for (event, range) in parser.into_offset_iter() {
+        let (range, node) = match event {
             Event::Start(tag) => {
-                // Bound the depth of both the recursive renderer and the GPUI element tree.
-                if stack.len() == 64 {
+                contextual |= matches!(&tag, Tag::FootnoteDefinition(_));
+                // Bound the depth of the recursive renderer and GPUI tree.
+                if stack.len() == MAX_DEPTH {
                     return None;
                 }
-                stack.push((tag, Vec::new()));
+                stack.push((range, tag.into_static(), Vec::new()));
                 continue;
             }
             Event::End(_) => {
-                let (tag, children) = stack.pop()?;
-                Node::Element(tag, children)
+                let (range, tag, children) = stack.pop()?;
+                (range, Node::Element(tag, children))
             }
-            leaf => Node::Leaf(leaf),
+            leaf => (range, Node::Leaf(leaf.into_static())),
         };
         match stack.last_mut() {
-            Some((_, children)) => children.push(node),
-            None => root.push(node),
+            Some((_, _, children)) => children.push(node),
+            None => nodes.push((range, node)),
         }
     }
-    Some(root)
+    Some(Parsed { nodes, contextual })
 }
 
-pub(crate) fn render(theme: &Theme, markdown: &str) -> AnyElement {
-    render_content(theme, markdown, None)
-}
+pub(crate) use cache::{render, render_with_tail};
 
-pub(crate) fn render_with_tail(
-    theme: &Theme,
-    markdown: &str,
-    tail: impl FnOnce(TextEnd) -> AnyElement,
-) -> AnyElement {
-    let mut end = None;
-    let content = render_content(theme, markdown, Some(&mut end));
-    match end {
-        Some(end) => div()
-            .relative()
-            .min_w_0()
-            .child(content)
-            .child(tail(end))
-            .into_any_element(),
-        None => content,
-    }
-}
-
+#[derive(Clone)]
 pub(crate) struct TextEnd {
     layout: TextLayout,
     index: usize,
@@ -135,25 +129,21 @@ fn track_end(
     }
 }
 
-fn render_content(theme: &Theme, markdown: &str, end: Option<&mut Option<TextEnd>>) -> AnyElement {
-    match parse(markdown) {
-        Some(nodes) => Renderer {
-            theme,
-            next_id: 0,
-            end,
-        }
-        .blocks(&nodes),
-        None => {
-            let text = StyledText::new(markdown.to_owned());
-            track_end(end, &text, markdown.trim_end().len(), TextAlign::Left);
-            div().child(text).into_any_element()
-        }
-    }
+#[derive(Default)]
+struct Presentation {
+    inline: Vec<Option<inline::Text>>,
+    code: Vec<Option<Code>>,
+}
+
+struct Code {
+    source: SharedString,
+    spans: Vec<(Range<usize>, HighlightCategory)>,
 }
 
 struct Renderer<'a> {
     theme: &'a Theme,
     next_id: usize,
+    presentation: &'a mut Presentation,
     end: Option<&'a mut Option<TextEnd>>,
 }
 
@@ -164,7 +154,7 @@ impl Renderer<'_> {
         id
     }
 
-    fn blocks(&mut self, nodes: &[Node<'_>]) -> AnyElement {
+    fn blocks(&mut self, nodes: &[Node]) -> AnyElement {
         let blocks = nodes
             .chunk_by(|left, right| !left.is_block() && !right.is_block())
             .filter_map(|group| {
@@ -183,7 +173,7 @@ impl Renderer<'_> {
             .into_any_element()
     }
 
-    fn block(&mut self, node: &Node<'_>) -> Option<AnyElement> {
+    fn block(&mut self, node: &Node) -> Option<AnyElement> {
         let (tag, children) = match node {
             Node::Element(tag, children) => (tag, children),
             Node::Leaf(Event::Rule) => {
@@ -232,19 +222,22 @@ impl Renderer<'_> {
         })
     }
 
-    fn inline(&mut self, nodes: &[Node<'_>]) -> AnyElement {
+    fn inline(&mut self, nodes: &[Node]) -> AnyElement {
         self.aligned_inline(nodes, TextAlign::Left)
     }
 
-    fn aligned_inline(&mut self, nodes: &[Node<'_>], alignment: TextAlign) -> AnyElement {
-        inline::Text::from_nodes(self.theme, nodes).render(
-            self.id(),
-            self.end.as_deref_mut(),
-            alignment,
-        )
+    fn aligned_inline(&mut self, nodes: &[Node], alignment: TextAlign) -> AnyElement {
+        let id = self.id();
+        let text = &mut self.presentation.inline;
+        if id >= text.len() {
+            text.resize_with(id + 1, || None);
+        }
+        text[id]
+            .get_or_insert_with(|| inline::Text::from_nodes(self.theme, nodes))
+            .render(id, self.end.as_deref_mut(), alignment)
     }
 
-    fn list(&mut self, start: Option<u64>, items: &[Node<'_>]) -> AnyElement {
+    fn list(&mut self, start: Option<u64>, items: &[Node]) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -266,7 +259,7 @@ impl Renderer<'_> {
             .into_any_element()
     }
 
-    fn marked_block(&mut self, marker: String, children: &[Node<'_>]) -> AnyElement {
+    fn marked_block(&mut self, marker: String, children: &[Node]) -> AnyElement {
         div()
             .flex()
             .gap(px(8.))
@@ -281,23 +274,40 @@ impl Renderer<'_> {
             .into_any_element()
     }
 
-    fn code(&mut self, kind: &CodeBlockKind<'_>, children: &[Node<'_>]) -> AnyElement {
+    fn code(&mut self, kind: &CodeBlockKind<'_>, children: &[Node]) -> AnyElement {
         let theme = self.theme;
         let language = match kind {
             CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or_default(),
             CodeBlockKind::Indented => "",
         };
-        let source = inline::Text::from_nodes(theme, children).text;
-        let source = source.strip_suffix('\n').unwrap_or(&source);
-        let spans = highlight(source, &language.to_ascii_lowercase()).unwrap_or_default();
-        let mut last_end = 0;
-        let highlights = spans.into_iter().filter_map(|span| {
-            let start = span.start.max(last_end);
-            if start >= span.end {
-                return None;
+        let id = self.id();
+        let code = &mut self.presentation.code;
+        if id >= code.len() {
+            code.resize_with(id + 1, || None);
+        }
+        let code = code[id].get_or_insert_with(|| {
+            let text = inline::Text::from_nodes(theme, children);
+            let source = text.text.strip_suffix('\n').unwrap_or(text.text.as_str());
+            let spans = highlight(source, &language.to_ascii_lowercase()).unwrap_or_default();
+            let mut last_end = 0;
+            let spans = spans
+                .into_iter()
+                .filter_map(|span| {
+                    let start = span.start.max(last_end);
+                    if start >= span.end {
+                        return None;
+                    }
+                    last_end = span.end;
+                    Some((start..span.end, span.category))
+                })
+                .collect();
+            Code {
+                source: SharedString::new(source),
+                spans,
             }
-            last_end = span.end;
-            let color = match span.category {
+        });
+        let highlights = code.spans.iter().map(|(range, category)| {
+            let color = match category {
                 HighlightCategory::Keyword => theme.syntax.keyword,
                 HighlightCategory::String => theme.syntax.string,
                 HighlightCategory::Comment => theme.syntax.comment,
@@ -305,21 +315,17 @@ impl Renderer<'_> {
                 HighlightCategory::Function => theme.syntax.function,
                 HighlightCategory::Number => theme.syntax.number,
             };
-            Some((
-                start..span.end,
+            (
+                range.clone(),
                 HighlightStyle {
                     color: Some(color),
                     ..Default::default()
                 },
-            ))
+            )
         });
-        let code = StyledText::new(source.to_owned()).with_highlights(highlights);
-        track_end(
-            self.end.as_deref_mut(),
-            &code,
-            source.trim_end().len(),
-            TextAlign::Left,
-        );
+        let index = code.source.trim_end().len();
+        let code = StyledText::new(code.source.clone()).with_highlights(highlights);
+        track_end(self.end.as_deref_mut(), &code, index, TextAlign::Left);
 
         div()
             .flex()
@@ -342,7 +348,7 @@ impl Renderer<'_> {
             })
             .child(
                 div()
-                    .id(("code-block", self.id()))
+                    .id(("code-block", id))
                     .overflow_x_scroll()
                     .p(px(12.))
                     .font_family(CODE_FONT)
@@ -354,7 +360,7 @@ impl Renderer<'_> {
             .into_any_element()
     }
 
-    fn table(&mut self, alignments: &[Alignment], children: &[Node<'_>]) -> AnyElement {
+    fn table(&mut self, alignments: &[Alignment], children: &[Node]) -> AnyElement {
         let theme = self.theme;
         let rows = children.iter().enumerate().filter_map(|(index, row)| {
             let Node::Element(tag @ (Tag::TableHead | Tag::TableRow), cells) = row else {
@@ -415,7 +421,7 @@ impl Renderer<'_> {
     }
 }
 
-fn task_marker(children: &[Node<'_>]) -> Option<bool> {
+fn task_marker(children: &[Node]) -> Option<bool> {
     let first = match children.first()? {
         Node::Element(Tag::Paragraph, nodes) => nodes.first()?,
         node => node,

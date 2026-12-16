@@ -161,7 +161,10 @@ fn format_input(input: &Value) -> SharedString {
 mod tests {
     use super::*;
     use morpheus::types::ToolStatus;
-    use std::sync::Arc;
+
+    // GPUI stores short strings inline. Use enough text to verify shared
+    // allocation for the larger values the presentation cache benefits.
+    const FIRST_OUTPUT: &str = "First output from the cached tool call.";
 
     fn raw(output: Option<PreparedOutput>) -> SharedString {
         output.unwrap().raw
@@ -171,8 +174,8 @@ mod tests {
         ToolPart {
             tool: "fs_read".into(),
             tool_call_id: Some("1".into()),
-            input: serde_json::json!({"path":"a"}),
-            output: Some("first".into()),
+            input: serde_json::json!({"path":"project/documentation/getting-started.md"}),
+            output: Some(FIRST_OUTPUT.into()),
             status: ToolStatus::Running,
             is_start: true,
             is_streaming: false,
@@ -209,20 +212,20 @@ mod tests {
     fn full_transcript_scan_reuses_admitted_entries() {
         let mut cache = Cache::new();
         let part = part();
-        let first: Vec<Arc<str>> = (0..=CAPACITY)
-            .map(|index| raw(cache.text("message", index, &part).1).into())
+        let first: Vec<_> = (0..=CAPACITY)
+            .map(|index| raw(cache.text("message", index, &part).1))
             .collect();
         assert_eq!(cache.entries.len(), CAPACITY);
         for (index, expected) in first.iter().enumerate().take(CAPACITY) {
-            let output: Arc<str> = raw(cache.text("message", index, &part).1).into();
+            let output = raw(cache.text("message", index, &part).1);
             assert!(
-                Arc::ptr_eq(expected, &output),
+                std::ptr::eq(expected.as_str(), output.as_str()),
                 "entry {index} should stay cached"
             );
         }
         assert_eq!(
             raw(cache.text("message", CAPACITY, &part).1).as_str(),
-            "first"
+            FIRST_OUTPUT
         );
         assert_eq!(cache.entries.len(), CAPACITY);
     }
@@ -235,14 +238,8 @@ mod tests {
         let one = raw(cache.text("one", 0, &first).1);
         let two = raw(cache.text("one", 1, &first).1);
         let three = raw(cache.text("two", 0, &first).1);
-        assert!(!Arc::ptr_eq(
-            &Arc::<str>::from(one.clone()),
-            &Arc::<str>::from(two)
-        ));
-        assert!(!Arc::ptr_eq(
-            &Arc::<str>::from(one),
-            &Arc::<str>::from(three)
-        ));
+        assert!(!std::ptr::eq(one.as_str(), two.as_str()));
+        assert!(!std::ptr::eq(one.as_str(), three.as_str()));
         assert_eq!(cache.entries.len(), 3);
     }
 
@@ -265,13 +262,10 @@ mod tests {
         let mut part = part();
         let (first_input, first_output) = cache.text("message", 0, &part);
         let (again_input, again_output) = cache.text("message", 0, &part);
-        assert!(Arc::ptr_eq(
-            &Arc::<str>::from(first_input.clone()),
-            &Arc::<str>::from(again_input)
-        ));
-        assert!(Arc::ptr_eq(
-            &Arc::<str>::from(raw(first_output)),
-            &Arc::<str>::from(raw(again_output))
+        assert!(std::ptr::eq(first_input.as_str(), again_input.as_str()));
+        assert!(std::ptr::eq(
+            raw(first_output).as_str(),
+            raw(again_output).as_str(),
         ));
         part.output = Some("second".into());
         let (_, second_output) = cache.text("message", 0, &part);

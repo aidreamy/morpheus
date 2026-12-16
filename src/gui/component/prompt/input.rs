@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use gpui::{
     Bounds, ClipboardItem, Context, EntityInputHandler, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, UTF16Selection,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, UTF16Selection,
     Window,
 };
 use morpheus::util::edit_history::EditKind;
@@ -90,7 +90,7 @@ impl Prompt {
         // Ctrl+word/history chords before they were reached. On macOS the
         // secondary modifier is Cmd, which keeps Cmd+C/V/Z as the familiar
         // shortcuts while Ctrl/Alt variants still work for the TUI chords.
-        let secondary = modifiers.secondary() && !modifiers.alt;
+        let secondary = modifiers.secondary(cx) && !modifiers.alt;
         let control = modifiers.control && !modifiers.platform && !modifiers.alt;
         let alt = modifiers.alt && !modifiers.control && !modifiers.platform;
         match key.key.as_str() {
@@ -197,12 +197,7 @@ impl Prompt {
         cx.notify();
     }
 
-    pub(super) fn scroll(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(layout) = &mut self.layout {
             let scroll = (layout.scroll - event.delta.pixel_delta(LINE_HEIGHT).y)
                 .clamp(gpui::px(0.), layout.max_scroll());
@@ -220,7 +215,7 @@ impl Prompt {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus(window);
+        self.focus(window, cx);
         self.selecting = true;
         if let Some(layout) = self.current_layout() {
             self.move_caret(layout.index_at(event.position), event.modifiers.shift);

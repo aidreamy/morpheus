@@ -12,17 +12,18 @@ mod right_panel;
 #[cfg(feature = "speak")]
 mod speech;
 mod split_chat;
+mod tool_index;
 mod tool_render;
 mod transcript;
 mod turn_activity;
 mod usage;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
 
 use aiface::connector::{ImageBlock, ToolCallMode};
 use gpui::{
-    App, Div, Entity, EntityId, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window,
-    deferred, div, prelude::*, px, relative,
+    App, Div, Entity, EntityId, EventEmitter, FocusHandle, Subscription, Window, deferred, div,
+    prelude::*, px, relative,
 };
 use morpheus::types::{FilePart, Message, MessageRole, Part, Session, TextPart, now_ms};
 use morpheus::{
@@ -87,6 +88,36 @@ impl EventEmitter<ToastRequested> for Chat {}
 const CONTENT_WIDTH: f32 = 760.;
 const CONTENT_PADDING: f32 = 24.;
 
+#[derive(Default)]
+struct StreamRedraw(Rc<Cell<bool>>);
+
+impl StreamRedraw {
+    fn schedule<T: 'static>(&self, cx: &mut Context<T>) {
+        if self.0.replace(true) {
+            return;
+        }
+        let view = cx.entity_id();
+        let pending = self.0.clone();
+        // Async updates may arrive while a window is already on GPUI's update
+        // stack. Resolve the view's current window once effects are flushed.
+        cx.defer(move |cx| {
+            if cx
+                .with_window(view, |window, _| {
+                    let pending = pending.clone();
+                    window.on_next_frame(move |_, cx| {
+                        pending.set(false);
+                        cx.notify(view);
+                    });
+                })
+                .is_none()
+            {
+                pending.set(false);
+                cx.notify(view);
+            }
+        });
+    }
+}
+
 pub(super) const UNAVAILABLE_TOOLS: &[&str] = &[
     "agents_compact",
     "agents_worktree",
@@ -110,13 +141,17 @@ pub(crate) struct Chat {
     config: Arc<AgentConfig>,
     changing_worktree: bool,
     session: Session,
+    /// Indexed at insertion and rebuilt when history is replaced or shifted.
+    message_indices: HashMap<String, usize>,
     session_store: Option<SessionStore>,
     pending_pane_session: Option<String>,
     pane_instance_id: Option<String>,
     title_task: Option<gpui::Task<()>>,
-    context: Option<ContextManagerState>,
-    transcript_scroll: ScrollHandle,
-    transcript_cache: transcript::Cache,
+    context: Option<Arc<ContextManagerState>>,
+    transcript: std::cell::RefCell<transcript::Transcript>,
+    transcript_view: Entity<transcript::View>,
+    tool_index: tool_index::ToolIndex,
+    stream_redraw: StreamRedraw,
     right_panel: right_panel::RightPanelState,
     subagents: right_panel::Subagents,
     agents: agents_split::AgentsSplit,
@@ -164,6 +199,11 @@ impl Chat {
             }
         })
         .detach();
+        let owner = cx.entity();
+        let transcript_view = cx.new(|cx| {
+            cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+            transcript::View(owner.downgrade())
+        });
         let chat = cx.weak_entity();
         let status_owner = chat.clone();
         let prompt = cx.new(|cx| {
@@ -256,13 +296,16 @@ impl Chat {
             config,
             changing_worktree: false,
             session: history::empty_session(cx.entity_id()),
+            message_indices: HashMap::new(),
             session_store: None,
             pending_pane_session: None,
             pane_instance_id: None,
             title_task: None,
             context: None,
-            transcript_scroll: ScrollHandle::new(),
-            transcript_cache: transcript::Cache::new(),
+            transcript: std::cell::RefCell::default(),
+            transcript_view,
+            tool_index: tool_index::ToolIndex::default(),
+            stream_redraw: StreamRedraw::default(),
             right_panel: right_panel::RightPanelState::new(cx),
             subagents: right_panel::Subagents::default(),
             agents: agents_split::AgentsSplit::default(),
@@ -282,18 +325,22 @@ impl Chat {
         }
     }
 
-    pub(crate) fn focus_prompt(&self, window: &mut Window, cx: &App) {
+    pub(crate) fn prompt_focus_handle(&self, cx: &App) -> FocusHandle {
         if self.agents.zoomed
             && let Some(pane) = self.agents.selected()
         {
-            pane.focus(window, cx);
+            pane.focus_handle(cx)
         } else {
             self.shared_prompt
                 .as_ref()
                 .unwrap_or(&self.prompt)
                 .read(cx)
-                .focus(window);
+                .focus_handle(cx)
         }
+    }
+
+    fn focus_prompt(&self, window: &mut Window, cx: &mut App) {
+        self.prompt_focus_handle(cx).focus(window, cx);
     }
 
     pub(crate) fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -305,7 +352,7 @@ impl Chat {
         if visible {
             self.focus_prompt(window, cx);
         } else if !right_panel::fits(window) {
-            self.right_panel.focus.focus(window);
+            self.right_panel.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -335,7 +382,7 @@ impl Chat {
             PanelView::Subagents => &self.right_panel.subagent_focus,
             _ => &self.right_panel.focus,
         }
-        .focus(window);
+        .focus(window, cx);
         cx.notify();
     }
 
@@ -405,7 +452,7 @@ impl Chat {
         } else if self.right_panel.subagent_focus.contains_focused(window, cx)
             && self.right_panel.subagent_selection.take().is_some()
         {
-            self.right_panel.subagent_focus.focus(window);
+            self.right_panel.subagent_focus.focus(window, cx);
             cx.notify();
         } else if !right_panel::fits(window) && self.right_panel_open(window) {
             self.toggle_right_panel(window, cx);
@@ -662,7 +709,7 @@ impl Chat {
                 image_data: Some(Arc::from(image.data.as_str())),
             })
         }));
-        self.session.messages.push(Message {
+        self.push_message(Message {
             id: format!("msg-gui-{}", self.session.messages.len()),
             role: MessageRole::User,
             parts,
@@ -670,7 +717,7 @@ impl Chat {
             agent: None,
             model: None,
         });
-        self.transcript_scroll.scroll_to_bottom();
+        self.transcript.get_mut().scroll_to_bottom();
     }
 
     pub(crate) fn attention(&self) -> Option<Attention> {
@@ -697,18 +744,16 @@ impl Chat {
         }
     }
 
-    fn focus_attention(&self, window: &mut Window, cx: &App) {
+    fn attention_focus_handle(&self, cx: &App) -> FocusHandle {
         if let Some(turn) = &self.turn {
-            if let Some(form) = &turn.question {
-                form.focus_first(window, cx);
-                return;
+            if let Some(focus) = turn.question.as_ref().and_then(|form| form.first_focus(cx)) {
+                return focus;
             }
             if turn.approval.is_some() {
-                self.permission_focus.focus(window);
-                return;
+                return self.permission_focus.clone();
             }
         }
-        self.focus_prompt(window, cx);
+        self.prompt_focus_handle(cx)
     }
 
     pub(crate) fn reveal_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -725,7 +770,7 @@ impl Chat {
             });
         if own {
             self.focus_agent_slot(0, window, cx);
-            self.focus_attention(window, cx);
+            self.attention_focus_handle(cx).focus(window, cx);
         } else if let Some(id) = self
             .agents
             .panes
@@ -1015,7 +1060,7 @@ impl Chat {
                 ExplorerEvent::Dismissed => chat.close_cwd_explorer(window, cx),
             },
         );
-        explorer.read(cx).focus(window, cx);
+        explorer.read(cx).focus_handle(cx).focus(window, cx);
         self.cwd_explorer = Some((explorer, events));
         cx.notify();
     }
@@ -1135,8 +1180,44 @@ impl Chat {
         Arc::make_mut(&mut self.config).cwd = next.to_string_lossy().into_owned();
     }
 
+    fn message_index(&self, id: &str) -> Option<usize> {
+        self.message_indices.get(id).copied()
+    }
+
+    #[cfg(feature = "speak")]
+    fn invalidate_transcript_message(&mut self, id: &str) {
+        if let Some(index) = self.message_index(id) {
+            self.transcript.get_mut().invalidate(index);
+        }
+    }
+
+    fn index_message(&mut self, index: usize) {
+        self.message_indices
+            .entry(self.session.messages[index].id.clone())
+            .or_insert(index);
+    }
+
+    fn rebuild_message_indices(&mut self) {
+        self.message_indices.clear();
+        for index in 0..self.session.messages.len() {
+            self.index_message(index);
+        }
+        self.tool_index = tool_index::ToolIndex::new(&self.session.messages);
+    }
+
+    fn reset_transcript(&mut self) {
+        self.transcript.get_mut().reset();
+        self.rebuild_message_indices();
+    }
+
+    fn push_message(&mut self, message: Message) {
+        let index = self.session.messages.len();
+        self.session.messages.push(message);
+        self.index_message(index);
+    }
+
     fn push_text(&mut self, role: MessageRole, text: String) {
-        self.session.messages.push(text_message(
+        self.push_message(text_message(
             format!("msg-gui-{}", self.session.messages.len()),
             role,
             text,
@@ -1144,7 +1225,7 @@ impl Chat {
     }
 
     fn error(&mut self, error: String) {
-        self.session.messages.push(text_message(
+        self.push_message(text_message(
             format!("msg-err-gui-{}", self.session.messages.len()),
             MessageRole::Assistant,
             format!("Error: {error}"),
@@ -1236,21 +1317,10 @@ impl Render for Chat {
                 .as_ref()
                 .map(|worktree| format!("Worktree · {}", worktree.branch))
         });
-        let history_actions =
-            !self.is_agent_pane && self.session_store.is_some() && !self.is_busy();
-        let waiting = agent_loop::waiting_tool(self.turn.as_ref(), &self.session.messages);
-        let transcript = transcript::render(
-            &theme,
-            &self.session.messages,
-            &self.transcript_scroll,
-            &mut self.transcript_cache,
-            #[cfg(feature = "speak")]
-            &self.speech,
-            &cx.entity().downgrade(),
-            history_actions,
-            waiting,
-            self.turn.as_ref().and_then(Turn::streaming_message_id),
-        );
+        let transcript = self
+            .transcript_view
+            .clone()
+            .cached(div().flex_1().min_h_0().min_w_0().style().clone());
         let queue = self.render_queue(&theme, cx);
         let feedback = |footer: Div| {
             footer
@@ -1402,7 +1472,7 @@ impl Render for Chat {
                 if let Some(form) = &turn.question {
                     form.focus_first(window, cx);
                 } else if turn.approval.is_some() {
-                    chat.permission_focus.focus(window);
+                    chat.permission_focus.focus(window, cx);
                 } else {
                     return;
                 }
@@ -1429,7 +1499,7 @@ impl Render for Chat {
                             {
                                 this.right_panel.subagent_selection = Some(index);
                                 if this.right_panel.view == PanelView::Overview {
-                                    this.right_panel.subagent_focus.focus(window);
+                                    this.right_panel.subagent_focus.focus(window, cx);
                                     cx.notify();
                                 } else {
                                     this.show_panel(PanelView::Subagents, window, cx);
@@ -1440,7 +1510,7 @@ impl Render for Chat {
                     .on_action(cx.listener(|this, _: &ShowSubagentList, window, cx| {
                         if this.right_panel.subagent_focus.contains_focused(window, cx) {
                             this.right_panel.subagent_selection = None;
-                            this.right_panel.subagent_focus.focus(window);
+                            this.right_panel.subagent_focus.focus(window, cx);
                             cx.notify();
                         } else {
                             cx.propagate();

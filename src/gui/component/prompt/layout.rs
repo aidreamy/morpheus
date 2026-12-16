@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, ElementInputHandler, Entity, GlobalElementId,
@@ -14,21 +14,36 @@ pub(super) const LINE_HEIGHT: Pixels = px(22.);
 pub(super) struct Editor(pub(super) Entity<Prompt>);
 
 fn display_text(prompt: &Prompt) -> SharedString {
+    if let Some(previous) = prompt.layout.as_ref()
+        && previous.masked == prompt.masked()
+        && if previous.masked {
+            previous.text.len() == prompt.text.len()
+        } else {
+            previous.text.as_str() == prompt.text
+        }
+    {
+        return previous.text.clone();
+    }
     if prompt.masked() {
         // Password fields accept ASCII, so masking preserves byte offsets.
         "*".repeat(prompt.text.len()).into()
     } else {
-        prompt.text.clone().into()
+        SharedString::new(&prompt.text)
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Layout {
     pub(super) text: SharedString,
     pub(super) bounds: Bounds<Pixels>,
     pub(super) scroll: Pixels,
     caret: usize,
     height: Pixels,
-    lines: Vec<Line>,
+    lines: Rc<[Line]>,
+    style: TextStyle,
+    rem: Pixels,
+    scale: f32,
+    masked: bool,
 }
 
 struct Line {
@@ -81,6 +96,10 @@ impl Layout {
             scroll: px(0.),
             caret: 0,
             height: top.max(LINE_HEIGHT),
+            style: style.clone(),
+            rem: window.rem_size(),
+            scale: window.scale_factor(),
+            masked: false,
         }
     }
 
@@ -189,14 +208,6 @@ impl Layout {
     }
 }
 
-impl IntoElement for Editor {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Editor {
     type RequestLayoutState = TextStyle;
     type PrepaintState = Option<Layout>;
@@ -228,23 +239,34 @@ impl Element for Editor {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.min_size.height = LINE_HEIGHT.into();
-        let id = window.request_measured_layout(style, move |known, available, window, _| {
-            let width = known.width.unwrap_or(match available.width {
-                AvailableSpace::Definite(width) => width,
-                AvailableSpace::MinContent => px(1.),
-                AvailableSpace::MaxContent => window.viewport_size().width,
-            });
-            let bounds = Bounds::new(Point::default(), size(width, px(0.)));
-            let layout = Layout::shape(text.clone(), bounds, &measure_style, window);
-            let available_height = known.height.unwrap_or(match available.height {
-                AvailableSpace::Definite(height) => height,
-                AvailableSpace::MinContent | AvailableSpace::MaxContent => max_height,
-            });
-            Size {
-                width,
-                height: layout.height.min(max_height).min(available_height),
-            }
-        });
+        let viewport_width = window.viewport_size().width;
+        let measure_key = (
+            text.clone(),
+            measure_style.clone(),
+            viewport_width,
+            max_height,
+        );
+        let id = window.request_keyed_measured_layout(
+            style,
+            measure_key,
+            move |known, available, window, _| {
+                let width = known.width.unwrap_or(match available.width {
+                    AvailableSpace::Definite(width) => width,
+                    AvailableSpace::MinContent => px(1.),
+                    AvailableSpace::MaxContent => viewport_width,
+                });
+                let bounds = Bounds::new(Point::default(), size(width, px(0.)));
+                let layout = Layout::shape(text.clone(), bounds, &measure_style, window);
+                let available_height = known.height.unwrap_or(match available.height {
+                    AvailableSpace::Definite(height) => height,
+                    AvailableSpace::MinContent | AvailableSpace::MaxContent => max_height,
+                });
+                Size {
+                    width,
+                    height: layout.height.min(max_height).min(available_height),
+                }
+            },
+        );
         (id, text_style)
     }
 
@@ -259,9 +281,20 @@ impl Element for Editor {
     ) -> Self::PrepaintState {
         let prompt = self.0.read(cx);
         let text = display_text(prompt);
-        let mut layout = Layout::shape(text.clone(), bounds, style, window);
-        layout.caret = prompt.caret;
         let previous = prompt.layout.as_ref();
+        let mut layout = previous
+            .filter(|previous| {
+                previous.text == text
+                    && previous.bounds.size.width == bounds.size.width
+                    && previous.style == *style
+                    && previous.rem == window.rem_size()
+                    && previous.scale == window.scale_factor()
+            })
+            .cloned()
+            .unwrap_or_else(|| Layout::shape(text.clone(), bounds, style, window));
+        layout.bounds = bounds;
+        layout.caret = prompt.caret;
+        layout.masked = prompt.masked();
         let scroll = previous.map_or(px(0.), |layout| layout.scroll);
         let reveal = previous.is_none_or(|layout| {
             layout.text != text || layout.caret != prompt.caret || layout.bounds.size != bounds.size
@@ -304,7 +337,7 @@ impl Element for Editor {
                     window.paint_quad(fill(row, theme.selection));
                 }
             }
-            for line in &layout.lines {
+            for line in layout.lines.iter() {
                 let origin = layout.origin() + point(px(0.), line.top);
                 if origin.y < bounds.bottom()
                     && origin.y + line.shaped.size(LINE_HEIGHT).height > bounds.top()

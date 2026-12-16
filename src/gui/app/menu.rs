@@ -48,7 +48,7 @@ impl Desktop {
             selected: 0,
             previous_focus: window.focused(cx),
         });
-        self.menu.focus.focus(window);
+        self.menu.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -57,9 +57,9 @@ impl Desktop {
             return false;
         };
         if let Some(focus) = menu.previous_focus {
-            focus.focus(window);
+            focus.focus(window, cx);
         } else {
-            window.blur();
+            window.blur(cx);
         }
         cx.notify();
         true

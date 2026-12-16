@@ -129,8 +129,12 @@ impl Issues {
         view
     }
 
-    pub(crate) fn focus(&self, window: &mut Window) {
-        self.focus.focus(window);
+    pub(crate) fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
+        self.focus.clone()
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        self.focus_handle(cx).focus(window, cx);
     }
 
     fn mock_active(&self) -> bool {
@@ -258,7 +262,7 @@ impl Issues {
             Page::Review(selection, index, _) => Page::Evidence(selection, index),
         };
         self.change_page(page, cx);
-        self.focus(window);
+        self.focus(window, cx);
         true
     }
 
@@ -300,7 +304,7 @@ impl Issues {
             })
             .flatten();
         self.change_page(Page::Review(selection, index, Review::Checking), cx);
-        self.focus(window);
+        self.focus(window, cx);
 
         let Some(source) = source else {
             self.fail_review(
@@ -440,7 +444,7 @@ impl Issues {
         };
         let RowAction::Rule(practice) = row.action else {
             self.change_page(Page::Draft(selection), cx);
-            self.focus(window);
+            self.focus(window, cx);
             return;
         };
         let Some((expected_root, repository)) = self.rule_context() else {
@@ -461,7 +465,7 @@ impl Issues {
             id,
             abort: worker.abort_handle(),
         });
-        self.focus(window);
+        self.focus(window, cx);
         self.feedback = Some("Preparing rule preview…".into());
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
@@ -477,7 +481,7 @@ impl Issues {
                     match result {
                         Ok(Some(preview)) => {
                             this.change_page(Page::Rule(selection, preview), cx);
-                            this.focus(window);
+                            this.focus(window, cx);
                         }
                         Ok(None) => {
                             this.feedback = Some("This rule is already in AGENTS.md.".into())
@@ -520,7 +524,7 @@ impl Issues {
             id,
             abort: worker.abort_handle(),
         });
-        self.focus(window);
+        self.focus(window, cx);
         self.feedback = Some("Creating AGENTS.md…".into());
         cx.notify();
         cx.spawn(async move |view, cx| {

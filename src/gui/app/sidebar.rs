@@ -34,8 +34,11 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn focus_chat(&self, window: &mut Window, cx: &Context<Self>) {
-        self.chats[self.active].read(cx).focus_prompt(window, cx);
+    pub(crate) fn focus_chat(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chats[self.active]
+            .read(cx)
+            .prompt_focus_handle(cx)
+            .focus(window, cx);
     }
 
     pub(crate) fn show_sidebar(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
@@ -44,7 +47,7 @@ impl Desktop {
         let changed = !self.sidebar.visible || self.sidebar.mode != mode || closed_route;
         self.sidebar.mode = mode;
         self.sidebar.visible = true;
-        self.sidebar.focus_mode(window);
+        self.sidebar.focus_mode(window, cx);
         if !changed {
             return;
         }

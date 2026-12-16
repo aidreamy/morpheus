@@ -35,17 +35,7 @@ struct ActivityGlyph(AgentActivity);
 
 impl RenderOnce for ActivityGlyph {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let clock = Clock::state(self.0.label(), window, cx);
-        let frames = self.0.glyphs();
-        let elapsed = clock.read(cx).start.elapsed().as_millis();
-        let step = GLYPH_STEP.as_millis();
-        let frame = (elapsed / step % frames.len() as u128) as usize;
-        Clock::schedule(
-            &clock,
-            Duration::from_millis((step - elapsed % step) as u64),
-            cx,
-        );
-        div().w(px(12.)).child(frames[frame])
+        animation(self.0.label(), Motion::Glyph(self.0), window, cx)
     }
 }
 
@@ -54,32 +44,105 @@ pub(super) struct TailLogo(pub(super) TextEnd);
 
 impl RenderOnce for TailLogo {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let clock = Clock::state("aidreamy-shine", window, cx);
-        let theme = crate::theme::current(cx);
-        let rim = theme.canvas;
-        canvas(
-            move |bounds, window, cx| {
-                let (caret, line_height) = self.0.position()?;
-                if caret.x < bounds.left() || caret.x > bounds.right() {
-                    return None;
-                }
-                let edge = line_height.min(px(INLINE_LOGO_SIZE));
-                let origin = caret + point(px(INLINE_LOGO_GAP), (line_height - edge) / 2.);
-                let marker = Bounds::new(origin, size(edge, edge));
-                if !window.content_mask().bounds.intersects(&marker) {
-                    return None;
-                }
-                Clock::schedule(&clock, LOGO_FRAME, cx);
-                Some((marker, clock.read(cx).start.elapsed()))
-            },
-            move |_, anchor, window, _| {
-                if let Some((bounds, elapsed)) = anchor {
-                    paint_shine(bounds, elapsed, rim, window);
-                }
-            },
-        )
-        .absolute()
-        .inset_0()
+        let rim = crate::theme::current(cx).canvas;
+        div().absolute().inset_0().child(animation(
+            "aidreamy-shine",
+            Motion::Tail(self.0, rim),
+            window,
+            cx,
+        ))
+    }
+}
+
+fn animation(
+    key: &'static str,
+    motion: Motion,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Animation> {
+    let view = window.use_keyed_state(key, cx, |_, _| Animation {
+        start: Instant::now(),
+        pending: false,
+        motion: None,
+    });
+    view.update(cx, |view, _| view.motion = Some(motion));
+    view
+}
+
+enum Motion {
+    Glyph(AgentActivity),
+    Tail(TextEnd, Hsla),
+}
+
+struct Animation {
+    start: Instant,
+    pending: bool,
+    motion: Option<Motion>,
+}
+
+impl Render for Animation {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        let start = self.start;
+        match self.motion.as_ref().expect("mounted animation") {
+            Motion::Glyph(activity) => {
+                let frames = activity.glyphs();
+                let elapsed = start.elapsed().as_millis();
+                let step = GLYPH_STEP.as_millis();
+                let frame = (elapsed / step % frames.len() as u128) as usize;
+                self.schedule(Duration::from_millis((step - elapsed % step) as u64), cx);
+                div().w(px(12.)).child(frames[frame]).into_any_element()
+            }
+            Motion::Tail(end, rim) => {
+                let end = end.clone();
+                let rim = *rim;
+                canvas(
+                    move |bounds, window, cx| {
+                        let (caret, line_height) = end.position()?;
+                        if caret.x < bounds.left() || caret.x > bounds.right() {
+                            return None;
+                        }
+                        let edge = line_height.min(px(INLINE_LOGO_SIZE));
+                        let origin = caret + point(px(INLINE_LOGO_GAP), (line_height - edge) / 2.);
+                        let marker = Bounds::new(origin, size(edge, edge));
+                        if !window.content_mask().bounds.intersects(&marker) {
+                            return None;
+                        }
+                        schedule(&view, LOGO_FRAME, cx);
+                        Some((marker, start.elapsed()))
+                    },
+                    move |_, anchor, window, _| {
+                        if let Some((bounds, elapsed)) = anchor {
+                            paint_shine(bounds, elapsed, rim, window);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element()
+            }
+        }
+    }
+}
+
+fn schedule(view: &gpui::WeakEntity<Animation>, delay: Duration, cx: &mut App) {
+    let _ = view.update(cx, |view, cx| view.schedule(delay, cx));
+}
+
+impl Animation {
+    fn schedule(&mut self, delay: Duration, cx: &mut gpui::Context<Self>) {
+        if self.pending {
+            return;
+        }
+        self.pending = true;
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = view.update(cx, |view, cx| {
+                view.pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -98,7 +161,7 @@ fn paint_shine(bounds: Bounds<Pixels>, elapsed: Duration, rim: Hsla, window: &mu
 
     let glow_radius = radius * 0.40;
     let glow_size = size(glow_radius * 2., glow_radius * 2.);
-    window.paint_shadows(
+    window.paint_drop_shadows(
         Bounds::new(center - point(glow_radius, glow_radius), glow_size),
         Corners::all(glow_radius),
         &[BoxShadow {
@@ -106,6 +169,7 @@ fn paint_shine(bounds: Bounds<Pixels>, elapsed: Duration, rim: Hsla, window: &mu
             offset: point(px(0.), px(0.)),
             blur_radius: radius * 0.58,
             spread_radius: px(0.),
+            inset: false,
         }],
     );
     paint_contour(PathBuilder::stroke(radius * 0.055), &at, rim, window);
@@ -149,36 +213,5 @@ fn paint_contour(
     path.close();
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
-    }
-}
-
-struct Clock {
-    start: Instant,
-    pending: bool,
-}
-
-impl Clock {
-    fn state(key: &'static str, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        window.use_keyed_state(key, cx, |_, _| Self {
-            start: Instant::now(),
-            pending: false,
-        })
-    }
-
-    fn schedule(clock: &Entity<Self>, delay: Duration, cx: &mut App) {
-        if clock.read(cx).pending {
-            return;
-        }
-        clock.update(cx, |clock, cx| {
-            clock.pending = true;
-            cx.spawn(async move |clock, cx| {
-                cx.background_executor().timer(delay).await;
-                let _ = clock.update(cx, |clock, cx| {
-                    clock.pending = false;
-                    cx.notify();
-                });
-            })
-            .detach();
-        });
     }
 }

@@ -55,7 +55,7 @@ impl Render for Issues {
                     && let Some(step) = step
                 {
                     let mut offset = scroll.offset();
-                    offset.y = (offset.y + step).clamp(-scroll.max_offset().height, px(0.));
+                    offset.y = (offset.y + step).clamp(-scroll.max_offset().y, px(0.));
                     scroll.set_offset(offset);
                     cx.stop_propagation();
                     cx.notify();
@@ -157,7 +157,7 @@ impl Issues {
                 } else {
                     button(theme, "refresh", "Refresh")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.focus(window);
+                            this.focus(window, cx);
                             this.refresh(cx);
                         }))
                         .into_any_element()
@@ -275,7 +275,7 @@ impl Issues {
                 body.child(controls().child(
                     button(&theme, ("more-findings", index), "Show more").on_click(cx.listener(
                         move |this, _, window, cx| {
-                            this.focus(window);
+                            this.focus(window, cx);
                             this.row_limits[index] += ROWS_PER_PAGE;
                             cx.notify();
                         },
@@ -617,7 +617,7 @@ fn navigate(
 ) -> gpui::Stateful<Div> {
     button(theme, id, text).on_click(cx.listener(move |this, _, window, cx| {
         this.change_page(page(), cx);
-        this.focus(window);
+        this.focus(window, cx);
     }))
 }
 

@@ -70,10 +70,16 @@ impl Form {
         }
     }
 
-    pub(super) fn focus_first(&self, window: &mut Window, cx: &gpui::App) {
+    pub(super) fn first_focus(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
         self.focus_pending.set(false);
-        if let Some(field) = self.fields.first() {
-            field.read(cx).focus(window);
+        self.fields
+            .first()
+            .map(|field| field.read(cx).focus_handle(cx))
+    }
+
+    pub(super) fn focus_first(&self, window: &mut Window, cx: &mut gpui::App) {
+        if let Some(focus) = self.first_focus(cx) {
+            focus.focus(window, cx);
         }
     }
 
@@ -278,7 +284,7 @@ pub(super) fn render(
                             .and_then(|turn| turn.question.as_ref())
                             .filter(|form| form.id == id)
                         {
-                            form.fields[i].read(cx).focus(window);
+                            form.fields[i].read(cx).focus_handle(cx).focus(window, cx);
                         }
                     }))
                 }))

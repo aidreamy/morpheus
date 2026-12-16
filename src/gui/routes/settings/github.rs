@@ -197,7 +197,7 @@ impl AccountDialog {
                                 let Some(pending) = account.pending.as_mut() else {
                                     return;
                                 };
-                                dialog.focus.focus(window);
+                                dialog.focus.focus(window, cx);
                                 pending.cancelled = true;
                                 pending.code = None;
                                 pending.cancel.notify_one();
@@ -360,7 +360,7 @@ impl Settings {
         };
         let dialog = self.dialog.as_mut().expect("account editor");
         dialog.error = None;
-        dialog.focus.focus(window);
+        dialog.focus.focus(window, cx);
         let DialogBody::GitHubAccount(account) = &mut dialog.body else {
             unreachable!()
         };
@@ -419,7 +419,7 @@ impl Settings {
         if !matches!(event, AccountEvent::DeviceCode(_))
             && dialog.focus.contains_focused(window, cx)
         {
-            dialog.focus.focus(window);
+            dialog.focus.focus(window, cx);
         }
         match event {
             AccountEvent::DeviceCode(code) if !pending.cancelled => pending.code = Some(code),

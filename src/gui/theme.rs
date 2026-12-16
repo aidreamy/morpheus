@@ -12,7 +12,7 @@ const MENU_BORDER_BLEND: f32 = 0.25;
 const PROMPT_BORDER_BLEND: f32 = 0.20;
 const PROMPT_FOCUSED_BORDER_BLEND: f32 = 0.35;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Theme {
     pub(crate) canvas: Hsla,
     pub(crate) panel: Hsla,
@@ -40,7 +40,7 @@ pub(crate) struct Theme {
     pub(crate) syntax: SyntaxColors,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct PromptColors {
     pub(crate) fill: Hsla,
     border: Hsla,
@@ -57,7 +57,7 @@ impl PromptColors {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct MarkdownColors {
     pub(crate) heading: Hsla,
     pub(crate) link: Hsla,
@@ -69,7 +69,7 @@ pub(crate) struct MarkdownColors {
     pub(crate) table_header: Hsla,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct SyntaxColors {
     pub(crate) comment: Hsla,
     pub(crate) keyword: Hsla,

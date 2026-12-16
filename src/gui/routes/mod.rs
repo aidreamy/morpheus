@@ -32,7 +32,7 @@ pub(super) fn handle_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut App
     }
     let modifiers = event.keystroke.modifiers;
     if modifiers == Modifiers::none() {
-        window.focus_next();
+        window.focus_next(cx);
         cx.stop_propagation();
     } else if modifiers
         == (Modifiers {
@@ -40,7 +40,7 @@ pub(super) fn handle_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut App
             ..Modifiers::none()
         })
     {
-        window.focus_prev();
+        window.focus_prev(cx);
         cx.stop_propagation();
     }
 }

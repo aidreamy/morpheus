@@ -103,8 +103,12 @@ impl Settings {
         }
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &gpui::App) {
-        self.search.read(cx).focus(window);
+    pub(crate) fn focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
+        self.search.read(cx).focus_handle(cx)
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        self.focus_handle(cx).focus(window, cx);
     }
 
     fn set_category(&mut self, category: Category, cx: &mut Context<Self>) {
@@ -147,7 +151,7 @@ impl Settings {
                         (field.label, input)
                     })
                     .collect();
-                fields[0].1.read(cx).focus(window);
+                fields[0].1.read(cx).focus_handle(cx).focus(window, cx);
                 DialogBody::Fields(fields)
             }
             EditBody::Picker {
@@ -198,7 +202,7 @@ impl Settings {
                     },
                 )
                 .detach();
-                filter.read(cx).focus(window);
+                filter.read(cx).focus_handle(cx).focus(window, cx);
 
                 let loading = matches!(editor, Editor::Record(Collection::Models, _));
                 if loading {
@@ -213,11 +217,11 @@ impl Settings {
                 })
             }
             EditBody::GitHubAccount => {
-                focus.focus(window);
+                focus.focus(window, cx);
                 DialogBody::GitHubAccount(github::AccountDialog::new(window, cx))
             }
             EditBody::Confirm(message) => {
-                focus.focus(window);
+                focus.focus(window, cx);
                 DialogBody::Confirm(message)
             }
         };
@@ -334,7 +338,7 @@ impl Settings {
         if let Some(dialog) = self.dialog.take() {
             self.search.update(cx, |field, _| field.set_tab_focus(true));
             if let Some(focus) = dialog.return_focus {
-                focus.focus(window);
+                focus.focus(window, cx);
             } else {
                 self.focus(window, cx);
             }

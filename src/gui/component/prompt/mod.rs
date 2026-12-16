@@ -519,8 +519,12 @@ impl Prompt {
         self.field.as_ref().is_some_and(|field| !field.multiline) || self.model_draft.is_some()
     }
 
-    pub(crate) fn focus(&self, window: &mut Window) {
-        self.focus.focus(window);
+    pub(crate) fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     pub(crate) fn is_focused(&self, window: &Window) -> bool {
@@ -557,7 +561,7 @@ impl Prompt {
     }
 
     pub(crate) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus(window);
+        self.focus(window, cx);
         if !self.close_models() {
             let text = if self.mode() == Mode::Command {
                 ""
@@ -648,7 +652,7 @@ impl Prompt {
                 if args.is_empty() && command.input_hint.is_some() {
                     self.set_text(format!("{text} "), cx);
                     self.menu.dismiss(&self.text);
-                    self.focus(window);
+                    self.focus(window, cx);
                     return;
                 }
                 if self.menu.consumes_draft() {
@@ -735,7 +739,7 @@ impl Prompt {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
             .children(self.render_attachments(cx))
             .child(Editor(cx.entity()))
     }
@@ -988,13 +992,13 @@ impl Prompt {
             .gap(px(12.))
             .child(control("band-models", "/models").on_click(cx.listener(
                 |prompt, _, window, cx| {
-                    prompt.focus(window);
+                    prompt.focus(window, cx);
                     prompt.dispatch_command(Command::Models, String::new(), window, cx);
                 },
             )))
             .child(control("band-correct", "correct").on_click(cx.listener(
                 |prompt, _, window, cx| {
-                    prompt.focus(window);
+                    prompt.focus(window, cx);
                     cx.emit(CorrectRequested);
                 },
             )))
@@ -1059,7 +1063,7 @@ impl Render for Prompt {
                             .on_click(cx.listener(
                                 |prompt, _, window, cx| {
                                     prompt.cycle_mode_preview(cx);
-                                    prompt.focus(window);
+                                    prompt.focus(window, cx);
                                 },
                             )),
                         )
@@ -1089,21 +1093,25 @@ impl Render for Prompt {
             .when(searching, |prompt| {
                 prompt.child(self.render_models(window, cx))
             });
+        let cycle = cx.listener(|prompt, _, window, cx| {
+            prompt.cycle_mode_preview(cx);
+            prompt.focus(window, cx);
+        });
+        let preview = mode_preview::render(
+            self.eye_preview.clone(),
+            self.mode(),
+            window.viewport_size().width < px(640.),
+            window,
+            cx,
+            cycle,
+        );
         div()
             .flex()
             .items_end()
             .gap(px(8.))
             .min_h_0()
             .min_w_0()
-            .child(mode_preview::render(
-                self.eye_preview.clone(),
-                self.mode(),
-                window.viewport_size().width < px(640.),
-                cx.listener(|prompt, _, window, cx| {
-                    prompt.cycle_mode_preview(cx);
-                    prompt.focus(window);
-                }),
-            ))
+            .child(preview)
             .child(composer)
             .into_any_element()
     }

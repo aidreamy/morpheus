@@ -170,11 +170,10 @@ impl ReplyAttempt {
         if self.leading_text.is_empty() && self.leading_reasoning.is_empty() {
             return;
         }
-        let Some(Slot::Streaming(id)) = &self.slot else {
+        if !matches!(self.slot, Some(Slot::Streaming(_))) {
             return;
-        };
-        let id = id.clone();
-        let Some(index) = session.messages.iter().position(|m| m.id == id) else {
+        }
+        let Some(index) = self.message_index(session) else {
             return;
         };
         // Reasoning first: it stays contiguous and before the answer.
@@ -191,9 +190,8 @@ impl ReplyAttempt {
     /// Drop a retried partial whose replacement never arrived, restoring the
     /// old remove-on-reset semantics at the attempt's end.
     fn discard_retry(&mut self, session: &mut Session) {
-        if let Some(Slot::Retrying(id)) = &self.slot {
-            let id = id.clone();
-            if let Some(index) = session.messages.iter().position(|m| m.id == id) {
+        if matches!(self.slot, Some(Slot::Retrying(_))) {
+            if let Some(index) = self.message_index(session) {
                 session.messages.remove(index);
             }
             self.slot = None;
@@ -207,6 +205,19 @@ impl ReplyAttempt {
         self.leading_text.clear();
         self.leading_reasoning.clear();
         self.last_index = None;
+    }
+
+    /// Index of the current attempt, including a partial staged for retry.
+    pub fn message_index(&self, session: &Session) -> Option<usize> {
+        let id = self.message_id()?;
+        self.last_index
+            .filter(|&index| {
+                session
+                    .messages
+                    .get(index)
+                    .is_some_and(|message| message.id == id)
+            })
+            .or_else(|| session.messages.iter().position(|message| message.id == id))
     }
 
     /// The id of the message this attempt is targeting (streaming into, or a

@@ -15,8 +15,7 @@
 use std::{ops::Range, sync::Arc};
 
 use gpui::{
-    ClipboardEntry, Context, Div, Image, ImageFormat, ImageSource, MouseButton, ObjectFit, Pixels,
-    StyledImage as _, div, img, prelude::*, px,
+    ClipboardEntry, Context, Div, Image, ImageFormat, MouseButton, Pixels, div, prelude::*, px,
 };
 
 use super::Prompt;
@@ -58,7 +57,7 @@ impl Prompt {
         if self.accepts_images()
             && let Some(image) = item.entries().iter().find_map(|entry| match entry {
                 ClipboardEntry::Image(image) => Some(image),
-                ClipboardEntry::String(_) => None,
+                ClipboardEntry::String(_) | ClipboardEntry::ExternalPaths(_) => None,
             })
             && let Some(png) = clipboard_png(image)
         {
@@ -144,12 +143,9 @@ impl Prompt {
                     .border_color(theme.border)
                     .bg(theme.surface)
                     .overflow_hidden()
-                    .child(
-                        img(ImageSource::Image(attachment.preview.clone()))
-                            .object_fit(ObjectFit::Contain)
-                            .w_full()
-                            .h_full(),
-                    )
+                    .child(crate::component::image_preview::ImagePreview(
+                        attachment.preview.clone(),
+                    ))
                     .child(
                         div()
                             .id(("prompt-image-remove", index))

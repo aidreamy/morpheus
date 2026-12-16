@@ -1,7 +1,7 @@
 //! Agent panes owned by one desktop chat. External panes retain a live transport.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{
         Arc,
@@ -11,7 +11,7 @@ use std::{
 
 use gpui::{
     AnyView, App, AppContext as _, Context, Div, Entity, EntityId, EventEmitter, FocusHandle,
-    Render, ScrollHandle, Subscription, Window, div, prelude::*, px,
+    Render, Subscription, Window, div, prelude::*, px,
 };
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
@@ -354,18 +354,23 @@ impl AgentPane {
         }
     }
 
-    pub(super) fn focus(&self, window: &mut Window, cx: &App) {
+    pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self {
-            Self::Morpheus(chat) => chat.read(cx).focus_prompt(window, cx),
-            Self::External(pane) => pane.read(cx).prompt.read(cx).focus(window),
+            Self::Morpheus(chat) => chat.read(cx).prompt_focus_handle(cx),
+            Self::External(pane) => pane.read(cx).prompt.read(cx).focus_handle(cx),
         }
     }
 
-    pub(super) fn focus_attention(&self, window: &mut Window, cx: &App) {
-        match self {
-            Self::Morpheus(chat) => chat.read(cx).focus_attention(window, cx),
-            Self::External(pane) => pane.read(cx).permission_focus.focus(window),
-        }
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window, cx);
+    }
+
+    pub(super) fn focus_attention(&self, window: &mut Window, cx: &mut App) {
+        let focus = match self {
+            Self::Morpheus(chat) => chat.read(cx).attention_focus_handle(cx),
+            Self::External(pane) => pane.read(cx).permission_focus.clone(),
+        };
+        focus.focus(window, cx);
     }
 
     pub(super) fn stop(&self, cx: &mut App) {
@@ -446,7 +451,10 @@ pub(super) struct ExternalPane {
     manager: Option<Arc<morpheus::mcp_server::ManagerEndpoint>>,
     session_id: Option<String>,
     activity: Activity,
-    scroll: ScrollHandle,
+    activity_scroll: [transcript::Scroll; 3],
+    activity_layout: usize,
+    activity_dirty: BTreeSet<usize>,
+    stream_redraw: super::StreamRedraw,
     turn: Option<ExternalTurn>,
     queue: Queue,
     generation: usize,
@@ -513,7 +521,10 @@ impl ExternalPane {
             manager: None,
             session_id: None,
             activity: Activity::default(),
-            scroll: ScrollHandle::new(),
+            activity_scroll: std::array::from_fn(|_| transcript::Scroll::new()),
+            activity_layout: 0,
+            activity_dirty: BTreeSet::new(),
+            stream_redraw: super::StreamRedraw::default(),
             turn: None,
             queue: Queue::default(),
             generation: 0,
@@ -599,8 +610,9 @@ impl ExternalPane {
                     Ok(Ok(())) => {
                         activity.finish(false);
                         pane.activity = activity;
+                        pane.activity_dirty.clear();
                         pane.observation = observation;
-                        pane.scroll.scroll_to_bottom();
+                        pane.activity_scroll = std::array::from_fn(|_| transcript::Scroll::new());
                     }
                     Ok(Err(error)) => pane.result = Some(error),
                     Err(error) => pane.result = Some(error.to_string()),
@@ -839,7 +851,9 @@ impl ExternalPane {
                 .collect(),
         );
         self.result = None;
-        self.scroll.scroll_to_bottom();
+        for scroll in &self.activity_scroll {
+            scroll.scroll_to_bottom();
+        }
         self.generation += 1;
         let generation = self.generation;
         let stop = Arc::new(AtomicBool::new(false));
@@ -973,7 +987,6 @@ impl ExternalPane {
     }
 
     fn receive(&mut self, generation: usize, event: SubagentEvent, cx: &mut Context<Self>) {
-        let following = self.scroll.offset().y + self.scroll.max_offset().height <= px(24.);
         let Some(turn) = self
             .turn
             .as_mut()
@@ -1043,13 +1056,16 @@ impl ExternalPane {
                 };
                 let activity_changed = turn.activity != activity;
                 turn.activity = activity;
+                let previous_tail = self.activity.len().checked_sub(1);
                 let transcript_changed = self.activity.apply(event);
                 if !transcript_changed && !activity_changed {
                     return;
                 }
-                if transcript_changed && following {
-                    self.scroll.scroll_to_bottom();
+                if transcript_changed && let Some(previous_tail) = previous_tail {
+                    self.activity_dirty.insert(previous_tail);
                 }
+                self.stream_redraw.schedule(cx);
+                return;
             }
         }
         cx.notify();
@@ -1078,7 +1094,9 @@ impl ExternalPane {
             prompt.set_queueable(false, None, cx);
         });
         let resume_queue = !stopping && outcome.as_ref().is_ok_and(|outcome| !outcome.failed);
-        self.activity.finish(resume_queue);
+        self.activity.finish_rows(resume_queue, |row| {
+            self.activity_dirty.insert(row);
+        });
         match outcome {
             Ok(outcome) => {
                 if let Some(session_id) = outcome.session_id {
@@ -1093,7 +1111,11 @@ impl ExternalPane {
                     if !outcome.output.trim().is_empty()
                         && !self.activity.ends_with_message(&outcome.output)
                     {
+                        let previous_tail = self.activity.len().checked_sub(1);
                         self.activity.push_text(false, &outcome.output);
+                        if let Some(row) = previous_tail {
+                            self.activity_dirty.insert(row);
+                        }
                     }
                     if outcome.stop_reason != "end_turn" {
                         self.result = Some(outcome.stop_reason.replace('_', " "));
@@ -1162,12 +1184,13 @@ impl QueueOwner for ExternalPane {
         }
     }
 
-    fn focus_composer(&self, window: &mut Window, cx: &App) {
+    fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         self.shared_prompt
             .as_ref()
             .unwrap_or(&self.prompt)
             .read(cx)
-            .focus(window);
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     fn queue_busy(&self) -> bool {
@@ -1209,7 +1232,7 @@ impl Render for ExternalPane {
                     && pane.prompt.read(cx).is_focused(window)
                     && pane.needs_permission()
                 {
-                    pane.permission_focus.focus(window);
+                    pane.permission_focus.focus(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -1274,60 +1297,87 @@ impl Render for ExternalPane {
                                                     .as_ref()
                                                     .unwrap_or(&pane.prompt)
                                                     .read(cx)
-                                                    .focus(window);
+                                                    .focus_handle(cx)
+                                                    .focus(window, cx);
                                             }
                                         }))
                                 }),
                         ),
                     )
             });
+        let row_count = self.activity.len();
+        let streaming = self.turn.is_some();
+        // Compact streaming reserves room for the animated caret. Its
+        // narrower rows must not overwrite the other layouts' measurements.
+        let layout = if expanded { 2 } else { usize::from(streaming) };
+        if self.activity_layout != layout {
+            self.activity_scroll[layout].copy_anchor(&self.activity_scroll[self.activity_layout]);
+            self.activity_layout = layout;
+        }
+        let dirty = std::mem::take(&mut self.activity_dirty);
+        for scroll in &self.activity_scroll {
+            for &row in &dirty {
+                scroll.remeasure(row);
+            }
+            scroll.append_to(row_count);
+        }
+        let pane = cx.weak_entity();
+        let theme_copy = *theme;
+        let activity = self.activity_scroll[layout].render(
+            if expanded {
+                "transcript"
+            } else {
+                "agent-activity"
+            },
+            px(if expanded { super::CONTENT_PADDING } else { 0. }),
+            move |row, _, cx| {
+                pane.read_with(cx, |pane, _| {
+                    let gutter = if streaming && !expanded {
+                        turn_activity::INLINE_LOGO_GUTTER
+                    } else {
+                        px(0.)
+                    };
+                    let body = pane
+                        .activity
+                        .render_row(theme_copy, row, expanded, streaming);
+                    if expanded {
+                        transcript::transcript_row(theme_copy, row, body).into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .pr(gutter)
+                            .pt(if row == 0 { px(0.) } else { px(7.) })
+                            .child(body)
+                            .into_any_element()
+                    }
+                })
+                .unwrap_or_else(|_| div().into_any_element())
+            },
+        );
         if expanded {
-            return body
-                .child(transcript::frame(
-                    theme,
-                    &self.scroll,
-                    self.activity.render_chat(theme, true, self.turn.is_some()),
-                ))
-                .child(composer_frame(false, |footer| {
-                    footer
-                        .children(permission)
-                        .children(self.render_queue(theme, cx))
-                        .children(self.result.as_ref().map(|result| {
-                            div()
-                                .mb(px(8.))
-                                .text_size(px(12.))
-                                .text_color(theme.muted)
-                                .child(result.clone())
-                        }))
-                        .children((!split && self.turn.is_some()).then(|| {
-                            div().flex().justify_end().child(
-                                button(theme, "stop-external-agent", "Stop")
-                                    .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
-                            )
-                        }))
-                        .children((!split).then(|| self.prompt.clone()))
-                }));
+            return body.child(activity).child(composer_frame(false, |footer| {
+                footer
+                    .children(permission)
+                    .children(self.render_queue(theme, cx))
+                    .children(self.result.as_ref().map(|result| {
+                        div()
+                            .mb(px(8.))
+                            .text_size(px(12.))
+                            .text_color(theme.muted)
+                            .child(result.clone())
+                    }))
+                    .children((!split && self.turn.is_some()).then(|| {
+                        div().flex().justify_end().child(
+                            button(theme, "stop-external-agent", "Stop")
+                                .on_click(cx.listener(|pane, _, _, cx| pane.stop(cx))),
+                        )
+                    }))
+                    .children((!split).then(|| self.prompt.clone()))
+            }));
         }
         body.children(permission)
             .children(self.render_queue(theme, cx))
-            .child(
-                div()
-                    .id("agent-activity")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(7.))
-                            .when(self.turn.is_some(), |body| {
-                                body.pr(turn_activity::INLINE_LOGO_GUTTER)
-                            })
-                            .children(self.activity.render_chat(theme, false, self.turn.is_some())),
-                    ),
-            )
+            .child(activity)
             .children(
                 self.result
                     .clone()
@@ -1377,7 +1427,7 @@ impl Chat {
                 });
                 // Every open starts from a clean filter, like the TUI picker.
                 filter.update(cx, |field, cx| field.clear_field(cx));
-                filter.read(cx).focus(window);
+                filter.read(cx).focus_handle(cx).focus(window, cx);
             } else {
                 self.focus_prompt(window, cx);
             }
@@ -1885,7 +1935,7 @@ impl Chat {
             if super::right_panel::fits(window) {
                 self.focus_prompt(window, cx);
             } else {
-                self.right_panel.focus.focus(window);
+                self.right_panel.focus.focus(window, cx);
             }
         }
         cx.notify();

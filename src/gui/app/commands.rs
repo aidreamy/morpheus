@@ -289,24 +289,24 @@ impl Desktop {
             (Command::Undo, _) => self.open_undo(window, cx),
             (Command::Router, _) => {
                 let view = cx.new(Router::new);
-                view.read(cx).focus(window, cx);
+                view.read(cx).focus_handle(cx).focus(window, cx);
                 self.show_route("Model routing", view, window, cx);
             }
             (Command::Providers, _) => {
                 let view = cx.new(|cx| Providers::new(window, cx));
-                view.read(cx).focus(window, cx);
+                view.read(cx).focus_handle(cx).focus(window, cx);
                 self.show_route("Providers", view, window, cx);
             }
             (Command::Issues, _) => self.open_issues(window, cx),
             (Command::Settings, _) => {
                 let view = cx.new(Settings::new);
-                view.read(cx).focus(window, cx);
+                view.read(cx).focus_handle(cx).focus(window, cx);
                 self.show_route("Settings", view, window, cx);
             }
             (Command::Tools, _) => {
                 let cwd = chat.read(cx).cwd().to_owned();
                 let view = cx.new(|cx| Preferences::new(cwd, cx));
-                view.read(cx).focus(window);
+                view.read(cx).focus_handle(cx).focus(window, cx);
                 self.show_route("Tools", view, window, cx);
             }
             (Command::ToolCall, _) => {
@@ -562,7 +562,7 @@ impl Desktop {
         let mock = false;
         let chat = self.chats[self.active].clone();
         let view = cx.new(|cx| Issues::new(&chat, mock, cx));
-        view.read(cx).focus(window);
+        view.read(cx).focus_handle(cx).focus(window, cx);
         let event = cx.subscribe_in(&view, window, |desktop, view, event, window, cx| {
             if desktop
                 .route
@@ -574,7 +574,7 @@ impl Desktop {
             match event {
                 Navigate::Settings => {
                     let settings = cx.new(Settings::integrations);
-                    settings.read(cx).focus(window, cx);
+                    settings.read(cx).focus_handle(cx).focus(window, cx);
                     desktop.show_route("Settings", settings, window, cx);
                 }
                 Navigate::Send { human_approved } => {
@@ -639,7 +639,10 @@ impl Desktop {
         if self.route.take().is_none() {
             return false;
         }
-        self.chats[self.active].read(cx).focus_prompt(window, cx);
+        self.chats[self.active]
+            .read(cx)
+            .prompt_focus_handle(cx)
+            .focus(window, cx);
         cx.notify();
         true
     }
@@ -683,7 +686,7 @@ impl Desktop {
                     .or_else(|| window.focused(cx))
             })
             .flatten();
-        view.read(cx).focus(window, cx);
+        view.read(cx).focus_handle(cx).focus(window, cx);
         self.dialog = Some(ActiveDialog {
             view: view.clone(),
             _confirmed: confirmed,
@@ -868,9 +871,12 @@ impl Desktop {
             return false;
         };
         if let Some(focus) = dialog.return_focus {
-            focus.focus(window);
+            focus.focus(window, cx);
         } else {
-            self.chats[self.active].read(cx).focus_prompt(window, cx);
+            self.chats[self.active]
+                .read(cx)
+                .prompt_focus_handle(cx)
+                .focus(window, cx);
         }
         cx.notify();
         true

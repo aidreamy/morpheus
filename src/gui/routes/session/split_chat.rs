@@ -305,7 +305,7 @@ impl Chat {
             pane.probe_commands(cx);
         }
         self.agents.chat.reveal(agent);
-        self.prompt.read(cx).focus(window);
+        self.prompt.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 

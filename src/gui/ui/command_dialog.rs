@@ -546,13 +546,13 @@ impl CommandDialog {
         cx.notify();
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &App) {
+    pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
         if let Body::Rename(field) = &self.body {
-            field.read(cx).focus(window);
+            field.read(cx).focus_handle(cx)
         } else if let Some(search) = &self.search {
-            search.read(cx).focus(window);
+            search.read(cx).focus_handle(cx)
         } else {
-            self.focus.focus(window);
+            self.focus.clone()
         }
     }
 
@@ -836,7 +836,7 @@ impl Render for CommandDialog {
                         {
                             let mut offset = dialog.scroll.offset();
                             offset.y =
-                                (offset.y + step).clamp(-dialog.scroll.max_offset().height, px(0.));
+                                (offset.y + step).clamp(-dialog.scroll.max_offset().y, px(0.));
                             dialog.scroll.set_offset(offset);
                             cx.stop_propagation();
                             cx.notify();

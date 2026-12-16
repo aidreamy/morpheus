@@ -45,7 +45,7 @@ impl Desktop {
             anchor,
             previous_focus,
         ));
-        self.explorer_menu_focus.focus(window);
+        self.explorer_menu_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -65,7 +65,7 @@ impl Desktop {
     ) -> Option<ExplorerMenu> {
         let menu = self.explorer_menu.take()?;
         if let Some(focus) = &menu.previous_focus {
-            focus.focus(window);
+            focus.focus(window, cx);
         } else {
             self.focus_chat(window, cx);
         }

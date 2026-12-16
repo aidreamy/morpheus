@@ -1,78 +1,80 @@
-use gpui::{ClipboardItem, Context, Div, SharedString, div, prelude::*, px};
-use morpheus::types::{Message, ToolPart};
+use gpui::{
+    ClipboardItem, Context, Div, ListSizingBehavior, SharedString, div, prelude::*, px,
+    uniform_list,
+};
 
-use super::{Chat, tools};
+use super::Chat;
 use crate::{theme::Theme, ui::button};
 
 use super::super::tool_render;
 
-fn runs(messages: &[Message]) -> impl DoubleEndedIterator<Item = (&str, &ToolPart)> {
-    tools(messages).filter(|(_, part)| tool_render::is_bash(&part.tool))
-}
-
-fn selected_run<'a>(
-    messages: &'a [Message],
-    selection: Option<&str>,
-) -> Option<(&'a str, &'a ToolPart)> {
-    selection
-        .and_then(|selection| runs(messages).find(|(id, _)| *id == selection))
-        .or_else(|| runs(messages).next())
-}
-
 pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div {
     let state = &chat.right_panel;
-    let selected = selected_run(
-        &chat.session.messages,
+    let selected = chat.tool_index.selected_bash(
         state
             .bash_selection
             .as_deref()
             .filter(|_| state.bash_history),
+        &chat.session.messages,
     );
     let history = state.bash_history;
-    let waiting =
-        super::super::agent_loop::waiting_tool(chat.turn.as_ref(), &chat.session.messages);
-    let commands = div()
-        .id("bash-history-commands")
-        .max_h(px(210.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap(px(3.))
-        .when(history, |list| {
-            list.children(runs(&chat.session.messages).rev().map(|(id, part)| {
-                let id = id.to_owned();
-                let command = part.input["command"].as_str().unwrap_or("Bash");
-                div()
-                    .id(SharedString::from(format!("bash-run-{id}")))
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .rounded(px(5.))
-                    .p(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(
-                        selected.is_some_and(|(selected, _)| selected == id),
-                        |row| row.bg(theme.selected),
-                    )
-                    .hover({
-                        let hover = theme.hover;
-                        move |style| style.bg(hover)
+    let waiting = chat.waiting_tool();
+    let commands = history.then(|| {
+        let chat_view = cx.weak_entity();
+        let selected = selected.map(|(id, _)| id.to_owned());
+        let theme = *theme;
+        uniform_list(
+            "bash-history-commands",
+            chat.tool_index.bash_count(),
+            move |range, _, cx| {
+                chat_view
+                    .read_with(cx, |chat, _| {
+                        let waiting = chat.waiting_tool();
+                        range
+                            .map(|row| {
+                                let (id, part) =
+                                    chat.tool_index.bash_at(row, &chat.session.messages);
+                                let command = part.input["command"].as_str().unwrap_or("Bash");
+                                let view = chat_view.clone();
+                                let id = id.to_owned();
+                                div().pb(px(3.)).child(
+                                    div()
+                                        .id(("bash-run", row))
+                                        .tab_index(0)
+                                        .cursor_pointer()
+                                        .rounded(px(5.))
+                                        .p(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .when(selected.as_deref() == Some(id.as_str()), |row| {
+                                            row.bg(theme.selected)
+                                        })
+                                        .hover(move |style| style.bg(theme.hover))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .child(command.to_owned()),
+                                        )
+                                        .child(tool_render::card_status(&theme, part, waiting))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = view.update(cx, |chat, cx| {
+                                                chat.right_panel.bash_selection = Some(id.clone());
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            })
+                            .collect()
                     })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .child(command.to_owned()),
-                    )
-                    .child(tool_render::card_status(theme, part, waiting))
-                    .on_click(cx.listener(move |chat, _, _, cx| {
-                        chat.right_panel.bash_selection = Some(id.clone());
-                        cx.notify();
-                    }))
-            }))
-        });
+                    .unwrap_or_default()
+            },
+        )
+        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .max_h(px(210.))
+    });
 
     div()
         .flex()
@@ -92,7 +94,7 @@ pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div 
                         }))
                 })),
         )
-        .when(history, |section| section.child(commands))
+        .children(commands)
         .children(selected.map(|(id, part)| {
             let command = part.input["command"].as_str().map(str::to_owned);
             let output = tool_render::bash_output(part);
@@ -145,20 +147,19 @@ mod tests {
                 None,
             );
         }
+        let index = super::super::super::tool_index::ToolIndex::new(&messages);
         assert_eq!(
-            selected_run(&messages, None).unwrap().1.input["command"],
+            index.selected_bash(None, &messages).unwrap().1.input["command"],
             "third"
         );
         assert_eq!(
-            selected_run(&messages, Some(&messages[0].id))
+            index
+                .selected_bash(Some(&messages[0].id), &messages)
                 .unwrap()
                 .1
                 .input["command"],
             "first"
         );
-        assert_eq!(
-            runs(&messages).rev().next().unwrap().1.input["command"],
-            "first"
-        );
+        assert_eq!(index.bash_at(0, &messages).1.input["command"], "first");
     }
 }

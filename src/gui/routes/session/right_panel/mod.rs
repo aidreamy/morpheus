@@ -12,12 +12,11 @@ pub(super) use types::RightPanelState;
 pub(crate) use types::View;
 
 use gpui::{Context, Div, Pixels, Stateful, Window, div, prelude::*, px};
-use morpheus::{
-    harness::agent_coworkers::{self, TaskStatus},
-    types::{Message, Part, ToolPart},
-};
+use morpheus::harness::agent_coworkers::{self, TaskStatus};
 
-use super::{Chat, tool_render};
+use super::Chat;
+#[cfg(test)]
+use super::tool_render;
 use crate::{
     theme::Theme,
     ui::{
@@ -30,27 +29,15 @@ pub(super) fn fits(window: &Window) -> bool {
     window.viewport_size().width >= px(800.)
 }
 
-fn tools(messages: &[Message]) -> impl DoubleEndedIterator<Item = (&str, &ToolPart)> {
-    messages.iter().rev().flat_map(|message| {
-        message.parts.iter().rev().filter_map(|part| match part {
-            Part::Tool(part) => Some((message.id.as_str(), part)),
-            _ => None,
-        })
-    })
-}
-
-fn latest_todo(messages: &[Message]) -> Option<&ToolPart> {
-    tools(messages).find_map(|(_, part)| {
-        (part.tool == tool_render::TODO && todo::is_snapshot(part)).then_some(part)
-    })
-}
-
 pub(super) fn has_content(chat: &Chat) -> bool {
     !chat.agents.panes.is_empty()
         || chat.agents.picking
         || chat.subagents.has_entries()
-        || tools(&chat.session.messages).any(|(_, part)| tool_render::is_bash(&part.tool))
-        || latest_todo(&chat.session.messages).is_some()
+        || chat.tool_index.has_bash()
+        || chat
+            .tool_index
+            .latest_todo(&chat.session.messages)
+            .is_some()
 }
 
 fn heading(theme: &Theme, title: &'static str, node: Div) -> Div {
@@ -80,10 +67,8 @@ pub(super) fn render(
     let expose_chat = narrow && chat.agents.chat.drag_source(cx).is_some();
     let width = Side::Right.clamp_width(state.width, window);
     let overview = view == View::Overview;
-    let latest = latest_todo(&chat.session.messages);
-    let show_bash = view == View::Bash
-        || (overview
-            && tools(&chat.session.messages).any(|(_, part)| tool_render::is_bash(&part.tool)));
+    let latest = chat.tool_index.latest_todo(&chat.session.messages);
+    let show_bash = view == View::Bash || (overview && chat.tool_index.has_bash());
     let show_subagents = view == View::Subagents || (overview && chat.subagents.has_entries());
     let mut body = div().flex().flex_col().gap(px(14.)).p(px(10.));
     if overview {
@@ -272,12 +257,19 @@ mod tests {
                 json!({}),
                 Some(id.into()),
             );
-            let part = tool_render::running(&mut messages, Some(id), None).unwrap();
+            let morpheus::types::Part::Tool(part) = &mut messages.last_mut().unwrap().parts[0]
+            else {
+                unreachable!();
+            };
             part.output = Some(output.to_string());
             part.status = ToolStatus::Completed;
         }
         assert_eq!(
-            latest_todo(&messages).unwrap().tool_call_id.as_deref(),
+            super::super::tool_index::ToolIndex::new(&messages)
+                .latest_todo(&messages)
+                .unwrap()
+                .tool_call_id
+                .as_deref(),
             Some("empty")
         );
     }

@@ -52,7 +52,7 @@ impl Desktop {
         setup.native_transport.apply();
         let config = Arc::new(AgentConfig::initialize(&setup, &cwd.to_string_lossy()));
         let chat = cx.new(|cx| Chat::new(config.clone(), cx));
-        chat.read(cx).focus_prompt(window, cx);
+        chat.read(cx).prompt_focus_handle(cx).focus(window, cx);
         let subscriptions = Self::watch_chat(&chat, cx);
         let branch_refresh = cx.spawn(async |desktop, cx| {
             loop {
@@ -182,7 +182,10 @@ impl Desktop {
         self.dialog = None;
         self.explorer_menu = None;
         self.tab_scroll.scroll_to_item(index);
-        self.chats[index].read(cx).focus_prompt(window, cx);
+        self.chats[index]
+            .read(cx)
+            .prompt_focus_handle(cx)
+            .focus(window, cx);
         self.refresh_sidebar(true, cx);
         cx.notify();
     }

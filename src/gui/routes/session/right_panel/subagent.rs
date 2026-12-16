@@ -258,7 +258,7 @@ impl Subagents {
                     button(theme, "subagent-back", "Back to list").on_click(cx.listener(
                         |chat, _, window, cx| {
                             chat.right_panel.subagent_selection = None;
-                            chat.right_panel.subagent_focus.focus(window);
+                            chat.right_panel.subagent_focus.focus(window, cx);
                             cx.notify();
                         },
                     )),
@@ -309,7 +309,7 @@ impl Subagents {
                     ))
                     .on_click(cx.listener(move |chat, _, window, cx| {
                         chat.right_panel.subagent_selection = Some(index);
-                        chat.right_panel.subagent_focus.focus(window);
+                        chat.right_panel.subagent_focus.focus(window, cx);
                         cx.notify();
                     }))
             }))
@@ -369,18 +369,34 @@ impl Activity {
     }
 
     pub(in crate::routes::session) fn finish(&mut self, completed: bool) {
-        for block in &mut self.blocks {
+        self.finish_rows(completed, |_| {});
+    }
+
+    pub(in crate::routes::session) fn finish_rows(
+        &mut self,
+        completed: bool,
+        mut changed: impl FnMut(usize),
+    ) {
+        for (index, block) in self.blocks.iter_mut().enumerate() {
             if let Block::Reply(reply) = block {
+                let mut dirty = false;
                 for entry in &mut reply.timeline {
                     if let SubagentTimelineEntry::Tool(call) = entry {
                         call.status = match call.status {
-                            ToolCallStatus::InProgress if completed => ToolCallStatus::Completed,
+                            ToolCallStatus::InProgress if completed => {
+                                dirty = true;
+                                ToolCallStatus::Completed
+                            }
                             ToolCallStatus::Pending | ToolCallStatus::InProgress => {
+                                dirty = true;
                                 ToolCallStatus::Failed
                             }
                             status => status,
                         };
                     }
+                }
+                if dirty {
+                    changed(index);
                 }
             }
         }
@@ -398,13 +414,8 @@ impl Activity {
         self.render_blocks(theme, false, false)
     }
 
-    pub(in crate::routes::session) fn render_chat(
-        &self,
-        theme: &Theme,
-        expanded: bool,
-        streaming: bool,
-    ) -> impl Iterator<Item = Stateful<Div>> + '_ {
-        self.render_blocks(theme, expanded, streaming)
+    pub(in crate::routes::session) fn len(&self) -> usize {
+        self.blocks.len()
     }
 
     fn render_blocks(
@@ -414,23 +425,37 @@ impl Activity {
         streaming: bool,
     ) -> impl Iterator<Item = Stateful<Div>> + '_ {
         let theme = *theme;
-        self.blocks.iter().enumerate().map(move |(index, block)| {
-            let live_block = streaming && index + 1 == self.blocks.len();
-            div().id(("agent-block", index)).child(match block {
-                Block::Prompt { text, images } if expanded => {
-                    transcript::sent(&theme, text.clone(), images)
-                }
-                Block::Prompt { text, images } => div()
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .pl(px(8.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(!text.is_empty(), |line| line.child(text.clone()))
-                    .when(!images.is_empty(), |line| {
-                        line.child(transcript::image_row(&theme, images))
-                    }),
-                Block::Reply(reply) => div().flex().flex_col().gap(px(8.)).children(
-                    reply.timeline.iter().enumerate().map(|(index, entry)| {
+        (0..self.len()).map(move |index| self.render_row(theme, index, expanded, streaming))
+    }
+
+    pub(in crate::routes::session) fn render_row(
+        &self,
+        theme: Theme,
+        index: usize,
+        expanded: bool,
+        streaming: bool,
+    ) -> Stateful<Div> {
+        let block = &self.blocks[index];
+        let live_block = streaming && index + 1 == self.blocks.len();
+        div().id(("agent-block", index)).child(match block {
+            Block::Prompt { text, images } if expanded => {
+                transcript::sent(&theme, text.clone(), images)
+            }
+            Block::Prompt { text, images } => div()
+                .border_l_1()
+                .border_color(theme.border)
+                .pl(px(8.))
+                .font_weight(FontWeight::MEDIUM)
+                .when(!text.is_empty(), |line| line.child(text.clone()))
+                .when(!images.is_empty(), |line| {
+                    line.child(transcript::image_row(&theme, images))
+                }),
+            Block::Reply(reply) => {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(reply.timeline.iter().enumerate().map(|(index, entry)| {
                         let id = match entry {
                             SubagentTimelineEntry::Tool(call) => ElementId::Name(
                                 SharedString::from(format!("agent-tool-{}", call.id)),
@@ -439,9 +464,8 @@ impl Activity {
                         };
                         let live_entry = live_block && index + 1 == reply.timeline.len();
                         div().id(id).child(render_entry(&theme, entry, live_entry))
-                    }),
-                ),
-            })
+                    }))
+            }
         })
     }
 }
@@ -501,14 +525,13 @@ impl Entry {
 }
 
 fn render_entry(theme: &Theme, entry: &SubagentTimelineEntry, streaming: bool) -> Div {
+    let markdown = |text: &str| transcript::streaming_markdown(theme, text, streaming);
     match entry {
         SubagentTimelineEntry::Tool(call) => render_tool(theme, call),
-        SubagentTimelineEntry::Message { text } => {
-            div().child(transcript::streaming_markdown(theme, text, streaming))
+        SubagentTimelineEntry::Message { text } => div().child(markdown(text)),
+        SubagentTimelineEntry::Thought { text } => {
+            div().text_color(theme.muted).child(markdown(text))
         }
-        SubagentTimelineEntry::Thought { text } => div()
-            .text_color(theme.muted)
-            .child(transcript::streaming_markdown(theme, text, streaming)),
         SubagentTimelineEntry::Plan { entries } => div().children(
             entries
                 .iter()

@@ -41,9 +41,10 @@ pub enum SpeechButton {
 
 /// A finalized answer that can carry audio, tied to its transcript message.
 ///
-/// `slot` is the message index in the session, so the controls follow the
-/// answer while the transcript scrolls. `closure_id` is the context closure
-/// whose stored `audio` link belongs here; it is `None` for an answer the
+/// `slot` is the answer's stable identifier in its transcript: the message
+/// index in the chat, the turn stamp of a `/agents` pane report. The controls
+/// follow the answer while the transcript scrolls. `closure_id` is the turn
+/// closure whose audio file belongs here; it is `None` for an answer the
 /// context no longer carries (for example a loop that ended on a tool call).
 #[derive(Debug, Clone)]
 pub struct VoiceTarget {
@@ -195,6 +196,12 @@ impl SpeechState {
 
     pub const fn set_auto_generate(&mut self, auto_generate: bool) {
         self.auto_generate = auto_generate;
+    }
+
+    /// The answers the controls currently point at.
+    #[must_use]
+    pub fn targets(&self) -> &[VoiceTarget] {
+        &self.targets
     }
 
     /// Point the controls at `session_id`'s answers. Answers without text are
@@ -634,6 +641,18 @@ impl SpeechState {
             SpeechButton::Speak => self.speak(slot, store),
             SpeechButton::Pause => self.toggle_pause(),
             SpeechButton::Rewind => self.rewind(),
+        }
+    }
+
+    /// Stop any playback, leaving the targets and a pending synthesis alone.
+    /// Used when another pane starts speaking: the chat plays one clip at a
+    /// time, and panes keep that same rule.
+    pub fn stop_playback(&mut self) {
+        #[cfg(feature = "speak")]
+        {
+            self.active = None;
+            self.prepared = None;
+            self.bass = None;
         }
     }
 

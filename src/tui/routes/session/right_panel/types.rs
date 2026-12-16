@@ -298,7 +298,8 @@ pub(crate) fn activity_lines(
     let mut out = Vec::new();
     for (index, entry) in activity.timeline.iter().enumerate() {
         match entry {
-            SubagentTimelineEntry::Message { text } => {
+            SubagentTimelineEntry::Message { text }
+            | SubagentTimelineEntry::Report { text, .. } => {
                 // The severity header is consumed metadata, never displayed:
                 // the FINAL report streams through this timeline and its
                 // first line is `<!-- severity: ... -->` (mandatory since
@@ -7603,7 +7604,7 @@ mod tests {
         closed.apply(&SubagentEvent::Message {
             text: "working final report".into(),
         });
-        closed.close_turn("working final report", AgentCoworkerTurnEnd::EndTurn);
+        closed.close_turn("working final report", AgentCoworkerTurnEnd::EndTurn, 4);
         state.finish_agents_pane(1, &closed, false);
         let mirror = state
             .pty_sessions
@@ -7617,8 +7618,9 @@ mod tests {
         assert_eq!(mirror.output, "", "the mirror never writes a report body");
         assert_eq!(
             mirror.subagent_activity.timeline.last(),
-            Some(&SubagentTimelineEntry::Message {
-                text: "working final report".to_string()
+            Some(&SubagentTimelineEntry::Report {
+                text: "working final report".to_string(),
+                turn: 4,
             }),
             "the report is the timeline's LAST entry"
         );
@@ -7674,7 +7676,7 @@ mod tests {
         activity.apply(&SubagentEvent::Message {
             text: "primeira resposta.".into(),
         });
-        activity.close_turn("primeira resposta.", AgentCoworkerTurnEnd::EndTurn);
+        activity.close_turn("primeira resposta.", AgentCoworkerTurnEnd::EndTurn, 1);
         state.sync_agents_pane(0, &activity, true, None);
 
         // Turn 2: the pane echoes the NEW input (fresh entry), streams its
@@ -7684,7 +7686,7 @@ mod tests {
         activity.apply(&SubagentEvent::Message {
             text: "segunda resposta.".into(),
         });
-        activity.close_turn("segunda resposta.", AgentCoworkerTurnEnd::EndTurn);
+        activity.close_turn("segunda resposta.", AgentCoworkerTurnEnd::EndTurn, 2);
         state.finish_agents_pane(0, &activity, false);
 
         let mirror = state
@@ -7700,6 +7702,7 @@ mod tests {
             .iter()
             .map(|entry| match entry {
                 SubagentTimelineEntry::Message { text }
+                | SubagentTimelineEntry::Report { text, .. }
                 | SubagentTimelineEntry::UserMessage { text }
                 | SubagentTimelineEntry::AgentMessage { text } => text.clone(),
                 other => panic!("expected a text entry, got {other:?}"),

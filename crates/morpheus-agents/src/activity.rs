@@ -35,6 +35,11 @@ use crate::turn_end::AgentCoworkerTurnEnd;
 pub enum SubagentTimelineEntry {
     /// A chunk (or run) of the sub-agent's message text.
     Message { text: String },
+    /// The turn's terminal report (completed or partial turn), carrying the
+    /// turn stamp so a render surface can tie that report's audio controls
+    /// to this entry while it stays in the timeline. Failed turns keep the
+    /// plain `Message` entry: there is no answer to speak.
+    Report { text: String, turn: u64 },
     /// The sub-agent's thinking (rendered dimmed).
     Thought { text: String },
     /// A chunk (or run) of the USER's own message - history replay only
@@ -588,6 +593,7 @@ impl SubagentActivity {
     fn clamp_entry_text(entry: &mut SubagentTimelineEntry) {
         match entry {
             SubagentTimelineEntry::Message { text }
+            | SubagentTimelineEntry::Report { text, .. }
             | SubagentTimelineEntry::Thought { text }
             | SubagentTimelineEntry::UserMessage { text }
             | SubagentTimelineEntry::AgentMessage { text } => {
@@ -673,33 +679,41 @@ impl SubagentActivity {
     /// The appended entry is bounded like every timeline text entry (a
     /// single chunk may itself exceed the cap - see
     /// [`bounded_tail`]/`SUBAGENT_TEXT_ENTRY_BYTES`).
-    pub fn close_turn(&mut self, output: &str, end: AgentCoworkerTurnEnd) {
+    pub fn close_turn(&mut self, output: &str, end: AgentCoworkerTurnEnd, turn: u64) {
         let failed = end.is_failure();
         self.seal(!failed, Some(output));
+        // A failure is not an answer to speak: its harness error stays a
+        // plain `Message` entry (the same shape it always had).
+        if failed {
+            let marker = if end.is_marked() {
+                format!("\n\n[turn {}] {output}", end.as_str())
+            } else {
+                output.to_string()
+            };
+            self.apply(&SubagentEvent::Message { text: marker });
+            return;
+        }
         // A `partial` report is NOT a failure (its text already streamed and
         // must dedupe above) but it IS marked: the reader has to be able to
         // tell "the pane finished" from "the pane was cut off and this is
         // what it had". `end_turn` stays bare - the normal case carries no
         // noise.
         //
-        // After `seal` dropped the streamed copy, the marked report lands as
-        // its OWN archival entry - never through the live coalescer, which
-        // would append it to a preceding `Message` tail (an earlier turn's
-        // answer). The marker is preserved verbatim; only the report body is
-        // truncated to the entry budget it leaves available.
-        if end == AgentCoworkerTurnEnd::Partial {
+        // After `seal` dropped the streamed copy, the report lands as its
+        // OWN archival `Report` entry - never through the live coalescer,
+        // which would append it to a preceding `Message` tail (an earlier
+        // turn's answer). The marker is preserved verbatim; only the report
+        // body is truncated to the entry budget it leaves available.
+        let text = if end == AgentCoworkerTurnEnd::Partial {
             let marker = format!("\n\n[turn {}] ", end.as_str());
             let budget = SUBAGENT_TEXT_ENTRY_BYTES.saturating_sub(marker.len());
-            let text = format!("{marker}{}", bounded_tail(output, budget));
-            self.push_entry(SubagentTimelineEntry::Message { text });
-            return;
-        }
-        let marker = if end.is_marked() {
+            format!("{marker}{}", bounded_tail(output, budget))
+        } else if end.is_marked() {
             format!("\n\n[turn {}] {output}", end.as_str())
         } else {
-            output.to_string()
+            bounded_tail(output, SUBAGENT_TEXT_ENTRY_BYTES)
         };
-        self.apply(&SubagentEvent::Message { text: marker });
+        self.push_entry(SubagentTimelineEntry::Report { text, turn });
     }
 }
 
@@ -776,7 +790,7 @@ mod tests {
         activity.apply(&SubagentEvent::Message {
             text: "the partial report".to_string(),
         });
-        activity.close_turn("the partial report", AgentCoworkerTurnEnd::Partial);
+        activity.close_turn("the partial report", AgentCoworkerTurnEnd::Partial, 7);
         assert_eq!(activity.timeline.len(), 3);
         assert!(matches!(
             &activity.timeline[1],
@@ -784,8 +798,8 @@ mod tests {
         ));
         assert!(matches!(
             &activity.timeline[2],
-            SubagentTimelineEntry::Message { text }
-                if text == "\n\n[turn partial] the partial report"
+            SubagentTimelineEntry::Report { text, turn }
+                if text == "\n\n[turn partial] the partial report" && *turn == 7
         ));
 
         // Error: a failure keeps every entry (no dedupe) and seals the
@@ -793,7 +807,7 @@ mod tests {
         let mut activity = SubagentActivity::default();
         activity.open_turn_input("do the work", true);
         activity.apply(&tool_call_event("c1", "Reading a"));
-        activity.close_turn("the harness error", AgentCoworkerTurnEnd::Error);
+        activity.close_turn("the harness error", AgentCoworkerTurnEnd::Error, 8);
         assert_eq!(activity.timeline.len(), 3);
         assert!(matches!(
             &activity.timeline[1],
@@ -808,10 +822,10 @@ mod tests {
         // A clean end_turn appends the report bare (no marker).
         let mut activity = SubagentActivity::default();
         activity.open_turn_input("do the work", true);
-        activity.close_turn("the report", AgentCoworkerTurnEnd::EndTurn);
+        activity.close_turn("the report", AgentCoworkerTurnEnd::EndTurn, 9);
         assert!(matches!(
             activity.timeline.last(),
-            Some(SubagentTimelineEntry::Message { text }) if text == "the report"
+            Some(SubagentTimelineEntry::Report { text, turn }) if text == "the report" && *turn == 9
         ));
     }
 
@@ -823,7 +837,7 @@ mod tests {
         activity.apply(&SubagentEvent::Message {
             text: "first answer".to_string(),
         });
-        activity.close_turn("first answer", AgentCoworkerTurnEnd::EndTurn);
+        activity.close_turn("first answer", AgentCoworkerTurnEnd::EndTurn, 1);
 
         // The current turn streamed no Message (tool-only work) and closes
         // partial with the SAME text as the previous answer: turn-scoped
@@ -832,16 +846,16 @@ mod tests {
         // merging into it.
         activity.open_turn_input("second", true);
         activity.apply(&tool_call_event("c1", "Reading a"));
-        activity.close_turn("first answer", AgentCoworkerTurnEnd::Partial);
+        activity.close_turn("first answer", AgentCoworkerTurnEnd::Partial, 2);
 
         assert!(activity.timeline.iter().any(|e| matches!(
             e,
-            SubagentTimelineEntry::Message { text } if text == "first answer"
+            SubagentTimelineEntry::Report { text, .. } if text == "first answer"
         )));
         assert!(matches!(
             activity.timeline.last(),
-            Some(SubagentTimelineEntry::Message { text })
-                if text == "\n\n[turn partial] first answer"
+            Some(SubagentTimelineEntry::Report { text, turn })
+                if text == "\n\n[turn partial] first answer" && *turn == 2
         ));
         assert!(matches!(
             &activity.timeline[activity.timeline.len() - 2],
@@ -859,7 +873,7 @@ mod tests {
 
         // The report does not carry the streamed text, so `seal` keeps the
         // Message; the marked partial must still land as its own entry.
-        activity.close_turn("different partial", AgentCoworkerTurnEnd::Partial);
+        activity.close_turn("different partial", AgentCoworkerTurnEnd::Partial, 3);
 
         assert!(activity.timeline.iter().any(|e| matches!(
             e,
@@ -867,14 +881,17 @@ mod tests {
         )));
         assert!(matches!(
             activity.timeline.last(),
-            Some(SubagentTimelineEntry::Message { text })
+            Some(SubagentTimelineEntry::Report { text, .. })
                 if text == "\n\n[turn partial] different partial"
         ));
         assert_eq!(
             activity
                 .timeline
                 .iter()
-                .filter(|e| matches!(e, SubagentTimelineEntry::Message { .. }))
+                .filter(|e| matches!(
+                    e,
+                    SubagentTimelineEntry::Message { .. } | SubagentTimelineEntry::Report { .. }
+                ))
                 .count(),
             2,
             "the retained stream and the marked report stay separate entries"

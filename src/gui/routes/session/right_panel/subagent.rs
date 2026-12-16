@@ -388,7 +388,7 @@ impl Activity {
 
     pub(in crate::routes::session) fn ends_with_message(&self, text: &str) -> bool {
         matches!(self.blocks.last(), Some(Block::Reply(reply))
-            if matches!(reply.timeline.last(), Some(SubagentTimelineEntry::Message { text: last }) if last.trim() == text.trim()))
+            if matches!(reply.timeline.last(), Some(SubagentTimelineEntry::Message { text: last } | SubagentTimelineEntry::Report { text: last, .. }) if last.trim() == text.trim()))
     }
 
     pub(in crate::routes::session) fn render(
@@ -503,7 +503,7 @@ impl Entry {
 fn render_entry(theme: &Theme, entry: &SubagentTimelineEntry, streaming: bool) -> Div {
     match entry {
         SubagentTimelineEntry::Tool(call) => render_tool(theme, call),
-        SubagentTimelineEntry::Message { text } => {
+        SubagentTimelineEntry::Message { text } | SubagentTimelineEntry::Report { text, .. } => {
             div().child(transcript::streaming_markdown(theme, text, streaming))
         }
         SubagentTimelineEntry::Thought { text } => div()

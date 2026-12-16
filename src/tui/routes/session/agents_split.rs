@@ -1076,6 +1076,7 @@ impl AgentsSplitState {
         for event in events {
             p.activity.apply(event);
         }
+        self.sync_pane_voice(pane);
     }
 
     /// Clear the hovered pane-input highlight. `true` when one was set.
@@ -1355,8 +1356,16 @@ impl AgentsSplitState {
     /// Apply one sub-agent event to pane `pane`'s activity stream. Out-of
     /// range panes are ignored: every pane incl. the Morpheus pane is ordinary here.
     pub fn apply_event(&mut self, pane: usize, event: &SubagentEvent) {
+        let mut at_cap = false;
         if let Some(p) = self.panes.get_mut(pane) {
+            at_cap = p.activity.timeline.len()
+                >= morpheus_agents::activity::SUBAGENT_TIMELINE_MAX_ENTRIES;
             p.activity.apply(event);
+        }
+        if at_cap {
+            // A full timeline drops its oldest entry on push: re-derive the
+            // voice targets so a dropped report loses its controls.
+            self.sync_pane_voice(pane);
         }
     }
 
@@ -1365,8 +1374,14 @@ impl AgentsSplitState {
     /// agent's `agents_call` input (the distinct rail). Out-of-range panes
     /// are ignored, like [`Self::apply_event`].
     pub fn echo_turn_input(&mut self, pane: usize, text: &str, user: bool) {
+        let mut at_cap = false;
         if let Some(p) = self.panes.get_mut(pane) {
+            at_cap = p.activity.timeline.len()
+                >= morpheus_agents::activity::SUBAGENT_TIMELINE_MAX_ENTRIES;
             p.activity.open_turn_input(text, user);
+        }
+        if at_cap {
+            self.sync_pane_voice(pane);
         }
     }
 
@@ -1527,35 +1542,58 @@ impl AgentsSplitState {
         let Some(p) = self.panes.get_mut(pane) else {
             return;
         };
-        p.activity.close_turn(output, end);
-        // The report is now the pane's last delivered answer: point its voice
-        // controls at it. A failed turn speaks its streamed narration instead
-        // of the harness error, so it gets no controls. The stored audio path
-        // is the turn stamp - one file per report, never reused.
-        if end.is_failure() {
-            return;
-        }
-        let Some(text) = p.activity.timeline.iter().rev().find_map(|entry| match entry {
-            SubagentTimelineEntry::Message { text } if !text.trim().is_empty() => Some(text.clone()),
-            _ => None,
-        }) else {
+        let turn = p.turn_id;
+        p.activity.close_turn(output, end, turn);
+        // The timeline now carries the turn's report (when the turn finished
+        // with an answer): derive the pane's voice targets from it.
+        self.sync_pane_voice(pane);
+    }
+
+    /// Rebuild pane `pane`'s voice targets from its timeline: every `Report`
+    /// entry still in the transcript owns one target, keyed by its turn
+    /// stamp. The timeline is the single source of truth - when a report
+    /// leaves it (reset, trim) its target follows, and earlier reports keep
+    /// their controls while newer turns land. Existing audio links are
+    /// preserved by closure id.
+    fn sync_pane_voice(&mut self, pane: usize) {
+        let Some(p) = self.panes.get(pane) else {
             return;
         };
         let id = p.id;
-        let turn = p.turn_id;
-        let session = p
-            .session_id
-            .clone()
-            .unwrap_or_else(|| format!("pane-{id}"));
-        self.voices.entry(id).or_default().set_targets(
-            &session,
-            vec![VoiceTarget {
-                slot: 0,
-                closure_id: Some(turn),
-                text,
-                audio: None,
-            }],
-        );
+        let audio = |turn: u64| {
+            self.voices.get(&id).and_then(|voice| {
+                voice
+                    .targets()
+                    .iter()
+                    .find(|target| target.closure_id == Some(turn))
+                    .and_then(|target| target.audio.clone())
+            })
+        };
+        let targets: Vec<VoiceTarget> = p
+            .activity
+            .timeline
+            .iter()
+            .filter_map(|entry| match entry {
+                SubagentTimelineEntry::Report { text, turn } if !text.trim().is_empty() => {
+                    Some(VoiceTarget {
+                        slot: usize::try_from(*turn).unwrap_or(usize::MAX),
+                        closure_id: Some(*turn),
+                        text: text.clone(),
+                        audio: audio(*turn),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        if targets.is_empty() {
+            self.voices.remove(&id);
+            return;
+        }
+        let session = p.session_id.clone().unwrap_or_else(|| format!("pane-{id}"));
+        self.voices
+            .entry(id)
+            .or_default()
+            .set_targets(&session, targets);
     }
 
     /// Generate pane `pane`'s ready-to-play audio in the background (the
@@ -1576,19 +1614,21 @@ impl AgentsSplitState {
 
     /// Speak the FOCUSED pane's last report (Ctrl+Y). Returns whether a pane
     /// owned the key: `false` when no pane has focus or no answer to speak.
-    pub fn speak_focused_tail(
-        &mut self,
-        store: &morpheus::session::store::SessionStore,
-    ) -> bool {
-        let Some(voice) = self
+    pub fn speak_focused_tail(&mut self, store: &morpheus::session::store::SessionStore) -> bool {
+        let Some(id) = self
             .focused
             .and_then(|pane| self.panes.get(pane))
-            .and_then(|pane| self.voices.get_mut(&pane.id))
-            .filter(|voice| voice.is_visible())
+            .map(|pane| pane.id)
         else {
             return false;
         };
-        voice.speak_tail(store);
+        if !self.voices.get(&id).is_some_and(SpeechState::is_visible) {
+            return false;
+        }
+        self.stop_other_playback(id);
+        if let Some(voice) = self.voices.get_mut(&id) {
+            voice.speak_tail(store);
+        }
         true
     }
 
@@ -1615,8 +1655,22 @@ impl AgentsSplitState {
         let Some(id) = self.panes.get(pane).map(|p| p.id) else {
             return;
         };
+        if button == SpeechButton::Speak {
+            self.stop_other_playback(id);
+        }
         if let Some(voice) = self.voices.get_mut(&id) {
             voice.activate(button, slot, store);
+        }
+    }
+
+    /// The chat plays one clip at a time; a pane starting its own answers
+    /// stops the playback of its siblings without touching their targets or
+    /// pending synthesis.
+    fn stop_other_playback(&mut self, keep: u64) {
+        for (id, voice) in &mut self.voices {
+            if *id != keep {
+                voice.stop_playback();
+            }
         }
     }
 
@@ -1702,9 +1756,6 @@ impl AgentsSplitState {
             return 0;
         };
         p.turn_id = p.turn_id.wrapping_add(1);
-        // A new turn replaces the pane's audible answer: drop the previous
-        // report's controls (and stop its player) before the next one lands.
-        self.voices.remove(&p.id);
         p.turn_id
     }
 
@@ -2417,6 +2468,9 @@ fn render_pane(
     // with the pane instead of floating as distinct boxes.
     let tint = theme.agents_pane_background();
     let mut regions: Vec<TextRegion> = Vec::new();
+    // Voice controls ride each report's final word: one anchor per report
+    // entry still in the timeline, rebuilt every frame from the layout.
+    let mut anchors: Vec<(usize, Rect)> = Vec::new();
     let mut content_row: u16 = 0;
     // The running USER-input ordinal: the k-th user echo of the timeline
     // (the positional key into the pane session's user messages).
@@ -2469,6 +2523,21 @@ fn render_pane(
         // Off-window lines overlapping the span emit regions only: no
         // screen position, no painted rows.
         let visible = line_end > scroll_y && content_row < scroll_y.saturating_add(view_h);
+        // A report entry's last visible row carries its speak controls, keyed
+        // by the same turn stamp the voice targets use.
+        if visible
+            && let SubagentActivityLine::Message { index, .. } = line
+            && let Some(SubagentTimelineEntry::Report { turn, .. }) =
+                pane.activity.timeline.get(*index)
+        {
+            let last_row = line_end.saturating_sub(1);
+            if last_row >= scroll_y && last_row < scroll_y.saturating_add(view_h) {
+                anchors.push((
+                    usize::try_from(*turn).unwrap_or(usize::MAX),
+                    Rect::new(rect.x, body_y + last_row - scroll_y, rect.width, 1),
+                ));
+            }
+        }
         if input {
             // The box's full extent: pad row above, content rows, pad row
             // below - the clickable surface, hover target and drag anchor.
@@ -2562,17 +2631,10 @@ fn render_pane(
         content_row = line_end;
     }
     *out_regions = regions;
-    // Voice controls ride the pane's LAST delivered answer, after its final
-    // word - the chat's contract, pane scoped. Only a finished turn owns
-    // controls (a streaming answer has no report yet) and only the answer's
-    // bottom row is animated: a row scrolled out of view clears the hit
-    // surface, so an invisible control is never clickable.
+    // Voice controls ride each report's final word - the chat's contract,
+    // pane scoped. Only rows visible in this frame got an anchor, so a
+    // scrolled-out report clears the hit surface and is never clickable.
     if let Some(voice) = voice {
-        let anchor = (!pane.running && matches!(lines.last(), Some(SubagentActivityLine::Message { .. })))
-            .then(|| content_height.saturating_sub(1))
-            .filter(|row| *row >= scroll_y && *row < scroll_y.saturating_add(view_h))
-            .map(|row| Rect::new(rect.x, body_y + row - scroll_y, rect.width, 1));
-        let anchors: Vec<(usize, Rect)> = anchor.into_iter().map(|rect| (0, rect)).collect();
         voice.render_inline(buf, &anchors, theme);
     }
     // Scroll-to-bottom pill, anchored to the pane's last body row (the
@@ -3704,7 +3766,8 @@ mod tests {
             .timeline
             .iter()
             .filter_map(|e| match e {
-                SubagentTimelineEntry::Message { text } => Some(text.clone()),
+                SubagentTimelineEntry::Message { text }
+                | SubagentTimelineEntry::Report { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .any(|text| {
@@ -3718,9 +3781,10 @@ mod tests {
         );
         // The report is present as the closing block.
         let last = state.panes[0].activity.timeline.last().cloned().unwrap();
-        let SubagentTimelineEntry::Message { text } = last else {
+        let SubagentTimelineEntry::Report { text, turn } = last else {
             panic!("expected the report block");
         };
+        assert_eq!(turn, state.panes[0].turn_id);
         assert!(
             text.contains("posso ajudar hoje?"),
             "the report landed in the pane: {text:?}"
@@ -3807,7 +3871,8 @@ mod tests {
             .iter()
             .map(|entry| match entry {
                 SubagentTimelineEntry::UserMessage { text } => (true, text.clone()),
-                SubagentTimelineEntry::Message { text } => (false, text.clone()),
+                SubagentTimelineEntry::Message { text }
+                | SubagentTimelineEntry::Report { text, .. } => (false, text.clone()),
                 other => panic!("expected prompt/answer rows, got {other:?}"),
             })
             .collect();
@@ -5771,14 +5836,16 @@ mod hide_tests {
         }
     }
 
-    /// A finished turn paints its Speak control after the report's last word;
-    /// the next turn replaces the answer and drops the control. Gated like the
-    /// main chat's speech tests: controls need the voice engine built in.
+    /// Every finished report keeps its Speak control after its own last word;
+    /// a new turn appends a report without dropping the earlier ones. Gated
+    /// like the main chat's speech tests: controls need the voice engine built
+    /// in.
     #[cfg(feature = "speak")]
     #[test]
-    fn a_finished_turn_paints_speak_and_the_next_turn_drops_it() {
+    fn a_finished_turn_paints_speak_and_the_next_turn_keeps_it() {
         let theme = test_theme();
         let mut state = AgentsSplitState::new(vec!["kilo".into()]);
+        state.begin_turn(0);
         state.finish_turn(
             0,
             "the final report",
@@ -5798,23 +5865,23 @@ mod hide_tests {
             0.0,
         );
 
-        let hit = (0..area.height).find_map(|y| {
-            let row: String = (0..area.width)
-                .map(|x| {
-                    buf.cell((x, y))
-                        .map(|cell| cell.symbol().to_string())
-                        .unwrap_or_default()
-                })
-                .collect();
-            row.find("speak").map(|x| (x as u16, y))
-        });
-        let (x, y) = hit.expect("the finished report paints its speak control");
-        assert_eq!(
-            state.voice_button_at(x, y),
-            Some((0, SpeechButton::Speak, 0))
-        );
+        let hits = |state: &AgentsSplitState| -> Vec<(SpeechButton, usize)> {
+            let mut hits = Vec::new();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    if let Some((_, button, slot)) = state.voice_button_at(x, y)
+                        && !hits.contains(&(button, slot))
+                    {
+                        hits.push((button, slot));
+                    }
+                }
+            }
+            hits
+        };
+        assert_eq!(hits(&state), vec![(SpeechButton::Speak, 1)]);
 
-        // A new turn is a new answer: the old control (and its player) go.
+        // A new turn is a new report: the earlier report keeps its control,
+        // and the new one gets its own.
         state.begin_turn(0);
         state.finish_turn(
             0,
@@ -5832,10 +5899,49 @@ mod hide_tests {
             &[],
             0.0,
         );
-        let stale = state.voice_button_at(x, y).is_some();
-        assert!(
-            !stale,
-            "the previous answer's controls must not survive the new turn"
+        assert_eq!(
+            hits(&state),
+            vec![(SpeechButton::Speak, 1), (SpeechButton::Speak, 2)],
+            "both reports keep their own speak control"
         );
+    }
+
+    /// The timeline is the single source of truth for the pane voice: one
+    /// target per report entry, previous reports survive a new turn, failed
+    /// turns add none, and a timeline reset drops them.
+    #[test]
+    fn voice_targets_follow_the_timeline_reports() {
+        use morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd;
+
+        let mut state = AgentsSplitState::new(vec!["kilo".into()]);
+        let id = state.panes[0].id;
+
+        state.begin_turn(0);
+        state.finish_turn(0, "first report", AgentCoworkerTurnEnd::EndTurn);
+        assert_eq!(state.voices.get(&id).map(|v| v.targets().len()), Some(1));
+
+        // A new turn starts: the previous report keeps its target.
+        state.begin_turn(0);
+        assert_eq!(
+            state.voices.get(&id).map(|v| v.targets().len()),
+            Some(1),
+            "begin_turn must not drop the previous report's voice"
+        );
+        state.finish_turn(0, "second report", AgentCoworkerTurnEnd::EndTurn);
+        let targets = state.voices.get(&id).unwrap().targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].closure_id, Some(1));
+        assert_eq!(targets[0].text, "first report");
+        assert_eq!(targets[1].closure_id, Some(2));
+        assert_eq!(targets[1].text, "second report");
+
+        // A failed turn appends no report: no control for the error.
+        state.begin_turn(0);
+        state.finish_turn(0, "spawn failed", AgentCoworkerTurnEnd::Error);
+        assert_eq!(state.voices.get(&id).unwrap().targets().len(), 2);
+
+        // A reset clears the transcript: every report target goes with it.
+        state.reset_timeline(0, &[]);
+        assert!(!state.voices.contains_key(&id));
     }
 }

@@ -7,6 +7,7 @@ pub mod any_spinner;
 pub mod budget;
 pub mod context_menu;
 pub mod cursor;
+pub(crate) mod detail_box;
 pub mod list_dialog;
 pub mod prompt;
 pub(crate) mod prompt_avatar;

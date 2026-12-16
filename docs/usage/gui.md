@@ -20,6 +20,7 @@ streaming output, cancellation and approvals, and its own panel state.
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Toggle slash command palette | `Ctrl+Shift+P` |
 | Toggle keyboard shortcut guide | `Ctrl+K` |
+| Show help for the focused Issues metric card | `Ctrl+H` |
 | Toggle application menu | `F10` |
 
 Type in the composer and press **Enter** to send or queue the prompt. Sent
@@ -109,6 +110,10 @@ already saved.
 available from the slash command picker and the application menu. The
 dashboard shows repository activity, monthly history, evidence and drafts, and
 it previews rules for `AGENTS.md` with a patch when the file already exists.
+Use **Open reports** to read an issue or PR review. **Edit draft** opens a
+local editor. **Save draft** returns to the report for **Review & send**.
+Use the **!** in each metric card or focus the card and press `Ctrl+H` to see
+its chart and action guide.
 Collection, credentials, history and checkout validation are shared with the
 terminal dashboard; see [Issues dashboard](tui.md#issues-dashboard) for the
 cards and counts.

@@ -4,8 +4,11 @@ use std::{collections::HashSet, num::NonZeroU64};
 
 use chrono::{DateTime, Datelike, Duration, Utc};
 
-use super::{Dashboard, Metric, ReopenEvent, SampleCoverage, history::Month};
-use crate::github::{GitHubReport, ReportKind, Repository};
+use super::{Dashboard, Inbox, Metric, ReopenEvent, SampleCoverage, history::Month};
+use crate::github::{
+    GitHubActor, GitHubIdentity, GitHubReport, ProvenanceHop, ProvenanceRole, ReportKind,
+    Repository,
+};
 
 struct IssueFixture {
     number: u64,
@@ -80,7 +83,7 @@ const ISSUES: &[IssueFixture] = &[
 const PR_FEEDBACK: &[(u64, &str)] = &[
     (
         124,
-        "The sync callback ignores the error.\nThe queue has unbounded growth.",
+        "The sync callback ignores the error.\nThe queue has unbounded growth.\n\n<details>\n<summary>Prompt to fix all issues</summary>\n\n```\nVerify the failure path in the sync callback. Add a focused test.\n```\n</details>",
     ),
     (
         123,
@@ -127,6 +130,21 @@ pub fn sample() -> (Dashboard, Vec<Month>) {
             feedback,
         ));
     }
+    let inbox = Inbox {
+        reports: reports
+            .iter()
+            .filter(|report| {
+                report.kind() != ReportKind::Issue || open_issues.contains(&report.number())
+            })
+            .cloned()
+            .collect(),
+        pulls: SampleCoverage {
+            checked: PR_FEEDBACK.len(),
+            candidates: PR_FEEDBACK.len(),
+            error: None,
+        },
+        discovery_error: None,
+    };
 
     // Leave the second week empty so the zero baseline is visible.
     let reopenings: Vec<_> = [
@@ -153,7 +171,7 @@ pub fn sample() -> (Dashboard, Vec<Month>) {
         .iter()
         .filter(|event| event.time.month() == now.month())
         .count();
-    let dashboard = Dashboard::from_reports(
+    let mut dashboard = Dashboard::from_reports(
         repository,
         since,
         now,
@@ -171,6 +189,7 @@ pub fn sample() -> (Dashboard, Vec<Month>) {
             error: None,
         },
     );
+    dashboard.inbox = Some(inbox);
     let history = vec![
         Month {
             month: now.format("%Y-%m").to_string(),
@@ -233,6 +252,19 @@ fn report(
         title: title.into(),
         body: Some(body.into()),
         location: None,
-        provenance: Vec::new(),
+        provenance: vec![ProvenanceHop {
+            role: ProvenanceRole::Publisher,
+            actor: Some(if kind == ReportKind::Issue {
+                GitHubActor {
+                    identity: GitHubIdentity::User(self::id(1)),
+                    name: "demo-maintainer".into(),
+                }
+            } else {
+                GitHubActor {
+                    identity: GitHubIdentity::Bot(self::id(2)),
+                    name: "coderabbitai[bot]".into(),
+                }
+            }),
+        }],
     }
 }

@@ -6,7 +6,7 @@ use morpheus::github::{
 use morpheus_tui::core::types::MouseModifiers;
 use ratatui::{
     buffer::Buffer,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
 };
 
 use super::*;
@@ -31,6 +31,7 @@ fn fixture() -> IssuesView {
                     error: None,
                 },
                 observations: Vec::new(),
+                inbox: None,
                 panels: std::array::from_fn(|index| Panel {
                     title_count: "1 finding".into(),
                     series: if index == 3 {
@@ -108,13 +109,16 @@ fn mouse_action(view: &mut IssuesView, action: Action, event: MouseEventType) ->
         .find(|(_, hit)| *hit == action)
         .copied()
         .expect("visible button");
-    view.mouse(&MouseEvent::new(
-        event,
-        MouseButton::Left,
-        rect.x,
-        rect.y,
-        MouseModifiers::none(),
-    ))
+    view.mouse(
+        &MouseEvent::new(
+            event,
+            MouseButton::Left,
+            rect.x,
+            rect.y,
+            MouseModifiers::none(),
+        ),
+        |_| {},
+    )
 }
 
 fn click(view: &mut IssuesView, action: Action) {
@@ -144,6 +148,258 @@ fn issues_dashboard_renders_all_four_cards_at_wide_sizes_and_pages_on_narrow_siz
     let page = draw(&mut view, 46, 19);
     assert!(page.contains("Regressions to cover"));
     assert!(!page.contains("Recurring practices"));
+}
+
+#[test]
+fn focus_and_ctrl_h_open_the_corresponding_card_help() {
+    let mut view = fixture();
+    draw(&mut view, 106, 31);
+    let (card, _, _) = view.panel_rects[2];
+    assert!(
+        view.mouse(
+            &MouseEvent::new(
+                MouseEventType::Up,
+                MouseButton::Left,
+                card.x,
+                card.y,
+                MouseModifiers::none(),
+            ),
+            |_| {}
+        )
+        .is_none()
+    );
+    let shortcut = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    assert_eq!(view.key(shortcut), Some(Action::ExplainMetric(2)));
+    view.activate(Action::ExplainMetric(2));
+    assert!(draw(&mut view, 106, 31).contains("Each bar is one week"));
+    assert_eq!(view.key(shortcut), Some(Action::Back));
+    assert!(view.close_overlay());
+    draw(&mut view, 106, 31);
+    assert_eq!(view.key(shortcut), Some(Action::ExplainMetric(2)));
+    view.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(view.key(shortcut), Some(Action::ExplainMetric(2)));
+}
+
+#[test]
+fn metric_help_pads_above_and_below_the_title_and_copies_dragged_text() {
+    let mut view = fixture();
+    view.activate(Action::ExplainMetric(0));
+    let registry = crate::theme::ThemeRegistry::new();
+    let viewport = Rect::new(0, 0, 106, 31);
+    let theme = registry.default_theme();
+    let buffer = draw_buffer(&mut view, viewport, theme, Color::Reset);
+    let area = view.detail_box.area;
+    let x = area.x + DetailBox::INSET;
+    let title_y = area.y + 1;
+    let surface = buffer[(x, title_y)].bg;
+    for row in [area.y, title_y + 1] {
+        assert!((area.left()..area.right()).all(|column| {
+            let cell = &buffer[(column, row)];
+            cell.symbol() == " " && cell.bg == surface
+        }));
+    }
+    assert_eq!(buffer[(x, title_y)].symbol(), "R");
+    let count_y = title_y + 2;
+    assert_eq!(buffer[(x, count_y)].symbol(), "1");
+
+    let mouse =
+        |event, x, y| MouseEvent::new(event, MouseButton::Left, x, y, MouseModifiers::none());
+    view.mouse(&mouse(MouseEventType::Down, x, title_y), |_| {
+        panic!("click copied text")
+    });
+    view.mouse(&mouse(MouseEventType::Up, x, title_y), |_| {
+        panic!("click copied text")
+    });
+
+    view.mouse(
+        &mouse(MouseEventType::Down, x + 8, count_y),
+        |_| unreachable!(),
+    );
+    view.mouse(&mouse(MouseEventType::Drag, x, title_y), |_| unreachable!());
+    let buffer = draw_buffer(&mut view, viewport, theme, Color::Reset);
+    assert!(buffer[(x, title_y)].modifier.contains(Modifier::REVERSED));
+    assert!(!buffer[(x, area.y)].modifier.contains(Modifier::REVERSED));
+    let mut copied = String::new();
+    let action = view.mouse(&mouse(MouseEventType::Up, x, title_y), |text| {
+        copied = text.into()
+    });
+    assert_eq!(action, None);
+    assert_eq!(copied, "Recurring practices\n1 finding");
+    let buffer = draw_buffer(&mut view, viewport, theme, Color::Reset);
+    assert!(!buffer[(x, title_y)].modifier.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn outside_press_dismisses_an_overlay_and_consumes_the_release_after_redraw() {
+    let mut view = fixture();
+    draw(&mut view, 106, 31);
+    let (refresh, _) = view
+        .hits
+        .iter()
+        .find(|(_, action)| *action == Action::Refresh)
+        .copied()
+        .unwrap();
+    view.activate(Action::ExplainMetric(0));
+    draw(&mut view, 106, 31);
+    let overlay = view.detail_box.area;
+    let mouse = |event, button, x, y| MouseEvent::new(event, button, x, y, MouseModifiers::none());
+
+    assert!(
+        view.mouse(
+            &mouse(
+                MouseEventType::Down,
+                MouseButton::Left,
+                overlay.x,
+                overlay.y
+            ),
+            |_| {}
+        )
+        .is_none()
+    );
+    assert!(
+        view.mouse(
+            &mouse(MouseEventType::Up, MouseButton::Left, refresh.x, refresh.y),
+            |_| {}
+        )
+        .is_none()
+    );
+    assert!(view.overlay.is_some());
+    assert!(
+        view.mouse(
+            &mouse(
+                MouseEventType::Down,
+                MouseButton::Right,
+                refresh.x,
+                refresh.y
+            ),
+            |_| {}
+        )
+        .is_none()
+    );
+    assert!(view.overlay.is_some());
+
+    assert!(
+        view.mouse(
+            &mouse(
+                MouseEventType::Down,
+                MouseButton::Left,
+                refresh.x,
+                refresh.y
+            ),
+            |_| {}
+        )
+        .is_none()
+    );
+    assert!(view.overlay.is_none());
+    assert!(view.captures_mouse());
+    draw(&mut view, 106, 31);
+    assert_eq!(
+        mouse_action(&mut view, Action::Refresh, MouseEventType::Up),
+        None
+    );
+    assert!(!view.captures_mouse());
+    assert_eq!(
+        mouse_action(&mut view, Action::Refresh, MouseEventType::Down),
+        None
+    );
+    assert_eq!(
+        mouse_action(&mut view, Action::Refresh, MouseEventType::Up),
+        Some(Action::Refresh)
+    );
+}
+
+#[test]
+fn outside_press_closes_nested_details_in_one_click() {
+    let mut view = fixture();
+    view.activate(Action::Detail(0, 0));
+    view.activate(Action::Evidence(0));
+    draw(&mut view, 106, 31);
+    assert!(
+        view.mouse(
+            &MouseEvent::new(
+                MouseEventType::Down,
+                MouseButton::Left,
+                0,
+                30,
+                MouseModifiers::none(),
+            ),
+            |_| {}
+        )
+        .is_none()
+    );
+    assert!(view.overlay.is_none());
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn inbox_opens_reports_and_keeps_cancelled_edits_out_of_the_saved_draft() {
+    let mut view = fixture();
+    view.enable_mock().unwrap();
+    let (snapshot, _) = morpheus::github::dashboard::mock::sample();
+    view.loaded = fixture().loaded;
+    view.loaded.as_mut().unwrap().snapshot = snapshot;
+
+    let dashboard = draw(&mut view, 86, 30);
+    assert!(dashboard.contains("Open reports"));
+    assert!(dashboard.contains("PR reports. Checked"));
+    assert!(dashboard.contains("demo-maintainer Issue"));
+    click(&mut view, Action::ReportList);
+    let report = view
+        .loaded
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .inbox
+        .as_ref()
+        .unwrap()
+        .reports
+        .iter()
+        .position(|report| report.agent_prompt().is_some())
+        .unwrap();
+    let registry = crate::theme::ThemeRegistry::new();
+    let inbox = draw_buffer(
+        &mut view,
+        Rect::new(0, 0, 120, 42),
+        registry.default_theme(),
+        Color::Reset,
+    );
+    let mut columns = None;
+    for (row, action) in &view.hits {
+        let Action::Report(index) = *action else {
+            continue;
+        };
+        let entry = view.inbox_report(index).unwrap().inbox_entry();
+        let rendered: String = (row.left()..row.right())
+            .map(|x| inbox[(x, row.y)].symbol())
+            .collect();
+        assert!(rendered.starts_with(&entry.author));
+        assert!(!rendered.contains(" · "));
+        let source = rendered.find(&entry.source).unwrap();
+        let after_source = source + entry.source.len();
+        let first_word = entry.headline.split_whitespace().next().unwrap();
+        let headline = after_source + rendered[after_source..].find(first_word).unwrap();
+        assert_eq!(
+            *columns.get_or_insert((source, headline)),
+            (source, headline)
+        );
+    }
+    assert!(columns.is_some());
+    click(&mut view, Action::Report(report));
+    let detail = draw(&mut view, 120, 42);
+    assert!(detail.contains("CodeRabbit prompt"));
+    assert!(detail.contains("Original report"));
+    click(&mut view, Action::EditReport);
+    assert_eq!(PromptView::wrapped_lines("界界界界", 4), ["界界", "界界"]);
+    view.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    view.paste_draft("First edit\r\nSecond line");
+    view.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert_eq!(view.draft.as_deref(), Some("First edit\nSecond line"));
+    let detail = draw(&mut view, 120, 42);
+    assert!(detail.contains("Delegation draft") && detail.contains("Second line"));
+    click(&mut view, Action::EditReport);
+    view.paste_draft("Discard this");
+    assert!(view.close_overlay());
+    assert_eq!(view.draft.as_deref(), Some("First edit\nSecond line"));
 }
 
 #[test]
@@ -288,10 +544,9 @@ fn empty_metrics_fill_the_viewport_with_uniform_sections_and_visible_actions() {
         };
         assert!(chart_labels.iter().all(|label| content.contains(label)));
         assert!(content.contains(indicator));
-        assert!(content.contains("Findings") && content.contains(action));
+        assert!(content.contains("Findings") && !content.contains(action));
         assert!(content.find(indicator).unwrap() < content.find("Findings").unwrap());
-        assert!(content.find("Findings").unwrap() < content.find(action).unwrap());
-        assert!(lines[lines.len() - 2].contains("How counted"));
+        assert!(lines[1].contains('!'));
         assert!(
             view.hits
                 .iter()
@@ -474,7 +729,7 @@ fn refresh_uses_the_route_header_color_and_hit_box() {
         0,
         MouseModifiers::none(),
     );
-    assert_eq!(view.mouse(&mouse), Some(Action::Refresh));
+    assert_eq!(view.mouse(&mouse, |_| {}), Some(Action::Refresh));
 }
 
 #[test]
@@ -723,7 +978,7 @@ fn compact_cards_keep_actions_and_both_pagination_directions() {
     for width in [16, 21] {
         let text = draw(&mut view, width, 19);
         assert!(text.contains("Check"));
-        assert!(text.contains("About"));
+        assert!(text.contains('!'));
         let (_, panel, page_size) = view.panel_rects[0];
         assert_eq!(panel, 2);
         for action in [

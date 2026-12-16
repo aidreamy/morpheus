@@ -1,15 +1,14 @@
 use std::borrow::Cow;
 
 use morpheus::github::{
-    ProvenanceRole, ReportAssessment, ReviewReason,
-    dashboard::{Metric, Panel, RowAction},
-    issues::report_text,
+    GitHubReport, ProvenanceRole, ReportAssessment, ReviewReason,
+    dashboard::{CLARIFICATION_LABELS, Inbox, Metric, Panel, RowAction},
+    issues::{InboxEntry, report_text},
 };
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Layout, Position, Rect},
+    layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Clear, Widget},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -17,8 +16,11 @@ use super::{
     Action, DetailPage, HistoryProblem, IssuesView, Job, Loaded, Problem, ReviewPage,
     palette::Palette,
 };
-use crate::theme::Theme;
 use crate::util::draw::{draw_route_header_link, wrap_words};
+use crate::{
+    component::{detail_box::DetailBox, prompt::PromptView},
+    theme::Theme,
+};
 
 const CARD_TOP_PADDING: u16 = 1;
 const MIN_SECTION_HEIGHT: u16 = 7 + CARD_TOP_PADDING;
@@ -42,6 +44,7 @@ impl IssuesView {
         };
         painter.header(header, theme, self.job.as_ref(), self.overlay.is_some());
         if area.width < 16 || area.height < 5 {
+            self.detail_box = DetailBox::default();
             self.hits = painter.hits;
             return;
         }
@@ -59,6 +62,21 @@ impl IssuesView {
         let period = Period::new(self.loaded.as_ref(), activity_width);
         let context_height =
             (if columns == 2 { 3 } else { 5 }) + period.extra_rows() + status.len() as u16;
+        let inbox = self
+            .loaded
+            .as_ref()
+            .and_then(|data| data.snapshot.inbox.as_ref());
+        let inbox_rows = inbox.map_or(0, |inbox| {
+            let limit = if area.height.saturating_sub(context_height) >= 24 {
+                3
+            } else {
+                1
+            };
+            inbox.reports.len().min(limit) as u16
+        });
+        let inbox_height = inbox.map_or(0, |inbox| {
+            inbox_rows + 2 + u16::from(inbox.problem().is_some())
+        });
         let card_inner_width = grid_tracks(area.width, columns, COLUMN_GAP)
             .map(|(_, width)| width.saturating_sub(4))
             .min()
@@ -70,10 +88,11 @@ impl IssuesView {
                     &data.snapshot.panels[Metric::Clarify as usize],
                 ) - 1
             });
-        let total_bands = 4 / columns;
+        let total_panels = Metric::ALL.len();
+        let total_bands = total_panels.div_ceil(columns);
         let band_stride = usize::from(minimum_height + PANEL_GAP);
         let minimum_full_grid = total_bands * band_stride - usize::from(PANEL_GAP);
-        let room = usize::from(area.height.saturating_sub(context_height));
+        let room = usize::from(area.height.saturating_sub(context_height + inbox_height));
         let visible_bands = |height: usize| {
             // A partial grid needs a navigation row. A full grid uses it for cards.
             let grid = if height >= minimum_full_grid {
@@ -84,13 +103,17 @@ impl IssuesView {
             ((grid + usize::from(PANEL_GAP)) / band_stride).min(total_bands)
         };
         let context_gap = u16::from(room > 0 && visible_bands(room) == visible_bands(room - 1));
-        let [context, gap, body] = Layout::vertical([
+        let [context, inbox_area, gap, body] = Layout::vertical([
             Constraint::Length(context_height),
+            Constraint::Length(inbox_height),
             Constraint::Length(context_gap),
             Constraint::Fill(1),
         ])
         .areas(area);
         painter.activity(context, self.loaded.as_ref(), columns, &status, &period);
+        if let Some(inbox) = inbox {
+            painter.inbox(inbox_area, inbox, inbox_rows);
+        }
         painter.palette = route_palette;
         let (grid, footer) = if usize::from(body.height) >= minimum_full_grid {
             (body, Rect::ZERO)
@@ -110,7 +133,7 @@ impl IssuesView {
         } else {
             let visible = bands * columns;
             self.panel_window = (columns, visible);
-            self.panel_start = self.panel_start.min(4 - visible);
+            self.panel_start = self.panel_start.min(total_panels - visible);
             painter.palette = route_palette.cards(theme);
             for (band, (y, height)) in grid_tracks(grid.height, bands, PANEL_GAP).enumerate() {
                 for (col, (x, width)) in grid_tracks(grid.width, columns, COLUMN_GAP).enumerate() {
@@ -122,7 +145,7 @@ impl IssuesView {
                 }
             }
             painter.palette = route_palette;
-            if visible < 4 {
+            if visible < total_panels {
                 let compact = footer.width < 34;
                 let mut nav = Vec::new();
                 if self.panel_start > 0 {
@@ -131,7 +154,7 @@ impl IssuesView {
                         Action::PanelWindow(self.panel_start.saturating_sub(columns)),
                     ));
                 }
-                if self.panel_start + visible < 4 {
+                if self.panel_start + visible < total_panels {
                     nav.push((
                         if compact { "›" } else { "Panels ›" },
                         Action::PanelWindow(self.panel_start + columns),
@@ -140,9 +163,9 @@ impl IssuesView {
                 let label = painter.buttons_right(footer, &nav);
                 let range = format!("{}–{}", self.panel_start + 1, self.panel_start + visible);
                 let label_text = if compact {
-                    format!("{range} / 4")
+                    format!("{range} / {total_panels}")
                 } else {
-                    format!("Panels {range} of 4")
+                    format!("Panels {range} of {total_panels}")
                 };
                 painter.text(label, &label_text, painter.caption());
             }
@@ -150,19 +173,13 @@ impl IssuesView {
         if let Some(overlay) = &self.overlay {
             painter.hits.clear();
             if let Some(data) = &self.loaded {
-                let width = area.width.saturating_sub(2).min(82);
-                let height = area.height.saturating_sub(1).min(25);
-                let rect = Rect::new(
-                    area.x + (area.width - width) / 2,
-                    area.y + (area.height - height) / 2,
-                    width,
-                    height,
-                );
                 let limit = painter.overlay(
-                    rect,
+                    &mut self.detail_box,
+                    area,
                     overlay,
                     data,
-                    self.selected_row(),
+                    self.editor.as_deref(),
+                    self.draft.as_deref(),
                     self.feedback.as_deref(),
                 );
                 self.overlay_scroll_limit = limit;
@@ -172,14 +189,20 @@ impl IssuesView {
             }
         }
         self.hits = painter.hits;
-        if self
-            .focus
-            .is_none_or(|focus| !self.hits.iter().any(|(_, hit)| *hit == focus))
+        if self.editor.is_none()
+            && self
+                .focus
+                .is_none_or(|focus| !self.hits.iter().any(|(_, hit)| *hit == focus))
         {
             self.focus = self
                 .hits
                 .iter()
-                .find(|(_, action)| matches!(action, Action::Detail(_, _) | Action::Back))
+                .find(|(_, action)| {
+                    matches!(
+                        action,
+                        Action::Report(_) | Action::Detail(_, _) | Action::Back
+                    )
+                })
                 .or(self.hits.first())
                 .map(|(_, action)| *action);
         }
@@ -197,6 +220,58 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    fn inbox(&mut self, area: Rect, inbox: &Inbox, rows: u16) {
+        let area = area.inner(Margin::new(2, 0));
+        let heading = self.buttons_right(line(area, 0), &[("All reports", Action::ReportList)]);
+        self.text(
+            heading,
+            "Open reports",
+            ink(self.palette.text).add_modifier(Modifier::BOLD),
+        );
+        self.text(line(area, 1), &inbox.status(), self.caption());
+        if let Some(problem) = inbox.problem() {
+            self.text(
+                line(area, rows + 2),
+                problem.next_step,
+                ink(self.palette.notice),
+            );
+        }
+        let reports = InboxRows::new(&inbox.reports[..usize::from(rows)], area.width);
+        for index in 0..reports.entries.len() {
+            self.inbox_row(line(area, index as u16 + 2), &reports, index);
+        }
+    }
+
+    fn inbox_row(&mut self, area: Rect, reports: &InboxRows, index: usize) {
+        let Some(style) = self.register_action(area, Action::Report(index), ink(self.palette.text))
+        else {
+            return;
+        };
+        let entry = &reports.entries[index];
+        let fields = Rect {
+            width: area
+                .width
+                .saturating_sub(reports.id_width + u16::from(reports.id_width > 0)),
+            ..area
+        };
+        let [author, source, headline] = Layout::horizontal([
+            Constraint::Length(reports.author_width),
+            Constraint::Length(reports.source_width),
+            Constraint::Fill(1),
+        ])
+        .spacing(1)
+        .areas(fields);
+        self.text(author, &entry.author, style);
+        self.text(source, &entry.source, style);
+        self.text(headline, &entry.headline, style);
+        if let Some(id) = &entry.feedback_id
+            && id.len() <= usize::from(reports.id_width)
+        {
+            let width = id.len() as u16;
+            self.text(Rect::new(area.right() - width, area.y, width, 1), id, style);
+        }
+    }
+
     fn caption(&self) -> Style {
         ink(self.palette.caption)
     }
@@ -244,8 +319,14 @@ impl Painter<'_> {
     }
 
     fn action(&mut self, rect: Rect, label: &str, action: Action, style: Style) {
+        if let Some(style) = self.register_action(rect, action, style) {
+            self.text(rect, label, style);
+        }
+    }
+
+    fn register_action(&mut self, rect: Rect, action: Action, style: Style) -> Option<Style> {
         if rect.is_empty() {
-            return;
+            return None;
         }
         let active = self.focus == Some(action) || self.pointer.is_some_and(|at| rect.contains(at));
         let style = if active {
@@ -256,8 +337,8 @@ impl Painter<'_> {
         if active {
             self.buf.set_style(rect, style);
         }
-        self.text(rect, label, style);
         self.hits.push((rect, action));
+        Some(style)
     }
 
     fn selection_style(&self) -> Style {
@@ -440,33 +521,39 @@ impl Painter<'_> {
         title: &str,
         total: &str,
         accent: Color,
-        top_padding: u16,
+        reserve: u16,
     ) -> Rect {
-        if rect.width < 5 || rect.height < top_padding + 3 {
+        if rect.width < 5 || rect.height < CARD_TOP_PADDING + 3 {
             return Rect::ZERO;
         }
         self.buf
             .set_style(rect, Style::default().bg(self.palette.surface));
-        let heading = line(rect, top_padding);
-        self.buf
-            .set_style(heading, Style::default().bg(self.palette.panel_heading));
+        let heading = line(rect, CARD_TOP_PADDING);
+        let heading_width = rect.width.saturating_sub(reserve);
         let total_width = total.width() as u16;
-        let show_total = !total.is_empty() && total_width + title.width() as u16 + 7 <= rect.width;
-        let available = rect.width - 4 - if show_total { total_width + 2 } else { 0 };
+        let show_total =
+            !total.is_empty() && total_width + title.width() as u16 + 7 <= heading_width;
+        let available =
+            heading_width.saturating_sub(4 + if show_total { total_width + 2 } else { 0 });
         self.text(
             Rect::new(rect.x + 2, heading.y, available, 1),
             title,
             ink(accent).add_modifier(Modifier::BOLD),
         );
         if show_total {
-            let number = Rect::new(rect.right() - total_width - 2, heading.y, total_width, 1);
+            let number = Rect::new(
+                rect.right() - reserve - total_width - 2,
+                heading.y,
+                total_width,
+                1,
+            );
             self.text(number, total, ink(self.palette.text));
         }
         Rect::new(
             rect.x + 2,
             heading.y + 1,
             rect.width - 4,
-            rect.height - top_padding - 2,
+            rect.height - CARD_TOP_PADDING - 2,
         )
     }
 
@@ -479,8 +566,26 @@ impl Painter<'_> {
             metric.title(),
             panel.map_or("_", |panel| &panel.title_count),
             accent,
-            CARD_TOP_PADDING,
+            3,
         );
+        if panel.is_some() {
+            let help = Action::ExplainMetric(index);
+            let button = Rect::new(
+                rect.right().saturating_sub(4),
+                rect.y + CARD_TOP_PADDING,
+                3,
+                1,
+            );
+            let mut style = ink(self.palette.help_fg)
+                .bg(self.palette.help_bg)
+                .add_modifier(Modifier::BOLD);
+            if self.focus == Some(help) || self.pointer.is_some_and(|point| button.contains(point))
+            {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            self.text(button, " ! ", style);
+            self.hits.push((button, help));
+        }
         // Both rows of cards share the viewport. Within each card, the plot
         // grows with the terminal and the list and controls stay below it.
         let graph_minimum = panel
@@ -517,7 +622,9 @@ impl Painter<'_> {
             "Findings",
             ink(self.palette.text).add_modifier(Modifier::BOLD),
         );
-        self.text(action_heading, heading, self.caption());
+        if panel.is_some_and(|panel| !panel.rows.is_empty()) {
+            self.text(action_heading, heading, self.caption());
+        }
         let capacity = usize::from(findings.height.max(1));
         let Some(panel) = panel else {
             self.text(line(findings, 0), "_", self.caption());
@@ -530,16 +637,15 @@ impl Painter<'_> {
             let empty = if data.is_some_and(|data| data.cached) {
                 "Details available after a successful refresh."
             } else {
-                metric_explanation(metric).0
+                metric.empty()
             };
-            let (text, button) = result_columns(findings, action_width);
+            let text = findings;
             for (index, detail) in wrap_words(empty, usize::from(text.width))
                 .iter()
                 .enumerate()
             {
                 self.text(line(text, index as u16), detail, self.caption());
             }
-            self.text(line(button, 0), action_label, self.caption());
         }
         let visible = panel.rows.iter().enumerate().skip(offset).take(capacity);
         let summary_width = visible
@@ -578,8 +684,7 @@ impl Painter<'_> {
         }
 
         let compact = footer.width < 28;
-        let about = if compact { "About" } else { "How counted" };
-        let mut nav = vec![(about, Action::ExplainMetric(index))];
+        let mut nav = Vec::new();
         if offset > 0 {
             nav.push(("‹", Action::RowPage(index, offset.saturating_sub(capacity))));
         }
@@ -661,14 +766,10 @@ impl Painter<'_> {
                 let mut visible_series = 0;
                 let columns = 4 / usize::from(legend_rows);
                 let legend = Layout::horizontal(vec![Constraint::Fill(1); columns]);
-                for (index, (label, short)) in [
-                    ("Ready", "S"),
-                    ("Outcome", "O"),
-                    ("Repro", "R"),
-                    ("Both", "B"),
-                ]
-                .into_iter()
-                .enumerate()
+                for (index, (label, short)) in CLARIFICATION_LABELS
+                    .into_iter()
+                    .zip(["S", "O", "R", "B"])
+                    .enumerate()
                 {
                     let count = panel.series.get(index).map_or(0, |(_, count)| *count);
                     let color = self.palette.clarification[index];
@@ -829,21 +930,30 @@ impl Painter<'_> {
         self.text(count_area, &format!("{value:>digits$} "), ink(accent));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn overlay(
         &mut self,
-        rect: Rect,
+        detail_box: &mut DetailBox,
+        viewport: Rect,
         overlay: &super::Overlay,
         data: &Loaded,
-        row: Option<&morpheus::github::dashboard::Row>,
+        editor: Option<&PromptView>,
+        draft: Option<&str>,
         feedback: Option<&str>,
     ) -> usize {
-        Clear.render(rect, self.buf);
         let metric = Metric::ALL[overlay.panel];
         let panel = &data.snapshot.panels[overlay.panel];
+        let row = overlay.row.and_then(|index| panel.rows.get(index));
         let can_write = data.rule_root.is_some();
+        let report = overlay
+            .report
+            .and_then(|index| data.snapshot.inbox.as_ref()?.reports.get(index));
         let title = match (&overlay.page, row) {
             (DetailPage::Metric, _) => metric.title(),
             (DetailPage::History, _) => "Issues history",
+            (DetailPage::ReportList, _) => "Open reports",
+            (DetailPage::Report, _) => "GitHub report",
+            (DetailPage::EditReport, _) => "Edit delegation draft",
             (DetailPage::Summary, Some(row)) => row.title.as_str(),
             (DetailPage::Evidence(index), Some(row)) => row
                 .evidence
@@ -858,23 +968,52 @@ impl Painter<'_> {
             (DetailPage::Review(_), _) => "GitHub report review",
             (_, None) => return 0,
         };
-        let inner = self.section(rect, title, "", self.palette.text, 0);
-        let width = inner.width;
+        let outer_width = viewport.width.saturating_sub(2).min(82);
+        let width = outer_width.saturating_sub(2 * DetailBox::INSET);
         let compact = width < 18;
         let mut rows: Vec<(String, Option<Action>, Style)> = Vec::new();
+        let mut reports = None;
         let text = ink(self.palette.text);
         let muted = self.caption();
         let mut buttons = vec![("Back", Action::Back)];
-        if inner.height < 2 {
-            self.text(line(rect, 0), "Resize to view", muted);
-            self.buttons_right(line(rect, rect.height.saturating_sub(1)), &buttons);
-            return 0;
-        }
-
         match (&overlay.page, row) {
             (DetailPage::History, _) => self.history_lines(&mut rows, data, width),
+            (DetailPage::ReportList, _) => {
+                if let Some(inbox) = &data.snapshot.inbox {
+                    add_lines(&mut rows, &inbox.status(), width, muted);
+                    if let Some(problem) = inbox.problem() {
+                        add_lines(&mut rows, problem.next_step, width, muted);
+                    }
+                    reports = Some(InboxRows::new(&inbox.reports, width));
+                }
+            }
+            (DetailPage::Report, _) => {
+                if let Some(report) = report {
+                    self.report_lines(&mut rows, report, width, draft);
+                    if self.source_links {
+                        buttons.push(("GitHub", Action::OpenReportSource));
+                    }
+                    buttons.push(("Edit draft", Action::EditReport));
+                    if draft.is_some() {
+                        buttons.push(("Reset draft", Action::ResetDraft));
+                    }
+                    if self.can_send_report {
+                        buttons.push((
+                            "Review & send",
+                            Action::SendToAgent(overlay.report.unwrap()),
+                        ));
+                    } else if self.source_links {
+                        add_lines(
+                            &mut rows,
+                            "Sending requires a live report from this session's GitHub checkout.",
+                            width,
+                            muted,
+                        );
+                    }
+                }
+            }
+            (DetailPage::EditReport, _) => buttons.push(("Save draft", Action::SaveDraft)),
             (DetailPage::Metric, _) => {
-                let (empty, explanation) = metric_explanation(metric);
                 add_lines(
                     &mut rows,
                     &panel.title_count,
@@ -882,7 +1021,7 @@ impl Painter<'_> {
                     ink(self.palette.metrics[overlay.panel]),
                 );
                 rows.push((String::new(), None, text));
-                add_lines(&mut rows, explanation, width, text);
+                add_lines(&mut rows, metric.help(), width, text);
                 if metric == Metric::Practices && !can_write {
                     add_lines(
                         &mut rows,
@@ -893,7 +1032,7 @@ impl Painter<'_> {
                 }
                 if panel.rows.is_empty() && !data.cached {
                     rows.push((String::new(), None, text));
-                    add_lines(&mut rows, empty, width, muted);
+                    add_lines(&mut rows, metric.empty(), width, muted);
                 }
             }
             (DetailPage::Summary, Some(row)) => {
@@ -910,7 +1049,11 @@ impl Painter<'_> {
                 }
                 match &row.action {
                     RowAction::Rule(_) if can_write => buttons.push((
-                        if compact { "Preview" } else { "Preview rule" },
+                        if compact {
+                            "Preview"
+                        } else {
+                            metric.action_label()
+                        },
                         Action::Prepare,
                     )),
                     RowAction::Rule(_) => {
@@ -1047,7 +1190,16 @@ impl Painter<'_> {
                         );
                     }
                     rows.push((String::new(), None, text));
-                    add_lines(&mut rows, "Report content", width, muted);
+                    add_lines(
+                        &mut rows,
+                        if checked.has_draft() {
+                            "Delegation draft"
+                        } else {
+                            "Report content"
+                        },
+                        width,
+                        muted,
+                    );
                     add_lines(&mut rows, &report_text(checked.report.title()), width, text);
                     if let Some(location) = checked.report.location() {
                         add_lines(
@@ -1114,6 +1266,30 @@ impl Painter<'_> {
         } else {
             1
         };
+        let max_height = if matches!(overlay.page, DetailPage::Metric) {
+            rows.len() as u16 + DetailBox::FRAME_ROWS + footer_height + 1
+        } else {
+            25
+        };
+        let height = viewport.height.min(max_height);
+        let rect = Rect::new(
+            viewport.x + (viewport.width - outer_width) / 2,
+            viewport.y + (viewport.height - height) / 2,
+            outer_width,
+            height,
+        );
+        let inner = detail_box.draw(
+            self.buf,
+            rect,
+            title,
+            Style::default().bg(self.palette.surface),
+            text.add_modifier(Modifier::BOLD),
+            footer_height,
+        );
+        if inner.height < 2 {
+            self.buttons_right(line(rect, rect.height.saturating_sub(1)), &buttons[..1]);
+            return 0;
+        }
         if footer_height >= inner.height {
             self.text(line(inner, 0), "Resize to view", muted);
             self.buttons_right(line(inner, inner.height - 1), &buttons[..1]);
@@ -1126,21 +1302,28 @@ impl Painter<'_> {
             Constraint::Length(footer_height),
         ])
         .areas(inner);
-        let max_scroll = rows.len().saturating_sub(usize::from(content.height));
+        if let Some(editor) = editor {
+            self.draft_editor(content, editor);
+        }
+        let report_count = reports.as_ref().map_or(0, |reports| reports.entries.len());
+        let max_scroll = (rows.len() + report_count).saturating_sub(usize::from(content.height));
         let scroll = overlay.scroll.min(max_scroll);
-        for (index, (row, action, style)) in rows
-            .into_iter()
-            .skip(scroll)
-            .take(usize::from(content.height))
-            .enumerate()
-        {
-            let area = line(content, index as u16);
-            if let Some(action) = action {
-                self.action(area, &row, action, style);
-            } else {
-                self.text(area, &row, style);
+        for index in scroll..(scroll + usize::from(content.height)).min(rows.len() + report_count) {
+            let area = line(content, (index - scroll) as u16);
+            if let Some((row, action, style)) = rows.get(index) {
+                if let Some(action) = action {
+                    self.action(area, row, *action, *style);
+                } else {
+                    self.text(area, row, *style);
+                }
+            } else if let Some(reports) = &reports {
+                self.inbox_row(area, reports, index - rows.len());
             }
         }
+        if editor.is_none() {
+            detail_box.capture(self.buf, content);
+        }
+        detail_box.highlight(self.buf, Style::default().add_modifier(Modifier::REVERSED));
         let mut nav = Vec::new();
         if scroll != 0 {
             nav.push(("↑", Action::ScrollDetails(-4)));
@@ -1168,13 +1351,129 @@ impl Painter<'_> {
             },
             &nav,
         );
-        if let Some(feedback) = feedback {
+        if editor.is_some() {
+            self.text(status, "Ctrl+S save · Esc cancel", muted);
+        } else if let Some(feedback) = feedback {
             self.text(status, feedback, ink(self.palette.notice));
         }
         // Enter initially focuses Back, including on a write preview.
         self.hits
             .sort_by_key(|(_, action)| u8::from(*action != Action::Back));
         max_scroll
+    }
+
+    fn report_lines(
+        &mut self,
+        rows: &mut Vec<(String, Option<Action>, Style)>,
+        report: &GitHubReport,
+        width: u16,
+        draft: Option<&str>,
+    ) {
+        let text = ink(self.palette.text);
+        let muted = self.caption();
+        let entry = report.inbox_entry();
+        add_lines(
+            rows,
+            &entry.headline,
+            width,
+            text.add_modifier(Modifier::BOLD),
+        );
+        let mut source = format!("{}  {}", entry.source, entry.author);
+        if let Some(id) = entry.feedback_id {
+            source.push_str(&format!("  ID {id}"));
+        }
+        add_lines(rows, &source, width, muted);
+        if let Some(location) = report.location() {
+            let location_label = match location.line.or(location.original_line) {
+                Some(line) => format!("{}:{line}", report_text(&location.path)),
+                None => report_text(&location.path),
+            };
+            add_lines(rows, &location_label, width, muted);
+        }
+        if let Some(draft) = draft {
+            add_lines(rows, "Delegation draft", width, muted);
+            add_lines(rows, &report_text(draft), width, text);
+            add_lines(rows, "", width, muted);
+        } else if let Some(prompt) = report.agent_prompt() {
+            add_lines(rows, "CodeRabbit prompt", width, muted);
+            add_lines(rows, &report_text(&prompt), width, text);
+            add_lines(rows, "", width, muted);
+        }
+        add_lines(rows, "Original report", width, muted);
+        add_lines(
+            rows,
+            &report_text(report.body().unwrap_or("No report body.")),
+            width,
+            text,
+        );
+    }
+
+    fn draft_editor(&mut self, area: Rect, editor: &PromptView) {
+        if area.is_empty() {
+            return;
+        }
+        let width = usize::from(area.width.saturating_sub(1).max(1));
+        editor.input_text_width.set(width);
+        let lines = PromptView::wrapped_lines(&editor.input, width);
+        let (caret_row, caret_col) = editor.visual_cursor_line(width).unwrap_or_default();
+        let start = (caret_row + 1).saturating_sub(usize::from(area.height));
+        let mut style = ink(self.palette.text);
+        if editor.has_selection() {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        for (index, text) in lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(usize::from(area.height))
+        {
+            let area = line(area, (index - start) as u16);
+            self.text(area, &report_text(text), style);
+            if index == caret_row && !editor.has_selection() {
+                let prefix: String = text.chars().take(caret_col).collect();
+                let column = report_text(&prefix)
+                    .width()
+                    .min(usize::from(area.width - 1));
+                if let Some(cell) = self.buf.cell_mut((area.x + column as u16, area.y)) {
+                    cell.set_style(style.add_modifier(Modifier::REVERSED));
+                }
+            }
+        }
+    }
+}
+
+struct InboxRows {
+    entries: Vec<InboxEntry>,
+    author_width: u16,
+    source_width: u16,
+    id_width: u16,
+}
+
+impl InboxRows {
+    fn new(reports: &[GitHubReport], width: u16) -> Self {
+        let entries: Vec<_> = reports.iter().map(GitHubReport::inbox_entry).collect();
+        let widest = |field: fn(&InboxEntry) -> &str| {
+            entries
+                .iter()
+                .map(|entry| field(entry).width())
+                .max()
+                .unwrap_or(0)
+        };
+        let author_width = widest(|entry| &entry.author).min(usize::from(width / 4)) as u16;
+        let source_width = widest(|entry| &entry.source).min(usize::from(width / 4)) as u16;
+        let id_width = widest(|entry| entry.feedback_id.as_deref().unwrap_or_default()) as u16;
+        // Keep at least a third of the row for the headline when showing the optional ID.
+        let id_width = if author_width + source_width + id_width + 3 <= width - width / 3 {
+            id_width
+        } else {
+            0
+        };
+        Self {
+            entries,
+            author_width,
+            source_width,
+            id_width,
+        }
     }
 }
 
@@ -1250,12 +1549,13 @@ fn button_width(buttons: &[(&str, Action)], padding: usize) -> usize {
 }
 
 fn action_labels(metric: Metric) -> (&'static str, &'static str) {
-    match metric {
-        Metric::Practices => ("Preview rule", "Rule"),
-        Metric::Regressions => ("Draft test", "Test"),
-        Metric::Reopened => ("Draft validation", "Check"),
-        Metric::Clarify => ("Draft question", "Ask"),
-    }
+    let short = match metric {
+        Metric::Practices => "Rule",
+        Metric::Regressions => "Test",
+        Metric::Reopened => "Check",
+        Metric::Clarify => "Ask",
+    };
+    (metric.action_label(), short)
 }
 
 /// Share every available cell among the tracks. The first `remainder` tracks
@@ -1272,27 +1572,6 @@ fn grid_tracks(length: u16, count: usize, gap: u16) -> impl Iterator<Item = (u16
         let size = base + usize::from(index < remainder);
         (start as u16, size as u16)
     })
-}
-
-fn metric_explanation(metric: Metric) -> (&'static str, &'static str) {
-    match metric {
-        Metric::Practices => (
-            "No repeated practices in this sample.",
-            "A practice is listed when two distinct occurrences match the catalog. Open a finding to inspect the issue or review evidence. Preview rule drafts a local instruction for AGENTS.md.",
-        ),
-        Metric::Regressions => (
-            "No reported regressions in this period.",
-            "Reports that describe a previously working behavior become candidates for a regression test. Draft test prepares a case to verify against the repository.",
-        ),
-        Metric::Reopened => (
-            "No reopening events in checked histories.",
-            "Each reopening event adds one to its week, even if the issue was closed again. Draft validation prepares a checklist for rechecking the earlier fix.",
-        ),
-        Metric::Clarify => (
-            "No open reports flagged for clarification.",
-            "Open reports are checked for an expected outcome and, for bug reports, reproduction steps. Draft question prepares a request for the missing detail.",
-        ),
-    }
 }
 
 fn add_lines(

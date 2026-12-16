@@ -230,6 +230,8 @@ impl App {
                     self.paste_registration_form(&text);
                 } else if self.is_text_input_visible() {
                     self.paste_text_input(&text);
+                } else if matches!(self.mode(), AppMode::Issues) {
+                    self.issues_view.paste_draft(&text);
                 } else if self.question_dialog.visible && matches!(self.mode(), AppMode::Session) {
                     // Paste into the inline question dialog's text answer.
                     self.question_dialog.handle_paste(&text);

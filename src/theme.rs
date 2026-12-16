@@ -34,6 +34,35 @@ pub fn contrast_fg(bg: RGBA) -> RGBA {
     }
 }
 
+/// Contrast ratio between two opaque sRGB colors.
+pub fn contrast_ratio(a: RGBA, b: RGBA) -> f64 {
+    fn luminance(color: RGBA) -> f64 {
+        let (r, g, b, _) = color.to_ints();
+        let linear = |c: u8| {
+            let c = f64::from(c) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Choose the black or white ink with the higher contrast ratio.
+pub fn contrasting_ink(ink: RGBA) -> RGBA {
+    let black = RGBA::from_ints(0, 0, 0, 255);
+    let white = RGBA::from_ints(255, 255, 255, 255);
+    if contrast_ratio(ink, black) > contrast_ratio(ink, white) {
+        black
+    } else {
+        white
+    }
+}
+
 /// How far the muted-text slot lifts off the element background toward the
 /// text color. The right panel's header buttons and their delimiters rest
 /// on exactly this blend (`blend(background_element, text, MUTED_LIFT)`),

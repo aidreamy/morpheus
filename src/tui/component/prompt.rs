@@ -8,6 +8,7 @@ use morpheus_tui::core::renderables::r#box::BoxRenderable;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use unicode_width::UnicodeWidthChar;
 
 use crate::agent_colors::AgentColors;
 use crate::component::cursor::{Cursor, CursorState, paint_cursor_cell};
@@ -52,6 +53,10 @@ const MAX_PROMPT_LINES: usize = 20;
 pub(crate) const PASTE_MIN_LINES: usize = 3;
 pub(crate) const PASTE_MIN_CHARS: usize = 150;
 
+fn normalize_paste(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// Whether `text` is long enough to be compressed into a `[Pasted ~N lines]`
 /// placeholder by [`PromptView::handle_paste`]. Single source of truth for
 /// the compression decision: the prompt path and the Windows paste-burst
@@ -59,8 +64,7 @@ pub(crate) const PASTE_MIN_CHARS: usize = 150;
 /// paste compresses on Unix (`Event::Paste`) but stays as streamed text on
 /// Windows (no absorbed Enter → no replay).
 pub(crate) fn paste_would_compress(text: &str) -> bool {
-    // Same normalization as `handle_paste` (CRLF -> LF, CR -> LF).
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_paste(text);
     let trimmed = normalized.trim();
     let line_count = trimmed.matches('\n').count() + 1;
     line_count >= PASTE_MIN_LINES || trimmed.len() > PASTE_MIN_CHARS
@@ -942,7 +946,7 @@ impl PromptView {
             return;
         }
         // Normalize line endings (CRLF -> LF, CR -> LF), matching opencode
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = normalize_paste(text);
         let trimmed = normalized.trim().to_string();
 
         let line_count = trimmed.matches('\n').count() + 1;
@@ -1006,6 +1010,19 @@ impl PromptView {
             result = result.replace(&part.virtual_text, &part.actual_text);
         }
         result
+    }
+
+    /// Paste plain text without interpreting paths or creating placeholders.
+    pub(crate) fn paste_plain_text(&mut self, text: &str) {
+        let normalized = normalize_paste(text);
+        let (start, end) = match (self.sel_start, self.sel_end) {
+            (Some(start), Some(end)) if start != end => (start.min(end), start.max(end)),
+            _ => (self.cursor_pos, self.cursor_pos),
+        };
+        self.input.replace_range(start..end, &normalized);
+        self.cursor_pos = start + normalized.len();
+        self.clear_selection();
+        self.record_edit(EditKind::Paste);
     }
 
     /// Add an image to the draft, decoding a small thumbnail for the preview.
@@ -1103,7 +1120,7 @@ impl PromptView {
     /// checks the plain ArrowUp / ArrowDown handler relies on: history
     /// navigation may take the arrow over ONLY at the matching edge of the
     /// prompt, never while the cursor is inside the text.
-    fn visual_cursor_line(&self, text_w: usize) -> Option<(usize, usize)> {
+    pub(crate) fn visual_cursor_line(&self, text_w: usize) -> Option<(usize, usize)> {
         if self.input.is_empty() {
             return None;
         }
@@ -1302,7 +1319,7 @@ impl PromptView {
         overhead + lines as u16
     }
 
-    fn wrapped_lines(input: &str, max_w: usize) -> Vec<&str> {
+    pub(crate) fn wrapped_lines(input: &str, max_w: usize) -> Vec<&str> {
         if input.is_empty() || max_w == 0 {
             return vec![input];
         }
@@ -1314,39 +1331,22 @@ impl PromptView {
             }
             let mut remaining = line;
             while !remaining.is_empty() {
-                let char_count = remaining.chars().count();
-                if char_count <= max_w {
-                    result.push(remaining);
-                    break;
-                }
-                // Find the last space within the first max_w characters
-                // so we can break at a word boundary.
                 let mut last_space = None;
-                let mut count = 0;
+                let mut columns = 0;
+                let mut end = remaining.len();
                 for (i, ch) in remaining.char_indices() {
-                    if ch == ' ' {
-                        last_space = Some(i);
-                    }
-                    count += 1;
-                    if count >= max_w {
+                    columns += ch.width().unwrap_or(0);
+                    if columns > max_w {
+                        // A wide character occupies its own line in a one-cell viewport.
+                        end = last_space.unwrap_or(if i == 0 { ch.len_utf8() } else { i });
                         break;
                     }
+                    if ch == ' ' {
+                        last_space = Some(i + 1);
+                    }
                 }
-                if let Some(sp) = last_space {
-                    // Break after the space (space goes on current line)
-                    let end = sp + 1;
-                    result.push(&remaining[..end]);
-                    remaining = &remaining[end..];
-                } else {
-                    // No space found within max_w chars - fall back to char break
-                    // (handles very long words without spaces)
-                    let split = remaining
-                        .char_indices()
-                        .nth(max_w)
-                        .map_or(remaining.len(), |(i, _)| i);
-                    result.push(&remaining[..split]);
-                    remaining = &remaining[split..];
-                }
+                result.push(&remaining[..end]);
+                remaining = &remaining[end..];
             }
         }
         if result.is_empty() {

@@ -190,8 +190,11 @@ pub async fn load(
     let confirmed = match client.repository_metadata(&repository).await {
         Ok(confirmed) => confirmed,
         Err(error) => {
+            let rate_limited = matches!(error, GitHubClientError::RateLimited);
             let problem = problem(error);
-            if problem.hide_private {
+            // The first metadata read already bound the sample to this
+            // repository. Quota exhaustion allows a read-only snapshot.
+            if problem.hide_private && !rate_limited {
                 return Err(problem);
             }
             return Ok(Loaded {

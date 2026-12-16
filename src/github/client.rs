@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
-    ops::RangeInclusive,
     sync::OnceLock,
     time::Duration,
 };
@@ -185,14 +184,20 @@ impl GitHubClient {
         let number_segment = number.to_string();
         let url = self.endpoint(repository, &["pulls", &number_segment]);
         let pull: PullRequest = self.get(url).await?.json().await?;
-        self.collect_pull_reports(
-            repository,
-            self.endpoint(repository, &[]),
-            number,
-            pull,
-            None,
-        )
-        .await
+        let (reports, error) = self
+            .collect_pull_reports(
+                repository,
+                self.endpoint(repository, &[]),
+                number,
+                pull,
+                None,
+                None,
+            )
+            .await?;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(reports.into_iter().map(|item| item.report).collect()),
+        }
     }
 
     /// Refresh a selected report using the same repository and provenance
@@ -217,17 +222,22 @@ impl GitHubClient {
 
         let url = self.repository_endpoint(repository_id, &["pulls", &number]);
         let pull: PullRequest = self.get(url).await?.json().await?;
-        let reports = self
+        let (reports, error) = self
             .collect_pull_reports(
                 repository,
                 self.repository_endpoint(repository_id, &[]),
                 reference.number,
                 pull,
                 None,
+                Some(reference.kind),
             )
             .await?;
+        if let Some(error) = error {
+            return Err(error);
+        }
         Ok(reports
             .into_iter()
+            .map(|item| item.report)
             .find(|report| report.reference() == reference))
     }
 
@@ -237,30 +247,71 @@ impl GitHubClient {
         base: Url,
         number: NonZeroU64,
         pull: PullRequest,
-        window: Option<RangeInclusive<DateTime<Utc>>>,
-    ) -> Result<Vec<GitHubReport>, GitHubClientError> {
+        since: Option<DateTime<Utc>>,
+        selected: Option<ReportKind>,
+    ) -> Result<(Vec<PublishedReport>, Option<GitHubClientError>), GitHubClientError> {
         let number_segment = number.to_string();
         let author = pull.user.as_ref().and_then(Account::actor);
         let url = |resource, collection| {
             Self::extend_endpoint(base.clone(), &[resource, &number_segment, collection])
         };
         let mut discussion_url = url("issues", "comments");
-        if let Some(window) = &window {
+        if let Some(since) = since {
             discussion_url
                 .query_pairs_mut()
-                .append_pair("since", &window.start().to_rfc3339());
+                .append_pair("since", &since.to_rfc3339());
         }
         // Collect all inline roots, including older parents of recent replies.
         // Read review states afterwards so drafts created during the read
         // cannot slip past an earlier list of review states.
-        let discussion = self.pages::<PullRequestPublication>(discussion_url).await?;
-        let mut inline = self
-            .pages::<PullRequestPublication>(url("pulls", "comments"))
-            .await?;
-        let reviews = self
-            .pages::<PullRequestPublication>(url("pulls", "reviews"))
-            .await?;
-        let submitted: HashSet<_> = reviews
+        let mut error = None;
+        let mut discussion = Vec::new();
+        let mut inline = Vec::new();
+        let mut reviews = Vec::new();
+        for (kind, url, publications) in [
+            (
+                ReportKind::PullRequestComment,
+                discussion_url,
+                &mut discussion,
+            ),
+            (
+                ReportKind::PullRequestReviewComment,
+                url("pulls", "comments"),
+                &mut inline,
+            ),
+            (
+                ReportKind::PullRequestReview,
+                url("pulls", "reviews"),
+                &mut reviews,
+            ),
+        ] {
+            // Inline reports need a submitted review and their thread root.
+            if selected.is_some_and(|selected| {
+                kind != selected
+                    && (selected, kind)
+                        != (
+                            ReportKind::PullRequestReviewComment,
+                            ReportKind::PullRequestReview,
+                        )
+            }) {
+                continue;
+            }
+            match self
+                .collect_pages::<PullRequestPublication>(url, publications)
+                .await
+            {
+                Ok(()) => {}
+                Err(error @ GitHubClientError::RepositoryUnverified) => return Err(error),
+                Err(limited @ GitHubClientError::RateLimited) => {
+                    error = Some(limited);
+                    break;
+                }
+                Err(problem) => {
+                    error.get_or_insert(problem);
+                }
+            }
+        }
+        let submitted: HashMap<_, _> = reviews
             .iter()
             .filter(|review| {
                 review
@@ -268,16 +319,11 @@ impl GitHubClient {
                     .as_deref()
                     .is_some_and(|state| state != "PENDING")
             })
-            .filter(|review| {
-                !window.as_ref().is_some_and(|window| {
-                    review.submitted_at.is_some_and(|time| time > *window.end())
-                })
-            })
-            .map(|review| review.publication.id)
+            .map(|review| (review.publication.id, review.submitted_at))
             .collect();
         inline.retain(|item| {
             item.pull_request_review_id
-                .is_none_or(|id| submitted.contains(&id))
+                .is_none_or(|id| submitted.contains_key(&id))
         });
 
         let mut reports = Vec::new();
@@ -286,6 +332,9 @@ impl GitHubClient {
             (ReportKind::PullRequestReview, reviews),
             (ReportKind::PullRequestReviewComment, inline),
         ] {
+            if selected.is_some_and(|selected| kind != selected) {
+                continue;
+            }
             let thread_authors: HashMap<_, _> = items
                 .iter()
                 .filter(|item| {
@@ -295,12 +344,6 @@ impl GitHubClient {
                 .collect();
             for item in items {
                 if item.state.as_deref() == Some("PENDING")
-                    || window.as_ref().is_some_and(|window| {
-                        item.updated_at
-                            .or(item.submitted_at)
-                            .or(item.created_at)
-                            .is_none_or(|time| !window.contains(&time))
-                    })
                     || item
                         .publication
                         .body
@@ -331,7 +374,11 @@ impl GitHubClient {
                     role: ProvenanceRole::PullRequestAuthor,
                     actor: author.clone(),
                 });
-                reports.push(GitHubReport {
+                let updated = item.updated_at.or(item.submitted_at).or(item.created_at);
+                let submitted = item
+                    .pull_request_review_id
+                    .and_then(|id| submitted.get(&id).copied().flatten());
+                let report = GitHubReport {
                     repository: repository.clone(),
                     kind,
                     id: item.publication.id,
@@ -346,10 +393,15 @@ impl GitHubClient {
                         side: item.side,
                     }),
                     provenance,
+                };
+                reports.push(PublishedReport {
+                    report,
+                    updated,
+                    submitted,
                 });
             }
         }
-        Ok(reports)
+        Ok((reports, error))
     }
 
     fn endpoint(&self, repository: &Repository, suffix: &[&str]) -> Url {
@@ -404,12 +456,21 @@ impl GitHubClient {
             .is_some_and(|path| path.starts_with("repositories/"))
     }
 
-    async fn pages<T: DeserializeOwned>(&self, mut url: Url) -> Result<Vec<T>, GitHubClientError> {
+    async fn pages<T: DeserializeOwned>(&self, url: Url) -> Result<Vec<T>, GitHubClientError> {
+        let mut items = Vec::new();
+        self.collect_pages(url, &mut items).await?;
+        Ok(items)
+    }
+
+    async fn collect_pages<T: DeserializeOwned>(
+        &self,
+        mut url: Url,
+        items: &mut Vec<T>,
+    ) -> Result<(), GitHubClientError> {
         url.query_pairs_mut().append_pair("per_page", "100");
         let bound_path = self.bound_endpoint(&url).then(|| url.path().to_owned());
         let mut next = Some(url);
         let mut visited = HashSet::new();
-        let mut items = Vec::new();
 
         while let Some(url) = next {
             if !same_api(&self.base, &url) || !visited.insert(url.clone()) {
@@ -419,12 +480,19 @@ impl GitHubClient {
                 return Err(GitHubClientError::RepositoryUnverified);
             }
             let response = self.get(url).await?;
-            next = next_page(&response)?;
+            let link = next_page(&response);
             items.extend(response.json::<Vec<T>>().await?);
+            next = link?;
         }
 
-        Ok(items)
+        Ok(())
     }
+}
+
+struct PublishedReport {
+    report: GitHubReport,
+    updated: Option<DateTime<Utc>>,
+    submitted: Option<DateTime<Utc>>,
 }
 
 async fn forbidden_rate_limit(mut response: Response) -> bool {
@@ -632,4 +700,4 @@ struct PullRequestPublication {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

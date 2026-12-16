@@ -128,6 +128,10 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
         ],
     },
     ShortcutGroup {
+        title: "Issues",
+        entries: &[("Ctrl+H", "Show help for the focused metric card")],
+    },
+    ShortcutGroup {
         title: "Right panel",
         entries: &[
             ("Ctrl+P", "Toggle the right panel"),

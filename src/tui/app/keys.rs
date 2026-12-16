@@ -192,9 +192,10 @@ impl App {
             // session. Chat selections and pane focus keep their state.
             if matches!(self.mode(), AppMode::Issues)
                 && !self.dialog.visible()
-                && !key
+                && (!key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    || self.issues_view.handles_shortcut(key))
             {
                 if let Some(action) = self.issues_view.key(key) {
                     self.run_issues_action(action);

@@ -19,6 +19,7 @@ pub mod mock;
 use history::Observation;
 
 pub const WINDOW_DAYS: u64 = 30;
+pub const CLARIFICATION_LABELS: [&str; 4] = ["Ready", "Outcome", "Repro", "Both"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
@@ -44,6 +45,40 @@ impl Metric {
             Self::Clarify => "Reports to clarify",
         }
     }
+
+    pub const fn empty(self) -> &'static str {
+        match self {
+            Self::Practices => "No repeated practices in this sample.",
+            Self::Regressions => "No reported regressions in this period.",
+            Self::Reopened => "No reopening events in checked histories.",
+            Self::Clarify => "No open reports flagged for clarification.",
+        }
+    }
+
+    pub const fn help(self) -> &'static str {
+        match self {
+            Self::Practices => {
+                "Each bar counts matches for one practice in the local catalog. A practice appears after two distinct occurrences. Open a finding to read its sources or use Preview rule to draft guidance for AGENTS.md."
+            }
+            Self::Regressions => {
+                "Each bar counts issues in one area that report behavior that worked before. Open a finding to read the issue, then use Draft test to prepare a case to verify in the checkout."
+            }
+            Self::Reopened => {
+                "Each bar is one week. An issue adds one count every time it reopens, even if it closes again. Open a finding to see the events or use Draft validation to prepare a checklist."
+            }
+            Self::Clarify => {
+                "The chart groups open issues by missing details. Ready has the required details. Outcome, Repro and Both show what is missing. Use Draft question to ask for the missing details."
+            }
+        }
+    }
+    pub const fn action_label(self) -> &'static str {
+        match self {
+            Self::Practices => "Preview rule",
+            Self::Regressions => "Draft test",
+            Self::Reopened => "Draft validation",
+            Self::Clarify => "Draft question",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -55,6 +90,14 @@ pub struct Dashboard {
     pub histories: SampleCoverage,
     pub panels: [Panel; 4],
     pub observations: Vec<Observation>,
+    pub inbox: Option<Inbox>,
+}
+
+#[derive(Debug)]
+pub struct Inbox {
+    pub reports: Vec<GitHubReport>,
+    pub pulls: SampleCoverage,
+    pub discovery_error: Option<SourceProblem>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -241,6 +284,7 @@ impl Dashboard {
             histories,
             panels,
             observations,
+            inbox: None,
         }
     }
 }
@@ -358,7 +402,7 @@ fn regressions(
             title: safe_text(report.title(), 160),
             summary: format!("#{} · coverage to verify", report.number()),
             impact: "A previously working behavior was reported as broken. Verify the scenario against the repository tests.",
-            action: draft("Draft test case", &evidence,
+            action: draft(Metric::Regressions.action_label(), &evidence,
                 "Verify the reported regression locally. Identify the initial state, reproduction steps and expected result. Check existing tests, then propose the smallest regression test that covers the failure."),
             evidence: vec![evidence],
         })
@@ -408,7 +452,7 @@ fn reopened(
             title: safe_text(report.title(), 160),
             summary: format!("#{number} · {}", quantity(events.len(), "reopening", "reopenings")),
             impact: "GitHub recorded a reopening. Check what was validated before closure and which scenario still needs evidence.",
-            action: draft("Draft revalidation", &evidence,
+            action: draft(Metric::Reopened.action_label(), &evidence,
                 "Review the original acceptance criteria and the reason for reopening. Compare what the earlier fix validated with what still fails, and propose a focused revalidation checklist."),
             evidence: vec![evidence],
         };
@@ -474,7 +518,7 @@ fn clarify(issues: &[&ReportProse<'_>], open_issues: &HashSet<NonZeroU64>) -> Pa
         Some(Row {
             title: safe_text(report.title(), 160), summary: format!("#{} · {status}", report.number()),
             impact: "The visible issue description lacks a recognized detail needed for a reproducible handoff. Verify the full report before asking.",
-            action: draft("Draft question", &evidence, question), evidence: vec![evidence],
+            action: draft(Metric::Clarify.action_label(), &evidence, question), evidence: vec![evidence],
         })
     }).collect();
     Panel {
@@ -618,15 +662,7 @@ fn prose(input: &str) -> Vec<Cow<'_, str>> {
 }
 
 fn source(report: &GitHubReport, line: &str) -> Evidence {
-    let repo = report.repository();
     let pull_request = report.kind() != ReportKind::Issue;
-    let resource = if pull_request { "pull" } else { "issues" };
-    let anchor = match report.kind() {
-        ReportKind::Issue => String::new(),
-        ReportKind::PullRequestComment => format!("#issuecomment-{}", report.id()),
-        ReportKind::PullRequestReview => format!("#pullrequestreview-{}", report.id()),
-        ReportKind::PullRequestReviewComment => format!("#discussion_r{}", report.id()),
-    };
     let site = report.location().map(|site| {
         let path = safe_text(&site.path, 72);
         site.line
@@ -634,29 +670,6 @@ fn source(report: &GitHubReport, line: &str) -> Evidence {
             .map_or_else(|| path.clone(), |line| format!("{path}:{line}"))
     });
     let label = if pull_request { "PR" } else { "Issue" };
-    let path = format!(
-        "/{}/{}/{resource}/{}",
-        repo.owner(),
-        repo.name(),
-        report.number()
-    );
-    // Prefer GitHub's fragment for links to inline comments. Keep the browser
-    // destination pinned to this exact repository and ticket.
-    let url = url::Url::parse(report.html_url())
-        .ok()
-        .filter(|url| {
-            url.scheme() == "https"
-                && url.host_str() == Some("github.com")
-                && url.port().is_none()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.path().eq_ignore_ascii_case(&path)
-        })
-        .map_or_else(
-            || format!("https://github.com{path}{anchor}"),
-            |url| url.to_string(),
-        );
     Evidence {
         report: report.reference(),
         number: report.number(),
@@ -667,7 +680,7 @@ fn source(report: &GitHubReport, line: &str) -> Evidence {
             site.map_or(String::new(), |site| format!(" · {site}"))
         ),
         text: safe_text(line, 320),
-        url,
+        url: report.source_url(),
     }
 }
 

@@ -25,6 +25,8 @@
 //! includes the single-cell band of a drag that starts and ends on the same
 //! cell, which copies exactly that one glyph.
 
+use std::ops::Range;
+
 use ratatui::buffer::Cell;
 
 /// A single row of selectable text, in content space.
@@ -61,6 +63,31 @@ impl TextRegion {
             x2,
             text,
         }
+    }
+
+    /// The screen columns of this row covered by a flow selection with inclusive endpoints.
+    pub fn selection_columns(
+        &self,
+        start_y: i32,
+        end_y: i32,
+        start_x: u16,
+        end_x: u16,
+    ) -> Option<Range<u16>> {
+        if self.y1 > end_y || self.y2 <= start_y {
+            return None;
+        }
+        let (left, right) = if start_y == end_y {
+            (start_x.min(end_x), start_x.max(end_x))
+        } else if self.y1 == start_y {
+            (start_x, self.x2)
+        } else if self.y1 == end_y {
+            (self.x1, end_x)
+        } else {
+            (self.x1, self.x2)
+        };
+        let start = self.x1.max(left);
+        let end = self.x2.min(right.saturating_add(1));
+        (start < end).then_some(start..end)
     }
 }
 
@@ -200,36 +227,13 @@ pub fn extract_text_in_region(
 ) -> String {
     let mut result = String::new();
     for region in regions {
-        if region.y1 > end_content_y || region.y2 <= start_content_y {
+        let Some(columns) =
+            region.selection_columns(start_content_y, end_content_y, start_x, end_x)
+        else {
             continue;
-        }
-
-        let line_y = region.y1;
-        let (lx1, lx2) = if start_content_y == end_content_y {
-            (start_x.min(end_x), start_x.max(end_x))
-        } else if line_y == start_content_y {
-            (start_x, region.x2)
-        } else if line_y == end_content_y {
-            (region.x1, end_x)
-        } else {
-            (region.x1, region.x2)
         };
-
-        let ox1 = region.x1.max(lx1);
-        // `lx2` is the drag's focus column. Selection painters highlight
-        // `lx1..=lx2` INCLUSIVELY, so the character the user sees painted
-        // under the release point must be copied too. The old exclusive slice
-        // dropped it - releasing on the last glyph of a word copied the word
-        // minus its final character. Full-width rows (middle rows and the top
-        // row) are unaffected: lx2 = region.x2 there, and the +1 clamps back
-        // to region.x2.
-        let ox2 = region.x2.min(lx2.saturating_add(1));
-        if ox1 >= ox2 {
-            continue;
-        }
-
-        let col_start = (ox1 - region.x1) as usize;
-        let col_end = (ox2 - region.x1) as usize;
+        let col_start = usize::from(columns.start - region.x1);
+        let col_end = usize::from(columns.end - region.x1);
 
         let chars: Vec<char> = region.text.chars().collect();
         let line_len = chars.len();

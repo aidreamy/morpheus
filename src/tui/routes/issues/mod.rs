@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use morpheus::github::dashboard::RowAction;
+use morpheus::github::dashboard::{Metric, RowAction};
 pub use morpheus::github::issues::{GITHUB_TOKEN_KEY, ReportHandoff};
 use morpheus::github::{
-    GitHubObserver, ReportAssessment,
+    GitHubObserver, GitHubReport, ReportAssessment,
     issues::{self, CheckedReport, HistoryProblem, Loaded, Problem, RulePreview},
 };
 use morpheus_tui::core::types::{MouseButton, MouseEvent, MouseEventType};
@@ -16,7 +16,7 @@ mod mock;
 mod palette;
 mod render;
 
-use crate::component::spinner::SpinnerState;
+use crate::component::{detail_box::DetailBox, prompt::PromptView, spinner::SpinnerState};
 
 pub const GITHUB_DEVICE_SIGN_IN: &str = "github-issues";
 
@@ -56,6 +56,12 @@ pub enum Action {
     PrepareRow(usize, usize),
     ExplainMetric(usize),
     History,
+    ReportList,
+    Report(usize),
+    EditReport,
+    SaveDraft,
+    ResetDraft,
+    OpenReportSource,
     Evidence(usize),
     OpenGitHub(usize),
     SendToAgent(usize),
@@ -78,20 +84,25 @@ pub struct IssuesView {
     error: Option<Problem>,
     feedback: Option<String>,
     panel_start: usize,
-    row_offsets: [usize; 4],
+    row_offsets: [usize; Metric::ALL.len()],
     overlay: Option<Overlay>,
+    detail_box: DetailBox,
     overlay_scroll_limit: usize,
     hits: Vec<(Rect, Action)>,
     focus: Option<Action>,
     pointer: Option<Position>,
     pressed: Option<Action>,
+    dismissed_on_press: bool,
     panel_rects: Vec<(Rect, usize, usize)>,
     panel_window: (usize, usize),
+    draft: Option<String>,
+    editor: Option<Box<PromptView>>,
 }
 
 struct Overlay {
     panel: usize,
     row: Option<usize>,
+    report: Option<usize>,
     page: DetailPage,
     scroll: usize,
 }
@@ -99,6 +110,9 @@ struct Overlay {
 enum DetailPage {
     Metric,
     History,
+    ReportList,
+    Report,
+    EditReport,
     Summary,
     Evidence(usize),
     Draft,
@@ -168,7 +182,7 @@ impl IssuesView {
             self.loaded = None;
             self.loaded_target = None;
             self.panel_start = 0;
-            self.row_offsets = [0; 4];
+            self.row_offsets.fill(0);
         }
         let _ = self.job.take();
         let (tx, result) = oneshot::channel();
@@ -188,11 +202,8 @@ impl IssuesView {
             let _ = tx.send(issues::load(requested.cwd, requested.repository, publish_cache).await);
         });
         self.error = None;
-        self.feedback = None;
-        self.overlay = None;
-        self.hits.clear();
+        self.dismiss_overlay();
         self.focus = None;
-        self.pressed = None;
         self.job = Some(Job {
             target,
             cache: Some(cache),
@@ -267,20 +278,20 @@ impl IssuesView {
                 self.loaded = Some(loaded);
                 self.loaded_target = Some(target);
                 self.panel_start = 0;
-                self.row_offsets = [0; 4];
-                if self
-                    .overlay
-                    .as_ref()
-                    .is_some_and(|overlay| overlay.row.is_some())
-                {
-                    self.overlay = None;
+                self.row_offsets.fill(0);
+                if self.overlay.as_ref().is_some_and(|overlay| {
+                    overlay.row.is_some()
+                        || overlay.report.is_some()
+                        || matches!(overlay.page, DetailPage::ReportList)
+                }) {
+                    self.dismiss_overlay();
                 }
                 self.focus = None;
             }
             Err(error) => {
                 if error.hide_private && self.loaded.as_ref().is_some_and(|data| data.private) {
                     self.loaded = None;
-                    self.overlay = None;
+                    self.dismiss_overlay();
                     self.focus = None;
                 }
                 self.error = Some(error);
@@ -316,10 +327,6 @@ impl IssuesView {
         observer: GitHubObserver,
         handle: &Handle,
     ) -> bool {
-        let Some(DetailPage::Evidence(shown)) = self.overlay.as_ref().map(|overlay| &overlay.page)
-        else {
-            return false;
-        };
         let target = RefreshTarget {
             cwd,
             repository: settings.repository.trim().to_owned(),
@@ -327,21 +334,38 @@ impl IssuesView {
         let Some(data) = &self.loaded else {
             return false;
         };
-        if *shown != index
-            || !self.can_send_report()
-            || self.loaded_target.as_ref() != Some(&target)
-        {
+        if !self.can_send_report() || self.loaded_target.as_ref() != Some(&target) {
             return false;
         }
-        let Some(evidence) = self.selected_row().and_then(|row| row.evidence.get(index)) else {
+        let Some(overlay) = &self.overlay else {
             return false;
         };
-        let Some(source) = data.report_source(target.cwd, settings, evidence.report) else {
+        let report = match overlay.page {
+            DetailPage::Report if overlay.report == Some(index) => {
+                self.inbox_report(index).cloned()
+            }
+            DetailPage::Evidence(shown) if shown == index => None,
+            _ => return false,
+        };
+        let reference = report.as_ref().map(GitHubReport::reference).or_else(|| {
+            self.selected_row()?
+                .evidence
+                .get(index)
+                .map(|evidence| evidence.report)
+        });
+        let Some(source) =
+            reference.and_then(|reference| data.report_source(target.cwd, settings, reference))
+        else {
             return false;
         };
+        let draft = self.draft.clone();
         let (tx, result) = oneshot::channel();
         let task = handle.spawn(async move {
-            let _ = tx.send(source.review(&observer).await);
+            let checked = match report {
+                Some(report) => source.review_draft(&observer, report, draft).await,
+                None => source.review(&observer).await,
+            };
+            let _ = tx.send(checked);
         });
         self.set_page(DetailPage::Review(ReviewPage::Checking(ReviewJob {
             result,
@@ -385,16 +409,30 @@ impl IssuesView {
 
     pub fn close_overlay(&mut self) -> bool {
         if let Some(overlay) = &mut self.overlay {
-            if matches!(
-                overlay.page,
-                DetailPage::Summary | DetailPage::Metric | DetailPage::History
-            ) {
-                self.overlay = None;
-                self.feedback = None;
-            } else {
-                overlay.page = DetailPage::Summary;
-                overlay.scroll = 0;
+            match overlay.page {
+                DetailPage::Summary
+                | DetailPage::History
+                | DetailPage::ReportList
+                | DetailPage::Metric => {
+                    self.dismiss_overlay();
+                    return true;
+                }
+                DetailPage::Report => {
+                    overlay.page = DetailPage::ReportList;
+                    overlay.scroll = overlay.report.take().unwrap_or_default();
+                    self.draft = None;
+                }
+                DetailPage::EditReport | DetailPage::Review(_) if overlay.report.is_some() => {
+                    overlay.page = DetailPage::Report;
+                    overlay.scroll = 0;
+                    self.editor = None;
+                }
+                _ => {
+                    overlay.page = DetailPage::Summary;
+                    overlay.scroll = 0;
+                }
             }
+            self.detail_box = DetailBox::default();
             self.hits.clear();
             self.focus = None;
             self.pressed = None;
@@ -404,7 +442,44 @@ impl IssuesView {
         }
     }
 
+    fn dismiss_overlay(&mut self) {
+        self.focus = self.overlay.take().and_then(|overlay| {
+            matches!(overlay.page, DetailPage::Metric)
+                .then_some(Action::ExplainMetric(overlay.panel))
+        });
+        self.detail_box = DetailBox::default();
+        self.feedback = None;
+        self.draft = None;
+        self.editor = None;
+        self.hits.clear();
+        self.pressed = None;
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Option<Action> {
+        if self.editor.is_some() && self.edit_key(key) {
+            return None;
+        }
+        if key.code == KeyCode::Char('h') && key.modifiers == KeyModifiers::CONTROL {
+            if self
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| matches!(overlay.page, DetailPage::Metric))
+            {
+                return Some(Action::Back);
+            }
+            return match (self.overlay.is_none(), self.focus) {
+                (
+                    true,
+                    Some(
+                        Action::ExplainMetric(panel)
+                        | Action::Detail(panel, _)
+                        | Action::PrepareRow(panel, _)
+                        | Action::RowPage(panel, _),
+                    ),
+                ) => Some(Action::ExplainMetric(panel)),
+                _ => None,
+            };
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
@@ -432,10 +507,9 @@ impl IssuesView {
                 let backward = matches!(key.code, KeyCode::BackTab | KeyCode::Up | KeyCode::Left)
                     || key.modifiers.contains(KeyModifiers::SHIFT);
                 if matches!(key.code, KeyCode::Up | KeyCode::Down)
-                    && self
-                        .overlay
-                        .as_ref()
-                        .is_some_and(|overlay| !matches!(overlay.page, DetailPage::Summary))
+                    && self.overlay.as_ref().is_some_and(|overlay| {
+                        !matches!(overlay.page, DetailPage::Summary | DetailPage::ReportList)
+                    })
                 {
                     return Some(Action::ScrollDetails(if backward { -1 } else { 1 }));
                 }
@@ -465,12 +539,52 @@ impl IssuesView {
             MouseEventType::Down | MouseEventType::Up | MouseEventType::Drag
         ) {
             self.pressed = None;
+            self.detail_box.cancel_selection();
         }
     }
 
-    pub fn mouse(&mut self, mouse: &MouseEvent) -> Option<Action> {
+    pub fn captures_mouse(&self) -> bool {
+        self.overlay.is_some() || self.dismissed_on_press
+    }
+
+    pub fn mouse(&mut self, mouse: &MouseEvent, copy: impl FnOnce(&str)) -> Option<Action> {
         self.pointer = Some(Position::new(mouse.x, mouse.y));
         let at = self.pointer?;
+        if mouse.button == MouseButton::Left {
+            if self.dismissed_on_press {
+                match mouse.event_type {
+                    MouseEventType::Down => self.dismissed_on_press = false,
+                    MouseEventType::Up => {
+                        self.dismissed_on_press = false;
+                        return None;
+                    }
+                    MouseEventType::Drag => return None,
+                    _ => {}
+                }
+            }
+            if self.overlay.is_some()
+                && let Some(text) = self.detail_box.select(mouse)
+            {
+                self.pressed = None;
+                copy(&text);
+                return None;
+            }
+            if self.overlay.is_some() && !self.detail_box.area.contains(at) {
+                match mouse.event_type {
+                    MouseEventType::Down => {
+                        self.dismiss_overlay();
+                        // The release belongs to this dismissal, even after a redraw.
+                        self.dismissed_on_press = true;
+                        return None;
+                    }
+                    MouseEventType::Up => {
+                        self.pressed = None;
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+        }
         match mouse.event_type {
             MouseEventType::Down if mouse.button == MouseButton::Left => {
                 self.pressed = self
@@ -486,7 +600,18 @@ impl IssuesView {
                     .hits
                     .iter()
                     .find(|(rect, _)| rect.contains(at))
-                    .map(|(_, action)| *action)?;
+                    .map(|(_, action)| *action);
+                let Some(action) = action else {
+                    if self.overlay.is_none()
+                        && let Some((_, index, _)) = self
+                            .panel_rects
+                            .iter()
+                            .find(|(rect, _, _)| rect.contains(at))
+                    {
+                        self.focus = Some(Action::ExplainMetric(*index));
+                    }
+                    return None;
+                };
                 if matches!(
                     action,
                     Action::SaveRule | Action::ApproveReport | Action::SendToAgent(_)
@@ -520,7 +645,7 @@ impl IssuesView {
                     }
                 }
                 let (step, total_visible) = self.panel_window;
-                if total_visible < 4 {
+                if total_visible < Metric::ALL.len() {
                     let start = if down {
                         self.panel_start + step
                     } else {
@@ -536,7 +661,9 @@ impl IssuesView {
 
     pub fn activate(&mut self, action: Action) {
         match action {
-            Action::PanelWindow(start) => self.panel_start = start.min(4 - self.panel_window.1),
+            Action::PanelWindow(start) => {
+                self.panel_start = start.min(Metric::ALL.len() - self.panel_window.1)
+            }
             Action::RowPage(panel, offset) => {
                 self.row_offsets[panel] = offset;
                 self.focus = Some(Action::Detail(panel, offset));
@@ -545,6 +672,7 @@ impl IssuesView {
                 self.set_overlay(Overlay {
                     panel,
                     row: Some(row),
+                    report: None,
                     page: DetailPage::Summary,
                     scroll: 0,
                 });
@@ -555,15 +683,66 @@ impl IssuesView {
             Action::ExplainMetric(panel) => self.set_overlay(Overlay {
                 panel,
                 row: None,
+                report: None,
                 page: DetailPage::Metric,
                 scroll: 0,
             }),
             Action::History => self.set_overlay(Overlay {
                 panel: 0,
                 row: None,
+                report: None,
                 page: DetailPage::History,
                 scroll: 0,
             }),
+            Action::ReportList => self.set_overlay(Overlay {
+                panel: 0,
+                row: None,
+                report: None,
+                page: DetailPage::ReportList,
+                scroll: 0,
+            }),
+            Action::Report(index) => {
+                if self.inbox_report(index).is_some() {
+                    self.draft = None;
+                    self.set_overlay(Overlay {
+                        panel: 0,
+                        row: None,
+                        report: Some(index),
+                        page: DetailPage::Report,
+                        scroll: 0,
+                    });
+                }
+            }
+            Action::EditReport => {
+                if let Some(report) = self.selected_report() {
+                    let mut editor = Box::new(PromptView::new());
+                    editor.set_draft(self.draft.clone().unwrap_or_else(|| report.draft_text()));
+                    self.set_page(DetailPage::EditReport);
+                    self.editor = Some(editor);
+                    self.focus = None;
+                }
+            }
+            Action::SaveDraft => {
+                if let Some(editor) = self.editor.take() {
+                    self.draft = Some(editor.input);
+                    self.set_page(DetailPage::Report);
+                }
+            }
+            Action::ResetDraft => {
+                self.draft = None;
+                self.set_page(DetailPage::Report);
+            }
+            Action::OpenReportSource => {
+                if self.source_links_enabled()
+                    && let Some(report) = self.selected_report()
+                {
+                    self.feedback = Some(if open::that_detached(report.source_url()).is_ok() {
+                        "Opened in your browser.".into()
+                    } else {
+                        "Could not open your browser.".into()
+                    });
+                }
+            }
             Action::Evidence(index) => self.set_page(DetailPage::Evidence(index)),
             Action::OpenGitHub(index) => {
                 if !self.source_links_enabled() {
@@ -648,6 +827,7 @@ impl IssuesView {
                         .scroll
                         .saturating_add_signed(isize::from(amount))
                         .min(self.overlay_scroll_limit);
+                    self.detail_box.cancel_selection();
                 }
             }
             Action::Refresh | Action::Back | Action::SendToAgent(_) | Action::ApproveReport => {}
@@ -661,22 +841,126 @@ impl IssuesView {
             .get(overlay.row?)
     }
 
+    fn inbox_report(&self, index: usize) -> Option<&GitHubReport> {
+        self.loaded
+            .as_ref()?
+            .snapshot
+            .inbox
+            .as_ref()?
+            .reports
+            .get(index)
+    }
+
+    fn selected_report(&self) -> Option<&GitHubReport> {
+        self.inbox_report(self.overlay.as_ref()?.report?)
+    }
+
+    pub fn paste_draft(&mut self, text: &str) {
+        if let Some(editor) = &mut self.editor {
+            editor.paste_plain_text(text);
+        }
+    }
+
+    fn edit_key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL {
+            if let Some(text) = crate::util::selection::clipboard_text() {
+                self.paste_draft(&text);
+            }
+            return true;
+        }
+        let editor = self.editor.as_mut().expect("only called while editing");
+        if key.modifiers == KeyModifiers::CONTROL {
+            match key.code {
+                KeyCode::Char('s') => self.activate(Action::SaveDraft),
+                KeyCode::Char('a') => {
+                    editor.sel_start = Some(0);
+                    editor.sel_end = Some(editor.input.len());
+                }
+                KeyCode::Char('z') => {
+                    editor.clear_selection();
+                    editor.undo();
+                }
+                KeyCode::Char('y') => {
+                    editor.clear_selection();
+                    editor.redo();
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+        {
+            return false;
+        }
+        if editor.has_selection() {
+            editor.clear_selection();
+            match key.code {
+                KeyCode::Char(ch) => {
+                    editor.set_draft(ch.to_string());
+                    return true;
+                }
+                KeyCode::Backspace | KeyCode::Delete => {
+                    editor.clear_all();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match key.code {
+            KeyCode::Enter if self.focus.is_none() => editor.insert_newline(),
+            KeyCode::Char(ch) => editor.type_char(ch),
+            KeyCode::Backspace => editor.backspace(),
+            KeyCode::Delete => editor.delete(),
+            KeyCode::Up => editor.cursor_up(editor.input_text_width.get()),
+            KeyCode::Down => editor.cursor_down(editor.input_text_width.get()),
+            KeyCode::Left => {
+                editor.cursor_pos = editor
+                    .input
+                    .floor_char_boundary(editor.cursor_pos.saturating_sub(1))
+            }
+            KeyCode::Right => {
+                editor.cursor_pos = editor
+                    .input
+                    .ceil_char_boundary((editor.cursor_pos + 1).min(editor.input.len()))
+            }
+            KeyCode::Home => {
+                editor.cursor_pos = editor.input[..editor.cursor_pos]
+                    .rfind('\n')
+                    .map_or(0, |index| index + 1)
+            }
+            KeyCode::End => {
+                editor.cursor_pos += editor.input[editor.cursor_pos..]
+                    .find('\n')
+                    .unwrap_or(editor.input.len() - editor.cursor_pos)
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn set_overlay(&mut self, overlay: Overlay) {
         self.overlay = Some(overlay);
+        self.detail_box = DetailBox::default();
         self.pressed = None;
         self.feedback = None;
         self.hits.clear();
         self.focus = Some(Action::Back);
     }
 
+    pub fn handles_shortcut(&self, key: KeyEvent) -> bool {
+        key.modifiers == KeyModifiers::CONTROL
+            && (key.code == KeyCode::Char('h')
+                || self.editor.is_some()
+                    && matches!(key.code, KeyCode::Char('a' | 's' | 'v' | 'y' | 'z')))
+    }
+
     fn set_page(&mut self, page: DetailPage) {
-        if let Some(overlay) = &mut self.overlay {
+        if let Some(mut overlay) = self.overlay.take() {
             overlay.page = page;
             overlay.scroll = 0;
-            self.pressed = None;
-            self.feedback = None;
-            self.hits.clear();
-            self.focus = Some(Action::Back);
+            self.set_overlay(overlay);
         }
     }
 

@@ -27,8 +27,8 @@
 //! can validate without interpreting free-form prose. Explicit injection blocks
 //! delivery. Suspicious content and observer failures require human review in
 //! both approval modes. A clean verdict is a classification result. The agent
-//! still receives the exact report as untrusted data alongside a separate guard
-//! instruction that ties actions and disclosure to the operator's authority.
+//! receives the reviewed text and source metadata as untrusted data alongside
+//! a separate guard that ties actions and disclosure to the operator's authority.
 //! [Anthropic classifier evaluations](https://www.anthropic.com/research/prompt-injection-defenses)
 //! [OpenAI agent design](https://openai.com/index/designing-agents-to-resist-prompt-injection/)
 //! [OpenAI Model Spec](https://model-spec.openai.com/2026-10-29.html#ignore-untrusted-data-by-default)

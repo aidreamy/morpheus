@@ -3,6 +3,53 @@ use crate::app::FramePacer;
 use crate::app::render::{PendingQueueRow, SPINNER_X_OFFSET};
 use std::time::Duration;
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn issues_overlay_owns_an_outside_click_on_the_route_header() {
+    use crate::routes::issues::Action;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.set_test_size(106, 31);
+    app.open_mock_issues().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.issues_view.is_refreshing() {
+            app.issues_view.tick(0);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    app.run_issues_action(Action::ExplainMetric(0));
+    let mut terminal = Terminal::new(TestBackend::new(106, 31)).unwrap();
+    terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+    let header = app.back_link_area.unwrap();
+    let event = |kind| MouseEvent {
+        kind,
+        column: header.x,
+        row: header.y,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.handle_mouse_event(event(MouseEventKind::Down(MouseButton::Left)))
+        .unwrap();
+    terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+    app.handle_mouse_event(event(MouseEventKind::Up(MouseButton::Left)))
+        .unwrap();
+    assert!(app.show_issues);
+    assert!(!app.issues_view.captures_mouse());
+
+    app.handle_mouse_event(event(MouseEventKind::Down(MouseButton::Left)))
+        .unwrap();
+    app.handle_mouse_event(event(MouseEventKind::Up(MouseButton::Left)))
+        .unwrap();
+    assert!(!app.show_issues);
+}
+
 #[tokio::test]
 async fn prompt_avatar_only_reserves_space_after_the_first_message() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};

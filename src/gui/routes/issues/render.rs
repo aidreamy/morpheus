@@ -3,16 +3,17 @@ use gpui::{
 };
 use morpheus::github::{
     DiffSide, ProvenanceRole, ReportAssessment, ReviewReason,
-    dashboard::{Metric, RowAction, SampleCoverage, history::Month},
-    issues::{CheckedReport, HistoryProblem, Problem, report_text},
+    dashboard::{CLARIFICATION_LABELS, Metric, RowAction, SampleCoverage, history::Month},
+    issues::{CheckedReport, HistoryProblem, InboxEntry, Problem, report_text},
 };
 
-use super::{Issues, Navigate, Page, Review, Selection};
+use super::{Issues, Navigate, Page, ReportSelection, Review, Selection};
 use crate::{
+    component::detail_box::render as card,
     keymap::Cancel,
     routes::{activate, content, handle_tab, message, section},
     theme::{self, Theme},
-    ui::button,
+    ui::{button, button_with_content},
 };
 
 pub(super) const ROWS_PER_PAGE: usize = 5;
@@ -38,6 +39,22 @@ impl Render for Issues {
             .track_scroll(scroll)
             .bg(theme.surface)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(this.page, Page::Dashboard)
+                    && event.keystroke.key == "h"
+                    && event.keystroke.modifiers
+                        == (Modifiers {
+                            control: true,
+                            ..Modifiers::none()
+                        })
+                    && let Some(index) = this
+                        .metric_focus
+                        .iter()
+                        .position(|focus| focus.contains_focused(window, cx))
+                {
+                    this.toggle_metric_help(index, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 let scroll = if matches!(this.page, Page::Dashboard) {
                     &this.dashboard_scroll
                 } else {
@@ -53,6 +70,7 @@ impl Render for Issues {
                 };
                 if event.keystroke.modifiers == Modifiers::none()
                     && let Some(step) = step
+                    && !matches!(this.page, Page::EditReport(_, _))
                 {
                     let mut offset = scroll.offset();
                     offset.y = (offset.y + step).clamp(-scroll.max_offset().y, px(0.));
@@ -194,6 +212,51 @@ impl Issues {
             .flex_col()
             .gap(px(14.))
             .child(activity)
+            .children(
+                self.loaded
+                    .as_ref()
+                    .and_then(|data| data.snapshot.inbox.as_ref())
+                    .map(|inbox| {
+                        let mut body = card(theme)
+                            .child(title("Open reports"))
+                            .child(message(theme, inbox.status()));
+                        if let Some(problem) = inbox.problem() {
+                            body = body.child(message(theme, problem.next_step));
+                        }
+                        body.children(inbox.reports.iter().take(self.inbox_limit).enumerate().map(
+                            |(index, report)| {
+                                button_with_content(
+                                    theme,
+                                    ("inbox-report", index),
+                                    inbox_row(theme, report.inbox_entry()),
+                                )
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.draft = None;
+                                        this.change_page(Page::Report(index), cx);
+                                        this.focus(window, cx);
+                                    },
+                                ))
+                            },
+                        ))
+                        .when(
+                            self.inbox_limit < inbox.reports.len(),
+                            |body| {
+                                body.child(controls().child(activate(
+                                    cx,
+                                    button(theme, "more-reports", "Show more reports"),
+                                    |this, cx| {
+                                        this.inbox_limit += ROWS_PER_PAGE;
+                                        cx.notify();
+                                    },
+                                )))
+                            },
+                        )
+                    }),
+            )
             .child(panels)
     }
 
@@ -212,7 +275,11 @@ impl Issues {
             .expect("only render panels with a loaded sample");
         let panel = &data.snapshot.panels[index];
         let row_limit = self.row_limits[index];
+        let focus = &self.metric_focus[index];
         card(&theme)
+            .track_focus(focus)
+            .tab_stop(true)
+            .in_focus(move |style| style.border_color(theme.focus))
             .flex_1()
             .flex_basis(px(0.))
             .child(
@@ -222,14 +289,34 @@ impl Issues {
                     .gap(px(8.))
                     .min_w_0()
                     .child(title(metric.title()).flex_1())
-                    .child(navigate(
-                        &theme,
-                        ("about-metric", index),
-                        "About",
-                        cx,
-                        move || Page::Metric(index),
-                    )),
+                    .child(
+                        div()
+                            .id(("metric-help", index))
+                            .bg(theme.warning)
+                            .text_color(theme::contrast_text(theme.warning))
+                            .font_weight(FontWeight::BOLD)
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .focusable()
+                            .tab_stop(true)
+                            .focus(|style| style.underline())
+                            .hover(|style| style.underline())
+                            .tooltip(move |_, cx| {
+                                crate::left_panel::tooltip(theme, "Metric help · Ctrl+H", cx)
+                            })
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_metric_help(index, cx)
+                                }),
+                            )
+                            .child("!"),
+                    ),
             )
+            .when(self.metric_help == Some(index), |body| {
+                body.child(prose(metric.help()))
+            })
             .child(heading(panel.title_count.clone()).text_color(color))
             .child(bars(&theme, metric, &panel.series))
             .when(panel.rows.is_empty(), |body| {
@@ -238,7 +325,7 @@ impl Issues {
                     if data.cached {
                         "Refresh to see current findings and sources."
                     } else {
-                        metric_description(metric).0
+                        metric.empty()
                     },
                 ))
             })
@@ -275,7 +362,7 @@ impl Issues {
                 body.child(controls().child(
                     button(&theme, ("more-findings", index), "Show more").on_click(cx.listener(
                         move |this, _, window, cx| {
-                            this.focus(window, cx);
+                            this.metric_focus[index].focus(window, cx);
                             this.row_limits[index] += ROWS_PER_PAGE;
                             cx.notify();
                         },
@@ -290,21 +377,6 @@ impl Issues {
         };
         match &self.page {
             Page::Dashboard => div(),
-            Page::Metric(index) => {
-                let metric = Metric::ALL[*index];
-                let panel = &data.snapshot.panels[*index];
-                let mut content = card(theme)
-                    .child(title(metric.title()))
-                    .child(
-                        heading(panel.title_count.clone()).text_color(metric_color(metric, theme)),
-                    )
-                    .child(prose(metric_description(metric).1))
-                    .child(bars(theme, metric, &panel.series));
-                if panel.rows.is_empty() && !data.cached {
-                    content = content.child(message(theme, metric_description(metric).0));
-                }
-                content
-            }
             Page::History => history(theme, &data.history),
             Page::Row(selection) => {
                 let selection = *selection;
@@ -320,7 +392,7 @@ impl Issues {
                     RowAction::Rule(_) if self.detail_job.is_some() => div().into_any_element(),
                     action => {
                         let label = match action {
-                            RowAction::Rule(_) => "Preview rule",
+                            RowAction::Rule(_) => Metric::Practices.action_label(),
                             RowAction::Draft { label, .. } => label,
                         };
                         button(theme, "prepare-finding", label)
@@ -378,7 +450,11 @@ impl Issues {
                             .when(self.can_review(), |bar| {
                                 bar.child(button(theme, "review-source", "Send to agent").on_click(
                                     cx.listener(move |this, _, window, cx| {
-                                        this.review(selection, index, window, cx)
+                                        this.review(
+                                            ReportSelection::Finding(selection, index),
+                                            window,
+                                            cx,
+                                        )
                                     }),
                                 ))
                             }),
@@ -450,7 +526,18 @@ impl Issues {
                 }
                 body
             }
-            Page::Review(_, _, review) => match review {
+            Page::Report(index) => self.inbox_detail(*index, theme, cx),
+            Page::EditReport(_, editor) => {
+                card(theme)
+                    .child(title("Edit delegation draft"))
+                    .child(editor.clone())
+                    .child(controls().child(
+                        button(theme, "save-report-draft", "Save draft").on_click(
+                            cx.listener(|this, _, window, cx| this.save_draft(window, cx)),
+                        ),
+                    ))
+            }
+            Page::Review(_, review) => match review {
                 Review::Checking => card(theme).child(title("Checking GitHub report…")),
                 Review::Failed(error) => card(theme)
                     .child(title("Could not send report"))
@@ -458,6 +545,96 @@ impl Issues {
                 Review::Checked(checked) => self.review_detail(&checked.1, theme, cx),
             },
         }
+    }
+
+    fn inbox_detail(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let Some(report) = self.inbox_report(index) else {
+            return div();
+        };
+        let source_url = report.source_url();
+        let can_review = self.can_review();
+        let mock = self.mock_active();
+        let entry = report.inbox_entry();
+        let mut body = card(theme)
+            .child(title(entry.headline))
+            .child(
+                controls()
+                    .child(message(theme, entry.source))
+                    .child(message(theme, entry.author))
+                    .children(
+                        entry
+                            .feedback_id
+                            .map(|id| message(theme, format!("ID {id}"))),
+                    ),
+            )
+            .children(report.location().map(|location| {
+                let path = report_text(&location.path);
+                message(
+                    theme,
+                    location
+                        .line
+                        .or(location.original_line)
+                        .map_or(path.clone(), |line| format!("{path}:{line}")),
+                )
+            }))
+            .child(
+                controls()
+                    .when(!mock, |bar| {
+                        bar.child(activate(
+                            cx,
+                            button(theme, "open-inbox-source", "Open GitHub"),
+                            move |this, cx| {
+                                this.feedback = Some(if open::that_detached(&source_url).is_ok() {
+                                    "Opened in your browser.".into()
+                                } else {
+                                    "Could not open your browser.".into()
+                                });
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .child(button(theme, "edit-report-draft", "Edit draft").on_click(
+                        cx.listener(move |this, _, window, cx| this.edit_report(index, window, cx)),
+                    ))
+                    .when(self.draft.is_some(), |bar| {
+                        bar.child(activate(
+                            cx,
+                            button(theme, "reset-report-draft", "Reset draft"),
+                            |this, cx| {
+                                this.draft = None;
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .when(can_review, |bar| {
+                        bar.child(
+                            button(theme, "review-inbox-source", "Review & send").on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.review(ReportSelection::Inbox(index), window, cx)
+                                }),
+                            ),
+                        )
+                    }),
+            );
+        if let Some(draft) = &self.draft {
+            body = body
+                .child(heading("Delegation draft"))
+                .child(prose(report_text(draft)));
+        } else if let Some(prompt) = report.agent_prompt() {
+            body = body
+                .child(heading("CodeRabbit prompt"))
+                .child(prose(report_text(&prompt)));
+        }
+        body.when(!can_review && !mock, |body| {
+            body.child(message(
+                theme,
+                "Sending requires a live report from this session's GitHub checkout.",
+            ))
+        })
+        .child(heading("Original report"))
+        .child(prose(report_text(
+            report.body().unwrap_or("No report body."),
+        )))
     }
 
     fn review_detail(&self, checked: &CheckedReport, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -543,7 +720,11 @@ impl Issues {
                     cx,
                 )))
             })
-            .child(heading("Report content"))
+            .child(heading(if checked.has_draft() {
+                "Delegation draft"
+            } else {
+                "Report content"
+            }))
             .child(prose(report_text(report.title())));
         if let Some(location) = report.location() {
             let mut label = format!("File · {}", report_text(&location.path));
@@ -595,17 +776,29 @@ fn controls() -> Div {
         .min_w_0()
 }
 
-fn card(theme: &Theme) -> Div {
+fn inbox_row(theme: &Theme, entry: InboxEntry) -> Div {
     div()
         .flex()
-        .flex_col()
+        .w_full()
         .min_w_0()
-        .p(px(16.))
-        .gap(px(9.))
-        .bg(theme.canvas)
-        .rounded(px(10.))
-        .border_1()
-        .border_color(theme.border)
+        .gap(px(8.))
+        .child(
+            message(theme, entry.author)
+                .w(relative(0.23))
+                .flex_shrink_0(),
+        )
+        .child(
+            message(theme, entry.source)
+                .w(relative(0.23))
+                .flex_shrink_0(),
+        )
+        .child(prose(entry.headline).flex_1())
+        .child(
+            message(theme, entry.feedback_id.unwrap_or_default())
+                .w(relative(0.16))
+                .flex_shrink_0()
+                .text_right(),
+        )
 }
 
 fn navigate(
@@ -657,7 +850,20 @@ fn bars(theme: &Theme, metric: Metric, series: &[(String, usize)]) -> Div {
         .flex()
         .flex_col()
         .gap(px(5.))
-        .children(series.iter().map(|(label, count)| {
+        .children(series.iter().enumerate().map(|(index, (label, count))| {
+            let color = if metric == Metric::Clarify {
+                [theme.success, theme.warning, theme.info, theme.error]
+                    .get(index)
+                    .copied()
+                    .unwrap_or(color)
+            } else {
+                color
+            };
+            let label = if metric == Metric::Clarify {
+                CLARIFICATION_LABELS.get(index).copied().unwrap_or(label)
+            } else {
+                label
+            };
             let fraction = *count as f32 / max as f32;
             div()
                 .flex()
@@ -666,7 +872,7 @@ fn bars(theme: &Theme, metric: Metric, series: &[(String, usize)]) -> Div {
                 .child(
                     controls()
                         .justify_between()
-                        .child(message(theme, label.clone()))
+                        .child(message(theme, label.to_owned()))
                         .child(prose(count.to_string())),
                 )
                 .child(
@@ -733,27 +939,6 @@ fn observed(collections: usize, count: usize, partial: bool) -> String {
         (0, 0, _) => "—".into(),
         (0, _, _) | (_, _, true) => format!("≥{count}"),
         _ => count.to_string(),
-    }
-}
-
-fn metric_description(metric: Metric) -> (&'static str, &'static str) {
-    match metric {
-        Metric::Practices => (
-            "No repeated practices in this sample.",
-            "A practice is listed when two distinct occurrences match the catalog. Open a finding to inspect the evidence or preview a local rule for AGENTS.md.",
-        ),
-        Metric::Regressions => (
-            "No reported regressions in this period.",
-            "Reports that describe a previously working behavior become candidates for a regression test. Draft test prepares a case to verify against the repository.",
-        ),
-        Metric::Reopened => (
-            "No reopening events in checked histories.",
-            "Each reopening event adds one to its week. Draft validation prepares a checklist for rechecking the earlier fix.",
-        ),
-        Metric::Clarify => (
-            "No open reports flagged for clarification.",
-            "Open reports are checked for an expected outcome and, for bug reports, reproduction steps. Draft question prepares a request for the missing detail.",
-        ),
     }
 }
 

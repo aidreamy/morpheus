@@ -2,12 +2,14 @@ mod render;
 
 use std::path::PathBuf;
 
-use gpui::{Context, Entity, EventEmitter, FocusHandle, ScrollHandle, WeakEntity, Window};
+use gpui::{
+    AppContext, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, WeakEntity, Window,
+};
 use morpheus::{
     assembly::agent_runtime,
     github::{
-        ReportAssessment,
-        dashboard::{Evidence, Row, RowAction},
+        GitHubReport, ReportAssessment,
+        dashboard::{Evidence, Metric, Row, RowAction},
         issues::{self, CheckedReport, Loaded, Problem, RulePreview},
     },
     setup::{GitHubSettings, Setup},
@@ -15,6 +17,7 @@ use morpheus::{
 use tokio::{sync::oneshot, task::AbortHandle};
 
 use super::session::{Chat, GitHubTurnTarget};
+use crate::component::prompt::Prompt;
 
 pub(crate) enum Navigate {
     Settings,
@@ -38,15 +41,22 @@ struct Selection {
     row: usize,
 }
 
+#[derive(Clone, Copy)]
+enum ReportSelection {
+    Finding(Selection, usize),
+    Inbox(usize),
+}
+
 enum Page {
     Dashboard,
-    Metric(usize),
     History,
     Row(Selection),
     Evidence(Selection, usize),
     Draft(Selection),
     Rule(Selection, RulePreview),
-    Review(Selection, usize, Review),
+    Report(usize),
+    EditReport(usize, Entity<Prompt>),
+    Review(ReportSelection, Review),
 }
 
 enum Review {
@@ -60,10 +70,14 @@ pub(crate) struct Issues {
     cwd: PathBuf,
     settings: GitHubSettings,
     focus: FocusHandle,
+    metric_focus: [FocusHandle; Metric::ALL.len()],
+    metric_help: Option<usize>,
     dashboard_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
     page: Page,
-    row_limits: [usize; 4],
+    row_limits: [usize; Metric::ALL.len()],
+    inbox_limit: usize,
+    draft: Option<String>,
     loaded: Option<Loaded>,
     problem: Option<Problem>,
     feedback: Option<String>,
@@ -98,10 +112,14 @@ impl Issues {
             chat: chat.downgrade(),
             settings: Setup::load().github,
             focus: cx.focus_handle(),
+            metric_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            metric_help: None,
             dashboard_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             page: Page::Dashboard,
-            row_limits: [render::ROWS_PER_PAGE; 4],
+            row_limits: [render::ROWS_PER_PAGE; Metric::ALL.len()],
+            inbox_limit: render::ROWS_PER_PAGE,
+            draft: None,
             loaded: None,
             problem: None,
             feedback: None,
@@ -114,7 +132,7 @@ impl Issues {
         cx.observe(chat, |this, chat, cx| {
             if this.cwd != std::path::Path::new(chat.read(cx).cwd()) {
                 this.refresh(cx);
-            } else if let Page::Review(_, _, Review::Checked(checked)) = &this.page
+            } else if let Page::Review(_, Review::Checked(checked)) = &this.page
                 && !chat.read(cx).matches_github_target(&checked.0, cx)
             {
                 this.fail_review(
@@ -163,6 +181,9 @@ impl Issues {
         }
         self.cwd = cwd.clone();
         self.settings = settings;
+        self.draft = None;
+        self.metric_help = None;
+        self.inbox_limit = render::ROWS_PER_PAGE;
         self.change_page(Page::Dashboard, cx);
         self.problem = None;
 
@@ -254,16 +275,38 @@ impl Issues {
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let page = match self.page {
+            Page::Dashboard if self.metric_help.take().is_some() => {
+                cx.notify();
+                return true;
+            }
             Page::Dashboard => return false,
-            Page::Metric(_) | Page::History | Page::Row(_) => Page::Dashboard,
+            Page::History | Page::Row(_) => Page::Dashboard,
+            Page::Report(_) => {
+                self.draft = None;
+                Page::Dashboard
+            }
             Page::Evidence(selection, _) | Page::Draft(selection) | Page::Rule(selection, _) => {
                 Page::Row(selection)
             }
-            Page::Review(selection, index, _) => Page::Evidence(selection, index),
+            Page::EditReport(index, _) | Page::Review(ReportSelection::Inbox(index), _) => {
+                Page::Report(index)
+            }
+            Page::Review(ReportSelection::Finding(selection, index), _) => {
+                Page::Evidence(selection, index)
+            }
         };
         self.change_page(page, cx);
         self.focus(window, cx);
         true
+    }
+
+    fn toggle_metric_help(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.metric_help = if self.metric_help == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        cx.notify();
     }
 
     fn row(&self, selection: Selection) -> Option<&Row> {
@@ -280,30 +323,64 @@ impl Issues {
         self.row(selection)?.evidence.get(index)
     }
 
+    fn inbox_report(&self, index: usize) -> Option<&GitHubReport> {
+        self.loaded
+            .as_ref()?
+            .snapshot
+            .inbox
+            .as_ref()?
+            .reports
+            .get(index)
+    }
+
+    fn edit_report(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = self.inbox_report(index) else {
+            return;
+        };
+        let text = self.draft.clone().unwrap_or_else(|| report.draft_text());
+        let editor = cx.new(|cx| {
+            let mut editor = Prompt::multiline_field("Delegation draft", cx);
+            editor.set_text(text, cx);
+            editor
+        });
+        editor.read(cx).focus_handle(cx).focus(window, cx);
+        self.change_page(Page::EditReport(index, editor), cx);
+    }
+
+    fn save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Page::EditReport(index, ref editor) = self.page {
+            self.draft = Some(editor.read(cx).value().to_owned());
+            self.change_page(Page::Report(index), cx);
+            self.focus(window, cx);
+        }
+    }
+
     fn can_review(&self) -> bool {
         !self.mock_active()
             && self.refresh_job.is_none()
             && self.loaded.as_ref().is_some_and(Loaded::can_send_report)
     }
 
-    fn review(
-        &mut self,
-        selection: Selection,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn review(&mut self, selection: ReportSelection, window: &mut Window, cx: &mut Context<Self>) {
+        let report = match selection {
+            ReportSelection::Inbox(index) => self.inbox_report(index).cloned(),
+            ReportSelection::Finding(_, _) => None,
+        };
+        let reference = match selection {
+            ReportSelection::Inbox(_) => report.as_ref().map(GitHubReport::reference),
+            ReportSelection::Finding(selection, index) => self
+                .evidence(selection, index)
+                .map(|evidence| evidence.report),
+        };
         let source = self
             .can_review()
             .then(|| {
-                self.loaded.as_ref()?.report_source(
-                    self.cwd.clone(),
-                    &self.settings,
-                    self.evidence(selection, index)?.report,
-                )
+                self.loaded
+                    .as_ref()?
+                    .report_source(self.cwd.clone(), &self.settings, reference?)
             })
             .flatten();
-        self.change_page(Page::Review(selection, index, Review::Checking), cx);
+        self.change_page(Page::Review(selection, Review::Checking), cx);
         self.focus(window, cx);
 
         let Some(source) = source else {
@@ -329,7 +406,13 @@ impl Issues {
 
         self.sequence += 1;
         let id = self.sequence;
-        let worker = agent_runtime().spawn(async move { source.review(&observer).await });
+        let draft = self.draft.clone();
+        let worker = agent_runtime().spawn(async move {
+            match report {
+                Some(report) => source.review_draft(&observer, report, draft).await,
+                None => source.review(&observer).await,
+            }
+        });
         self.detail_job = Some(Job {
             id,
             abort: worker.abort_handle(),
@@ -352,7 +435,6 @@ impl Issues {
                             this.change_page(
                                 Page::Review(
                                     selection,
-                                    index,
                                     Review::Checked(Box::new((target, checked))),
                                 ),
                                 cx,
@@ -371,11 +453,8 @@ impl Issues {
     }
 
     pub(crate) fn fail_review(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
-        if let Page::Review(selection, index, _) = self.page {
-            self.change_page(
-                Page::Review(selection, index, Review::Failed(error.into())),
-                cx,
-            );
+        if let Page::Review(selection, _) = self.page {
+            self.change_page(Page::Review(selection, Review::Failed(error.into())), cx);
         }
     }
 
@@ -396,7 +475,7 @@ impl Issues {
             );
             return false;
         }
-        let Page::Review(_, _, Review::Checked(checked)) = &mut self.page else {
+        let Page::Review(_, Review::Checked(checked)) = &mut self.page else {
             return false;
         };
         if !matches!(
@@ -406,7 +485,7 @@ impl Issues {
         ) {
             return false;
         }
-        let Page::Review(selection, index, Review::Checked(checked)) =
+        let Page::Review(selection, Review::Checked(checked)) =
             std::mem::replace(&mut self.page, Page::Dashboard)
         else {
             unreachable!()
@@ -421,10 +500,7 @@ impl Issues {
         match result {
             Ok(()) => true,
             Err(error) => {
-                self.change_page(
-                    Page::Review(selection, index, Review::Failed(error.into())),
-                    cx,
-                );
+                self.change_page(Page::Review(selection, Review::Failed(error.into())), cx);
                 false
             }
         }

@@ -140,14 +140,19 @@ The picker also lists custom ACP harnesses configured in Morpheus. Model,
 resume, and permission support depend on the selected backend and transport.
 The external Manager role grants Morpheus coordination tools. File and shell
 permissions for the harness's own tools follow its published controls and
-configuration. See the [acceptance checklist](../../src/TODO-harness-manager.md)
-for remaining transport and mode checks.
+configuration.
 
 ## Issues dashboard
 
-Open `/issues` to review the last 30 calendar days of GitHub activity in UTC.
+Open `/issues` to triage current reports and review the last 30 calendar days
+of GitHub activity in UTC.
 Morpheus uses the main agent checkout's GitHub origin by default. To choose a
 different repository or connect a private one, use [GitHub settings](setup.md#github).
+
+**Open reports** lists open issues and published feedback on open pull
+requests, including older reports. Rows start with the GitHub publisher and
+source number. Open a row to read its original text and, when available,
+the CodeRabbit prompt. Choose **All reports** to browse the full list.
 
 The repository, date range and coverage appear above the metric cards. The
 coverage counters show how many recent pull requests and issue histories were
@@ -162,8 +167,10 @@ while GitHub responds.
 | Reopened issues | Reopening events grouped by week. | **Draft validation** prepares a checklist for rechecking the earlier fix. |
 | Reports to clarify | Open reports missing an expected outcome or, for bugs, steps to reproduce. | **Draft question** prepares a request for the missing information. |
 
-Select a finding by its title to read its evidence. **How counted** explains
-what qualifies for each metric. Drafts can be reviewed and copied. **Apply rule**
+Select a finding by its title to read its evidence. Choose the **!** in a card
+header, or focus the card and press `Ctrl+H`, to see how to read the chart and
+what its action prepares. Drag across text in the detail box and release to
+copy the selection. Drafts can be reviewed and copied. **Apply rule**
 creates `AGENTS.md` when the checkout has no such file. For an existing file,
 **Copy patch** lets you review and apply the addition using Git. This protects
 edits made by an editor while the preview is open. Rule previews are available
@@ -185,9 +192,13 @@ to deduplicate observations.
 
 ### Sending a report to the agent
 
-Open a finding, select a source and choose **Send to agent**. This option
-requires a live snapshot for the session's GitHub checkout. Use an idle
-**Ask** or **Build** session with a concrete model that supports native tool
+Open a report and choose **Edit draft** to prepare the text for delegation.
+The editor starts with the CodeRabbit prompt when one is available, or with
+the report body. Save with `Ctrl+S`, cancel the current edit with `Esc`, or
+choose **Reset draft** to return to the published text. Choose **Review & send**
+to check the draft. You can also send the original report from a metric's
+source view. Sending requires a live snapshot for the session's GitHub checkout
+and an idle **Ask** or **Build** session with a concrete model that supports native tool
 calls. Morpheus fetches the selected report again and sends it to the session
 model in a separate observation turn. Sent reports become part of the session
 history. That history follows the model and summarization routes you use when
@@ -204,8 +215,7 @@ Choose **Approve and send** to continue with the content shown, or **Back**
 to cancel. If access or the report changes before sending, review it again.
 The agent receives the report as evidence and applies its normal
 tool permissions. **Ask** investigates and reports findings. **Build** can
-make and test a local fix when warranted. Dashboard refresh only updates the
-metrics.
+make and test a local fix when warranted. Refresh updates the inbox and metrics.
 
 ### Development mock
 
@@ -216,8 +226,9 @@ interactions.
 cargo run --bin morpheus -- --mock-issues
 ```
 
-This opens `/issues` with a fixed sample covering all four charts, findings,
-and monthly history. **Refresh** reloads the fixture with the shared spinner.
+This opens `/issues` with a fixed sample covering the report inbox, all four
+charts, findings and monthly history. Open a report to try editing a draft.
+**Refresh** reloads the fixture with the shared spinner.
 The sample runs offline and stays active when you leave and reopen `/issues`.
 **Apply rule** writes to a temporary `AGENTS.md` so you can try the full rule
 workflow. Run `morpheus` normally to return to live GitHub data.
@@ -237,6 +248,7 @@ workflow. Run `morpheus` normally to return to live GitHub data.
 | `Ctrl+S` | Session history. |
 | `Ctrl+F` | File explorer; opens the selected file in the configured editor. |
 | `Ctrl+K` | Help. |
+| `Ctrl+H` | Show help for the focused Issues metric card. |
 | `Ctrl+R` | Cycle the model's reasoning effort. |
 | `Ctrl+T` | Expand or collapse reasoning (Thought) blocks. They are collapsed by default. |
 | `Ctrl+D` | Toggle tool-call details in the main chat; hides the focused `/agents` pane. |

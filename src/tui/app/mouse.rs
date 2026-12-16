@@ -114,7 +114,9 @@ impl App {
                 }
                 return Ok(true);
             }
-            let header = event_type == MouseEventType::Up
+            let captures_mouse = self.issues_view.captures_mouse();
+            let header = !captures_mouse
+                && event_type == MouseEventType::Up
                 && button == MouseButton::Left
                 && self
                     .back_link_area
@@ -123,13 +125,16 @@ impl App {
                 self.run_issues_action(crate::routes::issues::Action::Back);
                 return Ok(true);
             }
-            if self.issues_route_area(terminal).contains((x, y).into())
+            if captures_mouse
+                || self.issues_route_area(terminal).contains((x, y).into())
                 || (y == terminal.y && !self.is_over_open_sidebar(x))
             {
                 if event_type == MouseEventType::Up {
                     self.mouse_down_pos = None;
                 }
-                if let Some(action) = self.issues_view.mouse(&mouse) {
+                if let Some(action) = self.issues_view.mouse(&mouse, |text| {
+                    selection::copy_selection(text, &mut self.toast_state);
+                }) {
                     self.run_issues_action(action);
                 }
                 return Ok(true);

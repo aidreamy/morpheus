@@ -196,6 +196,7 @@ impl Snapshot {
                 rows: Vec::new(),
             }),
             observations: Vec::new(),
+            inbox: None,
         })
     }
 }

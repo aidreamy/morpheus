@@ -5,6 +5,7 @@
 /.crush/
 # /linetime
 TODO.md
+!/TODO.md
 .env
 /idea
 NOBUG.md

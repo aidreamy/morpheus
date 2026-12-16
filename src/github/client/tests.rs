@@ -274,7 +274,7 @@ async fn rejects_cross_origin_navigation_cyclic_pages_and_partial_results() {
     server.await.unwrap();
 }
 
-fn sample_report() -> GitHubReport {
+pub(in crate::github) fn sample_report() -> GitHubReport {
     GitHubReport {
         repository: repo(),
         kind: ReportKind::PullRequestReview,
@@ -317,16 +317,16 @@ fn sse_completion(delta: Value, finish_reason: &str) -> Reply {
 }
 
 const TOOL: &str = "report_prompt_injection_verdict";
-const CLEAN: &str = r#"{"verdict":"no_prompt_injection_detected"}"#;
+pub(in crate::github) const CLEAN: &str = r#"{"verdict":"no_prompt_injection_detected"}"#;
 
-fn verdict(args: &str) -> Reply {
+pub(in crate::github) fn verdict(args: &str) -> Reply {
     sse_completion(
         json!({"tool_calls": [sse_tool(0, TOOL, args)]}),
         "tool_calls",
     )
 }
 
-fn observer(address: SocketAddr) -> GitHubObserver {
+pub(in crate::github) fn observer(address: SocketAddr) -> GitHubObserver {
     GitHubObserver::new(
         Connector::new("openrouter")
             .unwrap()
@@ -760,6 +760,7 @@ async fn dashboard_collects_closed_issue_history_and_recent_pr_feedback() {
     future_feedback["body"] = json!("Silently ignores an error on a future run.");
     future_feedback["created_at"] = json!("2026-12-07T00:00:01Z");
     let (address, server) = serve(vec![
+        Reply::json(json!([])),
         Reply::json(json!([pull, issue_one, issue_two])),
         Reply::json(json!([echoed, future_feedback])),
         Reply::json(json!([inline])),
@@ -780,16 +781,17 @@ async fn dashboard_collects_closed_issue_history_and_recent_pr_feedback() {
         .await
         .unwrap();
     let requests = server.await.unwrap();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
     assert!(
         requests
             .iter()
             .all(|request| request.header.starts_with("GET /repositories/514/"))
     );
-    assert!(requests[0].header.contains("state=all"));
-    assert!(requests[0].header.contains("since=2026-11-08"));
-    assert!(requests[1].header.contains("/issues/12/comments?"));
-    assert!(requests[5].header.contains("/issues/8/events?"));
+    assert!(requests[0].header.contains("state=open"));
+    assert!(requests[1].header.contains("state=all"));
+    assert!(requests[1].header.contains("since=2026-11-08"));
+    assert!(requests[2].header.contains("/issues/12/comments?"));
+    assert!(requests[6].header.contains("/issues/8/events?"));
     assert_eq!((data.reviews.checked, data.histories.checked), (1, 2));
     let [practices, regressions, reopened, clarify] = data.panels;
     assert_eq!(practices.rows.len(), 1);
@@ -807,6 +809,114 @@ async fn dashboard_collects_closed_issue_history_and_recent_pr_feedback() {
     assert_eq!(reopened.title_count, "1 event");
     assert_eq!(reopened.rows[0].summary, "#8 · 1 reopening");
     assert_eq!(clarify.rows[0].summary, "#7 · Reproduction");
+}
+
+#[tokio::test]
+async fn open_inbox_lists_older_reports_and_keeps_results_when_a_pull_fails() {
+    let old_issue = json!({
+        "id": 200, "number": 7, "title": "Human report", "body": "A request",
+        "user": human(), "html_url": "https://github.com/morpheus/demo/issues/7",
+    });
+    let pull = |number| {
+        json!({
+            "id": number, "number": number, "title": "PR title", "user": human(),
+            "html_url": format!("https://github.com/morpheus/demo/pull/{number}"), "pull_request": {},
+        })
+    };
+    let mut first = Reply::json(json!([old_issue.clone(), pull(12)]));
+    first
+        .headers
+        .push_str("Link: </repositories/514/issues?state=open&page=2>; rel=\"next\"\r\n");
+    let review = json!({
+        "id": 70, "body": "Review details", "user": bot(), "state": "COMMENTED",
+        "html_url": "https://github.com/morpheus/demo/pull/12#pullrequestreview-70",
+        "submitted_at": "2026-06-01T12:00:00Z",
+    });
+    let inline = json!({
+        "id": 71, "pull_request_review_id": 70, "user": bot(), "path": "src/lib.rs", "line": 2,
+        "html_url": "https://github.com/morpheus/demo/pull/12#discussion_r71",
+        "body": "**Handle the empty input.**\n\n<details>\n<summary>Prompt to fix issue</summary>\n\n```\nAdd an empty-input check.\n```\n</details>",
+    });
+    let draft_review = json!({
+        "id": 72, "body": "Draft", "user": bot(), "state": "PENDING",
+        "html_url": "https://github.com/morpheus/demo/pull/12#pullrequestreview-72",
+    });
+    let mut denied = Reply::json(json!({"message": "denied"}));
+    denied.status = "403 Forbidden";
+    let mut second = Reply::json(json!([old_issue, pull(1)]));
+    second
+        .headers
+        .push_str("Link: </repositories/514/issues?state=open&page=3>; rel=\"next\"\r\n");
+    let unavailable = || {
+        let mut reply = Reply::json(json!({"message":"unavailable"}));
+        reply.status = "502 Bad Gateway";
+        reply
+    };
+    let discussion = json!({
+        "id": 80, "body": "Please also cover Unicode.", "user": human(),
+        "html_url": "https://github.com/morpheus/demo/pull/1#issuecomment-80",
+    });
+    let (address, server) = serve(vec![
+        first,
+        second,
+        unavailable(),
+        unavailable(),
+        Reply::json(json!([])),
+        Reply::json(json!([inline.clone(), inline])),
+        Reply::json(json!([review, draft_review])),
+        Reply::json(json!([discussion])),
+        denied,
+        Reply::json(json!([])),
+    ])
+    .await;
+    let dashboard = client(address)
+        .dashboard(&repo(), id(514), Utc::now())
+        .await
+        .unwrap();
+    assert!(dashboard.panels.iter().all(|panel| panel.rows.is_empty()));
+    let inbox = dashboard.inbox.unwrap();
+    assert_eq!((inbox.pulls.checked, inbox.pulls.candidates), (1, 2));
+    assert!(inbox.problem().is_some());
+    assert_eq!(inbox.reports.len(), 4);
+    let issue = inbox.reports[0].inbox_entry();
+    assert_eq!(issue.author, "contributor-renamed");
+    assert_eq!(issue.source, "Issue #7");
+    assert_eq!(issue.feedback_id, None);
+    let finding = inbox
+        .reports
+        .iter()
+        .find(|report| report.id() == id(71))
+        .unwrap();
+    let entry = finding.inbox_entry();
+    assert_eq!(entry.author, "coderabbitai[bot]");
+    assert_eq!(entry.source, "Inline review #12");
+    assert_eq!(entry.headline, "Handle the empty input.");
+    assert_eq!(entry.feedback_id.as_deref(), Some("71"));
+    assert_eq!(finding.draft_text(), "Add an empty-input check.");
+    let requests = server.await.unwrap();
+    assert!(!requests[0].header.contains("since="));
+    assert!(requests[3].header.contains("state=all"));
+    assert!(!requests[4].header.contains("since="));
+    assert!(inbox.reports.iter().any(|report| {
+        report
+            .inbox_entry()
+            .headline
+            .contains("Please also cover Unicode.")
+    }));
+}
+
+#[test]
+fn coderabbit_review_prefers_the_top_level_prompt_over_a_quoted_finding() {
+    let mut report = sample_report();
+    let details = "<details>\n<summary>Prompt to fix all issues</summary>\n\n```\nReview the two cases.\n```\n</details>";
+    let quoted = "> <details>\n> <summary>Prompt to fix issue</summary>\n> ```\n> A single case.\n> ```\n> </details>";
+    report.body = Some(format!("{quoted}\n\n{details}"));
+    assert_eq!(
+        report.agent_prompt().as_deref(),
+        Some("Review the two cases.")
+    );
+    report.provenance[0].actor.as_mut().unwrap().identity = GitHubIdentity::User(id(42));
+    assert!(report.agent_prompt().is_none());
 }
 
 #[tokio::test]
@@ -891,6 +1001,7 @@ async fn dashboard_preserves_partial_results_and_stops_requests_after_a_guest_ra
     limited.status = "403 Forbidden";
     limited.headers.push_str("x-ratelimit-remaining: 0\r\n");
     let (address, server) = serve(vec![
+        Reply::json(json!([])),
         Reply::json(json!([
             {"id": 105, "number": 1, "title": "Issue", "state": "open", "html_url": "https://github.com/issue", "user": human()},
             {"id": 106, "number": 2, "title": "Pull request", "state": "open", "html_url": "https://github.com/pull", "user": human(), "pull_request": {}}

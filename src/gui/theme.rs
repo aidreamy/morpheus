@@ -1,5 +1,8 @@
 use gpui::{App, Global, Hsla, rgb, rgba};
-use morpheus::harness::Mode;
+use morpheus::{
+    harness::Mode,
+    theme::{contrast_ratio as contrast, contrasting_ink as opposite_ink},
+};
 use morpheus_tui::core::lib::rgba::RGBA;
 
 /// Blend amounts for the quiet border colors. The panel border derives
@@ -297,23 +300,6 @@ fn composite(foreground: RGBA, background: RGBA) -> RGBA {
     RGBA::from_ints(mix(r, br), mix(g, bg), mix(b, bb), 255)
 }
 
-fn contrast(a: RGBA, b: RGBA) -> f64 {
-    fn luminance(color: RGBA) -> f64 {
-        let (r, g, b, _) = color.to_ints();
-        let linear = |c: u8| {
-            let c = f64::from(c) / 255.;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-    }
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
 fn readable_ink(preferred: RGBA, backgrounds: &[RGBA]) -> RGBA {
     if backgrounds.iter().all(|bg| contrast(preferred, *bg) >= 4.5) {
         return preferred;
@@ -385,14 +371,8 @@ pub(crate) fn contrast_hsla(ink: Hsla, background: Hsla) -> f64 {
     contrast(rgba_of(ink), rgba_of(background))
 }
 
-fn opposite_ink(ink: RGBA) -> RGBA {
-    let black = RGBA::from_ints(0, 0, 0, 255);
-    let white = RGBA::from_ints(255, 255, 255, 255);
-    if contrast(ink, black) > contrast(ink, white) {
-        black
-    } else {
-        white
-    }
+pub(crate) fn contrast_text(background: Hsla) -> Hsla {
+    hsla_of(opposite_ink(rgba_of(background)))
 }
 
 fn tint_with_contrast(background: RGBA, text: RGBA, amount: f32) -> RGBA {

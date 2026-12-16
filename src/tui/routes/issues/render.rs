@@ -561,10 +561,17 @@ impl Painter<'_> {
         let metric = Metric::ALL[index];
         let accent = self.palette.metrics[index];
         let panel = data.map(|data| &data.snapshot.panels[index]);
+        let catalog_notice = data
+            .filter(|_| metric == Metric::Practices)
+            .and_then(|data| data.snapshot.practice_catalog.notice());
         let inner = self.section(
             rect,
             metric.title(),
-            panel.map_or("_", |panel| &panel.title_count),
+            if catalog_notice.is_some() {
+                ""
+            } else {
+                panel.map_or("_", |panel| &panel.title_count)
+            },
             accent,
             3,
         );
@@ -585,6 +592,16 @@ impl Painter<'_> {
             }
             self.text(button, " ! ", style);
             self.hits.push((button, help));
+        }
+        if let Some(notice) = catalog_notice {
+            for (index, text) in wrap_words(&report_text(notice), usize::from(inner.width))
+                .iter()
+                .take(usize::from(inner.height))
+                .enumerate()
+            {
+                self.text(line(inner, index as u16), text, self.caption());
+            }
+            return 1;
         }
         // Both rows of cards share the viewport. Within each card, the plot
         // grows with the terminal and the list and controls stay below it.
@@ -1014,30 +1031,42 @@ impl Painter<'_> {
             }
             (DetailPage::EditReport, _) => buttons.push(("Save draft", Action::SaveDraft)),
             (DetailPage::Metric, _) => {
-                add_lines(
-                    &mut rows,
-                    &panel.title_count,
-                    width,
-                    ink(self.palette.metrics[overlay.panel]),
-                );
-                rows.push((String::new(), None, text));
-                add_lines(&mut rows, metric.help(), width, text);
-                if metric == Metric::Practices && !can_write {
+                let catalog_notice = (metric == Metric::Practices)
+                    .then(|| data.snapshot.practice_catalog.notice())
+                    .flatten();
+                if catalog_notice.is_none() {
                     add_lines(
                         &mut rows,
-                        "Rule previews are available for the current checkout's repository.",
+                        &panel.title_count,
                         width,
-                        muted,
+                        ink(self.palette.metrics[overlay.panel]),
                     );
-                }
-                if panel.rows.is_empty() && !data.cached {
                     rows.push((String::new(), None, text));
-                    add_lines(&mut rows, metric.empty(), width, muted);
+                }
+                add_lines(&mut rows, metric.help(), width, text);
+                if let Some(notice) = catalog_notice {
+                    rows.push((String::new(), None, text));
+                    add_lines(&mut rows, &report_text(notice), width, muted);
+                } else {
+                    if metric == Metric::Practices && !can_write {
+                        add_lines(
+                            &mut rows,
+                            "Rule previews are available for the current checkout's repository.",
+                            width,
+                            muted,
+                        );
+                    }
+                    if panel.rows.is_empty() && !data.cached {
+                        rows.push((String::new(), None, text));
+                        add_lines(&mut rows, metric.empty(), width, muted);
+                    }
                 }
             }
             (DetailPage::Summary, Some(row)) => {
                 add_lines(&mut rows, &row.summary, width, muted);
-                add_lines(&mut rows, row.impact, width, text);
+                if !row.impact.is_empty() {
+                    add_lines(&mut rows, &row.impact, width, text);
+                }
                 rows.push((String::new(), None, text));
                 add_lines(&mut rows, "Sources", width, ink(self.palette.metrics[1]));
                 for (index, source) in row.evidence.iter().enumerate() {

@@ -777,7 +777,12 @@ async fn dashboard_collects_closed_issue_history_and_recent_pr_feedback() {
     .await;
     let now = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap();
     let data = client(address)
-        .dashboard(&repo(), id(514), now)
+        .dashboard_with_catalog(
+            &repo(),
+            id(514),
+            now,
+            crate::github::dashboard::fixture_catalog(),
+        )
         .await
         .unwrap();
     let requests = server.await.unwrap();

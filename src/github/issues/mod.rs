@@ -12,7 +12,7 @@ use crate::{
 use super::{
     DelegatedReport, GitHubClient, GitHubIdentity, GitHubObserver, GitHubReport, ReportAssessment,
     ReportKind, ReportRef, ReportReview, Repository,
-    dashboard::{Dashboard, Inbox, SourceProblem, history::Month},
+    dashboard::{Dashboard, Inbox, Metric, Panel, PracticeCatalog, SourceProblem, history::Month},
 };
 
 pub use workspace::{RulePreview, load, verified_rule_root};
@@ -27,6 +27,11 @@ pub struct Loaded {
     pub cached: bool,
     pub private: bool,
     pub history_problem: Option<HistoryProblem>,
+}
+
+pub struct InitialIssues {
+    pub catalog: PracticeCatalog,
+    pub cached: Option<Loaded>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -199,6 +204,21 @@ impl ReportHandoff {
 }
 
 impl Loaded {
+    pub fn update_practice_catalog(&mut self, catalog: PracticeCatalog) -> bool {
+        if self.snapshot.practice_catalog.revision() == catalog.revision() {
+            if catalog.revision().is_none() {
+                self.snapshot.practice_catalog = catalog;
+            }
+            return false;
+        }
+        self.snapshot.practice_catalog = catalog.awaiting_measurement();
+        self.snapshot.panels[Metric::Practices as usize] = Panel::unmeasured();
+        for month in &mut self.history {
+            month.practices.clear();
+        }
+        true
+    }
+
     pub fn can_send_report(&self) -> bool {
         !self.cached
             && self.rule_root.is_some()
@@ -232,6 +252,13 @@ impl Loaded {
             })
         {
             self.history = std::mem::take(&mut previous.history);
+            if self.snapshot.practice_catalog.revision()
+                != previous.snapshot.practice_catalog.revision()
+            {
+                for month in &mut self.history {
+                    month.practices.clear();
+                }
+            }
         }
     }
 }

@@ -6,14 +6,17 @@ use std::{
 
 use crate::github::{
     GitHubClient, GitHubClientError, GitHubReport, Repository,
-    dashboard::{Practice, SampleCoverage, SourceProblem, history::HistoryStore},
+    dashboard::{
+        CATALOG_FILE, Practice, PracticeCatalog, SampleCoverage, SourceProblem,
+        history::HistoryStore,
+    },
 };
 use tokio::sync::oneshot;
 
 #[cfg(test)]
 use std::fs;
 
-use super::{GITHUB_TOKEN_KEY, HistoryProblem, Loaded, Problem, ReportSource};
+use super::{GITHUB_TOKEN_KEY, HistoryProblem, InitialIssues, Loaded, Problem, ReportSource};
 
 async fn read_token() -> Result<Option<String>, Problem> {
     match crate::github::oauth::access_token().await {
@@ -124,7 +127,7 @@ fn same_repository(a: &Repository, b: &Repository) -> bool {
 pub async fn load(
     cwd: PathBuf,
     configured: String,
-    publish_cache: oneshot::Sender<Loaded>,
+    publish_initial: oneshot::Sender<InitialIssues>,
 ) -> Result<Loaded, Problem> {
     let root = git_value(&cwd, &["rev-parse", "--show-toplevel"])
         .await
@@ -149,28 +152,44 @@ pub async fn load(
         })?
     };
     let data_dir = crate::setup::data_dir_override();
+    let project = root.as_deref().unwrap_or(&cwd).to_owned();
+    let catalog_dir = data_dir.clone();
+    let catalog = tokio::task::spawn_blocking(move || {
+        let home = morpheus_tools::skills::home_dir().map(PathBuf::from);
+        load_practice_catalog(&project, home.as_deref(), &catalog_dir)
+    })
+    .await
+    .unwrap_or_else(|_| PracticeCatalog::unavailable("Practice catalog read interrupted.".into()));
     let cached_repository = repository.clone();
     let cached_dir = data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        HistoryStore::new(&cached_dir).cached_public(&cached_repository)
+    let cached_catalog = catalog.clone();
+    let cached = match tokio::task::spawn_blocking(move || {
+        HistoryStore::new(&cached_dir).cached_public(&cached_repository, &cached_catalog)
     })
     .await
     {
-        Ok(Ok(Some(cached))) => {
-            let _ = publish_cache.send(Loaded {
-                repository_id: cached.repository_id,
-                snapshot: cached.snapshot,
-                rule_root: None,
-                history: cached.months,
-                cached: true,
-                private: false,
-                history_problem: None,
-            });
+        Ok(Ok(cached)) => cached.map(|cached| Loaded {
+            repository_id: cached.repository_id,
+            snapshot: cached.snapshot,
+            rule_root: None,
+            history: cached.months,
+            cached: true,
+            private: false,
+            history_problem: None,
+        }),
+        Ok(Err(error)) => {
+            log::warn!("Could not read issues history: {error}");
+            None
         }
-        Ok(Ok(None)) => {}
-        Ok(Err(error)) => log::warn!("Could not read issues history: {error}"),
-        Err(error) => log::warn!("Issues history read interrupted: {error}"),
-    }
+        Err(error) => {
+            log::warn!("Issues history read interrupted: {error}");
+            None
+        }
+    };
+    let _ = publish_initial.send(InitialIssues {
+        catalog: catalog.clone(),
+        cached,
+    });
     let rule_root = root.filter(|_| {
         origin
             .as_ref()
@@ -184,7 +203,7 @@ pub async fn load(
         .await
         .map_err(problem)?;
     let snapshot = client
-        .dashboard(&repository, metadata.id, chrono::Utc::now())
+        .dashboard_with_catalog(&repository, metadata.id, chrono::Utc::now(), catalog)
         .await
         .map_err(problem)?;
     let confirmed = match client.repository_metadata(&repository).await {
@@ -223,7 +242,7 @@ pub async fn load(
             Err(error) => {
                 log::warn!("Could not save issues history: {error}");
                 let history = store
-                    .measured_history(metadata.id, private)
+                    .measured_history(metadata.id, private, &snapshot.practice_catalog)
                     .unwrap_or_default();
                 (history, Some(HistoryProblem::SaveFailed))
             }
@@ -313,6 +332,31 @@ fn parse_remote(remote: &str) -> Option<Repository> {
 }
 
 const MAX_AGENTS_BYTES: usize = 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+
+fn load_practice_catalog(project: &Path, home: Option<&Path>, data_dir: &Path) -> PracticeCatalog {
+    let locations = std::iter::once(project.join(CATALOG_FILE))
+        .chain(home.map(|home| home.join(".agents").join(CATALOG_FILE)))
+        .chain(std::iter::once(data_dir.join(CATALOG_FILE)));
+    for path in locations {
+        let result = match read_local_file(
+            &path,
+            MAX_CATALOG_BYTES,
+            "The catalog must be a regular file up to 1 MiB.",
+        ) {
+            Ok(Some(bytes)) => PracticeCatalog::from_json(&bytes),
+            Ok(None) => continue,
+            Err(error) => Err(error.to_string()),
+        };
+        return result.unwrap_or_else(|error| {
+            PracticeCatalog::unavailable(format!(
+                "Could not load practice catalog {}. {error}",
+                path.display()
+            ))
+        });
+    }
+    PracticeCatalog::default()
+}
 
 #[derive(Clone)]
 pub struct RulePreview {
@@ -354,10 +398,13 @@ impl RulePreview {
                 }
             }
         };
-        let addition = format!(
-            "{prefix}{marker}{newline}## {}{newline}{newline}- When implementing: {}{newline}- Before finishing: {}{newline}",
-            practice.title, practice.guidance, practice.review
+        let mut addition = format!(
+            "{prefix}{marker}{newline}## {}{newline}{newline}- When implementing: {}{newline}",
+            practice.title, practice.guidance
         );
+        if !practice.review.is_empty() {
+            addition.push_str(&format!("- Before finishing: {}{newline}", practice.review));
+        }
         check_rule_size(original.as_deref(), &addition)?;
         Ok(Some(Self {
             path,
@@ -449,7 +496,19 @@ fn check_rule_size(original: Option<&[u8]>, addition: &str) -> io::Result<()> {
 }
 
 fn read_agents(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let invalid = || io::Error::other("AGENTS.md must be a regular file up to 1 MiB.");
+    read_local_file(
+        path,
+        MAX_AGENTS_BYTES,
+        "AGENTS.md must be a regular file up to 1 MiB.",
+    )
+}
+
+fn read_local_file(
+    path: &Path,
+    limit: usize,
+    invalid_message: &'static str,
+) -> io::Result<Option<Vec<u8>>> {
+    let invalid = || io::Error::other(invalid_message);
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -477,13 +536,12 @@ fn read_agents(path: &Path) -> io::Result<Option<Vec<u8>>> {
             return Err(invalid());
         }
     }
-    if !metadata.is_file() || metadata.len() > MAX_AGENTS_BYTES as u64 {
+    if !metadata.is_file() || metadata.len() > limit as u64 {
         return Err(invalid());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_AGENTS_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_AGENTS_BYTES {
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err(invalid());
     }
     Ok(Some(bytes))
@@ -492,6 +550,49 @@ fn read_agents(path: &Path) -> io::Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn practice_catalog_uses_one_file_in_project_home_and_data_order() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let other_project = root.path().join("other");
+        let home = root.path().join("home");
+        let data = root.path().join("data");
+        for path in [&project, &other_project, &home.join(".agents"), &data] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let definition = |title| {
+            serde_json::to_vec(&serde_json::json!({"practices": [{
+                "id": "fallback", "title": title, "phrases": ["report"], "guidance": "Document it."
+            }]}))
+            .unwrap()
+        };
+        let load = |path: &Path| load_practice_catalog(path, Some(&home), &data);
+        let revision = |title| PracticeCatalog::from_json(&definition(title)).unwrap();
+        assert!(load(&project).notice().unwrap().contains(CATALOG_FILE));
+
+        fs::write(data.join(CATALOG_FILE), definition("Data")).unwrap();
+        assert_eq!(load(&project).revision(), revision("Data").revision());
+        fs::write(home.join(".agents").join(CATALOG_FILE), definition("Home")).unwrap();
+        fs::write(project.join(CATALOG_FILE), definition("Project")).unwrap();
+        assert_eq!(load(&project).revision(), revision("Project").revision());
+        assert_eq!(load(&other_project).revision(), revision("Home").revision());
+
+        fs::write(project.join(CATALOG_FILE), br#"{"practices":[]}"#).unwrap();
+        assert_eq!(
+            load(&project).notice(),
+            Some("The practice catalog is empty.")
+        );
+        fs::write(project.join(CATALOG_FILE), b"{").unwrap();
+        let invalid = load(&project);
+        assert!(invalid.revision().is_none());
+        assert!(
+            invalid
+                .notice()
+                .unwrap()
+                .contains("Could not load practice catalog")
+        );
+    }
 
     #[test]
     fn origin_accepts_github_transports_and_rejects_foreign_hosts() {
@@ -603,7 +704,8 @@ mod rule_write_tests {
     #[test]
     fn existing_rules_offer_an_applicable_patch_and_never_replace_an_independent_edit() {
         let (snapshot, _) = crate::github::dashboard::mock::sample();
-        let crate::github::dashboard::RowAction::Rule(practice) = snapshot.panels[0].rows[0].action
+        let crate::github::dashboard::RowAction::Rule(practice) =
+            &snapshot.panels[0].rows[0].action
         else {
             panic!("expected a fixture rule");
         };

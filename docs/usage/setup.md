@@ -394,7 +394,9 @@ Use the trash icon or **Delete** on a selected row to remove an ID immediately.
 Turning the switch back on hides the list and preserves the saved IDs.
 
 See [Sending a report to the agent](tui.md#sending-a-report-to-the-agent) for
-the confirmation flow.
+the confirmation flow. These approval settings govern delegation to the agent.
+For the collection limits of the **Recurring practices** card, see the
+[known spam limitation](issue-practices.md#known-spam-limitation).
 
 ## `agent_confidence`
 

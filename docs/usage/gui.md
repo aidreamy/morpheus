@@ -96,8 +96,8 @@ The **Integrations** category contains the GitHub fields used by `/issues`:
   Flow, or save a manual access token in the OS keyring. The connected GitHub
   account takes precedence over a manual token. You can disconnect the account
   or clear the saved token.
-- **Always ask for GitHub approval** - require confirmation for every GitHub
-  report. Turn it off to use the allowlist.
+- **Always ask for GitHub approval** - require confirmation before sending a
+  GitHub report to the agent. Turn it off to use the allowlist.
 - **GitHub identities** - typed allowlist of trusted GitHub accounts. Each
   name is validated before it is saved.
 
@@ -110,10 +110,19 @@ already saved.
 available from the slash command picker and the application menu. The
 dashboard shows repository activity, monthly history, evidence and drafts, and
 it previews rules for `AGENTS.md` with a patch when the file already exists.
-Use **Open reports** to read an issue or PR review. **Edit draft** opens a
-local editor. **Save draft** returns to the report for **Review & send**.
+Use **Open reports** to read an issue or PR review and **Show more reports** to
+expand the list. **Edit draft** opens a local editor. **Save draft** returns to
+the report for **Review & send**.
 Use the **!** in each metric card or focus the card and press `Ctrl+H` to see
 its chart and action guide.
+
+Define the patterns tracked by **Recurring practices** in a project or global
+catalog. Keep the card disabled for public repositories and repositories that
+accept reports from untrusted contributors. Spam can distort findings and history
+in this temporary implementation. The [Recurring practices guide](issue-practices.md)
+covers the file format and rule previews. Its [known spam limitation](issue-practices.md#known-spam-limitation)
+explains how to keep the card disabled.
+
 Collection, credentials, history and checkout validation are shared with the
 terminal dashboard; see [Issues dashboard](tui.md#issues-dashboard) for the
 cards and counts.

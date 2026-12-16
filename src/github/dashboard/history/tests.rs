@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::github::{ReportKind, dashboard::SourceProblem};
+use crate::github::{
+    ReportKind,
+    dashboard::{SourceProblem, fixture_catalog},
+};
 
 fn time(raw: &str) -> DateTime<Utc> {
     raw.parse().unwrap()
@@ -58,7 +61,51 @@ fn snapshot(repository: &str, raw: &str, partial: bool, open: bool) -> Dashboard
         }],
         reviews,
         histories,
+        fixture_catalog(),
     )
+}
+
+#[test]
+fn cached_practice_counts_follow_the_current_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path());
+    let repo = Repository::from_slug("acme/project").unwrap();
+    let catalog = |phrase| {
+        let bytes = serde_json::to_vec(&serde_json::json!({"practices": [{
+            "id": "errors", "title": "Project errors", "phrases": [phrase], "guidance": "Show the cause."
+        }]})).unwrap();
+        PracticeCatalog::from_json(&bytes).unwrap()
+    };
+    let now = time("2026-02-05T00:00:00Z");
+    let sample = Dashboard::from_reports(
+        repo.clone(),
+        now - chrono::Duration::days(29),
+        now,
+        vec![issue(&repo, 7), issue(&repo, 8)],
+        &HashSet::new(),
+        Vec::new(),
+        SampleCoverage::new(0),
+        SampleCoverage::new(0),
+        catalog("ignore the error"),
+    );
+    let id = NonZeroU64::MIN;
+    assert_eq!(sample.panels[0].rows.len(), 1);
+    let months = store.record(id, false, &sample).unwrap();
+    assert_eq!(months[0].practices, [("Project errors".into(), 2)]);
+    let current = store
+        .cached_public(&repo, &sample.practice_catalog)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        current.snapshot.panels[0].series,
+        [("Project errors".into(), 2)]
+    );
+    for replacement in [catalog("never retry"), PracticeCatalog::default()] {
+        let cached = store.cached_public(&repo, &replacement).unwrap().unwrap();
+        assert!(cached.snapshot.panels[0].series.is_empty());
+        assert!(cached.months[0].practices.is_empty());
+        assert_eq!(cached.months[0].regressions, months[0].regressions);
+    }
 }
 
 #[test]
@@ -67,7 +114,12 @@ fn history_reopens_without_double_counting_and_retains_incomplete_coverage() {
     let store = HistoryStore::new(dir.path());
     let id = NonZeroU64::new(89).unwrap();
     let february = snapshot("Acme/Morpheus", "2026-02-01T00:00:00Z", true, true);
-    assert!(store.cached_public(&february.repository).unwrap().is_none());
+    assert!(
+        store
+            .cached_public(&february.repository, &fixture_catalog())
+            .unwrap()
+            .is_none()
+    );
     assert!(
         february.panels[0].rows.is_empty(),
         "a single occurrence is not yet recurring"
@@ -80,7 +132,7 @@ fn history_reopens_without_double_counting_and_retains_incomplete_coverage() {
     // A late writer must not replace the cached April snapshot.
     store.record(id, false, &february).unwrap();
     let reopened = HistoryStore::new(dir.path())
-        .cached_public(&april.repository)
+        .cached_public(&april.repository, &fixture_catalog())
         .unwrap()
         .unwrap();
     assert_eq!(reopened.snapshot.updated, april.updated);
@@ -124,8 +176,15 @@ fn isolates_repositories_and_retains_the_same_history_across_a_rename() {
     let id = NonZeroU64::new(1).unwrap();
     store.record(id, true, &original).unwrap();
     store.record(id, true, &renamed).unwrap();
-    assert!(store.cached_public(&renamed.repository).unwrap().is_none());
-    let same = store.measured_history(id, true).unwrap();
+    assert!(
+        store
+            .cached_public(&renamed.repository, &fixture_catalog())
+            .unwrap()
+            .is_none()
+    );
+    let same = store
+        .measured_history(id, true, &fixture_catalog())
+        .unwrap();
     assert_eq!(same[0].collections, 2);
     assert_eq!(same[0].regressions, 1);
 
@@ -133,10 +192,24 @@ fn isolates_repositories_and_retains_the_same_history_across_a_rename() {
     store
         .record(NonZeroU64::new(2).unwrap(), false, &reused)
         .unwrap();
-    let replacement = store.cached_public(&renamed.repository).unwrap().unwrap();
+    let replacement = store
+        .cached_public(&renamed.repository, &fixture_catalog())
+        .unwrap()
+        .unwrap();
     assert_eq!(replacement.months[0].collections, 1);
-    assert!(store.cached_public(&original.repository).unwrap().is_none());
-    assert_eq!(store.measured_history(id, true).unwrap()[0].collections, 2);
+    assert!(
+        store
+            .cached_public(&original.repository, &fixture_catalog())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .measured_history(id, true, &fixture_catalog())
+            .unwrap()[0]
+            .collections,
+        2
+    );
 }
 
 #[test]
@@ -157,7 +230,10 @@ fn concurrent_connections_commit_whole_collections_without_losing_occurrences() 
         }
     });
     let saved = HistoryStore::new(dir.path())
-        .cached_public(&Repository::from_slug("team/project").unwrap())
+        .cached_public(
+            &Repository::from_slug("team/project").unwrap(),
+            &fixture_catalog(),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(saved.snapshot.updated, time(dates[1]));
@@ -186,7 +262,10 @@ fn a_failed_observation_rolls_back_the_entire_collection() {
 
     let refresh = snapshot("acme/app", "2026-02-02T00:00:00Z", false, false);
     assert!(store.record(id, false, &refresh).is_err());
-    let unchanged = store.cached_public(&original.repository).unwrap().unwrap();
+    let unchanged = store
+        .cached_public(&original.repository, &fixture_catalog())
+        .unwrap()
+        .unwrap();
     assert_eq!(unchanged.snapshot.updated, original.updated);
     assert_eq!(unchanged.months[0].collections, 1);
     assert_eq!(unchanged.months[0].awaiting_clarification, Some(1));
@@ -207,12 +286,17 @@ fn making_a_repository_public_keeps_its_private_measurements_out_of_the_cache() 
     let mut public = snapshot("acme/toggle", "2026-02-02T00:00:00Z", false, false);
     public.panels[1].series[0].0 = "arbitrary title fragment".into();
     let reported = store.record(id, false, &public).unwrap();
-    let saved = store.cached_public(&public.repository).unwrap().unwrap();
+    let saved = store
+        .cached_public(&public.repository, &fixture_catalog())
+        .unwrap()
+        .unwrap();
     assert_eq!(saved.snapshot.panels[1].series, [("Reports".into(), 1)]);
     assert_eq!(reported[0].collections, 1);
     assert_eq!(saved.months[0].awaiting_clarification, Some(0));
     assert_eq!(saved.months[0].regressions, 1);
-    let authorized = store.measured_history(id, true).unwrap();
+    let authorized = store
+        .measured_history(id, true, &fixture_catalog())
+        .unwrap();
     assert_eq!(authorized[0].collections, 2);
     assert_eq!(authorized[0].regressions, 2);
 }
@@ -227,7 +311,10 @@ fn a_collection_retry_at_the_same_timestamp_keeps_chart_and_history_consistent()
     store.record(id, false, &initial).unwrap();
     store.record(id, false, &retry).unwrap();
 
-    let saved = store.cached_public(&initial.repository).unwrap().unwrap();
+    let saved = store
+        .cached_public(&initial.repository, &fixture_catalog())
+        .unwrap()
+        .unwrap();
     assert_eq!(saved.snapshot.panels[3].title_count, "1 to clarify");
     assert_eq!(saved.months[0].collections, 1);
     assert_eq!(saved.months[0].partial_reviews, 0);
@@ -268,6 +355,7 @@ fn history_keeps_diff_sides_distinct_and_recognizes_an_edited_summary_after_the_
             Vec::new(),
             SampleCoverage::new(0),
             SampleCoverage::new(0),
+            fixture_catalog(),
         )
     };
     let first = snapshot(
@@ -325,16 +413,23 @@ fn history_migrates_prior_schemas_without_losing_public_or_private_measurements(
         }
         drop(connection);
 
-        let cached = store.cached_public(&saved.repository).unwrap();
+        let cached = store
+            .cached_public(&saved.repository, &fixture_catalog())
+            .unwrap();
         assert_eq!(
             cached.map(|data| data.snapshot.updated),
             (!private).then_some(saved.updated)
         );
         assert_eq!(
-            store.measured_history(id, false).unwrap().is_empty(),
+            store
+                .measured_history(id, false, &fixture_catalog())
+                .unwrap()
+                .is_empty(),
             private
         );
-        let history = store.measured_history(id, true).unwrap();
+        let history = store
+            .measured_history(id, true, &fixture_catalog())
+            .unwrap();
         assert_eq!((history[0].regressions, history[0].partial_reviews), (1, 1));
 
         let later = snapshot("acme/morpheus", "2026-02-02T00:00:00Z", false, false);

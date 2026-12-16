@@ -4,7 +4,7 @@ use chrono::{Days, SecondsFormat};
 
 use super::*;
 use crate::github::dashboard::{
-    Dashboard, Inbox, ReopenEvent, SampleCoverage, SourceProblem, WINDOW_DAYS,
+    Dashboard, Inbox, PracticeCatalog, ReopenEvent, SampleCoverage, SourceProblem, WINDOW_DAYS,
 };
 
 const PULL_REQUEST_LIMIT: usize = 16;
@@ -41,6 +41,17 @@ impl GitHubClient {
         repository: &Repository,
         repository_id: NonZeroU64,
         now: DateTime<Utc>,
+    ) -> Result<Dashboard, GitHubClientError> {
+        self.dashboard_with_catalog(repository, repository_id, now, PracticeCatalog::default())
+            .await
+    }
+
+    pub(in crate::github) async fn dashboard_with_catalog(
+        &self,
+        repository: &Repository,
+        repository_id: NonZeroU64,
+        now: DateTime<Utc>,
+        catalog: PracticeCatalog,
     ) -> Result<Dashboard, GitHubClientError> {
         let since = now
             .date_naive()
@@ -268,6 +279,7 @@ impl GitHubClient {
             reopens,
             reviews,
             histories,
+            catalog,
         );
         let mut report_ids = HashSet::new();
         inbox

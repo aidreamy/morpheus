@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Utc};
 use pulldown_cmark::{Event, Parser, Tag};
@@ -13,9 +13,14 @@ use regex::Regex;
 use super::{GitHubClientError, GitHubReport, ReportKind, Repository};
 use reqwest::StatusCode;
 
+mod catalog;
 pub mod history;
 #[cfg(debug_assertions)]
 pub mod mock;
+pub(super) use catalog::CATALOG_FILE;
+#[cfg(any(debug_assertions, test))]
+pub(super) use catalog::fixture_catalog;
+pub use catalog::{Practice, PracticeCatalog};
 use history::Observation;
 
 pub const WINDOW_DAYS: u64 = 30;
@@ -91,6 +96,7 @@ pub struct Dashboard {
     pub panels: [Panel; 4],
     pub observations: Vec<Observation>,
     pub inbox: Option<Inbox>,
+    pub practice_catalog: PracticeCatalog,
 }
 
 #[derive(Debug)]
@@ -154,18 +160,28 @@ pub struct Panel {
     pub rows: Vec<Row>,
 }
 
+impl Panel {
+    pub(super) fn unmeasured() -> Self {
+        Self {
+            title_count: "_".into(),
+            series: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Row {
     pub title: String,
     pub summary: String,
-    pub impact: &'static str,
+    pub impact: String,
     pub evidence: Vec<Evidence>,
     pub action: RowAction,
 }
 
 #[derive(Debug)]
 pub enum RowAction {
-    Rule(&'static Practice),
+    Rule(Arc<Practice>),
     Draft { label: &'static str, text: String },
 }
 
@@ -184,54 +200,6 @@ pub(crate) struct ReopenEvent {
     pub number: NonZeroU64,
     pub time: DateTime<Utc>,
 }
-
-#[derive(Debug)]
-pub struct Practice {
-    pub rule_id: &'static str,
-    pub title: &'static str,
-    pub impact: &'static str,
-    pub guidance: &'static str,
-    pub review: &'static str,
-    pattern: Regex,
-}
-
-static PRACTICES: LazyLock<Vec<Practice>> = LazyLock::new(|| {
-    [
-        ("silently-ignored-errors", "Silently ignored errors",
-         r"ignor(e[ds]?|ing) (the |an? )?(error|exception|failure)|swallow(s|ed|ing)? (the |an? )?(error|exception)|silently (fail|discard)|engol(e|ir|indo) (o |um )?erro|erro (silenciado|ignorado)",
-         "Failures appear successful and can leave an operation partially applied.",
-         "Propagate errors with context or recover explicitly. Confirm state only after the operation succeeds.",
-         "Check each failure path for visible errors and consistent state."),
-        ("duplicated-logic", "Duplicated logic",
-         r"duplicat(e[ds]?|ion) (this |the )?(logic|code|validation)|copy[- ]past(e|ed) (logic|code)|lógica duplicada|validação duplicada",
-         "Copies drift and fixes applied to one caller leave other paths inconsistent.",
-         "Reuse the existing implementation when the callers share the same behavior and failure contract.",
-         "Look for repeated decisions or validation and verify behavior across callers."),
-        ("hard-coded-config", "Hard-coded configuration",
-         r"hard[- ]cod(e[ds]?|ing) (the |an? )?(path|url|timeout|port|limit|endpoint|configuration)|configuração fixa|caminho absoluto fixo",
-         "Machine-specific defaults or fixed limits make behavior fragile across environments.",
-         "Use the existing configuration or capability discovery for environment-dependent values.",
-         "Check paths, endpoints and limits against supported environments and configuration precedence."),
-        ("unbounded-work", "Unbounded work",
-         r"unbounded (loop|retry|retries|queue|concurrency|growth)|no (retry |queue )?limit|infinite retr(y|ies)|fila ilimitada|retentativas ilimitadas",
-         "Under load or partial failure, work can accumulate until the system stalls.",
-         "Bound queues and retries where input can grow, and preserve cancellation and actionable errors.",
-         "Check that overload, repeated failures and cancellation terminate with predictable resource use."),
-        ("blocking-async", "Blocking async execution",
-         r"blocking (i/o|io|call|operation) (on|in|inside)|block(s|ing)? the (event loop|async runtime|ui thread)|bloquei[ao] (o )?(event loop|runtime assíncrono)",
-         "One slow operation can delay unrelated requests and make the interface unresponsive.",
-         "Use asynchronous I/O or the project's blocking-worker boundary when I/O runs on an async or UI thread.",
-         "Check which executor owns slow I/O and whether cancellation and responsiveness still work."),
-        ("missing-cleanup", "Missing resource cleanup",
-         r"resource leak|leak(s|ed|ing)? (the |a )?(file descriptor|handle|connection)|not (close|release)[ds]? (the )?(connection|handle|file)|vazamento de (recursos|conexões)",
-         "Handles and connections can accumulate and make later operations fail.",
-         "Keep resource ownership explicit and use deterministic cleanup across success, error and cancellation.",
-         "Check cleanup when any step fails early and when the caller cancels."),
-    ].into_iter().map(|(rule_id, title, pattern, impact, guidance, review)| Practice {
-        rule_id, title, impact, guidance, review,
-        pattern: Regex::new(&format!(r"(?i)\b(?:{pattern})\b")).expect("practice pattern"),
-    }).collect()
-});
 
 static REGRESSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -255,6 +223,7 @@ impl Dashboard {
         reopens: Vec<ReopenEvent>,
         reviews: SampleCoverage,
         histories: SampleCoverage,
+        practice_catalog: PracticeCatalog,
     ) -> Self {
         let mut seen = HashSet::new();
         let reports: Vec<_> = reports
@@ -271,7 +240,7 @@ impl Dashboard {
             .collect();
         let mut observations = Vec::new();
         let panels = [
-            practices(&reports, updated, &mut observations),
+            practices(&reports, updated, &mut observations, &practice_catalog),
             regressions(&issues, updated, &mut observations),
             reopened(&issues, reopens, since, updated, &mut observations),
             clarify(&issues, open_issues),
@@ -285,6 +254,7 @@ impl Dashboard {
             panels,
             observations,
             inbox: None,
+            practice_catalog,
         }
     }
 }
@@ -293,13 +263,14 @@ fn practices(
     reports: &[ReportProse<'_>],
     observed: DateTime<Utc>,
     observations: &mut Vec<Observation>,
+    catalog: &PracticeCatalog,
 ) -> Panel {
     let mut reports: Vec<_> = reports.iter().collect();
     // Keep a line-specific citation when an app repeats the same text in a
     // general summary. Distinct lines remain distinct occurrences.
     reports.sort_by_key(|data| data.report.location().is_none());
     let mut rows = Vec::new();
-    for practice in PRACTICES.iter() {
+    for practice in &catalog.practices {
         let mut locations = HashSet::new();
         let mut statements = HashSet::new();
         let mut evidence = Vec::new();
@@ -308,7 +279,7 @@ fn practices(
                 .then_some(report.title())
                 .into_iter()
                 .chain(lines.iter().map(Cow::as_ref));
-            for line in candidates.filter(|line| practice.pattern.is_match(line)) {
+            for line in candidates.filter(|line| practice.phrases.is_match(line)) {
                 let normalized: String = line
                     .chars()
                     .filter(|ch| ch.is_alphanumeric())
@@ -329,7 +300,7 @@ fn practices(
                 };
                 if report.location().is_some() || new_statement {
                     observations.push(Observation::practice(
-                        practice.rule_id,
+                        &practice.measurement_key,
                         report,
                         &normalized,
                         observed,
@@ -361,15 +332,15 @@ fn practices(
             sources.push(quantity(pulls.len(), "PR", "PRs"));
         }
         rows.push(Row {
-            title: practice.title.into(),
+            title: practice.title.clone(),
             summary: format!(
                 "{} · {}",
                 quantity(evidence.len(), "hit", "hits"),
                 sources.join(" / ")
             ),
-            impact: practice.impact,
+            impact: practice.impact.clone(),
             evidence,
-            action: RowAction::Rule(practice),
+            action: RowAction::Rule(Arc::clone(practice)),
         });
     }
     rows.sort_by_key(|row| (std::cmp::Reverse(row.evidence.len()), row.title.clone()));
@@ -401,7 +372,7 @@ fn regressions(
         Some(Row {
             title: safe_text(report.title(), 160),
             summary: format!("#{} · coverage to verify", report.number()),
-            impact: "A previously working behavior was reported as broken. Verify the scenario against the repository tests.",
+            impact: "A previously working behavior was reported as broken. Verify the scenario against the repository tests.".into(),
             action: draft(Metric::Regressions.action_label(), &evidence,
                 "Verify the reported regression locally. Identify the initial state, reproduction steps and expected result. Check existing tests, then propose the smallest regression test that covers the failure."),
             evidence: vec![evidence],
@@ -451,7 +422,7 @@ fn reopened(
         let row = Row {
             title: safe_text(report.title(), 160),
             summary: format!("#{number} · {}", quantity(events.len(), "reopening", "reopenings")),
-            impact: "GitHub recorded a reopening. Check what was validated before closure and which scenario still needs evidence.",
+            impact: "GitHub recorded a reopening. Check what was validated before closure and which scenario still needs evidence.".into(),
             action: draft(Metric::Reopened.action_label(), &evidence,
                 "Review the original acceptance criteria and the reason for reopening. Compare what the earlier fix validated with what still fails, and propose a focused revalidation checklist."),
             evidence: vec![evidence],
@@ -517,7 +488,7 @@ fn clarify(issues: &[&ReportProse<'_>], open_issues: &HashSet<NonZeroU64>) -> Pa
         let evidence = source(report, lines.first().map(Cow::as_ref).unwrap_or("The report has no description."));
         Some(Row {
             title: safe_text(report.title(), 160), summary: format!("#{} · {status}", report.number()),
-            impact: "The visible issue description lacks a recognized detail needed for a reproducible handoff. Verify the full report before asking.",
+            impact: "The visible issue description lacks a recognized detail needed for a reproducible handoff. Verify the full report before asking.".into(),
             action: draft(Metric::Clarify.action_label(), &evidence, question), evidence: vec![evidence],
         })
     }).collect();

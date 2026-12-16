@@ -1,7 +1,10 @@
 use chrono::Utc;
 use morpheus::github::{
     Repository,
-    dashboard::{Dashboard, Evidence, Panel, Row, SampleCoverage, SourceProblem, history::Month},
+    dashboard::{
+        Dashboard, Evidence, Panel, PracticeCatalog, Row, SampleCoverage, SourceProblem,
+        history::Month,
+    },
 };
 use morpheus_tui::core::types::MouseModifiers;
 use ratatui::{
@@ -32,6 +35,9 @@ fn fixture() -> IssuesView {
                 },
                 observations: Vec::new(),
                 inbox: None,
+                practice_catalog: PracticeCatalog::from_json(br#"{
+                    "practices": [{"id":"fixture", "title":"Fixture", "phrases":["fixture"], "guidance":"Verify the fixture."}]
+                }"#).unwrap(),
                 panels: std::array::from_fn(|index| Panel {
                     title_count: "1 finding".into(),
                     series: if index == 3 {
@@ -43,7 +49,7 @@ fn fixture() -> IssuesView {
                         .map(|n| Row {
                             title: format!("Finding {n}"),
                             summary: "#7 · check result".into(),
-                            impact: "A visible behavior needs validation.",
+                            impact: "A visible behavior needs validation.".into(),
                             evidence: vec![Evidence {
                                 report: morpheus::github::ReportRef {
                                     kind: morpheus::github::ReportKind::Issue,
@@ -744,7 +750,7 @@ fn refresh_animates_the_shared_spinner_until_the_request_finishes() {
         let (tx, result) = oneshot::channel();
         view.job = Some(Job {
             target: RefreshTarget::default(),
-            cache: None,
+            initial: None,
             result,
             task: runtime.spawn(std::future::pending()),
             spinner,
@@ -805,14 +811,64 @@ fn refresh_animates_the_shared_spinner_until_the_request_finishes() {
 }
 
 #[test]
-fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
-    let mut view = IssuesView::default();
+fn changing_the_practice_catalog_invalidates_old_findings_during_refresh() {
+    let mut view = fixture();
     let runtime = current_thread_runtime();
-    let (publish_cache, cache) = oneshot::channel();
+    let (publish_initial, initial) = oneshot::channel();
     let (publish_result, result) = oneshot::channel();
     view.job = Some(Job {
         target: RefreshTarget::default(),
-        cache: Some(cache),
+        initial: Some(initial),
+        result,
+        task: runtime.spawn(std::future::pending()),
+        spinner: None,
+    });
+    view.activate(Action::Detail(Metric::Practices as usize, 0));
+    assert!(
+        publish_initial
+            .send(InitialIssues {
+                catalog: PracticeCatalog::default(),
+                cached: None,
+            })
+            .is_ok()
+    );
+    view.tick(0);
+    assert!(view.overlay.is_none());
+    assert!(
+        view.loaded.as_ref().unwrap().snapshot.panels[0]
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        view.loaded.as_ref().unwrap().snapshot.panels[1].rows.len(),
+        8
+    );
+
+    assert!(
+        publish_result
+            .send(Err(SourceProblem::Unavailable.into()))
+            .is_ok()
+    );
+    view.tick(0);
+    let screen = draw(&mut view, 120, 38);
+    assert!(screen.contains("Add .morpheus-issues.json"));
+    assert!(
+        !view
+            .hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::PrepareRow(0, _)))
+    );
+}
+
+#[test]
+fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
+    let mut view = IssuesView::default();
+    let runtime = current_thread_runtime();
+    let (publish_initial, initial) = oneshot::channel();
+    let (publish_result, result) = oneshot::channel();
+    view.job = Some(Job {
+        target: RefreshTarget::default(),
+        initial: Some(initial),
         result,
         task: runtime.spawn(std::future::pending()),
         spinner: None,
@@ -830,7 +886,14 @@ fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
         awaiting_clarification: Some(0),
         ..Month::default()
     });
-    assert!(publish_cache.send(data).is_ok());
+    assert!(
+        publish_initial
+            .send(InitialIssues {
+                catalog: data.snapshot.practice_catalog.clone(),
+                cached: Some(data),
+            })
+            .is_ok()
+    );
     view.tick(0);
     let cached = draw(&mut view, 112, 38);
     assert!(cached.contains("Saved period"));

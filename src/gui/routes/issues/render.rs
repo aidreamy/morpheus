@@ -276,48 +276,52 @@ impl Issues {
         let panel = &data.snapshot.panels[index];
         let row_limit = self.row_limits[index];
         let focus = &self.metric_focus[index];
-        card(&theme)
-            .track_focus(focus)
-            .tab_stop(true)
-            .in_focus(move |style| style.border_color(theme.focus))
-            .flex_1()
-            .flex_basis(px(0.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_w_0()
-                    .child(title(metric.title()).flex_1())
-                    .child(
-                        div()
-                            .id(("metric-help", index))
-                            .bg(theme.warning)
-                            .text_color(theme::contrast_text(theme.warning))
-                            .font_weight(FontWeight::BOLD)
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(4.))
-                            .focusable()
-                            .tab_stop(true)
-                            .focus(|style| style.underline())
-                            .hover(|style| style.underline())
-                            .tooltip(move |_, cx| {
-                                crate::left_panel::tooltip(theme, "Metric help · Ctrl+H", cx)
-                            })
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
+        let body =
+            card(&theme)
+                .track_focus(focus)
+                .tab_stop(true)
+                .in_focus(move |style| style.border_color(theme.focus))
+                .flex_1()
+                .flex_basis(px(0.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(title(metric.title()).flex_1())
+                        .child(
+                            div()
+                                .id(("metric-help", index))
+                                .bg(theme.warning)
+                                .text_color(theme::contrast_text(theme.warning))
+                                .font_weight(FontWeight::BOLD)
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .focusable()
+                                .tab_stop(true)
+                                .focus(|style| style.underline())
+                                .hover(|style| style.underline())
+                                .tooltip(move |_, cx| {
+                                    crate::left_panel::tooltip(theme, "Metric help · Ctrl+H", cx)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_metric_help(index, cx)
-                                }),
-                            )
-                            .child("!"),
-                    ),
-            )
-            .when(self.metric_help == Some(index), |body| {
-                body.child(prose(metric.help()))
-            })
-            .child(heading(panel.title_count.clone()).text_color(color))
+                                }))
+                                .child("!"),
+                        ),
+                )
+                .when(self.metric_help == Some(index), |body| {
+                    body.child(prose(metric.help()))
+                });
+        if metric == Metric::Practices
+            && let Some(notice) = data.snapshot.practice_catalog.notice()
+        {
+            return body.child(message(&theme, report_text(notice)));
+        }
+        body.child(heading(panel.title_count.clone()).text_color(color))
             .child(bars(&theme, metric, &panel.series))
             .when(panel.rows.is_empty(), |body| {
                 body.child(message(
@@ -405,7 +409,9 @@ impl Issues {
                 card(theme)
                     .child(title(report_text(&row.title)))
                     .child(prose(report_text(&row.summary)))
-                    .child(prose(row.impact))
+                    .when(!row.impact.is_empty(), |body| {
+                        body.child(prose(row.impact.clone()))
+                    })
                     .child(controls().child(action))
                     .child(heading("Sources"))
                     .children(row.evidence.iter().enumerate().map(|(index, source)| {

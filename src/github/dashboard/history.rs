@@ -19,7 +19,7 @@ use diesel::{
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_128;
 
-use super::{Dashboard, Metric, PRACTICES, Panel, ReopenEvent, SampleCoverage};
+use super::{Dashboard, Metric, Panel, PracticeCatalog, ReopenEvent, SampleCoverage};
 use crate::github::{GitHubReport, Repository};
 
 const SCHEMA: &str = include_str!("history.sql");
@@ -52,7 +52,7 @@ pub enum HistoryError {
 #[derive(Debug)]
 pub struct Observation {
     kind: &'static str,
-    rule: &'static str,
+    rule: String,
     key: String,
     statement_alias: Option<String>,
     legacy_key: Option<String>,
@@ -61,7 +61,7 @@ pub struct Observation {
 
 impl Observation {
     pub(super) fn practice(
-        rule: &'static str,
+        rule: &str,
         report: &GitHubReport,
         statement: &str,
         time: DateTime<Utc>,
@@ -88,7 +88,7 @@ impl Observation {
         };
         Self {
             kind: "practice",
-            rule,
+            rule: rule.to_owned(),
             key,
             statement_alias: site.map(|_| {
                 digest(
@@ -112,7 +112,7 @@ impl Observation {
     fn event(kind: &'static str, id: NonZeroU64, time: DateTime<Utc>) -> Self {
         Self {
             kind,
-            rule: "",
+            rule: String::new(),
             key: id.to_string(),
             statement_alias: None,
             legacy_key: None,
@@ -146,6 +146,8 @@ struct Snapshot {
     reviews: SampleCoverage,
     histories: SampleCoverage,
     panels: [SavedPanel; 4],
+    #[serde(default)]
+    practice_revision: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -161,6 +163,7 @@ impl Snapshot {
             collected_at: dashboard.updated.timestamp_millis(),
             reviews: dashboard.reviews.clone(),
             histories: dashboard.histories.clone(),
+            practice_revision: dashboard.practice_catalog.revision().map(str::to_owned),
             panels: std::array::from_fn(|index| {
                 let panel = &dashboard.panels[index];
                 let series = if index == Metric::Regressions as usize {
@@ -179,24 +182,34 @@ impl Snapshot {
         }
     }
 
-    fn into_dashboard(self, repository: Repository) -> Result<Dashboard, HistoryError> {
+    fn into_dashboard(
+        self,
+        repository: Repository,
+        mut catalog: PracticeCatalog,
+    ) -> Result<Dashboard, HistoryError> {
         let date = |milliseconds| {
             DateTime::from_timestamp_millis(milliseconds)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot date"))
         };
+        let mut panels = self.panels.map(|panel| Panel {
+            title_count: panel.title_count,
+            series: panel.series,
+            rows: Vec::new(),
+        });
+        if catalog.revision().is_none() || self.practice_revision.as_deref() != catalog.revision() {
+            panels[Metric::Practices as usize] = Panel::unmeasured();
+            catalog = catalog.awaiting_measurement();
+        }
         Ok(Dashboard {
             repository,
             since: date(self.since)?,
             updated: date(self.collected_at)?,
             reviews: self.reviews,
             histories: self.histories,
-            panels: self.panels.map(|panel| Panel {
-                title_count: panel.title_count,
-                series: panel.series,
-                rows: Vec::new(),
-            }),
+            panels,
             observations: Vec::new(),
             inbox: None,
+            practice_catalog: catalog,
         })
     }
 }
@@ -257,6 +270,7 @@ impl HistoryStore {
     pub fn cached_public(
         &self,
         repository: &Repository,
+        catalog: &PracticeCatalog,
     ) -> Result<Option<CachedDashboard>, HistoryError> {
         if !self.path.try_exists()? {
             return Ok(None);
@@ -275,13 +289,13 @@ impl HistoryStore {
                 return Ok(None);
             };
             let snapshot = serde_json::from_str::<Snapshot>(&saved.payload)?
-                .into_dashboard(repository.clone())?;
+                .into_dashboard(repository.clone(), catalog.clone())?;
             Ok(Some(CachedDashboard {
                 repository_id: saved.repository_id.parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid repository ID")
                 })?,
                 snapshot,
-                months: months(connection, &saved.repository_id, false)?,
+                months: months(connection, &saved.repository_id, false, catalog)?,
             }))
         })
     }
@@ -347,7 +361,12 @@ impl HistoryStore {
             for observation in dashboard.observations.iter().filter(|_| inserted != 0) {
                 record_observation(connection, &repository_id, private, observation)?;
             }
-            months(connection, &repository_id, private)
+            months(
+                connection,
+                &repository_id,
+                private,
+                &dashboard.practice_catalog,
+            )
         })
     }
 
@@ -356,9 +375,11 @@ impl HistoryStore {
         &self,
         repository_id: NonZeroU64,
         private: bool,
+        catalog: &PracticeCatalog,
     ) -> Result<Vec<Month>, HistoryError> {
-        self.connect()?
-            .transaction(|connection| months(connection, &repository_id.to_string(), private))
+        self.connect()?.transaction(|connection| {
+            months(connection, &repository_id.to_string(), private, catalog)
+        })
     }
 
     fn connect(&self) -> Result<SqliteConnection, HistoryError> {
@@ -426,7 +447,7 @@ fn record_observation(
         )
         .bind::<Text, _>(repository_id)
         .bind::<Integer, _>(private)
-        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(observation.rule.as_str())
         .bind::<Text, _>(key)
         .get_result::<StoredDate>(connection)
         .optional()
@@ -439,7 +460,7 @@ fn record_observation(
         )
         .bind::<Text, _>(repository_id)
         .bind::<Integer, _>(private)
-        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(observation.rule.as_str())
         .bind::<Text, _>(statement)
         .bind::<Text, _>(&observation.key)
         .execute(connection)?;
@@ -459,10 +480,10 @@ fn record_observation(
         .bind::<Text, _>(&date)
         .bind::<Text, _>(repository_id)
         .bind::<Integer, _>(private)
-        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(observation.rule.as_str())
         .bind::<Text, _>(repository_id)
         .bind::<Integer, _>(private)
-        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(observation.rule.as_str())
         .bind::<Text, _>(&observation.key)
         .execute(connection)?;
         if updated > 0 {
@@ -480,7 +501,7 @@ fn record_observation(
         .bind::<Text, _>(&observation.key)
         .bind::<Text, _>(repository_id)
         .bind::<Integer, _>(private)
-        .bind::<Text, _>(observation.rule)
+        .bind::<Text, _>(observation.rule.as_str())
         .bind::<Text, _>(legacy)
         .execute(connection)?;
     }
@@ -493,7 +514,7 @@ fn record_observation(
     .bind::<Text, _>(repository_id)
     .bind::<Integer, _>(private)
     .bind::<Text, _>(observation.kind)
-    .bind::<Text, _>(observation.rule)
+    .bind::<Text, _>(observation.rule.as_str())
     .bind::<Text, _>(&observation.key)
     .bind::<Text, _>(&date)
     .execute(connection)?;
@@ -508,6 +529,7 @@ fn months(
     connection: &mut SqliteConnection,
     repository_id: &str,
     include_private: bool,
+    catalog: &PracticeCatalog,
 ) -> Result<Vec<Month>, HistoryError> {
     let collections = sql_query(
         "WITH monthly AS (
@@ -555,6 +577,14 @@ fn months(
     .bind::<Integer, _>(i32::from(include_private))
     .load::<ObservationCount>(connection)?;
     for row in observations {
+        let practice = if row.kind == "practice" {
+            let Some(title) = catalog.title_for(&row.rule) else {
+                continue;
+            };
+            Some(title)
+        } else {
+            None
+        };
         let month = result.entry(row.month.clone()).or_insert_with(|| Month {
             month: row.month,
             ..Month::default()
@@ -562,11 +592,9 @@ fn months(
         let count = row.count as usize;
         match row.kind.as_str() {
             "practice" => {
-                let title = PRACTICES
-                    .iter()
-                    .find(|practice| practice.rule_id == row.rule)
-                    .map_or(row.rule.as_str(), |practice| practice.title);
-                month.practices.push((title.to_owned(), count));
+                if let Some(title) = practice {
+                    month.practices.push((title.to_owned(), count));
+                }
             }
             "regression" => month.regressions = count,
             "reopening" => month.reopenings = count,

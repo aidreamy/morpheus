@@ -50,6 +50,8 @@ Morpheus is also scriptable through the environment variables listed in
 - [Desktop GUI](gui.md) covers multi-agent workflows and parity with the terminal.
 - [Terminal UI](tui.md): modes, slash commands, keyboard shortcuts,
   multi-agent panes, sessions, context management and appearance.
+- [Recurring practices in Issues](issue-practices.md) covers project and global
+  catalogs and the workflow for reviewing guidance for `AGENTS.md`.
 - [WhatsApp](whatsapp.md): pairing, who may talk to the agent, and the commands
   available from a chat.
 - [Lifecycle hooks](hooks.md): run shell commands before and after tool calls.

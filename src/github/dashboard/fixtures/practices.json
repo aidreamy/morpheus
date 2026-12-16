@@ -1,0 +1,30 @@
+{
+  "practices": [
+    {
+      "id": "fixture-error-handling",
+      "title": "Silently ignored errors",
+      "phrases": ["ignore the error", "ignores the error", "swallows the error", "ignores the exception"],
+      "impact": "A failing operation can leave callers with an incomplete result.",
+      "guidance": "Propagate the failure with context or recover explicitly.",
+      "review": "Check the failure path and the resulting state."
+    },
+    {
+      "id": "fixture-validation",
+      "title": "Duplicated logic",
+      "phrases": ["duplicated validation"],
+      "guidance": "Share validation where callers have the same contract."
+    },
+    {
+      "id": "fixture-config",
+      "title": "Hard-coded configuration",
+      "phrases": ["hard-codes the", "hard-codes the configuration"],
+      "guidance": "Read environment-dependent values from the project's configuration."
+    },
+    {
+      "id": "fixture-retries",
+      "title": "Unbounded work",
+      "phrases": ["unbounded loop", "unbounded retries", "unbounded growth"],
+      "guidance": "Define a limit and preserve cancellation."
+    }
+  ]
+}

@@ -212,17 +212,19 @@ impl Issues {
         self.sequence += 1;
         let id = self.sequence;
         let configured = self.settings.repository.trim().to_owned();
-        let (publish_cache, cache) = oneshot::channel();
+        let (publish_initial, initial) = oneshot::channel();
         let worker = agent_runtime().spawn(async move {
             super::settings::github::wait_for_account().await;
-            issues::load(cwd, configured, publish_cache).await
+            issues::load(cwd, configured, publish_initial).await
         });
         self.refresh_job = Some(Job {
             id,
             abort: worker.abort_handle(),
         });
         cx.spawn(async move |view, cx| {
-            if let Ok(cached) = cache.await {
+            if let Ok(initial) = initial.await
+                && let Some(cached) = initial.cached
+            {
                 let _ = view.update(cx, |this, cx| {
                     if this.refresh_job.as_ref().is_some_and(|job| job.id == id)
                         && this.loaded.is_none()
@@ -518,7 +520,7 @@ impl Issues {
         let Some(row) = self.row(selection) else {
             return;
         };
-        let RowAction::Rule(practice) = row.action else {
+        let RowAction::Rule(practice) = &row.action else {
             self.change_page(Page::Draft(selection), cx);
             self.focus(window, cx);
             return;
@@ -528,9 +530,10 @@ impl Issues {
         };
         let cwd = self.cwd.clone();
         let mock = self.mock_active();
+        let practice = practice.clone();
         let worker = agent_runtime().spawn(async move {
             let root = check_rule_root(&cwd, expected_root, &repository, mock).await?;
-            tokio::task::spawn_blocking(move || RulePreview::read(&root, practice))
+            tokio::task::spawn_blocking(move || RulePreview::read(&root, &practice))
                 .await
                 .map_err(|_| "Rule preview interrupted.".to_owned())?
                 .map_err(|error| error.to_string())

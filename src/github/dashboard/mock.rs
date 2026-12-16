@@ -4,7 +4,9 @@ use std::{collections::HashSet, num::NonZeroU64};
 
 use chrono::{DateTime, Datelike, Duration, Utc};
 
-use super::{Dashboard, Inbox, Metric, ReopenEvent, SampleCoverage, history::Month};
+use super::{
+    Dashboard, Inbox, Metric, ReopenEvent, SampleCoverage, fixture_catalog, history::Month,
+};
 use crate::github::{
     GitHubActor, GitHubIdentity, GitHubReport, ProvenanceHop, ProvenanceRole, ReportKind,
     Repository,
@@ -188,6 +190,7 @@ pub fn sample() -> (Dashboard, Vec<Month>) {
             candidates: ISSUES.len(),
             error: None,
         },
+        fixture_catalog(),
     );
     dashboard.inbox = Some(inbox);
     let history = vec![

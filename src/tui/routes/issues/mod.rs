@@ -5,7 +5,7 @@ use morpheus::github::dashboard::{Metric, RowAction};
 pub use morpheus::github::issues::{GITHUB_TOKEN_KEY, ReportHandoff};
 use morpheus::github::{
     GitHubObserver, GitHubReport, ReportAssessment,
-    issues::{self, CheckedReport, HistoryProblem, Loaded, Problem, RulePreview},
+    issues::{self, CheckedReport, HistoryProblem, InitialIssues, Loaded, Problem, RulePreview},
 };
 use morpheus_tui::core::types::{MouseButton, MouseEvent, MouseEventType};
 use ratatui::layout::{Position, Rect};
@@ -28,7 +28,7 @@ struct RefreshTarget {
 
 struct Job {
     target: RefreshTarget,
-    cache: Option<oneshot::Receiver<Loaded>>,
+    initial: Option<oneshot::Receiver<InitialIssues>>,
     result: oneshot::Receiver<Result<Loaded, Problem>>,
     task: JoinHandle<()>,
     spinner: Option<SpinnerState>,
@@ -186,7 +186,7 @@ impl IssuesView {
         }
         let _ = self.job.take();
         let (tx, result) = oneshot::channel();
-        let (publish_cache, cache) = oneshot::channel();
+        let (publish_initial, initial) = oneshot::channel();
         #[cfg(debug_assertions)]
         let mock_path = self
             .mock_workspace
@@ -199,14 +199,15 @@ impl IssuesView {
                 let _ = tx.send(Ok(mock::load(mock_path, trigger).await));
                 return;
             }
-            let _ = tx.send(issues::load(requested.cwd, requested.repository, publish_cache).await);
+            let _ =
+                tx.send(issues::load(requested.cwd, requested.repository, publish_initial).await);
         });
         self.error = None;
         self.dismiss_overlay();
         self.focus = None;
         self.job = Some(Job {
             target,
-            cache: Some(cache),
+            initial: Some(initial),
             result,
             task,
             spinner: matches!(trigger, RefreshTrigger::Requested).then(SpinnerState::new),
@@ -243,19 +244,31 @@ impl IssuesView {
             }
         }
         let Some(job) = self.job.as_mut() else { return };
-        if let Some(cache) = job.cache.as_mut() {
-            match cache.try_recv() {
-                Ok(loaded) => {
-                    if self.loaded.is_none() {
+        let mut catalog_changed = false;
+        if let Some(initial) = job.initial.as_mut() {
+            match initial.try_recv() {
+                Ok(initial) => {
+                    if let Some(loaded) = &mut self.loaded {
+                        catalog_changed = loaded.update_practice_catalog(initial.catalog);
+                    } else if let Some(loaded) = initial.cached {
                         self.loaded = Some(loaded);
                         self.loaded_target = Some(job.target.clone());
                     }
-                    job.cache = None;
+                    job.initial = None;
                 }
-                Err(TryRecvError::Closed) => job.cache = None,
+                Err(TryRecvError::Closed) => job.initial = None,
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if catalog_changed {
+            self.row_offsets[Metric::Practices as usize] = 0;
+            if self.overlay.as_ref().is_some_and(|overlay| {
+                overlay.panel == Metric::Practices as usize && overlay.row.is_some()
+            }) {
+                self.dismiss_overlay();
+            }
+        }
+        let Some(job) = self.job.as_mut() else { return };
         let result = match job.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => {
@@ -968,7 +981,7 @@ impl IssuesView {
         let Some(row) = self.selected_row() else {
             return;
         };
-        match row.action {
+        match &row.action {
             RowAction::Rule(practice) => {
                 let Some(root) = self
                     .loaded

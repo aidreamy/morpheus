@@ -2,9 +2,9 @@ use std::{borrow::Cow, cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
-    App, Div, FollowMode, FontWeight, Image, ImageFormat, ListAlignment, ListState, MouseButton,
-    PathBuilder, Pixels, SharedString, Stateful, WeakEntity, Window, canvas, div, list, point,
-    prelude::*, px, relative,
+    App, AvailableSpace, Div, FollowMode, FontWeight, Image, ImageFormat, ListAlignment, ListState,
+    MouseButton, PathBuilder, Pixels, SharedString, Stateful, WeakEntity, Window, canvas, div,
+    list, point, prelude::*, px, relative, size,
 };
 use morpheus::types::{Message, MessageRole, Part, ToolPart};
 
@@ -14,6 +14,8 @@ use crate::{
 };
 
 const ENTRY_GAP: Pixels = px(20.);
+const SCROLL_PILL_SIZE: Pixels = px(24.);
+const SCROLL_PILL_BOTTOM: Pixels = px(10.);
 
 pub(super) struct View(pub(super) WeakEntity<Chat>);
 
@@ -167,39 +169,37 @@ impl Transcript {
         }
         let rows = self.rows.clone();
         let cache = self.cache.clone();
-        self.lists[usize::from(history_actions)].render(
-            "transcript",
-            px(CONTENT_PADDING),
-            move |row, _, cx| {
-                chat.read_with(cx, |chat_state, _| {
-                    let entry = &chat_state.session.messages[rows[row]];
-                    let waiting = chat_state.waiting_tool();
-                    let streaming = chat_state
-                        .turn
-                        .as_ref()
-                        .and_then(super::Turn::streaming_message_id)
-                        == Some(entry.id.as_str());
-                    let body = message(
-                        &theme,
-                        entry,
-                        &chat,
-                        &mut cache.borrow_mut(),
-                        history_actions,
-                        waiting,
-                        streaming,
-                    );
-                    #[cfg(feature = "speak")]
-                    let body = body.children(super::speech::control(
-                        &theme,
-                        &chat_state.speech,
-                        &entry.id,
-                        &chat,
-                    ));
-                    transcript_row(theme, row, body).into_any_element()
-                })
-                .unwrap_or_else(|_| div().into_any_element())
-            },
-        )
+        let scroll = &self.lists[usize::from(history_actions)];
+        let transcript = scroll.render("transcript", px(CONTENT_PADDING), move |row, _, cx| {
+            chat.read_with(cx, |chat_state, _| {
+                let entry = &chat_state.session.messages[rows[row]];
+                let waiting = chat_state.waiting_tool();
+                let streaming = chat_state
+                    .turn
+                    .as_ref()
+                    .and_then(super::Turn::streaming_message_id)
+                    == Some(entry.id.as_str());
+                let body = message(
+                    &theme,
+                    entry,
+                    &chat,
+                    &mut cache.borrow_mut(),
+                    history_actions,
+                    waiting,
+                    streaming,
+                );
+                #[cfg(feature = "speak")]
+                let body = body.children(super::speech::control(
+                    &theme,
+                    &chat_state.speech,
+                    &entry.id,
+                    &chat,
+                ));
+                transcript_row(theme, row, body).into_any_element()
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+        });
+        scroll.with_scroll_pill(transcript, theme, "transcript-scroll-pill")
     }
 }
 
@@ -262,6 +262,51 @@ impl Scroll {
         }
     }
 
+    pub(super) fn with_scroll_pill(
+        &self,
+        transcript: Stateful<Div>,
+        theme: Theme,
+        id: &'static str,
+    ) -> Stateful<Div> {
+        let scroll = self.clone();
+        transcript.relative().child(
+            canvas(
+                move |bounds, window, cx| {
+                    // The list resolves tail-following during prepaint, including
+                    // when the reader scrolls back to the bottom or the view grows.
+                    if scroll.state.is_following_tail() {
+                        return None;
+                    }
+                    let view = window.current_view();
+                    let mut pill = scroll_pill(theme, id)
+                        .on_click(move |_, _, cx| {
+                            scroll.scroll_to_bottom();
+                            cx.notify(view);
+                        })
+                        .into_any_element();
+                    let available = AvailableSpace::Definite(SCROLL_PILL_SIZE);
+                    pill.prepaint_as_root(
+                        point(bounds.center().x - SCROLL_PILL_SIZE / 2., bounds.top()),
+                        size(available, available),
+                        window,
+                        cx,
+                    );
+                    Some(pill)
+                },
+                |_, pill, window, cx| {
+                    if let Some(mut pill) = pill {
+                        pill.paint(window, cx);
+                    }
+                },
+            )
+            .absolute()
+            .bottom(SCROLL_PILL_BOTTOM)
+            .left_0()
+            .right_0()
+            .h(SCROLL_PILL_SIZE),
+        )
+    }
+
     pub(super) fn render(
         &self,
         id: &'static str,
@@ -291,6 +336,35 @@ impl Scroll {
             .min_w_0()
             .child(rows)
     }
+}
+
+fn scroll_pill(theme: Theme, id: &'static str) -> Stateful<Div> {
+    let icon = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.4));
+            path.move_to(at(8., 3.5));
+            path.line_to(at(8., 12.5));
+            path.move_to(at(4., 8.5));
+            path.line_to(at(8., 12.5));
+            path.line_to(at(12., 8.5));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, theme.muted);
+            }
+        },
+    )
+    .size(px(16.));
+    div()
+        .id(id)
+        .size(SCROLL_PILL_SIZE)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme.hover))
+        .child(icon)
 }
 
 fn has_body(message: &Message) -> bool {
@@ -706,7 +780,8 @@ mod tests {
         };
 
         use gpui::{
-            AnyWindowHandle, AsyncApp, Entity, WindowBounds, WindowHandle, WindowOptions, size,
+            AnyWindowHandle, AsyncApp, Entity, InputEvent, MouseDownEvent, MouseUpEvent,
+            ScrollDelta, ScrollEvent, WindowBounds, WindowHandle, WindowOptions,
         };
         use morpheus::{assembly::config::AgentConfig, setup::Setup};
 
@@ -800,7 +875,23 @@ mod tests {
             );
             assert!(scroll.state.logical_scroll_top().item_ix > LARGE - 100);
 
-            scroll.state.scroll_by(-px(180.));
+            let wheel = |delta, cx: &mut AsyncApp| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_event(
+                            ScrollEvent {
+                                position: viewport.center(),
+                                delta: ScrollDelta::Pixels(point(px(0.), delta)),
+                                ..Default::default()
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                    })
+                    .unwrap();
+                redraw(cx);
+            };
+            wheel(px(180.), cx);
             assert!(!scroll.state.is_following_tail());
             let anchor = scroll.state.logical_scroll_top();
             edit_tail(&"\n\nGrowing tail paragraph".repeat(20), cx);
@@ -809,17 +900,42 @@ mod tests {
             assert!(!scroll.state.is_following_tail());
             assert!((1..100).contains(&detached.0));
 
-            window
-                .update(cx, |fixture, _, cx| {
-                    fixture.0.update(cx, |chat, cx| {
-                        chat.transcript.get_mut().scroll_to_bottom();
-                        cx.notify();
-                    });
+            let position = point(
+                viewport.center().x,
+                viewport.bottom() - SCROLL_PILL_BOTTOM - SCROLL_PILL_SIZE / 2.,
+            );
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        MouseDownEvent {
+                            button: MouseButton::Left,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
                 })
                 .unwrap();
             redraw(cx);
             assert!(scroll.state.is_following_tail());
             assert!(scroll.state.logical_scroll_top().item_ix > LARGE - 100);
+
+            wheel(px(180.), cx);
+            assert!(!scroll.state.is_following_tail());
+            wheel(-px(240.), cx);
+            assert!(scroll.state.is_following_tail());
 
             let wide = scroll.state.viewport_bounds().size.width;
             window

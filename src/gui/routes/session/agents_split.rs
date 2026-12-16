@@ -1323,7 +1323,8 @@ impl Render for ExternalPane {
         }
         let pane = cx.weak_entity();
         let theme_copy = *theme;
-        let activity = self.activity_scroll[layout].render(
+        let scroll = &self.activity_scroll[layout];
+        let activity = scroll.render(
             if expanded {
                 "transcript"
             } else {
@@ -1352,6 +1353,15 @@ impl Render for ExternalPane {
                     }
                 })
                 .unwrap_or_else(|_| div().into_any_element())
+            },
+        );
+        let activity = scroll.with_scroll_pill(
+            activity,
+            theme_copy,
+            if expanded {
+                "external-transcript-scroll-pill"
+            } else {
+                "external-activity-scroll-pill"
             },
         );
         if expanded {

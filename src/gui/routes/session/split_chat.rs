@@ -708,15 +708,20 @@ impl Chat {
 
     pub(super) fn prompt_model_label(&self, agent: Option<EntityId>, cx: &App) -> String {
         let external = self.primary_metadata();
-        let (provider, model) = match agent {
-            Some(id) => (
-                None,
-                self.agents
+        let (provider, model, reasoning) = match agent {
+            Some(id) => {
+                let details = self
+                    .agents
                     .panes
                     .iter()
                     .find(|pane| pane.id() == id)
-                    .and_then(|pane| pane.model_details(cx).0),
-            ),
+                    .map(|pane| pane.model_details(cx));
+                (
+                    None,
+                    details.and_then(|(model, _)| model),
+                    details.and_then(|(_, reasoning)| reasoning),
+                )
+            }
             None if let Some(metadata) = &external => (
                 metadata
                     .provider_label
@@ -726,47 +731,28 @@ impl Chat {
                     .model_label
                     .as_deref()
                     .or(metadata.model.as_deref()),
+                metadata.reasoning.as_deref(),
             ),
             None if *self.primary_harness()
                 != morpheus::session::execution::PrimaryHarness::Morpheus =>
             {
-                (None, None)
+                (None, None, None)
             }
             None => (
                 Some(self.config.provider.as_str()),
                 self.config.model.as_deref(),
+                self.config.reasoning.as_deref(),
             ),
         };
-        [provider, model]
+        let reasoning = reasoning.filter(|value| {
+            let value = value.trim();
+            !value.is_empty() && value != "default"
+        });
+        [provider, model, reasoning]
             .into_iter()
             .flatten()
             .filter(|value| !value.trim().is_empty())
             .collect::<Vec<_>>()
             .join(" · ")
-    }
-
-    pub(super) fn render_reasoning(&self, theme: &Theme, cx: &App) -> Div {
-        let external = self.primary_metadata();
-        let reasoning = match self.focused_chat_agent(cx) {
-            Some(pane) => pane.model_details(cx).1,
-            None if let Some(metadata) = &external => metadata.reasoning.as_deref(),
-            None if *self.primary_harness()
-                != morpheus::session::execution::PrimaryHarness::Morpheus =>
-            {
-                None
-            }
-            None => self.config.reasoning.as_deref(),
-        };
-        div()
-            .absolute()
-            .left(px(16.))
-            .right(px(16.))
-            .bottom(px(-20.))
-            .h(px(16.))
-            .line_height(px(16.))
-            .text_size(px(11.))
-            .text_color(theme.muted)
-            .text_align(gpui::TextAlign::Right)
-            .children(reasoning.map(str::to_owned))
     }
 }

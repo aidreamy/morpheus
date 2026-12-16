@@ -3631,7 +3631,7 @@ fn pane_handoff_summary_line(entry: &SubagentTimelineEntry) -> Option<String> {
         SubagentTimelineEntry::AgentMessage { text } => {
             format!("agent: {}", text.trim())
         }
-        SubagentTimelineEntry::Message { text } => {
+        SubagentTimelineEntry::Message { text } | SubagentTimelineEntry::Report { text, .. } => {
             format!("reply: {}", text.trim())
         }
         SubagentTimelineEntry::Tool(call) => {

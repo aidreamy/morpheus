@@ -1020,7 +1020,8 @@ fn pane_timeline_prefix(
         let (role, text) = match entry {
             SubagentTimelineEntry::UserMessage { text }
             | SubagentTimelineEntry::AgentMessage { text } => (MessageRole::User, text),
-            SubagentTimelineEntry::Message { text } => (MessageRole::Assistant, text),
+            SubagentTimelineEntry::Message { text }
+            | SubagentTimelineEntry::Report { text, .. } => (MessageRole::Assistant, text),
             _ => continue,
         };
         if text.trim().is_empty() {

@@ -809,6 +809,7 @@ impl Render for CommandDialog {
                     .rounded(px(16.))
                     .shadow_lg()
             })
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             // The search field consumes Up/Down for its caret, so the dialog
             // intercepts them first and moves the picker selection instead.
             .capture_key_down(cx.listener(|dialog, event: &gpui::KeyDownEvent, _, cx| {

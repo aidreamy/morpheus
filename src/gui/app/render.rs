@@ -240,6 +240,9 @@ impl Render for Desktop {
                         .justify_center()
                         .p(px(16.))
                         .bg(theme.scrim)
+                        .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                            this.close_dialog(window, cx);
+                        }))
                         .child(dialog.view.clone()),
                 )
             }))

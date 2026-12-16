@@ -990,6 +990,11 @@ impl Prompt {
             .flex()
             .flex_shrink_0()
             .gap(px(12.))
+            .child(control("band-shortcuts", "shortcuts").on_click(cx.listener(
+                |_, _, window, cx| {
+                    window.dispatch_action(Box::new(crate::keymap::ToggleShortcuts), cx);
+                },
+            )))
             .child(control("band-models", "/models").on_click(cx.listener(
                 |prompt, _, window, cx| {
                     prompt.focus(window, cx);

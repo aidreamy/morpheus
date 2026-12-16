@@ -1307,12 +1307,7 @@ impl Render for Chat {
                         )
                     })
             } else {
-                div()
-                    .relative()
-                    .child(self.prompt.clone())
-                    .when(!self.is_agent_pane, |editor| {
-                        editor.child(self.render_reasoning(&theme, cx))
-                    })
+                div().child(self.prompt.clone())
             };
         let brand = self.primary_agent_name(main_mode);
         let managing = !self.is_agent_pane && main_mode == Mode::Manager;

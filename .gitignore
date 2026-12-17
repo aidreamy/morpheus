@@ -17,6 +17,7 @@ SPEND.md
 /skills/
 ISSUES.md
 NOTE.md
+RELATORIO_BUG_PROMPT_LAYOUT.md
 /.temp/
 
 # Supabase telemetry backend (local dev stack: config, migrations, edge

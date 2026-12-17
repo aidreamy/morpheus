@@ -11,6 +11,11 @@ pub mod fallback;
 pub mod git;
 pub mod github;
 pub mod harness;
+/// Local voice input (microphone capture through `cpal` and Whisper speech
+/// recognition through sherpa-onnx). Gated behind the `listen` feature:
+/// sherpa-onnx statically links ONNX Runtime.
+#[cfg(feature = "listen")]
+pub mod listen;
 pub mod mcp;
 #[path = "mcp-server/mod.rs"]
 pub mod mcp_server;

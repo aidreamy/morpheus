@@ -27,6 +27,12 @@ speak = ["dep:sherpa-onnx", "dep:cpal"]
 # es, fr, ...). That crate is GPL-3.0-or-later and adds an espeak-ng
 # build dependency, so it stays opt-in.
 speak-phonemize = ["speak", "dep:piper-phonemize", "dep:sabiyomi"]
+# Local voice input (`src/listen`): microphone capture through `cpal` and
+# offline speech-to-text through `sherpa-onnx`.
+listen = ["dep:sherpa-onnx", "dep:cpal"]
+# Shortcut for builds that want both voice directions; `speak` and `listen`
+# still work separately.
+speak-and-listen = ["speak", "listen"]
 
 [package]
 description = "Morpheus - coding agent for the terminal"

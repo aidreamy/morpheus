@@ -131,7 +131,19 @@ pub async fn write(metadata: FsMetadata, tg: FsWrite) -> Result<Vec<WriteResult>
             metadata.allowlist.as_deref(),
             metadata.blocklist.as_deref(),
         ) {
-            return Err(format!("permission denied: `{}` - {msg}", target.path));
+            // Preserve the per-target permission error, but also surface the
+            // warnings accumulated for writes that already completed earlier in
+            // this batch (e.g. outside-directory denials), so the caller does
+            // not lose track of them when the batch aborts - mirroring the
+            // edit path, which reports applied results on failure.
+            let mut err = format!("permission denied: `{}` - {msg}", target.path);
+            for previous in &result {
+                if let Some(warning) = &previous.warnings {
+                    err.push_str("\n");
+                    err.push_str(warning);
+                }
+            }
+            return Err(err);
         }
 
         if clean_text.trim().is_empty() {

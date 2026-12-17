@@ -452,22 +452,25 @@ impl Issues {
                     return div();
                 };
                 let action = match &row.action {
-                    RowAction::Rule(_) if data.rule_root.is_none() => message(
+                    RowAction::Rule(_) if data.rule_root.is_none() => Some(message(
                         theme,
                         "Rule previews are available for the current checkout’s GitHub repository.",
                     )
-                    .into_any_element(),
-                    RowAction::Rule(_) if self.detail_job.is_some() => div().into_any_element(),
+                    .into_any_element()),
+                    RowAction::Rule(_) if self.detail_job.is_some() => None,
                     action => {
                         let label = match action {
-                            RowAction::Rule(_) => Metric::Practices.action_label(),
-                            RowAction::Draft { label, .. } => label,
+                            RowAction::None => None,
+                            RowAction::Rule(_) => Some(Metric::Practices.action_label()),
+                            RowAction::Draft { label, .. } => Some(*label),
                         };
-                        button(theme, "prepare-finding", label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.prepare(selection, window, cx)
-                            }))
-                            .into_any_element()
+                        label.map(|label| {
+                            button(theme, "prepare-finding", label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.prepare(selection, window, cx)
+                                }))
+                                .into_any_element()
+                        })
                     }
                 };
                 card(theme)
@@ -476,7 +479,7 @@ impl Issues {
                     .when(!row.impact.is_empty(), |body| {
                         body.child(prose(row.impact.clone()))
                     })
-                    .child(controls().child(action))
+                    .children(action.map(|action| controls().child(action)))
                     .child(heading("Sources"))
                     .children(row.evidence.iter().enumerate().map(|(index, source)| {
                         navigate(

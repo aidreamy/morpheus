@@ -169,7 +169,7 @@ while GitHub responds.
 
 | Card | What it shows | Action |
 | --- | --- | --- |
-| Recurring practices | Repeated matches for practices you define in `.morpheus-issues.json`. | **Preview rule** drafts your guidance for `AGENTS.md`. |
+| Recurring practices | Repeated matches for practices you define in `.morpheus/practice-catalog.toml`. | **Preview rule** appears for practices with text for `AGENTS.md`. |
 | Regressions to cover | Reports that describe behavior that used to work. | **Draft test** prepares a case to verify against the repository. |
 | Reopened issues | Reopening events grouped by week. | **Draft validation** prepares a checklist for rechecking the earlier fix. |
 | Reports to clarify | Open reports missing an expected outcome or, for bugs, steps to reproduce. | **Draft question** prepares a request for the missing information. |

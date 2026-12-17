@@ -632,14 +632,24 @@ impl Painter<'_> {
         } else {
             (short, "Act")
         };
-        let action_width = action_label.width().max(heading.len()) as u16;
+        let has_actions = panel.is_some_and(|panel| {
+            panel
+                .rows
+                .iter()
+                .any(|row| !matches!(row.action, RowAction::None))
+        });
+        let action_width = if has_actions {
+            action_label.width().max(heading.len()) as u16
+        } else {
+            0
+        };
         let (index_heading, action_heading) = result_columns(header, action_width);
         self.text(
             index_heading,
             "Findings",
             ink(self.palette.text).add_modifier(Modifier::BOLD),
         );
-        if panel.is_some_and(|panel| !panel.rows.is_empty()) {
+        if has_actions {
             self.text(action_heading, heading, self.caption());
         }
         let capacity = usize::from(findings.height.max(1));
@@ -688,6 +698,9 @@ impl Painter<'_> {
             );
             self.text(meta, &row.summary, self.caption());
             self.hits.push((result, action));
+            if matches!(row.action, RowAction::None) {
+                continue;
+            }
             if can_prepare {
                 self.action(
                     button,
@@ -1077,6 +1090,7 @@ impl Painter<'_> {
                     ));
                 }
                 match &row.action {
+                    RowAction::None => {}
                     RowAction::Rule(_) if can_write => buttons.push((
                         if compact {
                             "Preview"

@@ -335,8 +335,8 @@ const MAX_AGENTS_BYTES: usize = 1024 * 1024;
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 
 fn load_practice_catalog(project: &Path, home: Option<&Path>, data_dir: &Path) -> PracticeCatalog {
-    let locations = std::iter::once(project.join(CATALOG_FILE))
-        .chain(home.map(|home| home.join(".agents").join(CATALOG_FILE)))
+    let locations = std::iter::once(project.join(".morpheus").join(CATALOG_FILE))
+        .chain(home.map(|home| home.join(".agents").join(".morpheus").join(CATALOG_FILE)))
         .chain(std::iter::once(data_dir.join(CATALOG_FILE)));
     for path in locations {
         let result = match read_local_file(
@@ -344,7 +344,9 @@ fn load_practice_catalog(project: &Path, home: Option<&Path>, data_dir: &Path) -
             MAX_CATALOG_BYTES,
             "The catalog must be a regular file up to 1 MiB.",
         ) {
-            Ok(Some(bytes)) => PracticeCatalog::from_json(&bytes),
+            Ok(Some(bytes)) => std::str::from_utf8(&bytes)
+                .map_err(|error| format!("The catalog must use UTF-8. {error}"))
+                .and_then(PracticeCatalog::from_toml),
             Ok(None) => continue,
             Err(error) => Err(error.to_string()),
         };
@@ -367,6 +369,9 @@ pub struct RulePreview {
 
 impl RulePreview {
     pub fn read(root: &Path, practice: &Practice) -> io::Result<Option<Self>> {
+        if !practice.has_rule() {
+            return Ok(None);
+        }
         let path = root.join("AGENTS.md");
         let current = read_agents(&path)?;
         let marker = format!("<!-- morpheus-issue-practice:{} -->", practice.rule_id);
@@ -399,9 +404,15 @@ impl RulePreview {
             }
         };
         let mut addition = format!(
-            "{prefix}{marker}{newline}## {}{newline}{newline}- When implementing: {}{newline}",
-            practice.title, practice.guidance
+            "{prefix}{marker}{newline}## {}{newline}{newline}",
+            practice.title
         );
+        if !practice.guidance.is_empty() {
+            addition.push_str(&format!(
+                "- When implementing: {}{newline}",
+                practice.guidance
+            ));
+        }
         if !practice.review.is_empty() {
             addition.push_str(&format!("- Before finishing: {}{newline}", practice.review));
         }
@@ -558,40 +569,55 @@ mod tests {
         let other_project = root.path().join("other");
         let home = root.path().join("home");
         let data = root.path().join("data");
-        for path in [&project, &other_project, &home.join(".agents"), &data] {
+        let project_catalog = project.join(".morpheus").join(CATALOG_FILE);
+        let home_catalog = home.join(".agents/.morpheus").join(CATALOG_FILE);
+        for path in [
+            project_catalog.parent().unwrap(),
+            &other_project,
+            home_catalog.parent().unwrap(),
+            &data,
+        ] {
             fs::create_dir_all(path).unwrap();
         }
-        let definition = |title| {
-            serde_json::to_vec(&serde_json::json!({"practices": [{
-                "id": "fallback", "title": title, "phrases": ["report"], "guidance": "Document it."
-            }]}))
-            .unwrap()
+        let definition = |title: &str| {
+            format!(
+                r#"
+[[practices]]
+id = "fallback"
+title = {title:?}
+phrases = ["report"]
+guidance = "Document it."
+"#
+            )
         };
         let load = |path: &Path| load_practice_catalog(path, Some(&home), &data);
-        let revision = |title| PracticeCatalog::from_json(&definition(title)).unwrap();
+        let revision = |title| PracticeCatalog::from_toml(&definition(title)).unwrap();
         assert!(load(&project).notice().unwrap().contains(CATALOG_FILE));
 
         fs::write(data.join(CATALOG_FILE), definition("Data")).unwrap();
         assert_eq!(load(&project).revision(), revision("Data").revision());
-        fs::write(home.join(".agents").join(CATALOG_FILE), definition("Home")).unwrap();
-        fs::write(project.join(CATALOG_FILE), definition("Project")).unwrap();
+        fs::write(&home_catalog, definition("Home")).unwrap();
+        assert_eq!(load(&project).revision(), revision("Home").revision());
+        fs::write(&project_catalog, definition("Project")).unwrap();
         assert_eq!(load(&project).revision(), revision("Project").revision());
         assert_eq!(load(&other_project).revision(), revision("Home").revision());
 
-        fs::write(project.join(CATALOG_FILE), br#"{"practices":[]}"#).unwrap();
+        fs::write(&project_catalog, "practices = []").unwrap();
         assert_eq!(
             load(&project).notice(),
             Some("The practice catalog is empty.")
         );
-        fs::write(project.join(CATALOG_FILE), b"{").unwrap();
+        fs::write(&project_catalog, "[[practices]").unwrap();
         let invalid = load(&project);
         assert!(invalid.revision().is_none());
-        assert!(
-            invalid
-                .notice()
-                .unwrap()
-                .contains("Could not load practice catalog")
-        );
+        let notice = invalid.notice().unwrap();
+        assert!(notice.contains(CATALOG_FILE));
+        assert!(notice.contains("parse error"));
+
+        fs::write(&project_catalog, [0xff]).unwrap();
+        let invalid = load(&project);
+        assert!(invalid.revision().is_none());
+        assert!(invalid.notice().unwrap().contains("UTF-8"));
     }
 
     #[test]

@@ -547,10 +547,14 @@ impl Issues {
         let Some(row) = self.row(selection) else {
             return;
         };
-        let RowAction::Rule(practice) = &row.action else {
-            self.change_page(Page::Draft(selection), cx);
-            self.focus(window, cx);
-            return;
+        let practice = match &row.action {
+            RowAction::None => return,
+            RowAction::Rule(practice) => practice,
+            RowAction::Draft { .. } => {
+                self.change_page(Page::Draft(selection), cx);
+                self.focus(window, cx);
+                return;
+            }
         };
         let Some((expected_root, repository)) = self.rule_context() else {
             return;

@@ -982,6 +982,7 @@ impl IssuesView {
             return;
         };
         match &row.action {
+            RowAction::None => {}
             RowAction::Rule(practice) => {
                 let Some(root) = self
                     .loaded

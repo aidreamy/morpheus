@@ -694,7 +694,7 @@ impl SessionStore {
         session_id: &str,
     ) -> Option<(PathBuf, String, HistoryProjection)> {
         let direct = self.file_path(session_id);
-        if let Some((contents, projection)) = self.load_history_path(&direct)
+        if let Some((contents, projection)) = Self::load_history_path(&direct)
             && projection.branches.contains_key(session_id)
         {
             return Some((direct, contents, projection));
@@ -707,7 +707,7 @@ impl SessionStore {
             {
                 continue;
             }
-            if let Some((contents, projection)) = self.load_history_path(&path)
+            if let Some((contents, projection)) = Self::load_history_path(&path)
                 && projection.branches.contains_key(session_id)
             {
                 return Some((path, contents, projection));
@@ -716,7 +716,7 @@ impl SessionStore {
         None
     }
 
-    fn load_history_path(&self, path: &std::path::Path) -> Option<(String, HistoryProjection)> {
+    fn load_history_path(path: &std::path::Path) -> Option<(String, HistoryProjection)> {
         crate::session::snapshots::load(path)
             .map_err(|error| {
                 log::warn!("failed to load session history {}: {error}", path.display());
@@ -781,7 +781,7 @@ impl SessionStore {
     /// in the TUI, so keeping it on disk would only accumulate garbage.
     /// A reload failure is conservative: the file stays on disk.
     fn remove_file_when_fully_deleted(&self, path: &std::path::Path) {
-        let Some((_, projection)) = self.load_history_path(path) else {
+        let Some((_, projection)) = Self::load_history_path(path) else {
             return;
         };
         if projection.branches.is_empty()
@@ -1030,7 +1030,7 @@ impl SessionStore {
         // branch answers the question, without replaying every history here.
         histories.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
         for (_, path) in histories {
-            let Some((_, projection)) = self.load_history_path(&path) else {
+            let Some((_, projection)) = Self::load_history_path(&path) else {
                 continue;
             };
             let newest = projection
@@ -1080,18 +1080,18 @@ impl SessionStore {
             if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Some((_, projection)) = self.load_history_path(&path) else {
-                continue;
-            };
-            summaries.extend(
-                projection
-                    .branches
-                    .into_values()
-                    .filter(|branch| !branch.deleted)
-                    .map(|branch| summarize_branch(&branch)),
-            );
+            summaries.extend(Self::summarize_history_file(&path));
         }
         summaries
+    }
+
+    /// Summaries of the live branches in one history file, including forks.
+    pub fn summarize_history_file(path: &std::path::Path) -> impl Iterator<Item = SessionSummary> {
+        Self::load_history_path(path)
+            .into_iter()
+            .flat_map(|(_, projection)| projection.branches.into_values())
+            .filter(|branch| !branch.deleted)
+            .map(|branch| summarize_branch(&branch))
     }
 
     /// Load a full logical session by replaying its immutable history.
@@ -1362,7 +1362,7 @@ impl SessionStore {
             if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Some((_, projection)) = self.load_history_path(&path) else {
+            let Some((_, projection)) = Self::load_history_path(&path) else {
                 continue;
             };
             for branch in projection

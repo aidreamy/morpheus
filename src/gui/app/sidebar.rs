@@ -78,8 +78,9 @@ impl Desktop {
     fn refresh_history(&self, force: bool, cx: &mut Context<Self>) -> Task<()> {
         let previous = self.sidebar.history.snapshot.clone().filter(|_| !force);
         let store = self.session_store.clone();
-        let worker = cx
-            .background_spawn(async move { sessions::Snapshot::load(&store, previous.as_deref()) });
+        let worker = cx.background_spawn(async move {
+            sessions::Snapshot::load(store.sessions_dir(), previous.as_deref())
+        });
         cx.spawn(async move |desktop, cx| {
             let snapshot = worker.await;
             let _ = desktop.update(cx, |desktop, cx| {

@@ -26,6 +26,7 @@ struct Entry {
     formatted: SharedString,
     output: Option<PreparedOutput>,
     cost: usize,
+    frame: u64,
 }
 
 #[derive(Clone)]
@@ -39,6 +40,7 @@ pub(in crate::routes::session) struct Cache {
     entries: LruCache<Key, Entry>,
     bytes: usize,
     budget: usize,
+    frame: u64,
 }
 
 impl Cache {
@@ -47,7 +49,12 @@ impl Cache {
             entries: LruCache::new(NonZeroUsize::new(CAPACITY).unwrap()),
             bytes: 0,
             budget: BYTE_BUDGET,
+            frame: 0,
         }
+    }
+
+    pub(in crate::routes::session) fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
     }
 
     pub(super) fn text(
@@ -90,9 +97,17 @@ impl Cache {
             .saturating_add(output.as_ref().map_or(0, |output| {
                 output.raw.len().saturating_add(output.display.byte_len())
             }));
-        // Keep already-admitted entries stable across full transcript scans.
-        // Evicting an old entry for every new card would make a transcript
-        // larger than the cache miss on every card on every frame.
+        // Protect the current and previous viewport. A wide scan can pass
+        // the budget without repeatedly evicting entries it will use again.
+        while cost <= self.budget
+            && (self.bytes.saturating_add(cost) > self.budget || self.entries.len() == CAPACITY)
+            && self
+                .entries
+                .peek_lru()
+                .is_some_and(|(_, entry)| self.frame.wrapping_sub(entry.frame) > 1)
+        {
+            self.bytes -= self.entries.pop_lru().unwrap().1.cost;
+        }
         if self.bytes.saturating_add(cost) <= self.budget && self.entries.len() < CAPACITY {
             let input = match previous {
                 Some(entry) if input_matches => entry.input,
@@ -106,6 +121,7 @@ impl Cache {
                     formatted: formatted.clone(),
                     output: output.clone(),
                     cost,
+                    frame: self.frame,
                 },
             );
             self.bytes += cost;
@@ -216,6 +232,7 @@ mod tests {
             .map(|index| raw(cache.text("message", index, &part).1))
             .collect();
         assert_eq!(cache.entries.len(), CAPACITY);
+        cache.begin_frame();
         for (index, expected) in first.iter().enumerate().take(CAPACITY) {
             let output = raw(cache.text("message", index, &part).1);
             assert!(
@@ -228,6 +245,24 @@ mod tests {
             FIRST_OUTPUT
         );
         assert_eq!(cache.entries.len(), CAPACITY);
+    }
+
+    #[test]
+    fn newly_visible_tools_replace_entries_from_an_old_viewport() {
+        let mut cache = Cache::new();
+        let part = part();
+        for index in 0..CAPACITY {
+            cache.text("old", index, &part);
+        }
+        cache.begin_frame();
+        cache.begin_frame();
+        let output = raw(cache.text("new", 0, &part).1);
+        cache.begin_frame();
+
+        let reused = raw(cache.text("new", 0, &part).1);
+        assert!(std::ptr::eq(output.as_str(), reused.as_str()));
+        assert_eq!(cache.entries.len(), CAPACITY);
+        assert!(cache.bytes <= cache.budget);
     }
 
     #[test]

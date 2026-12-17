@@ -7,7 +7,7 @@ pub(super) mod todo;
 mod types;
 
 pub(super) use agents::details as agent_details;
-pub(super) use subagent::{Activity, Subagents};
+pub(super) use subagent::{Activity, REPLY_GAP, RowsChanged, Subagents};
 pub(super) use types::RightPanelState;
 pub(crate) use types::View;
 

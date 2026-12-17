@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     Attention, AttentionChanged, Chat, ToastRequested, composer_frame,
     queue::{Entry, Queue, QueueOwner},
-    right_panel::Activity,
+    right_panel::{Activity, REPLY_GAP, RowsChanged},
     split_chat::SplitChat,
     tool_render, transcript, turn_activity,
 };
@@ -601,7 +601,7 @@ impl ExternalPane {
             let mut observation = morpheus::agent_profiles::AgentObservation::default();
             while let Some(event) = replay.recv().await {
                 observation.observe(&event);
-                activity.apply(event);
+                let _ = activity.apply(event);
             }
             let result = worker.await;
             let _ = pane.update(cx, |pane, cx| {
@@ -1058,19 +1058,38 @@ impl ExternalPane {
                 };
                 let activity_changed = turn.activity != activity;
                 turn.activity = activity;
-                let previous_tail = self.activity.len().checked_sub(1);
-                let transcript_changed = self.activity.apply(event);
-                if !transcript_changed && !activity_changed {
+                if let Some(change) = self.activity.apply(event) {
+                    self.activity_changed(change);
+                } else if !activity_changed {
                     return;
-                }
-                if transcript_changed && let Some(previous_tail) = previous_tail {
-                    self.activity_dirty.insert(previous_tail);
                 }
                 self.stream_redraw.schedule(cx);
                 return;
             }
         }
         cx.notify();
+    }
+
+    fn activity_changed(&mut self, change: RowsChanged) {
+        let removed = change.removed;
+        if !removed.is_empty() {
+            for scroll in &self.activity_scroll {
+                scroll.remove_rows(removed.clone());
+            }
+            self.activity_dirty = std::mem::take(&mut self.activity_dirty)
+                .into_iter()
+                .filter(|row| !removed.contains(row))
+                .map(|row| {
+                    if row < removed.start {
+                        row
+                    } else {
+                        row - removed.len()
+                    }
+                })
+                .collect();
+            self.activity_dirty.insert(removed.start);
+        }
+        self.activity_dirty.extend(change.remeasure);
     }
 
     fn finish(
@@ -1112,12 +1131,9 @@ impl ExternalPane {
                 } else {
                     if !outcome.output.trim().is_empty()
                         && !self.activity.ends_with_message(&outcome.output)
+                        && let Some(change) = self.activity.push_text(&outcome.output)
                     {
-                        let previous_tail = self.activity.len().checked_sub(1);
-                        self.activity.push_text(false, &outcome.output);
-                        if let Some(row) = previous_tail {
-                            self.activity_dirty.insert(row);
-                        }
+                        self.activity_changed(change);
                     }
                     if outcome.stop_reason != "end_turn" {
                         self.result = Some(outcome.stop_reason.replace('_', " "));
@@ -1344,16 +1360,25 @@ impl Render for ExternalPane {
                     } else {
                         px(0.)
                     };
-                    let body = pane
+                    let (body, starts_block) = pane
                         .activity
                         .render_row(theme_copy, row, expanded, streaming);
+                    let gap = if row == 0 {
+                        px(0.)
+                    } else if !starts_block {
+                        px(REPLY_GAP)
+                    } else if expanded {
+                        transcript::ENTRY_GAP
+                    } else {
+                        px(7.)
+                    };
                     if expanded {
-                        transcript::transcript_row(theme_copy, row, body).into_any_element()
+                        transcript::transcript_row(theme_copy, gap, body).into_any_element()
                     } else {
                         div()
                             .w_full()
                             .pr(gutter)
-                            .pt(if row == 0 { px(0.) } else { px(7.) })
+                            .pt(gap)
                             .child(body)
                             .into_any_element()
                     }

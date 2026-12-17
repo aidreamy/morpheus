@@ -74,6 +74,17 @@ pub struct SubagentActivity {
     pub usage: Option<(u64, u64)>,
 }
 
+/// The affected position in a timeline, for views that measure rows separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityChange {
+    Updated(usize),
+    /// A new tail displaced the previous one and may have evicted older rows.
+    Appended {
+        removed_from_start: usize,
+    },
+    Usage,
+}
+
 /// One tool call announced by the sub-agent, kept up to date by
 /// `ToolCallUpdate` events with the same id.
 #[derive(Debug, Clone, PartialEq)]
@@ -214,6 +225,11 @@ impl SubagentActivity {
     /// announcement-position entry by id, and the plan replaces its
     /// existing entry in place - arrival order never changes.
     pub fn apply(&mut self, event: &SubagentEvent) -> bool {
+        self.apply_with_change(event).is_some()
+    }
+
+    /// Apply an event and report the rows affected by the update.
+    pub fn apply_with_change(&mut self, event: &SubagentEvent) -> Option<ActivityChange> {
         match event {
             SubagentEvent::Message { text } => self.coalesce_stream_chunk(text, StreamKind::Agent),
             SubagentEvent::Thought { text } => {
@@ -252,11 +268,14 @@ impl SubagentActivity {
                 // appends at the current position. The patch must NOT
                 // discard progress accumulated by earlier ToolCallUpdates -
                 // the output tail and the diff are the UPDATES' data.
-                if let Some(existing) = self.timeline.iter_mut().rev().find_map(|entry| match entry
+                if let Some((index, existing)) =
+                    self.timeline.iter_mut().enumerate().rev().find_map(
+                        |(index, entry)| match entry {
+                            SubagentTimelineEntry::Tool(c) if c.id == *id => Some((index, c)),
+                            _ => None,
+                        },
+                    )
                 {
-                    SubagentTimelineEntry::Tool(c) if c.id == *id => Some(c),
-                    _ => None,
-                }) {
                     existing.title = call.title;
                     existing.kind = call.kind;
                     // A source that names its tools keeps naming them: only
@@ -276,10 +295,12 @@ impl SubagentActivity {
                     if existing.detail.is_none() {
                         existing.detail = call.detail;
                     }
+                    Some(ActivityChange::Updated(index))
                 } else {
-                    self.push_entry(SubagentTimelineEntry::Tool(call));
+                    Some(ActivityChange::Appended {
+                        removed_from_start: self.push_entry(SubagentTimelineEntry::Tool(call)),
+                    })
                 }
-                true
             }
             SubagentEvent::ToolCallUpdate {
                 id,
@@ -291,75 +312,72 @@ impl SubagentActivity {
                 // Only a patch that actually changed the visible call counts
                 // as an update (a no-op update must not yank the viewport).
                 let mut changed = false;
-                if let Some(call) = self
-                    .timeline
-                    .iter_mut()
-                    .rev()
-                    .find_map(|entry| match entry {
-                        SubagentTimelineEntry::Tool(c) if c.id == *id => Some(c),
-                        _ => None,
-                    })
+                let (index, call) =
+                    self.timeline
+                        .iter_mut()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(index, entry)| match entry {
+                            SubagentTimelineEntry::Tool(c) if c.id == *id => Some((index, c)),
+                            _ => None,
+                        })?;
+                if let Some(status) = status
+                    && call.status != *status
                 {
-                    if let Some(status) = status
-                        && call.status != *status
-                    {
-                        call.status = *status;
+                    call.status = *status;
+                    changed = true;
+                }
+                if let Some(title) = title
+                    && call.title != *title
+                {
+                    call.title = title.clone();
+                    changed = true;
+                }
+                // Content text replaces the tail (the ACP rule:
+                // collections are overwritten, not extended). When the
+                // update carries no text but a JSON raw output, keep a
+                // compact rendering of it.
+                if !content.text.is_empty() {
+                    let tail = bounded_tail(&content.text, SUBAGENT_TOOL_TAIL_BYTES);
+                    if call.output_tail.as_deref() != Some(tail.as_str()) {
+                        call.output_tail = Some(tail);
                         changed = true;
                     }
-                    if let Some(title) = title
-                        && call.title != *title
-                    {
-                        call.title = title.clone();
-                        changed = true;
-                    }
-                    // Content text replaces the tail (the ACP rule:
-                    // collections are overwritten, not extended). When the
-                    // update carries no text but a JSON raw output, keep a
-                    // compact rendering of it.
-                    if !content.text.is_empty() {
-                        let tail = bounded_tail(&content.text, SUBAGENT_TOOL_TAIL_BYTES);
-                        if call.output_tail.as_deref() != Some(tail.as_str()) {
-                            call.output_tail = Some(tail);
-                            changed = true;
-                        }
-                    } else if let Some(out) = raw_output {
-                        let tail = bounded_tail(&out.to_string(), SUBAGENT_TOOL_TAIL_BYTES);
-                        if call.output_tail.as_deref() != Some(tail.as_str()) {
-                            call.output_tail = Some(tail);
-                            changed = true;
-                        }
-                    }
-                    // A diff block (file edit) replaces any previous summary:
-                    // the LAST diff wins, same rule as the content text.
-                    if let Some(diff) = &content.diff
-                        && call.diff.as_ref() != Some(diff)
-                    {
-                        call.diff = Some(diff.clone());
+                } else if let Some(out) = raw_output {
+                    let tail = bounded_tail(&out.to_string(), SUBAGENT_TOOL_TAIL_BYTES);
+                    if call.output_tail.as_deref() != Some(tail.as_str()) {
+                        call.output_tail = Some(tail);
                         changed = true;
                     }
                 }
-                changed
+                // A diff block (file edit) replaces any previous summary:
+                // the LAST diff wins, same rule as the content text.
+                if let Some(diff) = &content.diff
+                    && call.diff.as_ref() != Some(diff)
+                {
+                    call.diff = Some(diff.clone());
+                    changed = true;
+                }
+                changed.then_some(ActivityChange::Updated(index))
             }
             SubagentEvent::Plan { entries } => {
                 // The ACP spec replaces the plan wholesale; the entry keeps
                 // the position where the plan was first announced.
-                if let Some(plan) = self
-                    .timeline
-                    .iter_mut()
-                    .rev()
-                    .find_map(|entry| match entry {
-                        SubagentTimelineEntry::Plan { entries } => Some(entries),
+                if let Some((index, plan)) = self.timeline.iter_mut().enumerate().rev().find_map(
+                    |(index, entry)| match entry {
+                        SubagentTimelineEntry::Plan { entries } => Some((index, entries)),
                         _ => None,
-                    })
-                {
+                    },
+                ) {
                     let changed = *plan != *entries;
                     *plan = entries.clone();
-                    changed
+                    changed.then_some(ActivityChange::Updated(index))
                 } else {
-                    self.push_entry(SubagentTimelineEntry::Plan {
-                        entries: entries.clone(),
-                    });
-                    true
+                    Some(ActivityChange::Appended {
+                        removed_from_start: self.push_entry(SubagentTimelineEntry::Plan {
+                            entries: entries.clone(),
+                        }),
+                    })
                 }
             }
             SubagentEvent::Usage {
@@ -369,15 +387,15 @@ impl SubagentActivity {
                 let next = Some((*context_window, *tokens_in_context));
                 if self.usage != next {
                     self.usage = next;
-                    true
+                    Some(ActivityChange::Usage)
                 } else {
-                    false
+                    None
                 }
             }
             // No live-state impact; a renderer may show these in a header.
-            SubagentEvent::Mode { .. } | SubagentEvent::SessionInfo { .. } => false,
+            SubagentEvent::Mode { .. } | SubagentEvent::SessionInfo { .. } => None,
             // `#[non_exhaustive]`: future variants are ignored safely.
-            _ => false,
+            _ => None,
         }
     }
 
@@ -515,7 +533,7 @@ impl SubagentActivity {
     /// Returns whether VISIBLE text changed: `false` for a whitespace-only
     /// chunk with no matching open entry, so the caller does not yank the
     /// viewport on an invisible no-op.
-    fn coalesce_stream_chunk(&mut self, text: &str, kind: StreamKind) -> bool {
+    fn coalesce_stream_chunk(&mut self, text: &str, kind: StreamKind) -> Option<ActivityChange> {
         // TAIL-ONLY coalescing: only the timeline's LAST entry may absorb a
         // chunk, and only when it is the same stream kind. Any other shape -
         // a different kind, a tool/plan entry, a turn input - opens a fresh
@@ -546,7 +564,7 @@ impl SubagentActivity {
             // edge instead of expurging the flow above it (the "reasoning
             // rolando e sumindo" pane bug). The 8k archival bound applies
             // when the entry STOPS streaming - see `push_entry` and `seal`.
-            return true;
+            return Some(ActivityChange::Updated(self.timeline.len() - 1));
         }
         // Whitespace-only chunks never OPEN an entry: an invisible blank row
         // would sit before the reasoning it precedes and a later merge would
@@ -556,14 +574,14 @@ impl SubagentActivity {
         // chat keeps the same distinction). Nothing visible changed, so the
         // caller must not auto-scroll for it.
         if text.trim().is_empty() {
-            return false;
+            return None;
         }
         // The birth chunk is NOT clamped: the entry opens as the live tail
         // and must keep its full content (a single oversized delta included)
         // so the block grows with it, exactly like the chat. The archival
         // clamp lands when the entry is DEMOTED (see `push_entry`) or the
         // turn seals (see `seal`).
-        self.push_entry(match kind {
+        let removed_from_start = self.push_entry(match kind {
             StreamKind::Agent => SubagentTimelineEntry::Message {
                 text: text.to_string(),
             },
@@ -577,7 +595,7 @@ impl SubagentActivity {
                 text: text.to_string(),
             },
         });
-        true
+        Some(ActivityChange::Appended { removed_from_start })
     }
 
     /// Apply the archival 8k bound to ONE timeline entry's text payload.
@@ -607,7 +625,7 @@ impl SubagentActivity {
     /// could otherwise grow it without limit, so the OLDEST entries are
     /// dropped (the box shows the live mini-chat; the final report still
     /// carries the complete content once the turn ends).
-    fn push_entry(&mut self, entry: SubagentTimelineEntry) {
+    fn push_entry(&mut self, entry: SubagentTimelineEntry) -> usize {
         // The entry being DEMOTED from the tail position ends its streamed
         // phase at this exact moment: whatever it accumulated live (and
         // grew unbounded - the flow contract above) compresses to its 8k
@@ -620,9 +638,12 @@ impl SubagentActivity {
             Self::clamp_entry_text(prev);
         }
         self.timeline.push(entry);
-        while self.timeline.len() > SUBAGENT_TIMELINE_MAX_ENTRIES {
-            self.timeline.remove(0);
-        }
+        let removed = self
+            .timeline
+            .len()
+            .saturating_sub(SUBAGENT_TIMELINE_MAX_ENTRIES);
+        self.timeline.drain(..removed);
+        removed
     }
 
     /// Open a turn with the caller's input text: a FRESH `UserMessage` (the

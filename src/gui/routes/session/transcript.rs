@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-const ENTRY_GAP: Pixels = px(20.);
+pub(super) const ENTRY_GAP: Pixels = px(20.);
 const SCROLL_PILL_SIZE: Pixels = px(24.);
 const SCROLL_PILL_BOTTOM: Pixels = px(10.);
 
@@ -74,7 +74,10 @@ impl Default for Transcript {
 
 impl Transcript {
     pub(super) fn invalidate(&mut self, index: usize) {
-        self.dirty.insert(index);
+        // New messages are indexed from their current contents on the next draw.
+        if index < self.indexed {
+            self.dirty.insert(index);
+        }
     }
 
     pub(super) fn remove_message(&mut self, index: usize) {
@@ -178,6 +181,7 @@ impl Transcript {
             self.history_actions = history_actions;
         }
         let rows = self.rows.clone();
+        self.cache.borrow_mut().begin_frame();
         let cache = self.cache.clone();
         let scroll = &self.lists[usize::from(history_actions)];
         let transcript = scroll.render("transcript", px(CONTENT_PADDING), move |row, _, cx| {
@@ -205,7 +209,8 @@ impl Transcript {
                     &entry.id,
                     &chat,
                 ));
-                transcript_row(theme, row, body).into_any_element()
+                let gap = if row == 0 { px(0.) } else { ENTRY_GAP };
+                transcript_row(theme, gap, body).into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())
         });
@@ -213,14 +218,14 @@ impl Transcript {
     }
 }
 
-pub(super) fn transcript_row(theme: Theme, row: usize, body: impl IntoElement) -> Div {
+pub(super) fn transcript_row(theme: Theme, gap: Pixels, body: impl IntoElement) -> Div {
     div().w_full().flex().justify_center().child(
         div()
             .w_full()
             .min_w_0()
             .max_w(px(CONTENT_WIDTH + 2. * CONTENT_PADDING))
             .px(px(CONTENT_PADDING))
-            .pt(if row == 0 { px(0.) } else { ENTRY_GAP })
+            .pt(gap)
             .text_size(px(15.))
             .line_height(px(23.))
             .text_color(theme.text)
@@ -265,6 +270,13 @@ impl Scroll {
         let previous = self.state.item_count();
         if count > previous {
             self.state.splice(previous..previous, count - previous);
+        }
+    }
+
+    pub(super) fn remove_rows(&self, range: std::ops::Range<usize>) {
+        let end = range.end.min(self.state.item_count());
+        if range.start < end {
+            self.state.splice(range.start..end, 0);
         }
     }
 
@@ -755,6 +767,10 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
+        for index in 0..messages.len() {
+            transcript.invalidate(index);
+        }
+        assert!(transcript.dirty.is_empty());
         transcript.sync(&messages);
         assert_eq!(transcript.rows.len(), messages.len());
         for scroll in &transcript.lists {
@@ -782,6 +798,35 @@ mod tests {
             assert_eq!(anchor.item_ix, 24_999);
             assert_eq!(anchor.offset_in_item, px(12.));
         }
+    }
+
+    #[test]
+    fn removing_activity_rows_keeps_the_reader_on_the_same_entry() {
+        let scroll = Scroll::new();
+        scroll.append_to(10);
+        scroll.state.pause_following_tail();
+        scroll.state.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(12.),
+        });
+
+        scroll.remove_rows(1..3);
+        scroll.append_to(10);
+        assert_eq!(scroll.state.item_count(), 10);
+        assert_eq!(
+            scroll.state.logical_scroll_top(),
+            ListOffset {
+                item_ix: 3,
+                offset_in_item: px(12.),
+            }
+        );
+        assert!(!scroll.state.is_following_tail());
+
+        let unmounted = Scroll::new();
+        unmounted.remove_rows(1..3);
+        unmounted.append_to(10);
+        assert_eq!(unmounted.state.item_count(), 10);
+        assert!(unmounted.state.is_following_tail());
     }
 
     #[cfg(target_os = "linux")]

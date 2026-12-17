@@ -1,12 +1,10 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
-use gpui::{
-    Context, Div, ElementId, FontWeight, Image, SharedString, Stateful, div, prelude::*, px,
-};
+use gpui::{Context, Div, FontWeight, Image, Stateful, div, prelude::*, px};
 use morpheus::types::ToolStatus;
 use morpheus_agents::{
     SubAgentCallOutput,
-    activity::{SubagentActivity, SubagentTimelineEntry, SubagentToolCall},
+    activity::{ActivityChange, SubagentActivity, SubagentTimelineEntry, SubagentToolCall},
     events::{SubagentEvent, ToolCallStatus, ToolKind},
 };
 use serde_json::Value;
@@ -39,7 +37,14 @@ struct Entry {
 
 #[derive(Default)]
 pub(in crate::routes::session) struct Activity {
-    blocks: Vec<Block>,
+    blocks: Vec<ActivityBlock>,
+}
+
+struct ActivityBlock {
+    // Only the last block can grow or evict entries, so earlier starts stay valid.
+    start: usize,
+    first_row_id: usize,
+    content: Block,
 }
 
 enum Block {
@@ -49,6 +54,14 @@ enum Block {
     },
     Reply(SubagentActivity),
 }
+
+#[derive(Default)]
+pub(in crate::routes::session) struct RowsChanged {
+    pub(in crate::routes::session) removed: Range<usize>,
+    pub(in crate::routes::session) remeasure: Option<usize>,
+}
+
+pub(in crate::routes::session) const REPLY_GAP: f32 = 8.;
 
 impl Subagents {
     pub(super) fn has_entries(&self) -> bool {
@@ -92,7 +105,7 @@ impl Subagents {
         event: SubagentEvent,
     ) -> bool {
         self.running(call_ref, None)
-            .is_some_and(|entry| entry.activity.apply(event))
+            .is_some_and(|entry| entry.activity.apply(event).is_some())
     }
 
     pub(in crate::routes::session) fn stream(
@@ -112,7 +125,7 @@ impl Subagents {
                 entry.set_status(ToolStatus::Completed);
             }
         } else {
-            entry.activity.push_text(false, output);
+            let _ = entry.activity.push_text(output);
         }
         true
     }
@@ -322,34 +335,50 @@ impl Subagents {
 }
 
 impl Activity {
+    fn push_block(&mut self, content: Block) {
+        self.blocks.push(ActivityBlock {
+            start: self.len(),
+            first_row_id: self
+                .blocks
+                .last()
+                .map_or(0, |block| block.first_row_id + block.len()),
+            content,
+        });
+    }
+
     pub(in crate::routes::session) fn push_prompt(
         &mut self,
         text: String,
         images: Vec<Arc<Image>>,
     ) {
-        self.blocks.push(Block::Prompt { text, images });
+        self.push_block(Block::Prompt { text, images });
     }
 
-    pub(in crate::routes::session) fn push_text(&mut self, thought: bool, text: &str) {
-        let text = text.to_owned();
-        self.apply(if thought {
-            SubagentEvent::Thought { text }
-        } else {
-            SubagentEvent::Message { text }
-        });
+    pub(in crate::routes::session) fn push_text(&mut self, text: &str) -> Option<RowsChanged> {
+        self.apply(SubagentEvent::Message { text: text.into() })
     }
 
-    pub(in crate::routes::session) fn apply(&mut self, event: SubagentEvent) -> bool {
+    pub(in crate::routes::session) fn apply(
+        &mut self,
+        event: SubagentEvent,
+    ) -> Option<RowsChanged> {
         match event {
             SubagentEvent::UserMessage { text } | SubagentEvent::AgentMessage { text } => {
                 self.push_prompt(text, Vec::new());
             }
             SubagentEvent::UserImage { mime_type, data } => {
-                let Some(image) = transcript::preview(&mime_type, &data) else {
-                    return false;
-                };
-                if let Some(Block::Prompt { images, .. }) = self.blocks.last_mut() {
+                let image = transcript::preview(&mime_type, &data)?;
+                if let Some(ActivityBlock {
+                    start,
+                    content: Block::Prompt { images, .. },
+                    ..
+                }) = self.blocks.last_mut()
+                {
                     images.push(image);
+                    return Some(RowsChanged {
+                        remeasure: Some(*start),
+                        ..RowsChanged::default()
+                    });
                 } else {
                     self.push_prompt(String::new(), vec![image]);
                 }
@@ -359,18 +388,37 @@ impl Activity {
             | SubagentEvent::ToolCall { .. }
             | SubagentEvent::ToolCallUpdate { .. }
             | SubagentEvent::Plan { .. }) => {
-                if let Some(Block::Reply(reply)) = self.blocks.last_mut() {
-                    return reply.apply(&event);
+                if let Some(ActivityBlock {
+                    start,
+                    first_row_id,
+                    content: Block::Reply(reply),
+                }) = self.blocks.last_mut()
+                {
+                    let previous_len = reply.timeline.len();
+                    return match reply.apply_with_change(&event)? {
+                        ActivityChange::Updated(index) => Some(RowsChanged {
+                            remeasure: Some(*start + index),
+                            ..RowsChanged::default()
+                        }),
+                        ActivityChange::Appended { removed_from_start } => {
+                            *first_row_id += removed_from_start;
+                            Some(RowsChanged {
+                                removed: *start..(*start + removed_from_start),
+                                remeasure: previous_len
+                                    .checked_sub(removed_from_start + 1)
+                                    .map(|index| *start + index),
+                            })
+                        }
+                        ActivityChange::Usage => None,
+                    };
                 }
                 let mut reply = SubagentActivity::default();
-                if !reply.apply(&event) {
-                    return false;
-                }
-                self.blocks.push(Block::Reply(reply));
+                reply.apply_with_change(&event)?;
+                self.push_block(Block::Reply(reply));
             }
-            _ => return false,
+            _ => return None,
         }
-        true
+        Some(RowsChanged::default())
     }
 
     pub(in crate::routes::session) fn finish(&mut self, completed: bool) {
@@ -382,33 +430,29 @@ impl Activity {
         completed: bool,
         mut changed: impl FnMut(usize),
     ) {
-        for (index, block) in self.blocks.iter_mut().enumerate() {
-            if let Block::Reply(reply) = block {
-                let mut dirty = false;
-                for entry in &mut reply.timeline {
+        for block in &mut self.blocks {
+            if let Block::Reply(reply) = &mut block.content {
+                for (index, entry) in reply.timeline.iter_mut().enumerate() {
                     if let SubagentTimelineEntry::Tool(call) = entry {
                         call.status = match call.status {
                             ToolCallStatus::InProgress if completed => {
-                                dirty = true;
+                                changed(block.start + index);
                                 ToolCallStatus::Completed
                             }
                             ToolCallStatus::Pending | ToolCallStatus::InProgress => {
-                                dirty = true;
+                                changed(block.start + index);
                                 ToolCallStatus::Failed
                             }
                             status => status,
                         };
                     }
                 }
-                if dirty {
-                    changed(index);
-                }
             }
         }
     }
 
     pub(in crate::routes::session) fn ends_with_message(&self, text: &str) -> bool {
-        matches!(self.blocks.last(), Some(Block::Reply(reply))
+        matches!(self.blocks.last().map(|block| &block.content), Some(Block::Reply(reply))
             if matches!(reply.timeline.last(), Some(SubagentTimelineEntry::Message { text: last } | SubagentTimelineEntry::Report { text: last, .. }) if last.trim() == text.trim()))
     }
 
@@ -416,64 +460,72 @@ impl Activity {
         &self,
         theme: &Theme,
     ) -> impl Iterator<Item = Stateful<Div>> + '_ {
-        self.render_blocks(theme, false, false)
+        let theme = *theme;
+        self.blocks.iter().map(move |block| {
+            let body = match &block.content {
+                Block::Prompt { .. } => block.render_row(theme, 0, false, false).into_any_element(),
+                Block::Reply(reply) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(REPLY_GAP))
+                    .children(
+                        (0..reply.timeline.len())
+                            .map(|index| block.render_row(theme, index, false, false)),
+                    )
+                    .into_any_element(),
+            };
+            div().id(("agent-block", block.start)).child(body)
+        })
     }
 
     pub(in crate::routes::session) fn len(&self) -> usize {
-        self.blocks.len()
-    }
-
-    fn render_blocks(
-        &self,
-        theme: &Theme,
-        expanded: bool,
-        streaming: bool,
-    ) -> impl Iterator<Item = Stateful<Div>> + '_ {
-        let theme = *theme;
-        (0..self.len()).map(move |index| self.render_row(theme, index, expanded, streaming))
+        self.blocks
+            .last()
+            .map_or(0, |block| block.start + block.len())
     }
 
     pub(in crate::routes::session) fn render_row(
         &self,
         theme: Theme,
-        index: usize,
+        row: usize,
         expanded: bool,
         streaming: bool,
-    ) -> Stateful<Div> {
-        let block = &self.blocks[index];
-        let live_block = streaming && index + 1 == self.blocks.len();
-        div().id(("agent-block", index)).child(match block {
-            Block::Prompt { text, images } if expanded => {
-                transcript::sent(&theme, text.clone(), images)
-            }
-            Block::Prompt { text, images } => div()
-                .border_l_1()
-                .border_color(theme.border)
-                .pl(px(8.))
-                .font_weight(FontWeight::MEDIUM)
-                .when(!text.is_empty(), |line| {
-                    line.child(Text::new(&theme, "agent-prompt", text.clone()))
-                })
-                .when(!images.is_empty(), |line| {
-                    line.child(transcript::image_row(&theme, images))
-                }),
-            Block::Reply(reply) => {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(reply.timeline.iter().enumerate().map(|(index, entry)| {
-                        let id = match entry {
-                            SubagentTimelineEntry::Tool(call) => ElementId::Name(
-                                SharedString::from(format!("agent-tool-{}", call.id)),
-                            ),
-                            _ => ("agent-entry", index).into(),
-                        };
-                        let live_entry = live_block && index + 1 == reply.timeline.len();
-                        div().id(id).child(render_entry(&theme, entry, live_entry))
-                    }))
-            }
-        })
+    ) -> (Stateful<Div>, bool) {
+        let block = &self.blocks[self.blocks.partition_point(|block| block.start <= row) - 1];
+        let index = row - block.start;
+        let live = streaming && row + 1 == self.len();
+        (block.render_row(theme, index, expanded, live), index == 0)
+    }
+}
+
+impl ActivityBlock {
+    fn len(&self) -> usize {
+        match &self.content {
+            Block::Prompt { .. } => 1,
+            Block::Reply(reply) => reply.timeline.len(),
+        }
+    }
+
+    fn render_row(&self, theme: Theme, index: usize, expanded: bool, live: bool) -> Stateful<Div> {
+        div()
+            .id(("agent-activity-row", self.first_row_id + index))
+            .child(match &self.content {
+                Block::Prompt { text, images } if expanded => {
+                    transcript::sent(&theme, text.clone(), images)
+                }
+                Block::Prompt { text, images } => div()
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .pl(px(8.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(!text.is_empty(), |line| {
+                        line.child(Text::new(&theme, "agent-prompt", text.clone()))
+                    })
+                    .when(!images.is_empty(), |line| {
+                        line.child(transcript::image_row(&theme, images))
+                    }),
+                Block::Reply(reply) => render_entry(&theme, &reply.timeline[index], live),
+            })
     }
 }
 
@@ -619,7 +671,7 @@ mod tests {
     #[test]
     fn finishing_tool_activity_preserves_the_streamed_reply() {
         let mut activity = Activity::default();
-        activity.apply(SubagentEvent::ToolCall {
+        let _ = activity.apply(SubagentEvent::ToolCall {
             id: "read".into(),
             title: "Read lib.rs".into(),
             kind: ToolKind::Read,
@@ -628,16 +680,70 @@ mod tests {
             status: ToolCallStatus::InProgress,
         });
         let report = "long reply\n".repeat(1500);
-        activity.push_text(false, &report);
+        let _ = activity.push_text(&report);
         activity.finish(false);
         assert!(activity.ends_with_message(&report));
-        let [Block::Reply(reply)] = activity.blocks.as_slice() else {
+        let [
+            ActivityBlock {
+                content: Block::Reply(reply),
+                ..
+            },
+        ] = activity.blocks.as_slice()
+        else {
             panic!("the tool and its reply belong to the same turn");
         };
         assert!(
             matches!(&reply.timeline[0], SubagentTimelineEntry::Tool(call)
             if call.status == ToolCallStatus::Failed)
         );
+    }
+
+    #[test]
+    fn reply_rows_keep_their_identity_when_old_activity_is_evicted() {
+        use morpheus_agents::activity::SUBAGENT_TIMELINE_MAX_ENTRIES;
+
+        let mut activity = Activity::default();
+        activity.push_prompt("First prompt".into(), Vec::new());
+        let call = |index: usize, status| SubagentEvent::ToolCall {
+            id: index.to_string(),
+            title: format!("Read {index}"),
+            kind: ToolKind::Read,
+            status,
+            raw_input: None,
+            tool: None,
+        };
+        let limit = SUBAGENT_TIMELINE_MAX_ENTRIES;
+        for index in 0..limit {
+            let change = activity
+                .apply(call(index, ToolCallStatus::InProgress))
+                .unwrap();
+            assert!(change.removed.is_empty());
+        }
+        assert_eq!(activity.len(), limit + 1);
+
+        let change = activity.apply(call(5, ToolCallStatus::Completed)).unwrap();
+        assert_eq!(change.remeasure, Some(6));
+        assert!(change.removed.is_empty());
+
+        let change = activity.push_text("The answer").unwrap();
+        assert_eq!(change.removed, 1..2);
+        assert_eq!(change.remeasure, Some(limit - 1));
+        assert_eq!(activity.blocks[1].first_row_id, 2);
+        assert_eq!(activity.len(), limit + 1);
+        assert!(activity.ends_with_message("The answer"));
+
+        let change = activity.push_text(" continues").unwrap();
+        assert_eq!(change.remeasure, Some(limit));
+        assert!(change.removed.is_empty());
+        assert!(activity.ends_with_message("The answer continues"));
+
+        let mut remeasured = Vec::new();
+        activity.finish_rows(false, |row| remeasured.push(row));
+        assert!(!remeasured.contains(&5));
+        assert_eq!(remeasured.len(), limit - 2);
+        activity.push_prompt("Second prompt".into(), Vec::new());
+        assert_eq!(activity.blocks[2].first_row_id, limit + 2);
+        assert_eq!(activity.len(), limit + 2);
     }
 
     #[test]

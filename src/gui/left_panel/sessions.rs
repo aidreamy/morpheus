@@ -1,4 +1,4 @@
-use std::{fs, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, ffi::OsString, fs, path::Path, sync::Arc, time::SystemTime};
 
 use gpui::{Div, FontWeight, SharedString, div, prelude::*, px, uniform_list};
 use morpheus::session::store::{SessionStore, SessionSummary, format_session_timestamp};
@@ -14,28 +14,63 @@ pub(crate) struct History {
 }
 
 pub(crate) struct Snapshot {
-    stamps: Vec<(std::ffi::OsString, SystemTime, u64)>,
-    pub(crate) rows: Vec<SessionSummary>,
+    files: HashMap<OsString, Arc<HistoryFile>>,
+    pub(crate) rows: Vec<Arc<SessionSummary>>,
+}
+
+struct HistoryFile {
+    stamp: Option<(SystemTime, u64)>,
+    rows: Vec<Arc<SessionSummary>>,
 }
 
 impl Snapshot {
-    pub(crate) fn load(store: &SessionStore, previous: Option<&Self>) -> Option<Arc<Self>> {
-        let mut stamps: Vec<_> = fs::read_dir(store.sessions_dir())
+    pub(crate) fn load(directory: &Path, previous: Option<&Self>) -> Option<Arc<Self>> {
+        let stamps: Vec<_> = fs::read_dir(directory)
             .into_iter()
             .flatten()
             .flatten()
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
-            .filter_map(|entry| {
-                let metadata = entry.metadata().ok()?;
-                Some((entry.file_name(), metadata.modified().ok()?, metadata.len()))
+            .map(|entry| {
+                let stamp = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
+                (entry.file_name(), stamp)
             })
             .collect();
-        stamps.sort_unstable();
-        if previous.is_some_and(|snapshot| snapshot.stamps == stamps) {
+        let cached = |name: &OsString, stamp: Option<(SystemTime, u64)>| {
+            previous?
+                .files
+                .get(name)
+                .filter(|file| stamp.is_some() && file.stamp == stamp)
+        };
+        if previous.is_some_and(|snapshot| {
+            snapshot.files.len() == stamps.len()
+                && stamps
+                    .iter()
+                    .all(|(name, stamp)| cached(name, *stamp).is_some())
+        }) {
             return None;
         }
-        let rows = store.list_sessions();
-        Some(Arc::new(Self { stamps, rows }))
+
+        let files: HashMap<_, _> = stamps
+            .into_iter()
+            .map(|(name, stamp)| {
+                let file = cached(&name, stamp).cloned().unwrap_or_else(|| {
+                    let rows = SessionStore::summarize_history_file(&directory.join(&name))
+                        .map(Arc::new)
+                        .collect();
+                    Arc::new(HistoryFile { stamp, rows })
+                });
+                (name, file)
+            })
+            .collect();
+        let mut rows: Vec<_> = files
+            .values()
+            .flat_map(|file| file.rows.iter().cloned())
+            .collect();
+        rows.sort_by(|a, b| b.session_id.cmp(&a.session_id));
+        Some(Arc::new(Self { files, rows }))
     }
 }
 
@@ -210,5 +245,45 @@ impl History {
                     )
                 }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_reuses_unchanged_summaries_and_removes_deleted_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("session-1000.jsonl");
+        let second = directory.path().join("session-2000.jsonl");
+        let write = |path: &Path, title| {
+            fs::write(
+                path,
+                serde_json::to_vec(&serde_json::json!({
+                    "title": title,
+                    "title_generated": true,
+                    "created_at": 0,
+                    "cwd": ".",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write(&first, "First");
+        write(&second, "Second");
+        let initial = Snapshot::load(directory.path(), None).unwrap();
+        assert_eq!(initial.rows[0].session_id, "2000");
+        assert!(Snapshot::load(directory.path(), Some(&initial)).is_none());
+
+        write(&first, "Edited first");
+        let updated = Snapshot::load(directory.path(), Some(&initial)).unwrap();
+        assert!(Arc::ptr_eq(&updated.rows[0], &initial.rows[0]));
+        assert_eq!(updated.rows[1].title, "Edited first");
+
+        fs::remove_file(&second).unwrap();
+        let removed = Snapshot::load(directory.path(), Some(&updated)).unwrap();
+        assert_eq!(removed.rows.len(), 1);
+        assert!(Arc::ptr_eq(&removed.rows[0], &updated.rows[1]));
     }
 }

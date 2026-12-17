@@ -5843,7 +5843,7 @@ mod hide_tests {
     #[cfg(feature = "speak")]
     #[test]
     fn a_finished_turn_paints_speak_and_the_next_turn_keeps_it() {
-        let theme = test_theme();
+        let theme = crate::theme::ThemeRegistry::new().default_theme().clone();
         let mut state = AgentsSplitState::new(vec!["kilo".into()]);
         state.begin_turn(0);
         state.finish_turn(

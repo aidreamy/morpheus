@@ -82,6 +82,60 @@ impl App {
         self.prompt_view.focus();
     }
 
+    pub(super) fn add_issue_pane(
+        &mut self,
+        agent: &str,
+        cwd: &std::path::Path,
+        mode: morpheus::harness::Mode,
+    ) -> Result<usize, String> {
+        use crate::routes::session::agents_split::{AgentPane, AgentsSplitState};
+        use crate::types::AgentPaneRef;
+        if agent != "morpheus"
+            && !morpheus_agents::acp::installed_agents_snapshot().contains(&agent)
+        {
+            return Err(format!(
+                "{agent} is unavailable. Choose an installed harness in Settings."
+            ));
+        }
+        self.ensure_harness_session()?;
+        self.attach_parked_agents_split();
+        let reference = AgentPaneRef::WithMode {
+            agent: agent.into(),
+            mode,
+            worktree: None,
+            session_id: None,
+            instance_id: None,
+        }
+        .with_cwd(
+            (std::path::Path::new(&self.state.working_directory) != cwd).then(|| cwd.to_owned()),
+        );
+        let index = if let Some(split) = &mut self.agents_split {
+            let index = split.panes.len();
+            split.insert_pane(index, AgentPane::from_ref(&reference));
+            index
+        } else {
+            self.agents_split = Some(AgentsSplitState::new(vec![reference]));
+            0
+        };
+        self.save_agents_layout();
+        Ok(index)
+    }
+
+    fn save_agents_layout(&mut self) {
+        let Some(split) = &self.agents_split else {
+            return;
+        };
+        let panes = split.panes.iter().map(|pane| pane.to_ref()).collect();
+        let hidden = self
+            .state
+            .current_session()
+            .map(|session| session.agents_hidden.clone())
+            .unwrap_or_default();
+        self.save_agents_metadata(Some(panes), true, hidden);
+        self.sync_agents_pane_registry();
+        self.sync_agents_pane_mirrors();
+    }
+
     /// Leave the `/agents` split-pane mode WITHOUT killing anything: the
     /// split (with its running turns and stop signals) moves to the
     /// `parked_agents_split` slot and keeps receiving events, the prompt
@@ -484,7 +538,9 @@ impl App {
     /// Settle the outgoing session's waits and clear its inbox before the
     /// next session registers panes that may use the same labels.
     fn fail_whole_outgoing_pane_set(&mut self) {
-        self.external_primary = None;
+        if !self.keep_external_background_turn() {
+            self.external_primary = None;
+        }
         use morpheus::harness::agent_coworkers::{PRIMARY_MANAGER_QUEUE, fail_coworker};
         fail_coworker(
             PRIMARY_MANAGER_QUEUE,

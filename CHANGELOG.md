@@ -30,11 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Review suggested `AGENTS.md` rules and draft tests, validation checklists or
   follow-up questions from the findings. [Issues dashboard](docs/usage/tui.md#issues-dashboard)
 
-- GitHub report handoff in the TUI adds an approval switch under Settings →
-  Integrations. Turning it off displays the allowlist in Settings with
-  individual removal controls and an add-entry dialog. Send a selected
-  source to the current agent after an independent prompt injection check.
-  The verified GitHub account satisfies its own approval checks automatically.
+- Settings → Integrations routes GitHub reports to the main chat, a new
+  background session, an idle agent pane, or a new pane in the TUI and GUI.
+  Choose a harness and mode for new work. Reports for a busy main agent join
+  the chat's next-turn queue. Review shows the destination and supports Yolo.
   [Sending a report to the agent](docs/usage/tui.md#sending-a-report-to-the-agent)
 
 - Configure recurring practices in `.morpheus/practice-catalog.toml`. Rule

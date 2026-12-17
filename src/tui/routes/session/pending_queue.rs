@@ -101,18 +101,27 @@ pub fn layout(queues: &PendingQueues, width: u16) -> Vec<PendingQueueRow> {
         line
     };
     let mut rows = Vec::new();
-    for (qi, queue) in [&queues.next_loop, &queues.next_request]
-        .into_iter()
+    let turns = queues
+        .next_loop
+        .iter()
+        .map(crate::state::PendingTurn::preview);
+    for (qi, mi, text) in turns
         .enumerate()
+        .map(|(index, text)| (0, index, text))
+        .chain(
+            queues
+                .next_request
+                .iter()
+                .enumerate()
+                .map(|(index, text)| (1, index, text.as_str())),
+        )
     {
-        for (mi, text) in queue.iter().enumerate() {
-            // Each message carries its own top and bottom padding, so
-            // neighboring messages are always separated and the strip's
-            // outer edges get one pad row too.
-            rows.push(PendingQueueRow::Pad(qi, mi));
-            rows.push(PendingQueueRow::Text(qi, mi, one_line(text)));
-            rows.push(PendingQueueRow::Pad(qi, mi));
-        }
+        // Each message carries its own top and bottom padding, so
+        // neighboring messages are always separated and the strip's
+        // outer edges get one pad row too.
+        rows.push(PendingQueueRow::Pad(qi, mi));
+        rows.push(PendingQueueRow::Text(qi, mi, one_line(text)));
+        rows.push(PendingQueueRow::Pad(qi, mi));
     }
     rows
 }
@@ -351,8 +360,12 @@ mod tests {
 
     fn queues(loop_msgs: &[&str], request_msgs: &[&str]) -> PendingQueues {
         let mut q = PendingQueues::default();
-        q.next_loop
-            .extend(loop_msgs.iter().map(|s| (*s).to_string()));
+        q.next_loop.extend(
+            loop_msgs
+                .iter()
+                .copied()
+                .map(crate::state::PendingTurn::from),
+        );
         q.next_request
             .extend(request_msgs.iter().map(|s| (*s).to_string()));
         q

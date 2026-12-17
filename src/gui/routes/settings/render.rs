@@ -27,7 +27,13 @@ impl Render for Settings {
                 let matches = category
                     .settings()
                     .iter()
-                    .filter(|setting| setting.matches(category, &query))
+                    .filter(|setting| {
+                        if let Control::Edit(Editor::Issues(kind)) = setting.control {
+                            return kind.visible(&self.setup.github.delegation)
+                                && setting.matches(category, &query);
+                        }
+                        setting.matches(category, &query)
+                    })
                     .collect::<Vec<_>>();
                 ((!searching && self.category == category) || (searching && !matches.is_empty()))
                     .then_some((category, matches))

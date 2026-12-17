@@ -50,7 +50,7 @@ use self::agent_loop::{Turn, TurnInput};
 use self::commands::Compaction;
 use self::queue::QueueOwner;
 pub(crate) use coworkers::ConfidenceTarget;
-pub(crate) use github::GitHubTurnTarget;
+pub(crate) use github::{GitHubDispatch, GitHubTurnTarget};
 pub(crate) use right_panel::View as PanelView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

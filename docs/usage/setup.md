@@ -347,6 +347,9 @@ synthesis reloads it.
 | `repository` | `""` | `owner/repository` for `/issues`; empty uses the chat checkout's GitHub origin. |
 | `approval_mode` | `"always_ask"` | `"always_ask"` requires confirmation for every report; `"ask_unless_allowlisted"` skips confirmation when every source identity is approved. |
 | `allowlist` | `[]` | Approved GitHub identities (`app:ID`, `user:ID`, `bot:ID`). |
+| `delegation.destination` | `"current_session"` | Current main chat, `"background_session"`, `"available_pane"`, or `"new_pane"`. |
+| `delegation.harness` | `null` | Any harness for an available pane. Morpheus for a new session or pane. Settings lists installed harnesses. |
+| `delegation.mode` | `"build"` | Mode for a new session or pane. Choose `"ask"`, `"build"`, or `"yolo"` as supported by the harness. |
 
 ### GitHub
 

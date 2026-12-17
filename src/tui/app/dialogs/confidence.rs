@@ -209,6 +209,7 @@ impl App {
             .unwrap_or(0);
         self.dialog.replace(DialogType::AgentConfigList {
             title: title.into(),
+            subtitle: None,
             options,
             current: current.into(),
             search: false,

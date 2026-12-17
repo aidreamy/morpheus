@@ -1881,8 +1881,16 @@ impl App {
                                 }
                                 return Ok(true);
                             }
-                            DialogType::QueueActions { queue, index, .. } => {
-                                let action = d.selected.min(2);
+                            DialogType::QueueActions {
+                                queue,
+                                index,
+                                issue,
+                                can_resume,
+                                ..
+                            } => {
+                                let options =
+                                    crate::ui::dialogs::queue_action_options(*issue, *can_resume);
+                                let action = options[d.selected.min(options.len() - 1)].0;
                                 let (queue, index) = (*queue, *index);
                                 self.dialog.pop();
                                 self.run_queue_action(action, queue, index);
@@ -1924,6 +1932,7 @@ impl App {
                         self.confidence_edit = None;
                         self.manager_scope_edit = None;
                         self.primary_harness_choices = None;
+                        self.issues_setting_choices = None;
                         self.dialog.pop();
                         return Ok(true);
                     }
@@ -2103,7 +2112,7 @@ impl App {
                 };
                 let (queue, index, text) = if queue_idx == 0 {
                     match queues.next_loop.get(msg_idx) {
-                        Some(text) => (QueueTarget::NextLoop, msg_idx, text.clone()),
+                        Some(turn) => (QueueTarget::NextLoop, msg_idx, turn.preview().to_owned()),
                         None => return Ok(true),
                     }
                 } else {
@@ -2270,6 +2279,9 @@ impl App {
                     }
                     Some(crate::routes::settings::SettingsAction::OpenGitHubAccount) => {
                         self.open_github_account();
+                    }
+                    Some(crate::routes::settings::SettingsAction::OpenIssuesSetting(setting)) => {
+                        self.open_issues_setting(setting);
                     }
                     Some(crate::routes::settings::SettingsAction::ToggleGitHubApproval) => {
                         self.toggle_github_approval();
@@ -2524,11 +2536,12 @@ impl App {
         let sidebar_area = Rect::new(0, 0, LEFT_PANEL_WIDTH, self.terminal_height());
         match self.left_panel {
             Mode::History => {
+                let status = self.session_navigation_status();
                 let _ = self.sidebar.follow_hover(
                     mouse,
                     sidebar_area,
                     &self.state.session_summaries,
-                    &self.state.status,
+                    &status,
                 );
             }
             Mode::Explorer => {
@@ -2612,14 +2625,15 @@ impl App {
             }
             return true;
         }
+        let status = self.session_navigation_status();
         match self.sidebar.handle_mouse(
             &mouse,
             sidebar_area,
             &self.state.session_summaries,
-            &self.state.status,
+            &status,
         ) {
             SessionsAction::SwitchTo(session_id) => {
-                if self.state.status != crate::types::SessionStatus::Idle {
+                if status != crate::types::SessionStatus::Idle {
                     use crate::ui::toast::{ToastOptions, ToastVariant};
                     self.toast_state.show(ToastOptions {
                         title: Some("Switch session".into()),

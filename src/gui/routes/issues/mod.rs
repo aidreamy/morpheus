@@ -10,18 +10,18 @@ use morpheus::{
     github::{
         GitHubReport, ReportAssessment,
         dashboard::{Evidence, Metric, Row, RowAction},
-        issues::{self, CheckedReport, Loaded, Problem, RulePreview},
+        issues::{self, CheckedReport, Loaded, Problem, ReportDelivery, RulePreview},
     },
     setup::{GitHubSettings, Setup},
 };
 use tokio::{sync::oneshot, task::AbortHandle};
 
-use super::session::{Chat, GitHubTurnTarget};
+use super::session::{Chat, GitHubDispatch, GitHubTurnTarget};
 use crate::component::prompt::Prompt;
 
 pub(crate) enum Navigate {
     Settings,
-    Send { human_approved: bool },
+    Send,
 }
 
 struct Job {
@@ -75,6 +75,8 @@ enum Review {
     Checking,
     Failed(String),
     Checked(Box<(GitHubTurnTarget, CheckedReport)>),
+    Sending,
+    Dispatching(GitHubTurnTarget, ReportDelivery),
 }
 
 pub(crate) struct Issues {
@@ -145,7 +147,9 @@ impl Issues {
             if this.cwd != std::path::Path::new(chat.read(cx).cwd()) {
                 this.refresh(cx);
             } else if let Page::Review(_, Review::Checked(checked)) = &this.page
-                && !chat.read(cx).matches_github_target(&checked.0, cx)
+                && !chat
+                    .read(cx)
+                    .matches_github_target(&checked.0, &this.settings.delegation, cx)
             {
                 this.fail_review(
                     "Session changed during report review. Start the review again.",
@@ -419,27 +423,30 @@ impl Issues {
             );
             return;
         };
-        let target = self
-            .chat
-            .upgrade()
-            .ok_or("The chat was closed.")
-            .and_then(|chat| chat.read(cx).github_target(cx))
-            .and_then(|target| target.observer().map(|observer| (target, observer)));
-        let (target, observer) = match target {
+        let Some(chat) = self.chat.upgrade() else {
+            self.fail_review("The chat was closed.", cx);
+            return;
+        };
+        let chat = chat.read(cx);
+        let target = match chat.github_target(&self.settings.delegation, cx) {
             Ok(target) => target,
             Err(error) => {
                 self.fail_review(error, cx);
                 return;
             }
         };
+        let observer = (self.settings.approval_mode
+            == morpheus::setup::GitHubApprovalMode::AskUnlessAllowlisted)
+            .then(|| chat.github_observer())
+            .flatten();
 
         self.sequence += 1;
         let id = self.sequence;
         let draft = self.draft.clone();
         let worker = agent_runtime().spawn(async move {
             match report {
-                Some(report) => source.review_draft(&observer, report, draft).await,
-                None => source.review(&observer).await,
+                Some(report) => source.review_draft(observer.as_ref(), report, draft).await,
+                None => source.review(observer.as_ref()).await,
             }
         });
         self.detail_job = Some(Job {
@@ -455,7 +462,7 @@ impl Issues {
                     }
                     match result {
                         Ok(Ok(checked)) => {
-                        if this.chat.upgrade().is_none_or(|chat| !chat.read(cx).matches_github_target(&target, cx)) {
+                        if this.chat.upgrade().is_none_or(|chat| !chat.read(cx).matches_github_target(&target, &this.settings.delegation, cx)) {
                             this.fail_review("The chat changed during report review. Start the review again.", cx);
                             return;
                         }
@@ -488,49 +495,108 @@ impl Issues {
     }
 
     fn send_review(&mut self, human_approved: bool, cx: &mut Context<Self>) {
-        cx.emit(Navigate::Send { human_approved });
-    }
-
-    pub(crate) fn dispatch_review(
-        &mut self,
-        chat: &Entity<Chat>,
-        human_approved: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.chat.entity_id() != chat.entity_id() {
-            self.fail_review(
-                "The chat changed during report review. Start the review again.",
-                cx,
-            );
-            return false;
-        }
-        let Page::Review(_, Review::Checked(checked)) = &mut self.page else {
-            return false;
+        let Page::Review(selection, Review::Checked(checked)) = &self.page else {
+            return;
         };
         if !matches!(
             (checked.1.review.assessment(), human_approved),
             (ReportAssessment::Ready(_), false)
                 | (ReportAssessment::AwaitingHumanApproval(_), true)
         ) {
-            return false;
+            return;
         }
-        let Page::Review(selection, Review::Checked(checked)) =
+        let selection = *selection;
+        let Page::Review(_, Review::Checked(checked)) =
             std::mem::replace(&mut self.page, Page::Dashboard)
         else {
             unreachable!()
         };
         let (target, checked) = *checked;
-        let result = checked
-            .into_handoff(human_approved)
-            .ok_or("The reviewed report is unavailable.")
-            .and_then(|report| {
-                chat.update(cx, |chat, cx| chat.start_github_report(target, report, cx))
+        let Some(report) = checked.into_handoff(human_approved) else {
+            self.change_page(
+                Page::Review(
+                    selection,
+                    Review::Failed("The reviewed report is unavailable.".into()),
+                ),
+                cx,
+            );
+            return;
+        };
+        if target.is_main_agent() {
+            self.change_page(
+                Page::Review(
+                    selection,
+                    Review::Dispatching(target, ReportDelivery::Reviewed(Box::new(report))),
+                ),
+                cx,
+            );
+            cx.emit(Navigate::Send);
+            return;
+        }
+        self.change_page(Page::Review(selection, Review::Sending), cx);
+        let cwd = target.cwd.clone();
+        let worker = agent_runtime().spawn(async move { report.verify_for(&cwd).await });
+        self.sequence += 1;
+        let id = self.sequence;
+        self.detail_job = Some(Job {
+            id,
+            abort: worker.abort_handle(),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = worker
+                .await
+                .unwrap_or_else(|_| Err("Report verification interrupted. Try again.".into()));
+            let _ = view.update(cx, |this, cx| {
+                if this.detail_job.as_ref().is_none_or(|job| job.id != id) {
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        this.change_page(
+                            Page::Review(
+                                selection,
+                                Review::Dispatching(target, ReportDelivery::Verified(report)),
+                            ),
+                            cx,
+                        );
+                        cx.emit(Navigate::Send);
+                    }
+                    Err(error) => this.fail_review(error, cx),
+                }
             });
+        })
+        .detach();
+    }
+
+    pub(crate) fn dispatch_review(
+        &mut self,
+        chat: &Entity<Chat>,
+        cx: &mut Context<Self>,
+    ) -> Option<GitHubDispatch> {
+        if self.chat.entity_id() != chat.entity_id() {
+            self.fail_review(
+                "The chat changed during report review. Review the report again.",
+                cx,
+            );
+            return None;
+        }
+        let Page::Review(selection, Review::Dispatching(..)) = &self.page else {
+            return None;
+        };
+        let selection = *selection;
+        let Page::Review(_, Review::Dispatching(target, report)) =
+            std::mem::replace(&mut self.page, Page::Dashboard)
+        else {
+            unreachable!()
+        };
+        let result = chat.update(cx, |chat, cx| {
+            chat.dispatch_github_report(target, &self.settings.delegation, report, cx)
+        });
         match result {
-            Ok(()) => true,
+            Ok(destination) => Some(destination),
             Err(error) => {
                 self.change_page(Page::Review(selection, Review::Failed(error.into())), cx);
-                false
+                None
             }
         }
     }

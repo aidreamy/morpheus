@@ -6,8 +6,9 @@ use super::super::EditRequeueHint;
 use super::super::agent_loop::QUEUE_ACTIONS_GRACE;
 use super::super::agents_dispatch::either_split_mut;
 use crate::routes::session::queue_choice::QueueTarget;
+use crate::state::PendingTurn;
 use crate::types::SessionStatus;
-use crate::ui::dialogs::DialogType;
+use crate::ui::dialogs::{DialogType, QueueAction, queue_action_options};
 use crate::ui::toast::{ToastOptions, ToastVariant};
 use crate::util::selection;
 
@@ -31,10 +32,17 @@ impl App {
         // very message the user is about to delete or edit.
         self.sync_queued_input_hold();
         let preview = super::super::dialog_preview_text(text);
+        let issue = queue == QueueTarget::NextLoop
+            && self.state.current_pending_queues().is_some_and(|queues| {
+                matches!(queues.next_loop.get(index), Some(PendingTurn::Issue { .. }))
+            });
+        let can_resume = self.primary_turn_slot_idle();
         self.dialog.replace(DialogType::QueueActions {
             queue,
             index,
             preview,
+            issue,
+            can_resume,
         });
     }
 
@@ -45,33 +53,37 @@ impl App {
     }
 
     pub(in crate::app) fn handle_queue_actions_dialog_key(&mut self, key: KeyCode) -> bool {
-        if !self.is_queue_actions_dialog_visible() {
+        let Some(dialog) = self.dialog.current_mut() else {
             return false;
-        }
+        };
+        let DialogType::QueueActions {
+            queue,
+            index,
+            issue,
+            can_resume,
+            ..
+        } = dialog.dialog_type
+        else {
+            return false;
+        };
+        let options = queue_action_options(issue, can_resume);
         match key {
             KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(d) = self.dialog.current_mut() {
-                    d.selected = if d.selected == 0 { 2 } else { d.selected - 1 };
-                }
+                dialog.selected = if dialog.selected == 0 {
+                    options.len() - 1
+                } else {
+                    dialog.selected - 1
+                };
                 true
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(d) = self.dialog.current_mut() {
-                    d.selected = (d.selected + 1) % 3;
-                }
+                dialog.selected = (dialog.selected + 1) % options.len();
                 true
             }
             KeyCode::Enter => {
-                let selected = self.dialog.current().map_or(0, |d| d.selected.min(2));
-                let (queue, index) = match self.dialog.current() {
-                    Some(d) => match &d.dialog_type {
-                        DialogType::QueueActions { queue, index, .. } => (*queue, *index),
-                        _ => return true,
-                    },
-                    None => return true,
-                };
+                let action = options[dialog.selected.min(options.len() - 1)].0;
                 self.dialog.pop();
-                self.run_queue_action(selected, queue, index);
+                self.run_queue_action(action, queue, index);
                 true
             }
             KeyCode::Esc => {
@@ -109,15 +121,14 @@ impl App {
             .is_none_or(|owner| owner == id)
     }
 
-    /// Execute the picked Queue Actions entry: 0 = Edit, 1 = Delete,
-    /// 2 = Copy (same order as the rendered dialog).
+    /// Execute the picked action on the queue that owns it.
     ///
     /// Both mutations operate in-place on the target `VecDeque`: removal
     /// only shifts the following elements, so the FIFO order of the queue
     /// is always preserved.
     pub(in crate::app) fn run_queue_action(
         &mut self,
-        action: usize,
+        action: QueueAction,
         queue: QueueTarget,
         index: usize,
     ) {
@@ -130,6 +141,15 @@ impl App {
             self.dialog.clear();
             return;
         }
+        if action == QueueAction::Resume {
+            if self.primary_turn_slot_idle()
+                && let Some(queue) = self.state.current_pending_queues_mut()
+            {
+                self.queue_actions_grace_until = None;
+                queue.resume_when_idle = true;
+            }
+            return;
+        }
         // Snapshot the loop-ownership check BEFORE the mutation block: the
         // Edit branch moves `owner` into the requeue hint.
         let loop_owner_matches = self.active_loop_session_id.as_deref() == Some(owner.as_str());
@@ -137,44 +157,46 @@ impl App {
             let Some(queues) = self.state.current_pending_queues_mut() else {
                 return;
             };
-            let deque = match queue {
-                QueueTarget::NextRequest => &mut queues.next_request,
-                QueueTarget::NextLoop => &mut queues.next_loop,
-            };
-            if index >= deque.len() {
-                return;
-            }
-            match action {
-                0 => {
-                    // Edit: remember the origin BEFORE removing, so
-                    // re-submitting into the SAME queue restores its exact
-                    // position.
-                    let text = deque.remove(index);
-                    if text.is_some() {
-                        self.edit_requeue_hint = Some(EditRequeueHint {
-                            session_id: owner,
-                            queue,
-                            index,
-                        });
-                    }
-                    text
-                }
-                // Delete: remove in-place, shifting followers left.
-                1 => {
-                    let removed = deque.remove(index);
-                    // A row before the edited message's home slot just
-                    // shifted it one slot closer to the front.
-                    if removed.is_some()
-                        && let Some(hint) = &mut self.edit_requeue_hint
-                        && hint.queue == queue
-                        && hint.index > index
+            let text = match queue {
+                QueueTarget::NextRequest => match action {
+                    QueueAction::Edit | QueueAction::Remove => queues.next_request.remove(index),
+                    _ => queues.next_request.get(index).cloned(),
+                },
+                QueueTarget::NextLoop => match action {
+                    QueueAction::Edit
+                        if matches!(queues.next_loop.get(index), Some(PendingTurn::Prompt(_))) =>
                     {
-                        hint.index -= 1;
+                        queues
+                            .next_loop
+                            .remove(index)
+                            .map(PendingTurn::into_preview)
                     }
-                    removed
-                }
-                _ => deque.get(index).cloned(),
+                    QueueAction::Edit => None,
+                    QueueAction::Remove => queues
+                        .next_loop
+                        .remove(index)
+                        .map(PendingTurn::into_preview),
+                    _ => queues
+                        .next_loop
+                        .get(index)
+                        .map(|turn| turn.preview().to_owned()),
+                },
+            };
+            if text.is_some() && action == QueueAction::Edit {
+                self.edit_requeue_hint = Some(EditRequeueHint {
+                    session_id: owner,
+                    queue,
+                    index,
+                });
+            } else if text.is_some()
+                && action == QueueAction::Remove
+                && let Some(hint) = &mut self.edit_requeue_hint
+                && hint.queue == queue
+                && hint.index > index
+            {
+                hint.index -= 1;
             }
+            text
         };
         let Some(text) = text else {
             return;
@@ -189,7 +211,7 @@ impl App {
         // forwards one message at a time, so the shared queue can hold at
         // most the head - a remove-by-text on a non-head action could match
         // the in-flight head when duplicate texts exist.
-        if matches!(action, 0 | 1)
+        if matches!(action, QueueAction::Edit | QueueAction::Remove)
             && index == 0
             && queue == QueueTarget::NextRequest
             && self.state.status == SessionStatus::Working
@@ -213,25 +235,25 @@ impl App {
         // Delete never holds the chain: the retraction above already keeps
         // the removed text away from the model. Any other position runs the
         // loop on untouched.
-        if action == 0 && self.is_head_of_next_chain(queue, index) {
+        if action == QueueAction::Edit && self.is_head_of_next_chain(queue, index) {
             self.edit_hold_queue = Some(queue);
         }
 
         match action {
-            0 => {
+            QueueAction::Edit => {
                 // Edit: take the message out of the queue and load it into
                 // the prompt for editing/resending.
                 self.load_into_prompt(text);
             }
-            1 => {
+            QueueAction::Remove => {
                 // Delete: the message was already removed above.
                 self.hovered_queue_row = None;
             }
-            2 => {
+            QueueAction::Copy => {
                 // Copy: put the queued text into the clipboard.
                 selection::copy_selection(&text, &mut self.toast_state);
             }
-            _ => {}
+            QueueAction::Resume => {}
         }
     }
 
@@ -267,19 +289,19 @@ impl App {
         let Some(queues) = self.state.current_pending_queues_mut() else {
             return;
         };
-        let deque = match target {
-            QueueTarget::NextRequest => &mut queues.next_request,
-            QueueTarget::NextLoop => &mut queues.next_loop,
-        };
-        match restore {
-            Some(index) => {
-                // The deque may have shrunk since the edit (delivered heads);
-                // clamp so the message lands as close to home as possible.
-                let index = index.min(deque.len());
-                deque.insert(index, text);
+        // The deque may have shrunk since the edit (delivered heads).
+        match target {
+            QueueTarget::NextRequest => {
+                let len = queues.next_request.len();
+                queues
+                    .next_request
+                    .insert(restore.unwrap_or(len).min(len), text);
             }
-            None => {
-                deque.push_back(text);
+            QueueTarget::NextLoop => {
+                let len = queues.next_loop.len();
+                queues
+                    .next_loop
+                    .insert(restore.unwrap_or(len).min(len), text.into());
             }
         }
     }
@@ -347,7 +369,7 @@ impl App {
         if delivered_as_request {
             pane.queued.next_request.push_back(text);
         } else {
-            pane.queued.next_loop.push_back(text);
+            pane.queued.next_loop.push_back(text.into());
         }
         let agent = pane.agent.clone();
         // The toast is the ONLY feedback a "next loop" message gets (it
@@ -393,13 +415,9 @@ impl App {
             };
             self.enqueue_pending_message(target, text);
             self.edit_hold_queue = None;
-            if let Some(id) = self.state.current_session_id.clone() {
-                // The pending chain belongs to THIS session now: a stale
-                // owner from a previous loop would make the pump defer it
-                // after a session switch.
-                self.active_loop_session_id = Some(id);
+            if let Some(queue) = self.state.current_pending_queues_mut() {
+                queue.resume_when_idle = true;
             }
-            self.queue_actions_deferred_start = true;
             return;
         }
         let target = match &self.edit_requeue_hint {
@@ -429,20 +447,14 @@ impl App {
         if self.queue_actions_hold_active() {
             // Deliveries are on hold: let the pump promote and start the
             // chain once the hold expires.
-            self.queue_actions_deferred_start = true;
+            if let Some(queue) = self.state.current_pending_queues_mut() {
+                queue.resume_when_idle = true;
+            }
             return;
         }
         let Some(id) = self.state.current_session_id.clone() else {
             return;
         };
-        self.promote_next_request_to_next_loop(&id);
-        let next = self
-            .state
-            .pending_queues
-            .get_mut(&id)
-            .and_then(|q| q.next_loop.pop_front());
-        if let Some(msg) = next {
-            self.start_agent_loop(msg);
-        }
+        self.resume_pending_chain(&id);
     }
 }

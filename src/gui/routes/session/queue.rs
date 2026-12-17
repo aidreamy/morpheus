@@ -1,11 +1,15 @@
 use std::collections::VecDeque;
 
 use gpui::{Context, Div, Entity, Subscription, Task, Window, div, prelude::*, px};
-use morpheus::harness::{Mode, queued_input::QUEUED_ACTIONS_GRACE};
+use morpheus::{
+    github::issues::MainAgentReport,
+    harness::{Mode, queued_input::QUEUED_ACTIONS_GRACE},
+};
 
 use super::Chat;
 use crate::{
     component::prompt::{Delivery, Prompt, Submitted},
+    component::toast::{Toast, ToastVariant},
     theme::Theme,
     ui::button,
     util::selectable::Text,
@@ -16,6 +20,7 @@ pub(super) struct Entry {
     pub(super) text: String,
     pub(super) images: Vec<Vec<u8>>,
     pub(super) mode: Mode,
+    issue: Option<Box<MainAgentReport>>,
 }
 
 struct Edit {
@@ -75,6 +80,17 @@ impl Queue {
         mode: Mode,
         delivery: Delivery,
     ) {
+        self.push(text, images, mode, delivery, None);
+    }
+
+    fn push(
+        &mut self,
+        text: String,
+        images: Vec<Vec<u8>>,
+        mode: Mode,
+        delivery: Delivery,
+        issue: Option<Box<MainAgentReport>>,
+    ) {
         self.next_id += 1;
         let queue = match delivery {
             Delivery::Turn => &mut self.turns,
@@ -85,6 +101,7 @@ impl Queue {
             text,
             images,
             mode,
+            issue,
         });
     }
 
@@ -121,6 +138,24 @@ impl Queue {
 }
 
 impl Chat {
+    pub(super) fn enqueue_github_report(
+        &mut self,
+        report: MainAgentReport,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue.push(
+            report.report.title(),
+            Vec::new(),
+            report.mode,
+            Delivery::Turn,
+            Some(Box::new(report)),
+        );
+        if self.compaction.is_some() || self.changing_worktree {
+            self.queue.deferred = true;
+        }
+        cx.notify();
+    }
+
     pub(super) fn can_queue(&self) -> bool {
         self.turn.as_ref().is_some_and(|turn| !turn.stopping)
             || self
@@ -209,10 +244,21 @@ impl Chat {
             }
             return;
         }
-        if !self.is_busy()
+        while !self.is_busy()
             && let Some(entry) = self.queue.pop_deferred()
         {
-            self.start_submission(entry.text, entry.images, entry.mode, None, cx);
+            if let Some(issue) = entry.issue {
+                match self.start_main_github_report(*issue, cx) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        self.toast(Toast::new(error, ToastVariant::Error).title("Issues"), cx);
+                        self.queue.deferred = !self.queue.is_empty();
+                    }
+                }
+            } else {
+                self.start_submission(entry.text, entry.images, entry.mode, None, cx);
+                break;
+            }
         }
     }
 }
@@ -271,7 +317,7 @@ pub(super) trait QueueOwner: Sized + 'static {
         if self.pending().edit.is_some() || !self.retract_request(id) {
             return;
         }
-        let Some(entry) = self.pending().get(id) else {
+        let Some(entry) = self.pending().get(id).filter(|entry| entry.issue.is_none()) else {
             return;
         };
         let text = entry.text.clone();
@@ -469,13 +515,16 @@ pub(super) trait QueueOwner: Sized + 'static {
                     .flex()
                     .flex_wrap()
                     .gap(px(6.))
-                    .when(self.pending().edit.is_none(), |actions| {
-                        actions.child(button(theme, ("edit-queued", id), "Edit").on_click(
-                            cx.listener(move |chat, _, window, cx| {
-                                chat.edit_queue_entry(id, window, cx)
-                            }),
-                        ))
-                    })
+                    .when(
+                        entry.issue.is_none() && self.pending().edit.is_none(),
+                        |actions| {
+                            actions.child(button(theme, ("edit-queued", id), "Edit").on_click(
+                                cx.listener(move |chat, _, window, cx| {
+                                    chat.edit_queue_entry(id, window, cx)
+                                }),
+                            ))
+                        },
+                    )
                     .child(button(theme, ("delete-queued", id), "Remove").on_click(
                         cx.listener(move |chat, _, _, cx| chat.remove_queue_entry(id, cx)),
                     ))
@@ -518,7 +567,7 @@ impl QueueOwner for Chat {
     }
 
     fn accepts_request(&self, entry: &Entry) -> bool {
-        entry.images.is_empty() && self.request_mode() == Some(entry.mode)
+        entry.issue.is_none() && entry.images.is_empty() && self.request_mode() == Some(entry.mode)
     }
 
     /// Taking from the shared queue under the actions hold also proves the

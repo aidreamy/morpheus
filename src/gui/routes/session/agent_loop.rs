@@ -5,7 +5,7 @@ use std::sync::{
 
 use gpui::{AppContext as _, Context};
 use morpheus::assembly::{agent_runtime, assemble, run_assembled_loop};
-use morpheus::github::issues::{self, ReportHandoff};
+use morpheus::github::issues::{self, ReportDelivery};
 use morpheus::harness::{
     ContextManagerState, HarnessEvent, Mode, PermissionAction, context::ContextItem,
     events::ToastVariant as HarnessToastVariant, queued_input::QueuedInput,
@@ -18,11 +18,11 @@ use morpheus::session::{
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{AgentActivity, MessageRole, Part, ToolPart, ToolStatus};
 use morpheus_tools::question::types::AnswerItem;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc};
 
 use super::{
-    AttentionChanged, Chat, GitHubTurnTarget, ToastRequested, UNAVAILABLE_TOOLS, right_panel::todo,
-    tool_render, usage,
+    AttentionChanged, Chat, ToastRequested, UNAVAILABLE_TOOLS, right_panel::todo, tool_render,
+    usage,
 };
 use crate::component::toast::{self, Toast};
 
@@ -109,7 +109,10 @@ pub(super) enum TurnInput {
         mode: Mode,
         coworker: Option<super::coworkers::DelegatedTurn>,
     },
-    GitHub(Box<(GitHubTurnTarget, ReportHandoff)>),
+    GitHub {
+        mode: Mode,
+        report: ReportDelivery,
+    },
 }
 
 impl Chat {
@@ -236,11 +239,11 @@ impl Chat {
         let usage_session = session_id.clone();
         let selected_mode = match &input {
             TurnInput::Composer { mode, .. } => *mode,
-            TurnInput::GitHub(report) => report.0.mode,
+            TurnInput::GitHub { mode, .. } => *mode,
         };
         let coworker = match &mut input {
             TurnInput::Composer { coworker, .. } => coworker.take(),
-            TurnInput::GitHub(_) => None,
+            TurnInput::GitHub { .. } => None,
         };
         let (registry, coworker_id, coworker_label) = if let Some(coworker) = &coworker {
             let (registry, id, label) = coworker.workspace();
@@ -260,7 +263,6 @@ impl Chat {
         }
         let external = (!is_agent_pane
             && selected_mode != Mode::Command
-            && matches!(input, TurnInput::Composer { .. })
             && *self.primary_harness() != PrimaryHarness::Morpheus)
             .then(|| self.prepare_external(selected_mode));
         let external_start = external
@@ -272,10 +274,9 @@ impl Chat {
             .and_then(|prepared| prepared.as_ref().ok())
             .map(|(_, _, workspace)| self.session.execution.primary_config_picks(workspace))
             .unwrap_or_default();
-        let dispatching_report = matches!(input, TurnInput::GitHub(_));
+        let dispatching_report = matches!(input, TurnInput::GitHub { .. });
         let has_report =
             dispatching_report || context.as_deref().is_some_and(issues::has_report_context);
-        let (prepare_report, prepared_report) = oneshot::channel();
         let queued_input = (!has_report
             && selected_mode != Mode::Command
             && coworker.is_none()
@@ -311,12 +312,37 @@ impl Chat {
         self.pump_queue(cx);
 
         let worker = async move {
+            let (text, images) = match input {
+                TurnInput::Composer { text, images, .. } => (text, images),
+                TurnInput::GitHub { report, .. } => {
+                    let verified = tokio::select! {
+                        biased;
+                        _ = cancel_assembly.notified() => return,
+                        result = report.verify(std::path::Path::new(&config.cwd)) => result,
+                    };
+                    match verified {
+                        Ok(report) => {
+                            let text = if external.is_some() {
+                                report.external_input(selected_mode)
+                            } else {
+                                report.evidence
+                            };
+                            (text, Vec::new())
+                        }
+                        Err(message) => {
+                            let _ = event_tx.send(HarnessEvent::Error {
+                                message,
+                                context: None,
+                                checkup_verdict: None,
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
             if let Some(external) = external {
                 match external {
                     Ok((connection, harness, workspace)) => {
-                        let TurnInput::Composer { text, images, .. } = input else {
-                            return;
-                        };
                         let outcome = connection
                             .run(
                                 ExternalPrompt {
@@ -353,9 +379,7 @@ impl Chat {
             // The harness takes ownership of its context. Copy it on the
             // agent runtime so opening a turn does not copy it on the UI thread.
             let context = context.map(Arc::unwrap_or_clone);
-            if selected_mode == morpheus::harness::Mode::Command
-                && let TurnInput::Composer { text, .. } = input
-            {
+            if selected_mode == morpheus::harness::Mode::Command {
                 morpheus::harness::command::run(text, config.cwd.clone(), context, event_tx, stop)
                     .await;
                 return;
@@ -363,9 +387,7 @@ impl Chat {
             let mut assembly = config.assembly(selected_mode, context, Some(session_id.clone()));
             // Attached images ride the user turn (transport-only); the harness
             // moves them onto the context manager at loop start.
-            if let TurnInput::Composer { images, .. } = &mut input {
-                assembly.user_images = std::mem::take(images);
-            }
+            assembly.user_images = images;
             assembly
                 .disabled_tools
                 .extend(UNAVAILABLE_TOOLS.iter().map(ToString::to_string));
@@ -402,48 +424,9 @@ impl Chat {
             if has_report {
                 harness = issues::guard_harness(harness, dispatching_report);
             }
-            let input = match input {
-                TurnInput::Composer { text, .. } => text,
-                TurnInput::GitHub(report) => {
-                    let (target, report) = *report;
-                    let title = report.title();
-                    let verified = tokio::select! {
-                        biased;
-                        _ = cancel_assembly.notified() => return,
-                        verified = report.model_input() => verified,
-                    };
-                    let evidence = match verified {
-                        Ok(evidence) => evidence,
-                        Err(message) => {
-                            let _ = event_tx.send(HarnessEvent::Error {
-                                message,
-                                context: None,
-                                checkup_verdict: None,
-                            });
-                            return;
-                        }
-                    };
-                    let (accepted, decision) = oneshot::channel();
-                    if prepare_report.send((target, title, accepted)).is_err() {
-                        return;
-                    }
-                    match decision.await {
-                        Ok(Ok(())) if !stop.load(Ordering::Relaxed) => evidence,
-                        Ok(Err(message)) => {
-                            let _ = event_tx.send(HarnessEvent::Error {
-                                message: String::from(message),
-                                context: None,
-                                checkup_verdict: None,
-                            });
-                            return;
-                        }
-                        _ => return,
-                    }
-                }
-            };
             run_assembled_loop(
                 &mut harness,
-                &input,
+                &text,
                 event_tx,
                 answer_rx,
                 perm_rx,
@@ -459,17 +442,6 @@ impl Chat {
                 None => registry.run(worker).await,
             }
         });
-
-        if dispatching_report {
-            cx.spawn(async move |chat, cx| {
-                if let Ok((target, title, accepted)) = prepared_report.await {
-                    let _ = chat.update(cx, |chat, cx| {
-                        let _ = accepted.send(chat.accept_github_report(&target, &title, cx));
-                    });
-                }
-            })
-            .detach();
-        }
 
         cx.spawn(async move |chat, cx| {
             let mut finished = false;

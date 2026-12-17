@@ -250,6 +250,7 @@ pub struct App {
     pub settings_view: SettingsView,
     issues_view: crate::routes::issues::IssuesView,
     issues_handoff: Option<issues::HandoffTarget>,
+    github_primary_turn: Option<agent_loop::GitHubPrimaryTurn>,
     show_issues: bool,
     download_view: DownloadView,
     show_download: bool,
@@ -300,6 +301,7 @@ pub struct App {
     agent_config_edit: Option<(u64, usize, String, String)>,
     confidence_edit: Option<dialogs::ConfidenceEdit>,
     manager_scope_edit: Option<dialogs::ManagerScopeEdit>,
+    issues_setting_choices: Option<Vec<morpheus::github::issues::routing::Choice>>,
     primary_harness_choices: Option<Vec<morpheus::session::execution::PrimaryHarness>>,
     primary_config_edit: Option<String>,
     external_primary: Option<agent_loop::PrimaryExternalConnection>,
@@ -430,11 +432,6 @@ pub struct App {
     /// [`App::enqueue_pending_message`] (the edited message returned to its
     /// slot), the ESC stop and the queue-clear paths.
     pub(super) edit_hold_queue: Option<QueueTarget>,
-    /// Set when a loop ended cleanly with a next-loop message waiting but its
-    /// start was deferred by the queue-actions hold. Consumed by
-    /// [`App::pump_queued_messages`] once the hold expires. `pub(crate)`:
-    /// reset by `routes::session::delete` when it stops a loop.
-    pub(crate) queue_actions_deferred_start: bool,
     /// True while the head of `next_request` has been handed to the running
     /// loop's channel but not yet acknowledged via `UserMessageInjected`.
     /// The deque entry is only retired on acknowledgment so the message can
@@ -922,6 +919,7 @@ impl App {
             settings_view: SettingsView::new(),
             issues_view: crate::routes::issues::IssuesView::default(),
             issues_handoff: None,
+            github_primary_turn: None,
             show_issues: false,
             download_view: DownloadView::new(),
             show_download: false,
@@ -962,6 +960,7 @@ impl App {
             agent_config_edit: None,
             confidence_edit: None,
             manager_scope_edit: None,
+            issues_setting_choices: None,
             primary_harness_choices: None,
             primary_config_edit: None,
             external_primary: None,
@@ -1029,7 +1028,6 @@ impl App {
             hovered_queue_row: None,
             queue_actions_grace_until: None,
             edit_hold_queue: None,
-            queue_actions_deferred_start: false,
             next_request_in_flight: false,
             edit_requeue_hint: None,
             active_queue_actions_session: None,

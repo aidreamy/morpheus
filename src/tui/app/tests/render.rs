@@ -188,6 +188,7 @@ fn pending_queue_layout_truncates_long_messages() {
             "short".to_string(),
             "uma mensagem bem longa que com certeza nao cabe em uma linha so".to_string(),
         ]),
+        ..PendingQueues::default()
     };
 
     // Width 30 → cap width 9 → text width 30 − (9 + 5) = 16 display columns
@@ -252,6 +253,7 @@ fn pending_queue_layout_truncation_never_splits_wide_graphemes() {
     let queues = PendingQueues {
         next_loop: VecDeque::new(),
         next_request: VecDeque::from(["日本語テキスト日本語テキスト日本".to_string()]),
+        ..PendingQueues::default()
     };
     let rows = App::pending_queue_layout(&queues, 30);
     let line = match &rows[1] {
@@ -270,8 +272,9 @@ fn pending_queue_layout_keep_empty_messages_visible() {
     use std::collections::VecDeque;
 
     let queues = PendingQueues {
-        next_loop: VecDeque::from([String::new()]),
+        next_loop: VecDeque::from([String::new().into()]),
         next_request: VecDeque::new(),
+        ..PendingQueues::default()
     };
     let rows = App::pending_queue_layout(&queues, 40);
     // The empty message owns its top pad, its single (blank) text row and

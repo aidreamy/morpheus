@@ -79,9 +79,38 @@ impl App {
         self.primary_harness_choices = None;
         self.dialog.replace(DialogType::AgentConfigList {
             title: "Primary harness model".into(),
+            subtitle: None,
             options,
             current,
             search: true,
+            filter,
+        });
+    }
+
+    pub(in crate::app) fn open_issues_setting(
+        &mut self,
+        setting: morpheus::github::issues::routing::Setting,
+    ) {
+        use morpheus::github::issues::routing::Setting;
+        let routing = &self.setup.github.delegation;
+        let choices = setting.choices(routing);
+        let current = choices
+            .iter()
+            .position(|choice| *choice == setting.current(routing));
+        let options = choices
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| (index.to_string(), choice.label()))
+            .collect();
+        self.issues_setting_choices = Some(choices);
+        let mut filter = FilterState::new();
+        filter.selected = current.unwrap_or_default();
+        self.dialog.show(DialogType::AgentConfigList {
+            title: setting.title().into(),
+            subtitle: (setting == Setting::Destination).then(|| "Main agent queues if busy".into()),
+            options,
+            current: current.map(|index| index.to_string()).unwrap_or_default(),
+            search: matches!(setting, Setting::Harness),
             filter,
         });
     }
@@ -118,6 +147,7 @@ impl App {
         filter.selected = current;
         self.dialog.replace(DialogType::AgentConfigList {
             title: "Primary harness".into(),
+            subtitle: None,
             options,
             current: current.to_string(),
             search: true,
@@ -199,6 +229,7 @@ impl App {
         self.confidence_edit = None;
         self.dialog.replace(DialogType::AgentConfigList {
             title: "Manager scope (Space selects, Enter applies)".into(),
+            subtitle: None,
             options,
             current: String::new(),
             search: true,
@@ -327,6 +358,7 @@ impl App {
         self.agent_config_edit = Some((self.agents_pane_epoch, pane, agent, option.id.clone()));
         self.dialog.replace(DialogType::AgentConfigList {
             title: Self::option_title(option),
+            subtitle: None,
             options: option
                 .values
                 .iter()
@@ -422,6 +454,7 @@ impl App {
                 self.confidence_edit = None;
                 self.manager_scope_edit = None;
                 self.primary_harness_choices = None;
+                self.issues_setting_choices = None;
                 self.primary_config_edit = None;
                 self.dialog.pop();
                 true
@@ -486,6 +519,23 @@ impl App {
                 self.apply_manager_scope();
             } else {
                 self.toggle_scope_worker();
+            }
+            return;
+        }
+        if let Some(choices) = &self.issues_setting_choices {
+            let Some(choice) = selection
+                .as_deref()
+                .and_then(|index| index.parse::<usize>().ok())
+                .and_then(|index| choices.get(index))
+                .cloned()
+            else {
+                return;
+            };
+            let previous = self.setup.github.clone();
+            choice.apply(&mut self.setup.github.delegation);
+            if self.save_github_settings(previous, "Issues settings saved.") {
+                self.dialog.pop();
+                self.issues_setting_choices = None;
             }
             return;
         }

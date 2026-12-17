@@ -311,6 +311,7 @@ impl App {
             // raising the shared stop signal for it would stop a dead loop.
             if key.code == KeyCode::Esc
                 && self.state.status == crate::types::SessionStatus::Working
+                && !self.primary_turn_is_offscreen()
                 && !self.modal_box_open()
                 // Only the Session screen owns the "Esc interrupts the
                 // running agent" gesture. Overlay routers (settings, tools,
@@ -877,13 +878,13 @@ impl App {
                 }
                 match key.code {
                     KeyCode::Up => {
-                        if self.state.status == crate::types::SessionStatus::Idle {
+                        if self.session_navigation_status() == crate::types::SessionStatus::Idle {
                             self.sidebar.select_prev(self.state.session_summaries.len());
                         }
                         return Ok(false);
                     }
                     KeyCode::Down => {
-                        if self.state.status == crate::types::SessionStatus::Idle {
+                        if self.session_navigation_status() == crate::types::SessionStatus::Idle {
                             self.sidebar.select_next(self.state.session_summaries.len());
                         }
                         return Ok(false);
@@ -914,7 +915,8 @@ impl App {
                         .handle_key(key.code, &self.state.session_summaries)
                     {
                         SessionsAction::SwitchTo(session_id) => {
-                            if self.state.status != crate::types::SessionStatus::Idle {
+                            if self.session_navigation_status() != crate::types::SessionStatus::Idle
+                            {
                                 use crate::ui::toast::{ToastOptions, ToastVariant};
                                 self.toast_state.show(ToastOptions {
                                     title: Some("Switch session".into()),
@@ -1072,6 +1074,9 @@ impl App {
                             }
                             Some(crate::routes::settings::SettingsAction::OpenGitHubAccount) => {
                                 self.open_github_account();
+                            }
+                            Some(crate::routes::settings::SettingsAction::OpenIssuesSetting(setting)) => {
+                                self.open_issues_setting(setting);
                             }
                             Some(crate::routes::settings::SettingsAction::ToggleGitHubApproval) => {
                                 self.toggle_github_approval();
@@ -1878,6 +1883,7 @@ impl App {
                         return Ok(false);
                     } else if matches!(self.mode(), AppMode::Session)
                         && self.state.status == crate::types::SessionStatus::Working
+                        && !self.primary_turn_is_offscreen()
                     {
                         // ONLY `Working` - same contract as the Cancel arm
                         // below: `Retry` is a terminal state (the harness
@@ -1940,6 +1946,7 @@ impl App {
                         return Ok(false);
                     } else if matches!(self.mode(), AppMode::Session)
                         && self.state.status == crate::types::SessionStatus::Working
+                        && !self.primary_turn_is_offscreen()
                     {
                         // ONLY `Working`: a live loop owns Esc here.
                         // `SessionStatus::Retry` is deliberately excluded -
@@ -1963,7 +1970,6 @@ impl App {
                         }
                         self.queued_input.clear();
                         self.next_request_in_flight = false;
-                        self.queue_actions_deferred_start = false;
                         self.edit_requeue_hint = None;
                         self.edit_hold_queue = None;
                         self.hovered_queue_row = None;
@@ -1985,7 +1991,13 @@ impl App {
                         // would strand the user.
                         self.pending_delete = None;
                         self.dialog.show(DialogType::Confirm {
-                            message: "Quit morpheus?".into(),
+                            message: if self.state.status == crate::types::SessionStatus::Working
+                                && self.primary_turn_is_offscreen()
+                            {
+                                "A background session is running. Quit Morpheus?".into()
+                            } else {
+                                "Quit morpheus?".into()
+                            },
                         });
                         if let Some(d) = self.dialog.current_mut() {
                             d.selected = 1;

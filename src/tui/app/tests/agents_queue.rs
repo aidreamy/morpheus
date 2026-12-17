@@ -40,7 +40,11 @@ fn queued(app: &App, pane: usize) -> (Vec<String>, Vec<String>) {
     let pane = &app.agents_split.as_ref().unwrap().panes[pane];
     (
         pane.queued.next_request.iter().cloned().collect(),
-        pane.queued.next_loop.iter().cloned().collect(),
+        pane.queued
+            .next_loop
+            .iter()
+            .map(|turn| turn.preview().to_owned())
+            .collect(),
     )
 }
 

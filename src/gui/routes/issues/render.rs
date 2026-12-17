@@ -533,7 +533,10 @@ impl Issues {
                             }),
                     );
                     if self.can_review() {
-                        body = body.child(message(theme, "The main chat model checks the report. Sent reports are saved in the session’s model context, which is included in transcript exports."));
+                        body = body.child(message(
+                            theme,
+                            format!("Destination · {}", self.settings.delegation.summary()),
+                        ));
                     }
                 }
                 body
@@ -612,10 +615,18 @@ impl Issues {
             }
             Page::Review(_, review) => match review {
                 Review::Checking => card(theme).child(title("Checking GitHub report…")),
+                Review::Sending | Review::Dispatching(..) => {
+                    card(theme).child(title("Verifying report for delivery…"))
+                }
                 Review::Failed(error) => card(theme)
                     .child(title("Could not send report"))
-                    .child(prose(error.clone())),
-                Review::Checked(checked) => self.review_detail(&checked.1, theme, cx),
+                    .child(prose(error.clone()))
+                    .child(controls().child(activate(
+                        cx,
+                        button(theme, "review-routing-settings", "Routing"),
+                        |_, cx| cx.emit(Navigate::Settings),
+                    ))),
+                Review::Checked(checked) => self.review_detail(&checked.1, &checked.0, theme, cx),
             },
         }
     }
@@ -630,6 +641,12 @@ impl Issues {
         let entry = report.inbox_entry();
         let mut body = card(theme)
             .child(title(entry.headline))
+            .when(can_review, |body| {
+                body.child(message(
+                    theme,
+                    format!("Destination · {}", self.settings.delegation.summary()),
+                ))
+            })
             .child(
                 controls()
                     .child(message(theme, entry.source))
@@ -680,7 +697,12 @@ impl Issues {
                         ))
                     })
                     .when(can_review, |bar| {
-                        bar.child(
+                        bar.child(activate(
+                            cx,
+                            button(theme, "report-routing-settings", "Routing"),
+                            |_, cx| cx.emit(Navigate::Settings),
+                        ))
+                        .child(
                             button(theme, "review-inbox-source", "Review & send").on_click(
                                 cx.listener(move |this, _, window, cx| {
                                     this.review(ReportSelection::Inbox(index), window, cx)
@@ -710,7 +732,13 @@ impl Issues {
         )))
     }
 
-    fn review_detail(&self, checked: &CheckedReport, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn review_detail(
+        &self,
+        checked: &CheckedReport,
+        destination: &super::GitHubTurnTarget,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let assessment = checked.review.assessment();
         let report = &checked.report;
         let repository = report.repository();
@@ -745,6 +773,16 @@ impl Issues {
             .join(", ");
         let mut body = card(theme)
             .child(title("GitHub report review"))
+            .child(message(
+                theme,
+                format!("Destination · {}", destination.label),
+            ))
+            .when(destination.is_main_agent(), |body| {
+                body.child(message(
+                    theme,
+                    morpheus::github::issues::routing::MAIN_AGENT_QUEUE_HINT,
+                ))
+            })
             .child(prose(status).text_color(if needs_approval {
                 theme.warning
             } else {

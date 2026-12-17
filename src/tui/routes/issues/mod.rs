@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use morpheus::github::dashboard::{Metric, RowAction};
+use morpheus::github::issues::VerifiedReport;
 pub use morpheus::github::issues::{GITHUB_TOKEN_KEY, ReportHandoff};
 use morpheus::github::{
     GitHubObserver, GitHubReport, ReportAssessment,
@@ -66,6 +67,7 @@ pub enum Action {
     OpenGitHub(usize),
     SendToAgent(usize),
     ApproveReport,
+    OpenRoutingSettings,
     CopySourceIdentities,
     Prepare,
     SaveRule,
@@ -97,6 +99,8 @@ pub struct IssuesView {
     panel_window: (usize, usize),
     draft: Option<String>,
     editor: Option<Box<PromptView>>,
+    destination: String,
+    review_destination: Option<(String, bool)>,
 }
 
 struct Overlay {
@@ -120,20 +124,22 @@ enum DetailPage {
     Review(ReviewPage),
 }
 
-struct ReviewJob {
-    result: oneshot::Receiver<Result<CheckedReport, Problem>>,
+struct ReviewJob<T, E> {
+    result: oneshot::Receiver<Result<T, E>>,
     task: JoinHandle<()>,
     spinner: SpinnerState,
 }
 
-impl Drop for ReviewJob {
+impl<T, E> Drop for ReviewJob<T, E> {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
 enum ReviewPage {
-    Checking(ReviewJob),
+    Checking(ReviewJob<CheckedReport, Problem>),
+    Sending(ReviewJob<VerifiedReport, String>),
+    DeliveryFailed(String),
     Checked(Box<CheckedReport>),
     Failed(Problem),
 }
@@ -243,6 +249,15 @@ impl IssuesView {
                 }
             }
         }
+        if let Some(Overlay {
+            page: DetailPage::Review(ReviewPage::Sending(job)),
+            ..
+        }) = &mut self.overlay
+        {
+            for _ in 0..animation_ticks {
+                job.spinner.advance();
+            }
+        }
         let Some(job) = self.job.as_mut() else { return };
         let mut catalog_changed = false;
         if let Some(initial) = job.initial.as_mut() {
@@ -315,7 +330,9 @@ impl IssuesView {
     pub fn is_checking_report(&self) -> bool {
         matches!(
             self.overlay.as_ref().map(|overlay| &overlay.page),
-            Some(DetailPage::Review(ReviewPage::Checking(_)))
+            Some(DetailPage::Review(
+                ReviewPage::Checking(_) | ReviewPage::Sending(_)
+            ))
         )
     }
 
@@ -337,7 +354,7 @@ impl IssuesView {
         index: usize,
         cwd: PathBuf,
         settings: &morpheus::setup::GitHubSettings,
-        observer: GitHubObserver,
+        observer: Option<GitHubObserver>,
         handle: &Handle,
     ) -> bool {
         let target = RefreshTarget {
@@ -375,8 +392,8 @@ impl IssuesView {
         let (tx, result) = oneshot::channel();
         let task = handle.spawn(async move {
             let checked = match report {
-                Some(report) => source.review_draft(&observer, report, draft).await,
-                None => source.review(&observer).await,
+                Some(report) => source.review_draft(observer.as_ref(), report, draft).await,
+                None => source.review(observer.as_ref()).await,
             };
             let _ = tx.send(checked);
         });
@@ -392,6 +409,44 @@ impl IssuesView {
         self.job.is_none()
             && self.source_links_enabled()
             && self.loaded.as_ref().is_some_and(Loaded::can_send_report)
+    }
+
+    pub fn set_destination(&mut self, destination: String) {
+        self.destination = destination;
+        self.review_destination = None;
+    }
+
+    pub fn set_review_destination(&mut self, label: String, is_main_agent: bool) {
+        self.review_destination = Some((label, is_main_agent));
+    }
+
+    pub fn fail_delivery(&mut self, message: String) {
+        self.set_page(DetailPage::Review(ReviewPage::DeliveryFailed(message)));
+    }
+
+    pub fn verify_delivery(&mut self, report: ReportHandoff, cwd: PathBuf, handle: &Handle) {
+        let (tx, result) = oneshot::channel();
+        let task = handle.spawn(async move {
+            let _ = tx.send(report.verify_for(&cwd).await);
+        });
+        self.set_page(DetailPage::Review(ReviewPage::Sending(ReviewJob {
+            result,
+            task,
+            spinner: SpinnerState::new(),
+        })));
+    }
+
+    pub fn poll_delivery(&mut self) -> Option<Result<VerifiedReport, String>> {
+        let DetailPage::Review(ReviewPage::Sending(job)) = &mut self.overlay.as_mut()?.page else {
+            return None;
+        };
+        match job.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some(Err("Report verification interrupted. Try again.".into()))
+            }
+        }
     }
 
     pub fn take_delegation(&mut self, human_approved: bool) -> Option<ReportHandoff> {
@@ -843,7 +898,11 @@ impl IssuesView {
                     self.detail_box.cancel_selection();
                 }
             }
-            Action::Refresh | Action::Back | Action::SendToAgent(_) | Action::ApproveReport => {}
+            Action::Refresh
+            | Action::Back
+            | Action::SendToAgent(_)
+            | Action::ApproveReport
+            | Action::OpenRoutingSettings => {}
         }
     }
 

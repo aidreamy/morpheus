@@ -116,7 +116,6 @@ impl App {
             // delete and the harness's `Stopped` event.
             self.queued_input.clear();
             self.next_request_in_flight = false;
-            self.queue_actions_deferred_start = false;
             self.hovered_queue_row = None;
             // Clear the owner record (TUI-B): a dangling id would let
             // `pump_queued_messages` and `UserMessageInjected` act for a
@@ -483,10 +482,14 @@ mod tests {
         let mut app = app_with_running_loop_on("loop-owner");
         app.state
             .add_empty_session("bystander".into(), "t".into(), 0);
-        app.queue_actions_deferred_start = true;
+        app.state
+            .pending_queues
+            .entry("loop-owner".into())
+            .or_default()
+            .resume_when_idle = true;
         app.delete_session("bystander");
         // Unrelated delete must not touch the running loop's deferred start.
-        assert!(app.queue_actions_deferred_start);
+        assert!(app.state.pending_queues["loop-owner"].resume_when_idle);
         assert_eq!(app.active_loop_session_id.as_deref(), Some("loop-owner"));
     }
 

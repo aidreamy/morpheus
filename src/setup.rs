@@ -158,6 +158,7 @@ pub struct GitHubSettings {
     pub repository: String,
     pub approval_mode: GitHubApprovalMode,
     pub allowlist: Vec<crate::github::GitHubIdentity>,
+    pub delegation: crate::github::issues::Routing,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -6,9 +6,46 @@ use lru::LruCache;
 use crate::routes::session::right_panel::types::RightPanelState;
 use crate::session::store::SessionSummary;
 use crate::types::{Session, SessionStatus};
+use morpheus::github::issues::MainAgentReport;
 use morpheus::harness::Mode;
 
 const SESSION_CACHE_SIZE: usize = 10;
+
+#[derive(Debug, Clone)]
+pub enum PendingTurn {
+    Prompt(String),
+    Issue {
+        title: String,
+        report: Box<MainAgentReport>,
+    },
+}
+
+impl PendingTurn {
+    pub fn preview(&self) -> &str {
+        match self {
+            Self::Prompt(text) | Self::Issue { title: text, .. } => text,
+        }
+    }
+
+    pub fn into_preview(self) -> String {
+        match self {
+            Self::Prompt(text) | Self::Issue { title: text, .. } => text,
+        }
+    }
+}
+
+impl From<String> for PendingTurn {
+    fn from(text: String) -> Self {
+        Self::Prompt(text)
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for PendingTurn {
+    fn from(text: &str) -> Self {
+        Self::Prompt(text.into())
+    }
+}
 
 /// In-memory pending user messages for one session, waiting to be delivered.
 ///
@@ -24,7 +61,10 @@ pub struct PendingQueues {
     /// FIFO of messages for the next request of the running loop.
     pub next_request: VecDeque<String>,
     /// FIFO of messages for the next agent loop.
-    pub next_loop: VecDeque<String>,
+    pub next_loop: VecDeque<PendingTurn>,
+    /// Resume waiting turns when this session is in view and the primary
+    /// slot is idle. Each session keeps its own deferred start.
+    pub resume_when_idle: bool,
 }
 
 impl PendingQueues {
@@ -44,6 +84,7 @@ impl PendingQueues {
     pub fn clear(&mut self) {
         self.next_request.clear();
         self.next_loop.clear();
+        self.resume_when_idle = false;
     }
 }
 

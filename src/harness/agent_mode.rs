@@ -69,6 +69,26 @@ pub fn map_mode_to_agent(mode: Mode, modes: &[AgentSessionMode]) -> Option<Strin
         .map(|agent_mode| agent_mode.id.clone())
 }
 
+/// An approved Ask report can only run in a mode the pane explicitly exposes.
+/// A description containing words like "read" can still describe a write mode.
+pub fn require_ask_mode(modes: &[AgentSessionMode]) -> Result<String, String> {
+    let is_ask = |value: &str| {
+        matches!(
+            value
+                .trim()
+                .to_ascii_lowercase()
+                .replace(['-', ' '], "_")
+                .as_str(),
+            "ask" | "ask_mode" | "plan" | "plan_mode" | "read_only" | "readonly"
+        )
+    };
+    modes
+        .iter()
+        .find(|mode| is_ask(&mode.id) || is_ask(&mode.name))
+        .map(|mode| mode.id.clone())
+        .ok_or_else(|| "This agent does not expose an Ask, Plan, or read-only mode.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +99,17 @@ mod tests {
             name: name.to_string(),
             description: None,
         }
+    }
+
+    #[test]
+    fn issue_ask_mode_requires_an_explicit_read_only_mode() {
+        let mut build = mode("build", "Build");
+        build.description = Some("Read and write files.".into());
+        assert!(require_ask_mode(std::slice::from_ref(&build)).is_err());
+        assert_eq!(
+            require_ask_mode(&[build, mode("plan", "Plan mode")]).as_deref(),
+            Ok("plan")
+        );
     }
 
     #[test]

@@ -220,6 +220,27 @@ impl Category {
                             "Require approval for every GitHub report. Turn off to use the allowlist.",
                             Control::GitHubApproval,
                         ),
+                        Setting::new(
+                            "Issues destination",
+                            "Where to send reports from /issues.",
+                            Edit(Editor::Issues(
+                                morpheus::github::issues::routing::Setting::Destination,
+                            )),
+                        ),
+                        Setting::new(
+                            "Issues harness",
+                            "Choose a harness for new work or filter available panes.",
+                            Edit(Editor::Issues(
+                                morpheus::github::issues::routing::Setting::Harness,
+                            )),
+                        ),
+                        Setting::new(
+                            "Issues mode",
+                            "Permission mode for new issue sessions and panes.",
+                            Edit(Editor::Issues(
+                                morpheus::github::issues::routing::Setting::Mode,
+                            )),
+                        ),
                         Setting::toggle(
                             "OpenCode native transport",
                             "Use OpenCode’s native server. Turn off to use ACP. Applies on next launch.",

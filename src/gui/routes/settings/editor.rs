@@ -1,6 +1,9 @@
 use morpheus::{
     ModelEntry,
-    github::{issues, oauth},
+    github::{
+        issues::{self, routing},
+        oauth,
+    },
     mcp::build_mcp_entry,
     providers::provider_env_var_name,
     setup::{
@@ -25,6 +28,7 @@ pub(super) enum Editor {
     SkillDirs,
     GitHubRepository,
     GitHubAccount,
+    Issues(routing::Setting),
     #[cfg(feature = "onnx")]
     DecisionModel,
     #[cfg(feature = "onnx")]
@@ -65,6 +69,7 @@ impl Field {
 #[derive(Clone)]
 pub(super) enum Choice {
     Model(ModelEntry),
+    Issues(routing::Choice, String),
     #[cfg(feature = "onnx")]
     Decision(morpheus::setup::DecisionModel),
     #[cfg(feature = "speak")]
@@ -75,6 +80,7 @@ impl Choice {
     pub(super) fn label(&self) -> &str {
         match self {
             Self::Model(entry) => &entry.model,
+            Self::Issues(_, label) => label,
             #[cfg(feature = "onnx")]
             Self::Decision(model) => model.display_name(),
             #[cfg(feature = "speak")]
@@ -85,6 +91,7 @@ impl Choice {
     pub(super) fn detail(&self) -> String {
         match self {
             Self::Model(entry) => entry.provider.clone(),
+            Self::Issues(choice, _) => choice.description().into(),
             #[cfg(feature = "onnx")]
             Self::Decision(model) => model.kind_name().to_owned(),
             #[cfg(feature = "speak")]
@@ -138,6 +145,7 @@ impl Editor {
             Self::EditorCommand if setup.editor.is_empty() => "Add",
             Self::GitHubRepository if setup.github.repository.is_empty() => "Add",
             Self::SkillDirs if setup.skills.dirs.is_empty() => "Add",
+            Self::Issues(_) => "Change",
             Self::GitHubAccount => match github_account {
                 Some(true) => "Edit",
                 Some(false) => "Add",
@@ -155,6 +163,7 @@ impl Editor {
             Self::EditorCommand => setup.editor.clone(),
             Self::GitHubRepository if setup.github.repository.is_empty() => "Project origin".into(),
             Self::GitHubRepository => setup.github.repository.clone(),
+            Self::Issues(setting) => setting.current(&setup.github.delegation).label(),
             Self::GitHubAccount if oauth::sign_in_available() => {
                 "GitHub sign-in or access token".into()
             }
@@ -183,6 +192,7 @@ impl Editor {
             Self::SkillDirs => "Skill directories".into(),
             Self::GitHubRepository => "GitHub repository".into(),
             Self::GitHubAccount => "GitHub account".into(),
+            Self::Issues(setting) => setting.title().into(),
             #[cfg(feature = "onnx")]
             Self::DecisionModel => "Decision model".into(),
             #[cfg(feature = "onnx")]
@@ -205,6 +215,9 @@ impl Editor {
 
     pub(super) fn is_current(self, choice: &Choice, setup: &Setup) -> bool {
         match (self, choice) {
+            (Self::Issues(setting), Choice::Issues(choice, _)) => {
+                setting.current(&setup.github.delegation) == *choice
+            }
             (Self::Record(Collection::Models, Some(index)), Choice::Model(entry)) => setup
                 .routing
                 .summarization_models
@@ -246,6 +259,19 @@ impl Editor {
                 &setup.github.repository,
             )],
             Self::GitHubAccount => return EditBody::GitHubAccount,
+            Self::Issues(setting) => {
+                return EditBody::Picker {
+                    placeholder: "Search choices",
+                    choices: setting
+                        .choices(&setup.github.delegation)
+                        .into_iter()
+                        .map(|choice| {
+                            let label = choice.label();
+                            Choice::Issues(choice, label)
+                        })
+                        .collect(),
+                };
+            }
             Self::SkillDirs => vec![Field::new(
                 "Paths separated by colons",
                 "~/.skills",
@@ -410,6 +436,15 @@ impl Editor {
                     return Err("The repository changed in another view. Reopen the editor.".into());
                 }
                 setup.github.repository = issues::repository_override(value())?;
+            }
+            Self::Issues(_) => {
+                let Some(Choice::Issues(choice, _)) = choice else {
+                    return Err("Choose an Issues setting.".into());
+                };
+                if setup.github.delegation != previous.github.delegation {
+                    return Err("Issues settings changed. Reopen the chooser.".into());
+                }
+                choice.apply(&mut setup.github.delegation);
             }
             Self::GitHubAccount => unreachable!("the GitHub account editor uses the OS keyring"),
             Self::Record(Collection::GitHubAllowlist, _) => {

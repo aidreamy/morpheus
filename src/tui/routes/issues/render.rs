@@ -40,6 +40,8 @@ impl IssuesView {
             focus: self.focus,
             source_links: self.source_links_enabled(),
             can_send_report: self.can_send_report(),
+            destination: &self.destination,
+            review_destination: self.review_destination.as_ref(),
             hits: Vec::new(),
         };
         painter.header(header, theme, self.job.as_ref(), self.overlay.is_some());
@@ -216,6 +218,8 @@ struct Painter<'a> {
     focus: Option<Action>,
     source_links: bool,
     can_send_report: bool,
+    destination: &'a str,
+    review_destination: Option<&'a (String, bool)>,
     hits: Vec<(Rect, Action)>,
 }
 
@@ -1019,6 +1023,14 @@ impl Painter<'_> {
             }
             (DetailPage::Report, _) => {
                 if let Some(report) = report {
+                    if self.can_send_report {
+                        add_lines(
+                            &mut rows,
+                            &format!("Destination · {}", self.destination),
+                            width,
+                            muted,
+                        );
+                    }
                     self.report_lines(&mut rows, report, width, draft);
                     if self.source_links {
                         buttons.push(("GitHub", Action::OpenReportSource));
@@ -1028,6 +1040,7 @@ impl Painter<'_> {
                         buttons.push(("Reset draft", Action::ResetDraft));
                     }
                     if self.can_send_report {
+                        buttons.push(("Routing", Action::OpenRoutingSettings));
                         buttons.push((
                             "Review & send",
                             Action::SendToAgent(overlay.report.unwrap()),
@@ -1126,7 +1139,7 @@ impl Painter<'_> {
                     if self.can_send_report {
                         add_lines(
                             &mut rows,
-                            "The session model checks this report. Sending saves it in the session history.",
+                            &format!("Destination · {}", self.destination),
                             width,
                             muted,
                         );
@@ -1144,6 +1157,19 @@ impl Painter<'_> {
                     width,
                     text,
                 ),
+                ReviewPage::Sending(job) => add_lines(
+                    &mut rows,
+                    &format!(
+                        "{} Verifying report for delivery",
+                        job.spinner.current_char()
+                    ),
+                    width,
+                    text,
+                ),
+                ReviewPage::DeliveryFailed(error) => {
+                    add_lines(&mut rows, error, width, text);
+                    buttons.push(("Routing", Action::OpenRoutingSettings));
+                }
                 ReviewPage::Failed(problem) => {
                     add_lines(&mut rows, problem.title, width, text);
                     add_lines(&mut rows, problem.next_step, width, muted);
@@ -1182,6 +1208,22 @@ impl Painter<'_> {
                         }
                     };
                     add_lines(&mut rows, status, width, ink(self.palette.metrics[0]));
+                    if let Some((destination, is_main_agent)) = self.review_destination {
+                        add_lines(
+                            &mut rows,
+                            &format!("Destination · {destination}"),
+                            width,
+                            muted,
+                        );
+                        if *is_main_agent {
+                            add_lines(
+                                &mut rows,
+                                morpheus::github::issues::routing::MAIN_AGENT_QUEUE_HINT,
+                                width,
+                                muted,
+                            );
+                        }
+                    }
                     let repository = checked.report.repository();
                     add_lines(
                         &mut rows,

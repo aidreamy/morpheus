@@ -100,6 +100,10 @@ The **Integrations** category contains the GitHub fields used by `/issues`:
   GitHub report to the agent. Turn it off to use the allowlist.
 - **GitHub identities** - typed allowlist of trusted GitHub accounts. Each
   name is validated before it is saved.
+- **Issues destination** - send to the main agent in this chat, a new
+  background tab, or an idle or new agent pane in this chat.
+- **Issues harness** and **Issues mode** - choose how new work runs. The harness
+  setting also filters available panes.
 
 Optional fields show **Add** or **Edit** according to whether a value is
 already saved.
@@ -127,11 +131,16 @@ Collection, credentials, history and checkout validation are shared with the
 terminal dashboard; see [Issues dashboard](tui.md#issues-dashboard) for the
 cards and counts.
 
-Before a report is sent to the main agent, the desktop reviews it against the
-configured GitHub approval policy and revalidates the report, checkout and
-session. Sent evidence stays under a separate guard in agent and
-summarization prompts. Settings changes, OAuth cancellation, checkout changes
-and history states are handled by the same rules as the terminal.
+The report shows the configured destination before sending. Review shows the
+resolved chat or pane and applies the GitHub approval policy. A new background
+session appears as a tab while the current tab stays selected. When you send
+to a pane, Morpheus opens that pane so you can see the turn and respond to its
+requests.
+
+If the main agent is busy, the report appears under **Queued** as a new turn.
+Use **Actions → Remove** to cancel it while it waits. If a turn fails and
+pauses the queue, choose **Run queue** to resume. The report keeps the mode
+shown at review and is verified when its turn starts.
 
 ## Agent panes and drag-and-drop layout
 

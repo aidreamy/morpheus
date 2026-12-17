@@ -620,22 +620,46 @@ impl Desktop {
             }
             match event {
                 Navigate::Settings => desktop.open_page(Page::Integrations, window, cx),
-                Navigate::Send { human_approved } => {
-                    if desktop.dialog.is_some() || desktop.menu.is_open() {
-                        view.update(cx, |issues, cx| {
-                            issues.fail_review(
-                                "Close the open dialog and start report review again.",
-                                cx,
-                            )
-                        });
-                        return;
-                    }
+                Navigate::Send => {
                     let chat = desktop.chats[desktop.active].clone();
-                    if view.update(cx, |issues, cx| {
-                        issues.dispatch_review(&chat, *human_approved, cx)
-                    }) {
-                        desktop.close_route(window, cx);
-                        chat.update(cx, |chat, cx| chat.focus_agent_slot(0, window, cx));
+                    let Some(destination) =
+                        view.update(cx, |issues, cx| issues.dispatch_review(&chat, cx))
+                    else {
+                        return;
+                    };
+                    use crate::routes::session::GitHubDispatch;
+                    desktop.close_route(window, cx);
+                    match destination {
+                        GitHubDispatch::Main { queued } => {
+                            chat.update(cx, |chat, cx| chat.focus_agent_slot(0, window, cx));
+                            if queued {
+                                desktop.toast_active(
+                                    Toast::new(
+                                        "Queued as a new turn for the main agent.",
+                                        ToastVariant::Info,
+                                    )
+                                    .title("Issues"),
+                                    cx,
+                                );
+                            }
+                        }
+                        GitHubDispatch::Pane(pane) => {
+                            chat.update(cx, |chat, cx| chat.focus_issue_pane(pane, window, cx))
+                        }
+                        GitHubDispatch::Background(background) => {
+                            let title = background.read(cx).title().to_owned();
+                            desktop.add_chat(background, cx);
+                            desktop.refresh_sidebar(true, cx);
+                            desktop.toast_active(
+                                Toast::new(
+                                    format!("Started “{title}” in a new tab."),
+                                    ToastVariant::Info,
+                                )
+                                .title("Issues"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
                     }
                 }
             }

@@ -206,24 +206,39 @@ Save with `Ctrl+S` or cancel the current edit with `Esc`. Use **Reset draft** to
 restore the initial draft. Choose **Review & send** to check it. You can also
 send the original report from a metric's source view.
 
-Sending requires a live snapshot for the session's GitHub checkout and an idle
-**Ask** or **Build** session with a model that supports native tool calls.
-Morpheus fetches the selected report again and checks it in a separate observation
-turn before forwarding it to the session agent. Sent reports become part of the
-session history and follow its model and summarization routes.
+**Settings → Integrations → Issues destination** controls where the report
+goes. **Routing** on the report opens that setting.
 
-The [GitHub approval policy](setup.md#github) determines whether a clean
-report proceeds directly. Suspicious content, an unavailable verdict and
-missing approval for any source require confirmation. Explicit prompt
-injection blocks delivery in both modes.
+| Destination | Where to follow the work |
+| --- | --- |
+| Main agent in this chat | The main chat. If busy, the report joins its next-turn queue. |
+| New background session | A separate entry in the session list. Your current chat stays selected. |
+| Idle agent pane in this chat | An idle pane in this chat’s Agents view, using its own harness and mode. |
+| New agent pane in this chat | A fresh pane in this chat’s Agents view. |
 
-The confirmation shows the report content and the source chain in order.
-**Copy source IDs** copies the verified identities for use in Settings.
-Choose **Approve and send** to continue with the content shown, or **Back**
-to cancel. If access or the report changes before sending, review it again.
-The agent receives the report as evidence and applies its normal
-tool permissions. **Ask** investigates and reports findings. **Build** can
-make and test a local fix when warranted. Refresh updates the inbox and metrics.
+**Issues harness** selects the harness for new work or filters eligible
+panes. **Issues mode** appears for the two destinations that create new work.
+The terminal runs one primary turn at a time across its sessions. Agent panes
+can run while a primary turn is active.
+
+Click a queued report above the prompt to remove it. If a prior turn failed
+and paused the queue, click the report and choose **Run queue** to resume.
+The report keeps the mode shown at review and is verified when its turn starts.
+If you switch away while a terminal session has queued turns, they can resume
+when you return to that session.
+
+Reports require a live source from the current GitHub checkout. **Always ask**
+opens a confirmation with the report, the destination, and the source chain.
+**Ask unless allowlisted** also checks the report with the configured model
+before automatic delivery. Suspicious content, an unavailable verdict, and
+unapproved sources require confirmation. An explicit injection verdict
+blocks automatic-policy delivery.
+
+Use **Copy source IDs** to copy verified identities for Settings. Choose
+**Approve and send** to continue with the content shown. Morpheus verifies
+the report and destination checkout before starting the turn. The agent
+receives the report as evidence and applies the tool permissions of its mode,
+including **Yolo** when selected.
 
 ### Development mock
 

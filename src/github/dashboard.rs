@@ -181,6 +181,7 @@ pub struct Row {
 
 #[derive(Debug)]
 pub enum RowAction {
+    None,
     Rule(Arc<Practice>),
     Draft { label: &'static str, text: String },
 }
@@ -340,7 +341,11 @@ fn practices(
             ),
             impact: practice.impact.clone(),
             evidence,
-            action: RowAction::Rule(Arc::clone(practice)),
+            action: if practice.has_rule() {
+                RowAction::Rule(Arc::clone(practice))
+            } else {
+                RowAction::None
+            },
         });
     }
     rows.sort_by_key(|row| (std::cmp::Reverse(row.evidence.len()), row.title.clone()));
@@ -682,6 +687,32 @@ fn quantity(n: usize, singular: &str, plural: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detection_only_practice_counts_matches_and_shows_sources() {
+        let catalog = PracticeCatalog::from_toml(
+            r#"
+[[practices]]
+id = "unbounded-work"
+title = "Unbounded work"
+phrases = ["without a limit"]
+"#,
+        )
+        .unwrap();
+        let report = crate::github::client::tests::sample_report();
+        let reports = [ReportProse {
+            report: &report,
+            lines: vec![
+                Cow::Borrowed("Retries without a limit"),
+                Cow::Borrowed("Loops without a limit"),
+            ],
+        }];
+        let mut observations = Vec::new();
+        let panel = practices(&reports, Utc::now(), &mut observations, &catalog);
+        assert_eq!(panel.series, [("Unbounded work".into(), 2)]);
+        assert_eq!(panel.rows[0].evidence.len(), 2);
+        assert!(matches!(panel.rows[0].action, RowAction::None));
+    }
 
     #[test]
     fn empty_expected_field_does_not_borrow_another_sections_contents() {

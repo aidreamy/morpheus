@@ -70,11 +70,17 @@ fn cached_practice_counts_follow_the_current_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let store = HistoryStore::new(dir.path());
     let repo = Repository::from_slug("acme/project").unwrap();
-    let catalog = |phrase| {
-        let bytes = serde_json::to_vec(&serde_json::json!({"practices": [{
-            "id": "errors", "title": "Project errors", "phrases": [phrase], "guidance": "Show the cause."
-        }]})).unwrap();
-        PracticeCatalog::from_json(&bytes).unwrap()
+    let catalog = |phrase: &str| {
+        PracticeCatalog::from_toml(&format!(
+            r#"
+[[practices]]
+id = "errors"
+title = "Project errors"
+phrases = [{phrase:?}]
+guidance = "Show the cause."
+"#
+        ))
+        .unwrap()
     };
     let now = time("2026-02-05T00:00:00Z");
     let sample = Dashboard::from_reports(

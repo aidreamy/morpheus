@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The verified GitHub account satisfies its own approval checks automatically.
   [Sending a report to the agent](docs/usage/tui.md#sending-a-report-to-the-agent)
 
+- Configure recurring practices in `.morpheus/practice-catalog.toml`. Rule
+  preview text is optional.
+  [Recurring practices](docs/usage/issue-practices.md)
+
 - `/issues` can sign in through a GitHub App using Device Flow. Open
   **GitHub account** in Settings → Integrations to paste an access token or
   use the same **Login** button as the providers.

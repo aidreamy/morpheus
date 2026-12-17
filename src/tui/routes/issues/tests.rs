@@ -35,9 +35,16 @@ fn fixture() -> IssuesView {
                 },
                 observations: Vec::new(),
                 inbox: None,
-                practice_catalog: PracticeCatalog::from_json(br#"{
-                    "practices": [{"id":"fixture", "title":"Fixture", "phrases":["fixture"], "guidance":"Verify the fixture."}]
-                }"#).unwrap(),
+                practice_catalog: PracticeCatalog::from_toml(
+                    r#"
+                    [[practices]]
+                    id = "fixture"
+                    title = "Fixture"
+                    phrases = ["fixture"]
+                    guidance = "Verify the fixture."
+                "#,
+                )
+                .unwrap(),
                 panels: std::array::from_fn(|index| Panel {
                     title_count: "1 finding".into(),
                     series: if index == 3 {
@@ -851,12 +858,37 @@ fn changing_the_practice_catalog_invalidates_old_findings_during_refresh() {
     );
     view.tick(0);
     let screen = draw(&mut view, 120, 38);
-    assert!(screen.contains("Add .morpheus-issues.json"));
+    assert!(screen.contains("Add .morpheus/practice-catalog.toml"));
     assert!(
         !view
             .hits
             .iter()
             .any(|(_, action)| matches!(action, Action::PrepareRow(0, _)))
+    );
+}
+
+#[test]
+fn detection_only_practice_opens_sources_without_offering_a_rule() {
+    let mut view = fixture();
+    let loaded = view.loaded.as_mut().unwrap();
+    loaded.rule_root = Some(std::path::PathBuf::from("/fixture"));
+    loaded.snapshot.panels[Metric::Practices as usize].rows[0].action = RowAction::None;
+    draw(&mut view, 128, 40);
+    assert!(
+        !view
+            .hits
+            .iter()
+            .any(|(_, action)| *action == Action::PrepareRow(0, 0))
+    );
+
+    click(&mut view, Action::Detail(0, 0));
+    let detail = draw(&mut view, 128, 40);
+    assert!(detail.contains("Issue #7"));
+    assert!(
+        !view
+            .hits
+            .iter()
+            .any(|(_, action)| *action == Action::Prepare)
     );
 }
 

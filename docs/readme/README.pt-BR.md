@@ -63,7 +63,7 @@ export MORPHEUS_VARIANT=slim-speak
 curl -fsSL https://raw.githubusercontent.com/aidreamy/morpheus/main/download.sh | bash
 ```
 
-O arquivo inclui um binário extra `morpheus-ttsd`, que o app executa como processo irmão; mantenha-o no mesmo diretório que `morpheus`. No Linux, a reprodução precisa de um dos seguintes: `paplay`, `pw-play`, `aplay`, `play` ou `ffplay`; no macOS, usa o `afplay` integrado.
+O arquivo inclui um binário extra `morpheus-ttsd`, que o app executa como processo irmão; mantenha-o no mesmo diretório que `morpheus`. A reprodução usa direto o dispositivo de saída de áudio do sistema, então nenhum player externo é necessário.
 
 O modelo de fala não é embutido: baixe um pacote Kokoro nas [releases de modelos do sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) e extraia em `~/.cache/morpheus/models/` (ou aponte `MORPHEUS_KOKORO_MODEL_DIR` para o diretório extraído) — v1.1 para as vozes padrão, v1.0 para a voz de português brasileiro.
 

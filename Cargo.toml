@@ -21,7 +21,7 @@ onnx = ["dep:morpheus-onnx"]
 # Local voice output (`src/speak`). Gates `sherpa-onnx`, which statically
 # links ONNX Runtime, out of the default build for the same reason `onnx`
 # exists: a plain build must not carry the runtime.
-speak = ["dep:sherpa-onnx"]
+speak = ["dep:sherpa-onnx", "dep:cpal"]
 # The advanced text frontend: `piper-phonemize` (espeak-ng) phonemizes in
 # Rust for the Kokoro languages sherpa-onnx ships no lexicon for (pt-br,
 # es, fr, ...). That crate is GPL-3.0-or-later and adds an espeak-ng
@@ -62,6 +62,13 @@ optional = true
 # prebuilt static sherpa-onnx archive (downloaded by its build script).
 [dependencies.sherpa-onnx]
 version = "2.0.2"
+optional = true
+
+# Audio playback for the `speak` feature: the crate opens the system output
+# device (WASAPI on Windows, CoreAudio on macOS, ALSA on Linux) instead of
+# shelling out to an external player binary.
+[dependencies.cpal]
+version = "0.18"
 optional = true
 
 # External phonemizer for the `speak-phonemize` feature. GPL-3.0-or-later.

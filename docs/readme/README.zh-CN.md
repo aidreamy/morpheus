@@ -63,7 +63,7 @@ export MORPHEUS_VARIANT=slim-speak
 curl -fsSL https://raw.githubusercontent.com/aidreamy/morpheus/main/download.sh | bash
 ```
 
-压缩包还包含额外的 `morpheus-ttsd` 二进制文件，应用会将其作为同级进程启动；请将其与 `morpheus` 放在同一目录中。在 Linux 上，播放需要 `paplay`、`pw-play`、`aplay`、`play` 或 `ffplay` 之一；macOS 使用内置的 `afplay`。
+压缩包还包含额外的 `morpheus-ttsd` 二进制文件，应用会将其作为同级进程启动；请将其与 `morpheus` 放在同一目录中。播放直接使用系统的音频输出设备，因此不需要外部播放器。
 
 语音模型未内置：请从 [sherpa-onnx 模型发布](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models)下载 Kokoro 包，并解压到 `~/.cache/morpheus/models/`（或将 `MORPHEUS_KOKORO_MODEL_DIR` 指向解压目录）——默认语音使用 v1.1，巴西葡萄牙语语音使用 v1.0。
 

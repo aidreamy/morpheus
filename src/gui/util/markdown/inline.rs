@@ -1,20 +1,20 @@
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    AnyElement, FontStyle, FontWeight, HighlightStyle, InteractiveText, IntoElement, SharedString,
-    StrikethroughStyle, StyledText, TextAlign, UnderlineStyle, px,
+    AnyElement, FontStyle, FontWeight, HighlightStyle, IntoElement, SharedString,
+    StrikethroughStyle, UnderlineStyle, px,
 };
 use pulldown_cmark::{Event, Tag};
 use url::Url;
 
 use super::{Node, TextEnd, track_end};
-use crate::theme::Theme;
+use crate::{theme::Theme, util::selectable};
 
 #[derive(Default)]
 pub(super) struct Text {
     pub(super) text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    links: Vec<(Range<usize>, String)>,
+    links: selectable::Links,
 }
 
 impl Text {
@@ -26,21 +26,20 @@ impl Text {
 
     pub(super) fn render(
         &self,
+        theme: &Theme,
         id: usize,
         end: Option<&mut Option<TextEnd>>,
-        alignment: TextAlign,
     ) -> AnyElement {
         let index = self.text.trim_end().len();
-        let text = StyledText::new(SharedString::new(self.text.as_str()))
-            .with_highlights(self.highlights.iter().cloned());
-        track_end(end, &text, index, alignment);
-        if self.links.is_empty() {
-            return text.into_any_element();
-        }
-        let (ranges, targets): (Vec<_>, Vec<_>) = self.links.iter().cloned().unzip();
-        InteractiveText::new(("markdown-text", id), text)
-            .on_click(ranges, move |index, _, cx| cx.open_url(&targets[index]))
-            .into_any_element()
+        let text = selectable::Text::new(
+            theme,
+            ("markdown-text", id),
+            SharedString::new(self.text.as_str()),
+        )
+        .highlights(self.highlights.iter().cloned())
+        .links(self.links.clone());
+        track_end(end, text.layout(), index);
+        text.into_any_element()
     }
 
     fn append(
@@ -100,7 +99,7 @@ impl Text {
         if let Some(target) = target
             && self.text.len() > start
         {
-            self.links.push((start..self.text.len(), target));
+            Rc::make_mut(&mut self.links).push((start..self.text.len(), target));
         }
     }
 

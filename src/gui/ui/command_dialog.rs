@@ -23,6 +23,7 @@ pub(crate) enum Confirmed {
     Theme(String),
     ToolCall(ToolCallMode),
     RevertMessage(String),
+    CopyMessage(String),
     RestoreVersion(String),
     ForkMessage(String),
     ConfidenceTarget(ConfidenceTarget),
@@ -189,17 +190,22 @@ impl CommandDialog {
         let mut items = Vec::new();
         if can_revert {
             items.push(Choice {
-                label: "Revert to before this message".into(),
-                detail: Some("The prior session state can be restored with /undo."),
+                label: "Revert".into(),
+                detail: Some("Restore prompt, drop later messages"),
                 value: Confirmed::RevertMessage(message.clone()),
             });
         }
         items.push(Choice {
-            label: "Fork through this message".into(),
-            detail: Some("Open a new tab with the history up to this point."),
+            label: "Copy".into(),
+            detail: Some("Copy message text to clipboard"),
+            value: Confirmed::CopyMessage(message.clone()),
+        });
+        items.push(Choice {
+            label: "Fork".into(),
+            detail: Some("Branch a new session from here"),
             value: Confirmed::ForkMessage(message),
         });
-        Self::choices("Message history", items, None, cx)
+        Self::choices("Message Actions", items, None, cx)
     }
 
     pub(crate) fn undo_versions(versions: Vec<(String, String)>, cx: &mut Context<Self>) -> Self {

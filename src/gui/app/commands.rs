@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
 use gpui::{
-    AnyView, Context, Entity, EntityId, EventEmitter, FocusHandle, Subscription, Window, prelude::*,
+    AnyView, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Subscription,
+    Window, prelude::*,
 };
 use morpheus::{
     ModelEntry, agent_profiles::ConfidenceCommand, assembly::config::AgentConfig,
@@ -784,6 +785,16 @@ impl Desktop {
                     return;
                 }
             }
+            Confirmed::CopyMessage(message) => match chat.read(cx).sent_message_text(message) {
+                Some(text) if !text.is_empty() => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                _ => self.toast_active(
+                    Toast::new("Nothing to copy in this message.", ToastVariant::Info)
+                        .title("Copy"),
+                    cx,
+                ),
+            },
             Confirmed::RestoreVersion(version) => {
                 if let Err(error) = chat.update(cx, |chat, cx| chat.restore_version(version, cx)) {
                     view.update(cx, |view, cx| view.feedback(error, cx));

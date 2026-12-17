@@ -12,6 +12,7 @@ pub(super) use types::RightPanelState;
 pub(crate) use types::View;
 
 use gpui::{Context, Div, Pixels, Stateful, Window, div, prelude::*, px};
+use gpui_base::ElementExt;
 use morpheus::harness::agent_coworkers::{self, TaskStatus};
 
 use super::Chat;
@@ -23,6 +24,7 @@ use crate::{
         button,
         panel::{self, Side},
     },
+    util::selectable::Text,
 };
 
 pub(super) fn fits(window: &Window) -> bool {
@@ -109,7 +111,7 @@ pub(super) fn render(
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .children(tasks.into_iter().map(|task| {
+                .children(tasks.into_iter().enumerate().map(|(index, task)| {
                     let status = match task.status {
                         TaskStatus::Pending => "Pending",
                         TaskStatus::InProgress => "In progress",
@@ -121,12 +123,17 @@ pub(super) fn render(
                     } else {
                         status.to_owned()
                     };
-                    div().flex().flex_col().gap(px(2.)).child(task.title).child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.muted)
-                            .child(metadata),
-                    )
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(Text::new(theme, ("task-title", index), task.title))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.muted)
+                                .child(Text::new(theme, ("task-metadata", index), metadata)),
+                        )
                 })),
         ));
     }
@@ -219,7 +226,8 @@ pub(super) fn render(
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&state.scroll[view as usize])
-                .child(body),
+                .child(body)
+                .contain_text_selection("right-panel-selection"),
         )
         .when(!narrow, |dock| {
             dock.child(panel::divider(

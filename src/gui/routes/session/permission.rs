@@ -2,7 +2,7 @@ use gpui::{App, ClickEvent, FocusHandle, FontWeight, Window, div, prelude::*, px
 use morpheus::harness::PermissionAction;
 
 use super::agent_loop::Approval;
-use crate::theme::Theme;
+use crate::{theme::Theme, util::selectable::Text};
 
 pub(super) fn render<F>(
     theme: Theme,
@@ -35,7 +35,11 @@ where
             .font_weight(FontWeight::SEMIBOLD)
             .text_size(px(14.))
             .line_height(px(18.))
-            .child(format!("Allow {}?", approval.tool)),
+            .child(Text::new(
+                &theme,
+                "permission-title",
+                format!("Allow {}?", approval.tool),
+            )),
     )
     .child(
         div()
@@ -47,8 +51,16 @@ where
             .text_size(px(12.))
             .line_height(px(14.))
             .text_color(theme.muted)
-            .child(approval.description.clone())
-            .child(approval.args.clone()),
+            .child(Text::new(
+                &theme,
+                "permission-description",
+                approval.description.clone(),
+            ))
+            .child(Text::new(
+                &theme,
+                "permission-arguments",
+                approval.args.clone(),
+            )),
     )
     .child(
         div()

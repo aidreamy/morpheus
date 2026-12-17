@@ -1,13 +1,10 @@
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 
-use gpui::{
-    AnyElement, App, Global, RenderOnce, SharedString, StyledText, TextAlign, Window, div,
-    prelude::*, px,
-};
+use gpui::{AnyElement, App, Global, RenderOnce, SharedString, Window, div, prelude::*, px};
 use lru::LruCache;
 
 use super::{Node, Parsed, Presentation, Renderer, TextEnd, parse, track_end};
-use crate::theme::Theme;
+use crate::{theme::Theme, util::selectable};
 
 const CACHE_ENTRIES: usize = 128;
 const CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -125,13 +122,8 @@ impl Document {
 
     fn render(&self, theme: &Theme, end: &mut Option<TextEnd>) -> AnyElement {
         if self.literal {
-            let text = StyledText::new(self.source.clone());
-            track_end(
-                Some(end),
-                &text,
-                self.source.trim_end().len(),
-                TextAlign::Left,
-            );
+            let text = selectable::Text::new(theme, "markdown-literal", self.source.clone());
+            track_end(Some(end), text.layout(), self.source.trim_end().len());
             return div().child(text).into_any_element();
         }
 

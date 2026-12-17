@@ -9,7 +9,7 @@ members = ["crates/morpheus-agents",
 ]
 
 [features]
-gui = ["dep:gpui", "dep:gpui_platform", "dep:unicode-segmentation"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:gpui-base", "dep:unicode-segmentation"]
 embed = ["morpheus-tools/embed", "fastembed"]
 lancedb = ["morpheus-recall/lancedb"]
 fastembed = ["morpheus-recall/fastembed", "dep:fastembed"]
@@ -133,6 +133,7 @@ required-features = ["speak"]
 [dependencies]
 gpui = { version = "0.3.0", optional = true }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"], optional = true }
+gpui-base = { version = "1.0.0", default-features = false, features = ["gpui-pre"], optional = true }
 pulldown-cmark = "0.13"
 unicode-segmentation = { version = "1", optional = true }
 serde_json = "1.0"

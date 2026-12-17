@@ -13,6 +13,7 @@ use gpui::{
     AnyView, App, AppContext as _, Context, Div, Entity, EntityId, EventEmitter, FocusHandle,
     Render, Subscription, Window, div, prelude::*, px,
 };
+use gpui_base::ElementExt;
 use morpheus::{
     assembly::{agent_runtime, config::AgentConfig},
     coordinator::{
@@ -45,6 +46,7 @@ use crate::{
     component::toast::{Toast, ToastVariant},
     theme,
     ui::button,
+    util::selectable::Text,
 };
 
 pub(super) const MORPHEUS: &str = "morpheus";
@@ -1260,14 +1262,18 @@ impl Render for ExternalPane {
                     .p(px(8.))
                     .rounded(px(6.))
                     .bg(theme.surface)
-                    .child(format!("Allow {}?", permission.title))
+                    .child(Text::new(
+                        &theme,
+                        "permission-title",
+                        format!("Allow {}?", permission.title),
+                    ))
                     .children(permission.arguments.as_ref().map(|args| {
                         div()
                             .max_h(px(100.))
                             .id("external-permission-arguments")
                             .overflow_y_scroll()
                             .text_color(theme.muted)
-                            .child(args.to_string())
+                            .child(Text::new(&theme, "permission-arguments", args.to_string()))
                     }))
                     .child(
                         div().flex().flex_wrap().gap(px(4.)).children(
@@ -1355,15 +1361,17 @@ impl Render for ExternalPane {
                 .unwrap_or_else(|_| div().into_any_element())
             },
         );
-        let activity = scroll.with_scroll_pill(
-            activity,
-            theme_copy,
-            if expanded {
-                "external-transcript-scroll-pill"
-            } else {
-                "external-activity-scroll-pill"
-            },
-        );
+        let activity = scroll
+            .with_scroll_pill(
+                activity,
+                theme_copy,
+                if expanded {
+                    "external-transcript-scroll-pill"
+                } else {
+                    "external-activity-scroll-pill"
+                },
+            )
+            .contain_text_selection("agent-activity-selection");
         if expanded {
             return body.child(activity).child(composer_frame(false, |footer| {
                 footer
@@ -1374,7 +1382,7 @@ impl Render for ExternalPane {
                             .mb(px(8.))
                             .text_size(px(12.))
                             .text_color(theme.muted)
-                            .child(result.clone())
+                            .child(Text::new(&theme, "agent-result", result.clone()))
                     }))
                     .children((!split && self.turn.is_some()).then(|| {
                         div().flex().justify_end().child(
@@ -1388,11 +1396,13 @@ impl Render for ExternalPane {
         body.children(permission)
             .children(self.render_queue(theme, cx))
             .child(activity)
-            .children(
-                self.result
-                    .clone()
-                    .map(|result| div().text_color(theme.muted).child(result)),
-            )
+            .children(self.result.as_ref().map(|result| {
+                div().text_color(theme.muted).child(Text::new(
+                    &theme,
+                    "agent-result",
+                    result.clone(),
+                ))
+            }))
             .child(
                 div()
                     .flex()

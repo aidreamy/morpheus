@@ -8,6 +8,7 @@ use crate::{
     component::prompt::{Delivery, Prompt, Submitted},
     theme::Theme,
     ui::button,
+    util::selectable::Text,
 };
 
 pub(super) struct Entry {
@@ -451,7 +452,11 @@ pub(super) trait QueueOwner: Sized + 'static {
                         .flex_shrink_0()
                         .child(label),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(text.to_owned()))
+                .child(div().flex_1().min_w_0().truncate().child(Text::new(
+                    theme,
+                    ("queued-message", id),
+                    text.to_owned(),
+                )))
                 .child(
                     button(theme, ("manage-queued", id), "Actions").on_click(
                         cx.listener(move |chat, _, _, cx| chat.set_queue_actions(id, cx)),

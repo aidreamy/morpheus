@@ -6,11 +6,18 @@ use gpui::{
     MouseButton, PathBuilder, Pixels, SharedString, Stateful, WeakEntity, Window, canvas, div,
     list, point, prelude::*, px, relative, size,
 };
+use gpui_base::ElementExt;
 use morpheus::types::{Message, MessageRole, Part, ToolPart};
 
 use super::{CONTENT_PADDING, CONTENT_WIDTH, Chat, tool_render, turn_activity::TailLogo};
 use crate::{
-    component::image_preview::ImagePreview, left_panel::tooltip, theme::Theme, util::markdown,
+    component::image_preview::ImagePreview,
+    left_panel::tooltip,
+    theme::Theme,
+    util::{
+        markdown,
+        selectable::{ListSelection, Text},
+    },
 };
 
 const ENTRY_GAP: Pixels = px(20.);
@@ -32,7 +39,10 @@ impl Render for View {
                     self.0.clone(),
                     history_actions,
                 );
-                transcript.size_full().into_any_element()
+                transcript
+                    .size_full()
+                    .contain_text_selection("transcript-selection")
+                    .into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())
     }
@@ -221,6 +231,7 @@ pub(super) fn transcript_row(theme: Theme, row: usize, body: impl IntoElement) -
 #[derive(Clone)]
 pub(super) struct Scroll {
     state: ListState,
+    selection: ListSelection,
     #[cfg(test)]
     measured_rows: Rc<std::cell::Cell<usize>>,
 }
@@ -231,6 +242,7 @@ impl Scroll {
         state.set_follow_mode(FollowMode::Tail);
         Self {
             state,
+            selection: ListSelection::default(),
             #[cfg(test)]
             measured_rows: Rc::default(),
         }
@@ -334,7 +346,7 @@ impl Scroll {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(rows)
+            .child(self.selection.wrap(self.state.clone(), rows))
     }
 }
 
@@ -702,7 +714,9 @@ pub(super) fn sent(theme: &Theme, text: String, images: &[Arc<Image>]) -> Div {
             .border_1()
             .border_color(theme.border)
             .bg(theme.surface)
-            .when(!text.is_empty(), |bubble| bubble.child(text))
+            .when(!text.is_empty(), |bubble| {
+                bubble.child(Text::new(theme, "sent-message-text", text))
+            })
             .when(!images.is_empty(), |bubble| {
                 bubble.child(image_row(theme, images))
             }),
@@ -720,7 +734,7 @@ fn error(theme: &Theme, text: String) -> Div {
         .border_color(theme.error)
         .bg(theme.error_surface)
         .text_color(theme.error)
-        .child(text)
+        .child(Text::new(theme, "message-error", text))
 }
 
 #[cfg(test)]

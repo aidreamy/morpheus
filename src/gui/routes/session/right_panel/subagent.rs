@@ -11,7 +11,12 @@ use morpheus_agents::{
 };
 use serde_json::Value;
 
-use crate::{component::agent_logo, theme::Theme, ui::button, util::markdown};
+use crate::{
+    component::agent_logo,
+    theme::Theme,
+    ui::button,
+    util::{markdown, selectable::Text},
+};
 
 use super::super::{Chat, tool_render, transcript};
 
@@ -446,7 +451,9 @@ impl Activity {
                 .border_color(theme.border)
                 .pl(px(8.))
                 .font_weight(FontWeight::MEDIUM)
-                .when(!text.is_empty(), |line| line.child(text.clone()))
+                .when(!text.is_empty(), |line| {
+                    line.child(Text::new(&theme, "agent-prompt", text.clone()))
+                })
                 .when(!images.is_empty(), |line| {
                     line.child(transcript::image_row(&theme, images))
                 }),
@@ -491,7 +498,11 @@ impl Entry {
             tool_render::status(theme, &self.status),
         )
         .when(!self.description.is_empty(), |card| {
-            card.child(div().child(self.description.clone()))
+            card.child(Text::new(
+                theme,
+                "agent-description",
+                self.description.clone(),
+            ))
         })
         .child(
             div()
@@ -508,7 +519,7 @@ impl Entry {
                             .border_color(theme.border)
                             .pl(px(6.))
                             .text_color(theme.muted)
-                            .child(self.input.clone()),
+                            .child(Text::new(theme, "agent-input", self.input.clone())),
                     )
                 })
                 .children(self.activity.render(theme))
@@ -534,11 +545,15 @@ fn render_entry(theme: &Theme, entry: &SubagentTimelineEntry, streaming: bool) -
         SubagentTimelineEntry::Thought { text } => {
             div().text_color(theme.muted).child(markdown(text))
         }
-        SubagentTimelineEntry::Plan { entries } => div().children(
-            entries
-                .iter()
-                .map(|entry| div().text_color(theme.muted).child(entry.content.clone())),
-        ),
+        SubagentTimelineEntry::Plan { entries } => {
+            div().children(entries.iter().enumerate().map(|(index, entry)| {
+                div().text_color(theme.muted).child(Text::new(
+                    theme,
+                    ("agent-plan-item", index),
+                    entry.content.clone(),
+                ))
+            }))
+        }
         SubagentTimelineEntry::UserMessage { text }
         | SubagentTimelineEntry::AgentMessage { text } => {
             transcript::sent(theme, text.clone(), &[])
@@ -555,31 +570,45 @@ fn render_tool(theme: &Theme, call: &SubagentToolCall) -> Div {
         ToolCallStatus::Unknown => tool_render::indicator("Unknown", theme.muted, false),
     };
     let label = call.tool.as_deref().unwrap_or(&call.title);
-    tool_render::card(theme, label.to_owned(), status)
-        .when(label != call.title, |card| card.child(call.title.clone()))
-        .children(
-            call.detail
-                .as_ref()
-                .filter(|detail| *detail != &call.title)
-                .map(|detail| div().text_color(theme.muted).child(detail.clone())),
-        )
-        .children(call.diff.as_ref().map(|diff| {
-            div()
-                .child(format!("{}  +{}  −{}", diff.path, diff.added, diff.removed))
-                .children(
-                    diff.unified
-                        .as_ref()
-                        .map(|text| tool_render::diff_block(theme, text.clone().into())),
-                )
-        }))
-        .children(call.output_tail.as_deref().and_then(|text| {
-            tool_render::agent_output(
+    tool_render::card(
+        theme,
+        Text::new(theme, "tool-name", label.to_owned()),
+        status,
+    )
+    .when(label != call.title, |card| {
+        card.child(Text::new(theme, "tool-title", call.title.clone()))
+    })
+    .children(
+        call.detail
+            .as_ref()
+            .filter(|detail| *detail != &call.title)
+            .map(|detail| {
+                div()
+                    .text_color(theme.muted)
+                    .child(Text::new(theme, "tool-detail", detail.clone()))
+            }),
+    )
+    .children(call.diff.as_ref().map(|diff| {
+        div()
+            .child(Text::new(
                 theme,
-                label,
-                call.kind == ToolKind::Execute || tool_render::is_bash(label),
-                text,
+                "tool-diff-summary",
+                format!("{}  +{}  −{}", diff.path, diff.added, diff.removed),
+            ))
+            .children(
+                diff.unified
+                    .as_ref()
+                    .map(|text| tool_render::diff_block(theme, text.clone().into())),
             )
-        }))
+    }))
+    .children(call.output_tail.as_deref().and_then(|text| {
+        tool_render::agent_output(
+            theme,
+            label,
+            call.kind == ToolKind::Execute || tool_render::is_bash(label),
+            text,
+        )
+    }))
 }
 
 #[cfg(test)]

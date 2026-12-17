@@ -1,4 +1,4 @@
-use gpui::{FontWeight, Window, deferred, div, prelude::*, px};
+use gpui::{ClipboardItem, FontWeight, KeyDownEvent, Window, deferred, div, prelude::*, px};
 
 use super::Desktop;
 use crate::{
@@ -132,6 +132,22 @@ impl Render for Desktop {
             } else {
                 "Desktop"
             })
+            .child(gpui_base::TextSelectionLayer)
+            .capture_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key == "c"
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && (modifiers.control || modifiers.platform)
+                    && gpui_base::TextSelection::has_selection(window, cx)
+                {
+                    let text = gpui_base::TextSelection::selected_text(window, cx);
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.open_chat(window, cx);
             }))

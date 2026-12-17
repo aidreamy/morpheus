@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, StyledText, TimedTransformation,
+    AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, TimedTransformation,
     Transformation, div, prelude::*, px, svg,
 };
 use morpheus::types::{Message, MessageRole, Part, ToolPart, ToolStatus, now_ms};
@@ -15,7 +15,10 @@ mod tool_details;
 use tool_details::{Body, Kind, Output};
 
 use super::right_panel::todo;
-use crate::{theme::Theme, util::markdown};
+use crate::{
+    theme::Theme,
+    util::{markdown, selectable::Text},
+};
 
 pub(super) const BASH: &str = "bash_run";
 pub(super) const TODO: &str = "plan_todo_write";
@@ -122,29 +125,34 @@ fn details(
             .flatten()
             .filter(|text| !text.is_empty());
     let has_subject = subject.is_some();
-    card(theme, kind.label(&part.tool).to_owned(), status)
-        .children(
-            subject
-                .filter(|_| show_input)
-                .map(|text| div().text_color(theme.text).child(text)),
-        )
-        .when(
-            show_input && !has_subject && part.input != Value::Null,
-            |card| card.child(literal_block(theme, "tool-input", input, OUTPUT_HEIGHT)),
-        )
-        .children(progress.map(|count| {
-            let label = if count == 1 { "match" } else { "matches" };
-            div()
-                .text_color(theme.muted)
-                .child(format!("{count} {label}"))
-        }))
-        .children(
-            preview
-                .map(|text| literal_block(theme, "write-preview", text.to_owned(), OUTPUT_HEIGHT)),
-        )
-        .children(result_panel(theme, output))
-        .children(diagnostics(theme, part))
-        .children(failure(theme, &part.status))
+    card(
+        theme,
+        Text::new(theme, "tool-name", kind.label(&part.tool).to_owned()),
+        status,
+    )
+    .children(subject.filter(|_| show_input).map(|text| {
+        div()
+            .text_color(theme.text)
+            .child(Text::new(theme, "tool-subject", text))
+    }))
+    .when(
+        show_input && !has_subject && part.input != Value::Null,
+        |card| card.child(literal_block(theme, "tool-input", input, OUTPUT_HEIGHT)),
+    )
+    .children(progress.map(|count| {
+        let label = if count == 1 { "match" } else { "matches" };
+        div().text_color(theme.muted).child(Text::new(
+            theme,
+            "tool-progress",
+            format!("{count} {label}"),
+        ))
+    }))
+    .children(
+        preview.map(|text| literal_block(theme, "write-preview", text.to_owned(), OUTPUT_HEIGHT)),
+    )
+    .children(result_panel(theme, output))
+    .children(diagnostics(theme, part))
+    .children(failure(theme, &part.status))
 }
 
 pub(super) fn agent_output(theme: &Theme, tool: &str, shell: bool, text: &str) -> Option<Div> {
@@ -169,17 +177,17 @@ fn result_panel(theme: &Theme, output: Output) -> Option<Div> {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .children(
-                output
-                    .summary
-                    .map(|summary| div().text_color(theme.muted).child(summary)),
-            )
+            .children(output.summary.map(|summary| {
+                div()
+                    .text_color(theme.muted)
+                    .child(Text::new(theme, "tool-summary", summary))
+            }))
             .children(output.body.map(|body| render_body(theme, body)))
-            .children(
-                output
-                    .warning
-                    .map(|warning| div().text_color(theme.warning).child(warning)),
-            )
+            .children(output.warning.map(|warning| {
+                div()
+                    .text_color(theme.warning)
+                    .child(Text::new(theme, "tool-warning", warning))
+            }))
             .children(
                 output
                     .extra
@@ -200,15 +208,19 @@ fn diagnostics(theme: &Theme, part: &ToolPart) -> Option<Div> {
     let notes = part.lsp_notes.as_ref()?;
     Some(
         div()
-            .children(notes.errors.iter().map(|note| {
-                div()
-                    .text_color(theme.error)
-                    .child(format!("{}:{}  {}", note.path, note.line, note.message))
+            .children(notes.errors.iter().enumerate().map(|(index, note)| {
+                div().text_color(theme.error).child(Text::new(
+                    theme,
+                    ("tool-error-note", index),
+                    format!("{}:{}  {}", note.path, note.line, note.message),
+                ))
             }))
-            .children(notes.warnings.iter().map(|note| {
-                div()
-                    .text_color(theme.warning)
-                    .child(format!("{}:{}  {}", note.path, note.line, note.message))
+            .children(notes.warnings.iter().enumerate().map(|(index, note)| {
+                div().text_color(theme.warning).child(Text::new(
+                    theme,
+                    ("tool-warning-note", index),
+                    format!("{}:{}  {}", note.path, note.line, note.message),
+                ))
             })),
     )
 }
@@ -228,7 +240,7 @@ pub(super) fn bash_card(
     status: Div,
 ) -> Div {
     let command = part.input["command"].as_str().unwrap_or_default();
-    card(theme, label, status)
+    card(theme, Text::new(theme, "tool-name", label), status)
         .when(!command.is_empty(), |card| {
             card.child(literal_block(
                 theme,
@@ -337,7 +349,7 @@ fn literal_block(
     text: impl Into<SharedString>,
     height: Pixels,
 ) -> Div {
-    code_panel(theme, id, height, StyledText::new(text))
+    code_panel(theme, id, height, Text::new(theme, "tool-code", text))
 }
 
 pub(super) fn diff_block(theme: &Theme, text: SharedString) -> Div {
@@ -370,11 +382,11 @@ pub(super) fn diff_block(theme: &Theme, text: SharedString) -> Div {
         theme,
         "tool-diff",
         OUTPUT_HEIGHT,
-        StyledText::new(text).with_highlights(highlights),
+        Text::new(theme, "tool-code", text).highlights(highlights),
     )
 }
 
-fn code_panel(theme: &Theme, id: &'static str, height: Pixels, text: StyledText) -> Div {
+fn code_panel(theme: &Theme, id: &'static str, height: Pixels, text: Text) -> Div {
     div().child(
         body_panel(theme, id, height)
             .overflow_x_scroll()
@@ -404,6 +416,128 @@ fn body_panel(theme: &Theme, id: &'static str, height: Pixels) -> gpui::Stateful
 mod tests {
     use super::super::tool_index::ToolIndex;
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a graphical display"]
+    fn selects_text_across_chat_messages_and_tool_cards() {
+        use std::{cell::RefCell, panic, rc::Rc};
+
+        use gpui::{
+            AnyWindowHandle, Bounds, InputEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+            MouseUpEvent, Window, WindowBounds, WindowOptions, point, size,
+        };
+        use gpui_base::{TextSelection, TextSelectionLayer};
+        use serde_json::json;
+
+        struct Fixture;
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let theme = crate::theme::morpheus();
+                let bash = ToolPart {
+                    tool: BASH.into(),
+                    input: json!({"command": "printf café"}),
+                    output: Some("\x1b[32mcafé\x1b[0m".into()),
+                    status: ToolStatus::Completed,
+                    tool_call_id: None,
+                    is_start: false,
+                    is_streaming: false,
+                    cached_line_count: None,
+                    lsp_notes: None,
+                };
+
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(20.))
+                    .child(TextSelectionLayer)
+                    .child(Text::new(&theme, "first", "Initial message"))
+                    .child(bash_card(
+                        &theme,
+                        "Bash",
+                        &bash,
+                        OUTPUT_HEIGHT,
+                        status(&theme, &bash.status),
+                    ))
+                    .child(diff_block(&theme, "-old\n+new".into()))
+                    .child(markdown::render(
+                        &theme,
+                        "[A link](https://example.com)\n\n```sh\necho end\n```",
+                    ))
+                    .child(super::super::transcript::sent(
+                        &theme,
+                        "Sent message".into(),
+                        &[],
+                    ))
+            }
+        }
+
+        let outcome = Rc::new(RefCell::new(None));
+        let graphical_outcome = outcome.clone();
+        gpui_platform::application().run(move |cx| {
+            let window = cx.open_window(
+                WindowOptions {
+                    focus: false,
+                    show: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Fixture),
+            );
+            cx.spawn(async move |cx| {
+                let window = window.await;
+                *graphical_outcome.borrow_mut() = Some(panic::catch_unwind(
+                    panic::AssertUnwindSafe(|| {
+                        AnyWindowHandle::from(window.unwrap()).update(cx, |_, window, cx| {
+                            window.draw(cx).clear(cx);
+                            let start = point(px(20.), px(30.));
+                            let end = point(px(790.), px(570.));
+                            for event in [
+                                MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: start,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }.to_platform_input(),
+                                MouseMoveEvent {
+                                    position: end,
+                                    pressed_button: Some(MouseButton::Left),
+                                    ..Default::default()
+                                }.to_platform_input(),
+                                MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position: end,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }.to_platform_input(),
+                            ] {
+                                window.dispatch_event(event, cx);
+                            }
+                            window.draw(cx).clear(cx);
+                            assert_eq!(
+                                TextSelection::selected_text(window, cx),
+                                "Initial message\nBash\nprintf café\ncafé\n-old\n+new\nA link\necho end\nSent message",
+                            );
+                        }).unwrap();
+                    }),
+                ));
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+        if let Err(error) = outcome
+            .borrow_mut()
+            .take()
+            .expect("graphical test did not run")
+        {
+            panic::resume_unwind(error);
+        }
+    }
 
     #[test]
     fn tool_events_only_update_their_own_call() {

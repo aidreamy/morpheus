@@ -25,6 +25,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .with_assets(assets::Source);
     app.run(move |cx| {
+        gpui_base::init(cx);
         let saved = morpheus::setup::Setup::load().appearance.theme;
         cx.set_global(theme::named(&saved).unwrap_or_else(theme::morpheus));
         keymap::bind(cx);

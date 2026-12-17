@@ -2,14 +2,14 @@ mod cache;
 mod inline;
 
 use gpui::{
-    AnyElement, FontWeight, HighlightStyle, Pixels, Point, SharedString, StyledText, TextAlign,
-    TextLayout, div, prelude::*, px,
+    AnyElement, FontWeight, HighlightStyle, Pixels, Point, SharedString, TextLayout, div,
+    prelude::*, px,
 };
 use morpheus_sdk::tree_sitter::highlight::{HighlightCategory, highlight};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 use std::ops::Range;
 
-use crate::theme::Theme;
+use crate::{theme::Theme, util::selectable};
 
 pub(crate) const CODE_FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
@@ -91,40 +91,22 @@ pub(crate) use cache::{render, render_with_tail};
 pub(crate) struct TextEnd {
     layout: TextLayout,
     index: usize,
-    alignment: TextAlign,
 }
 
 impl TextEnd {
     pub(crate) fn position(&self) -> Option<(Point<Pixels>, Pixels)> {
-        let mut caret = self.layout.position_for_index(self.index)?;
-        if self.alignment != TextAlign::Left
-            && let Some(line_end) = self.layout.position_for_index(self.layout.len())
-            && line_end.y == caret.y
-        {
-            let remaining = self.layout.bounds().right() - line_end.x;
-            caret.x += match self.alignment {
-                TextAlign::Center => remaining / 2.,
-                TextAlign::Right => remaining,
-                TextAlign::Left => px(0.),
-            };
-        }
+        let caret = self.layout.position_for_index(self.index)?;
         Some((caret, self.layout.line_height()))
     }
 }
 
-fn track_end(
-    end: Option<&mut Option<TextEnd>>,
-    text: &StyledText,
-    index: usize,
-    alignment: TextAlign,
-) {
+fn track_end(end: Option<&mut Option<TextEnd>>, layout: &TextLayout, index: usize) {
     if let Some(end) = end
         && index > 0
     {
         *end = Some(TextEnd {
-            layout: text.layout().clone(),
+            layout: layout.clone(),
             index,
-            alignment,
         });
     }
 }
@@ -223,10 +205,6 @@ impl Renderer<'_> {
     }
 
     fn inline(&mut self, nodes: &[Node]) -> AnyElement {
-        self.aligned_inline(nodes, TextAlign::Left)
-    }
-
-    fn aligned_inline(&mut self, nodes: &[Node], alignment: TextAlign) -> AnyElement {
         let id = self.id();
         let text = &mut self.presentation.inline;
         if id >= text.len() {
@@ -234,7 +212,7 @@ impl Renderer<'_> {
         }
         text[id]
             .get_or_insert_with(|| inline::Text::from_nodes(self.theme, nodes))
-            .render(id, self.end.as_deref_mut(), alignment)
+            .render(self.theme, id, self.end.as_deref_mut())
     }
 
     fn list(&mut self, start: Option<u64>, items: &[Node]) -> AnyElement {
@@ -324,8 +302,9 @@ impl Renderer<'_> {
             )
         });
         let index = code.source.trim_end().len();
-        let code = StyledText::new(code.source.clone()).with_highlights(highlights);
-        track_end(self.end.as_deref_mut(), &code, index, TextAlign::Left);
+        let code =
+            selectable::Text::new(theme, "code-text", code.source.clone()).highlights(highlights);
+        track_end(self.end.as_deref_mut(), code.layout(), index);
 
         div()
             .flex()
@@ -382,13 +361,10 @@ impl Renderer<'_> {
                             let Node::Element(Tag::TableCell, content) = cell else {
                                 return None;
                             };
-                            let alignment = match alignment {
-                                Alignment::Center => TextAlign::Center,
-                                Alignment::Right => TextAlign::Right,
-                                _ => TextAlign::Left,
-                            };
                             Some(
                                 div()
+                                    .flex()
+                                    .flex_col()
                                     .flex_1()
                                     .min_w_0()
                                     .px(px(10.))
@@ -396,8 +372,12 @@ impl Renderer<'_> {
                                     .when(column > 0, |cell| {
                                         cell.border_l_1().border_color(theme.markdown.table_border)
                                     })
-                                    .text_align(alignment)
-                                    .child(self.aligned_inline(content, alignment)),
+                                    .map(|cell| match alignment {
+                                        Alignment::Center => cell.items_center(),
+                                        Alignment::Right => cell.items_end(),
+                                        _ => cell,
+                                    })
+                                    .child(div().max_w_full().child(self.inline(content))),
                             )
                         },
                     )),

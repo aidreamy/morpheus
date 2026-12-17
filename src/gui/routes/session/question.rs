@@ -7,7 +7,7 @@ use gpui::{Context, Entity, Window, div, prelude::*, px};
 use morpheus_tools::question::types::{AnswerItem, QuestionItem};
 
 use super::{AttentionChanged, Chat};
-use crate::{component::prompt::Prompt, theme::Theme, ui::button};
+use crate::{component::prompt::Prompt, theme::Theme, ui::button, util::selectable::Text};
 
 pub(super) struct Form {
     pub(super) id: u64,
@@ -221,23 +221,33 @@ pub(super) fn render(
                 .flex()
                 .flex_col()
                 .gap(px(5.))
-                .children(
-                    question
-                        .header
-                        .as_ref()
-                        .map(|header| div().text_color(theme.muted).child(header.clone())),
+                .children(question.header.as_ref().map(|header| {
+                    div().text_color(theme.muted).child(Text::new(
+                        theme,
+                        ("question-header", i),
+                        header.clone(),
+                    ))
+                }))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(Text::new(
+                            theme,
+                            ("question-title", i),
+                            format!(
+                                "{}{}",
+                                question.question,
+                                if question.required { "" } else { " (optional)" }
+                            ),
+                        )),
                 )
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!(
-                    "{}{}",
-                    question.question,
-                    if question.required { "" } else { " (optional)" }
-                )))
-                .children(
-                    question
-                        .purpose
-                        .as_ref()
-                        .map(|purpose| div().text_color(theme.muted).child(purpose.clone())),
-                )
+                .children(question.purpose.as_ref().map(|purpose| {
+                    div().text_color(theme.muted).child(Text::new(
+                        theme,
+                        ("question-purpose", i),
+                        purpose.clone(),
+                    ))
+                }))
                 .children(options.iter().enumerate().map(|(n, option)| {
                     let selected = form.selected[i].contains(&n);
                     button(

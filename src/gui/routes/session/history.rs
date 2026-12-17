@@ -275,6 +275,21 @@ impl Chat {
             .map_or_else(Vec::new, |store| store.undo_versions(&self.session.id))
     }
 
+    pub(crate) fn sent_message_text(&self, message: &str) -> Option<String> {
+        let entry = &self.session.messages[self.message_index(message)?];
+        (entry.role == morpheus::types::MessageRole::User).then(|| {
+            entry
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Text(part) if !part.synthetic => Some(part.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
     pub(crate) fn revert_message(
         &mut self,
         message: &str,
@@ -291,15 +306,7 @@ impl Chat {
             .message_index(message)
             .ok_or("The message is unavailable.")?;
         let entry = &self.session.messages[index];
-        let draft = entry
-            .parts
-            .iter()
-            .filter_map(|part| match part {
-                Part::Text(part) if !part.synthetic => Some(part.text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let draft = self.sent_message_text(message).unwrap_or_default();
         let images = entry
             .parts
             .iter()

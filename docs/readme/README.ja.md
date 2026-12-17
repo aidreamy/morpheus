@@ -63,7 +63,7 @@ export MORPHEUS_VARIANT=slim-speak
 curl -fsSL https://raw.githubusercontent.com/aidreamy/morpheus/main/download.sh | bash
 ```
 
-アーカイブには追加の `morpheus-ttsd` バイナリが含まれ、アプリはそれを兄弟プロセスとして起動します。`morpheus` と同じディレクトリに置いてください。Linux では再生に `paplay`、`pw-play`、`aplay`、`play`、`ffplay` のいずれかが必要です。macOS は内蔵の `afplay` を使用します。
+アーカイブには追加の `morpheus-ttsd` バイナリが含まれ、アプリはそれを兄弟プロセスとして起動します。`morpheus` と同じディレクトリに置いてください。再生はシステムのオーディオ出力デバイスを直接使うため、外部プレーヤーは不要です。
 
 音声モデルは同梱されていません。[sherpa-onnx のモデルリリース](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models)から Kokoro バンドルをダウンロードし、`~/.cache/morpheus/models/` に展開してください（または展開先ディレクトリを `MORPHEUS_KOKORO_MODEL_DIR` に指定）。デフォルト音声は v1.1、ブラジルポルトガル語音声は v1.0 を使用します。
 

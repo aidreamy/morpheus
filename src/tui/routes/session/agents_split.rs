@@ -5966,4 +5966,113 @@ mod hide_tests {
             assert_eq!(split.panes[1].harness_mode, Some(Mode::Ask));
         }
     }
+
+    /// Every finished report keeps its Speak control after its own last word;
+    /// a new turn appends a report without dropping the earlier ones. Gated
+    /// like the main chat's speech tests: controls need the voice engine built
+    /// in.
+    #[cfg(feature = "speak")]
+    #[test]
+    fn a_finished_turn_paints_speak_and_the_next_turn_keeps_it() {
+        let theme = crate::theme::ThemeRegistry::new().default_theme().clone();
+        let mut state = AgentsSplitState::new(vec!["kilo".into()]);
+        state.begin_turn(0);
+        state.finish_turn(
+            0,
+            "the final report",
+            morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd::EndTurn,
+        );
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let colors = crate::agent_colors::AgentColors::from_theme(&theme);
+        render(
+            &mut buf,
+            area,
+            &mut state,
+            &theme,
+            morpheus::harness::Mode::Build,
+            &colors,
+            &[],
+            0.0,
+        );
+
+        let hits = |state: &AgentsSplitState| -> Vec<(SpeechButton, usize)> {
+            let mut hits = Vec::new();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    if let Some((_, button, slot)) = state.voice_button_at(x, y)
+                        && !hits.contains(&(button, slot))
+                    {
+                        hits.push((button, slot));
+                    }
+                }
+            }
+            hits
+        };
+        assert_eq!(hits(&state), vec![(SpeechButton::Speak, 1)]);
+
+        // A new turn is a new report: the earlier report keeps its control,
+        // and the new one gets its own.
+        state.begin_turn(0);
+        state.finish_turn(
+            0,
+            "the newer report",
+            morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd::EndTurn,
+        );
+        let mut buf = Buffer::empty(area);
+        render(
+            &mut buf,
+            area,
+            &mut state,
+            &theme,
+            morpheus::harness::Mode::Build,
+            &colors,
+            &[],
+            0.0,
+        );
+        assert_eq!(
+            hits(&state),
+            vec![(SpeechButton::Speak, 1), (SpeechButton::Speak, 2)],
+            "both reports keep their own speak control"
+        );
+    }
+
+    /// The timeline is the single source of truth for the pane voice: one
+    /// target per report entry, previous reports survive a new turn, failed
+    /// turns add none, and a timeline reset drops them.
+    #[test]
+    fn voice_targets_follow_the_timeline_reports() {
+        use morpheus::harness::agent_coworkers::AgentCoworkerTurnEnd;
+
+        let mut state = AgentsSplitState::new(vec!["kilo".into()]);
+        let id = state.panes[0].id;
+
+        state.begin_turn(0);
+        state.finish_turn(0, "first report", AgentCoworkerTurnEnd::EndTurn);
+        assert_eq!(state.voices.get(&id).map(|v| v.targets().len()), Some(1));
+
+        // A new turn starts: the previous report keeps its target.
+        state.begin_turn(0);
+        assert_eq!(
+            state.voices.get(&id).map(|v| v.targets().len()),
+            Some(1),
+            "begin_turn must not drop the previous report's voice"
+        );
+        state.finish_turn(0, "second report", AgentCoworkerTurnEnd::EndTurn);
+        let targets = state.voices.get(&id).unwrap().targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].closure_id, Some(1));
+        assert_eq!(targets[0].text, "first report");
+        assert_eq!(targets[1].closure_id, Some(2));
+        assert_eq!(targets[1].text, "second report");
+
+        // A failed turn appends no report: no control for the error.
+        state.begin_turn(0);
+        state.finish_turn(0, "spawn failed", AgentCoworkerTurnEnd::Error);
+        assert_eq!(state.voices.get(&id).unwrap().targets().len(), 2);
+
+        // A reset clears the transcript: every report target goes with it.
+        state.reset_timeline(0, &[]);
+        assert!(!state.voices.contains_key(&id));
+    }
 }

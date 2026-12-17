@@ -13,7 +13,7 @@
 //! - `main` (the binary) - bind the socket, serve, idle-exit.
 //!
 //! Playback deliberately does NOT live here: the TUI plays the WAV through
-//! the system player so it can pause/resume it, which an in-flight IPC
+//! the system output device so it can pause/resume it, which an in-flight IPC
 //! request could not do.
 
 pub(crate) mod client;

@@ -117,8 +117,8 @@ pub enum SpeakError {
     NoAudio,
     #[error("could not write the WAV file `{path}`")]
     Wav { path: PathBuf },
-    #[error("no audio player played the generated audio (tried: {0})")]
-    NoPlayer(String),
+    #[error("could not play the audio through the output device: {0}")]
+    Playback(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[cfg(feature = "speak-phonemize")]

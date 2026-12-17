@@ -34,6 +34,10 @@ cargo build --release --features speak
 cargo build --release --features speak-phonemize   # includes speak
 ```
 
+On Linux, building `speak` needs the ALSA development headers (`libasound2-dev`
+on Debian/Ubuntu, `alsa-lib-devel` on Fedora): playback opens the output
+device through `cpal` instead of calling an external player.
+
 `piper-phonemize` is **GPL-3.0-or-later** (espeak-ng), which is why it is not
 enabled by default. A `speak`-only build still runs for every language, but
 non-English/Chinese voices fall back to an English/Chinese lexicon that does not
@@ -452,7 +456,7 @@ section of `setup.json` is preserved either way.
 | Voice speaks with a foreign accent / wrong phonemes | `voice.language` does not match the speaker (see [Languages and frontends](#languages-and-frontends)). Set it to the speaker's language or leave it empty. |
 | `piper-phonemize ... could not phonemize ... for language` | The build has no external frontend, the language code is invalid, or espeak-ng does not cover that text/language. Rebuild with `--features speak-phonemize`; check `voice.language`. Japanese uses its own frontend, so a Japanese failure means the text was empty or the IPADIC dictionary could not load, not an espeak-ng problem. |
 | Japanese audio spells words or speaks “chinese letter” | The binary was built without `speak-phonemize`, so the Japanese voice fell back to the English lexicon. Rebuild with the feature; the Japanese frontend needs no model-side lexicon. |
-| Audio is generated but nothing is heard | The system player is missing. Unix tries `paplay`, `pw-play`, `aplay`, `play`, then `ffplay`; macOS uses `afplay`/`ffplay`; Windows uses PowerShell `SoundPlayer`. Install one of them. |
+| Audio is generated but nothing is heard | The output device could not be opened, or the error is shown in the toast. The message names the cause (`no output audio device is available`, permission, busy). Check that the system has an output device and that the app may use it. |
 | The WAV file exists in the session audio directory but no controls appear | The controls are tied to a finalized answer; the transcript entry must still be visible and the build must include `speak`. |
 
 ## Environment variables
@@ -475,7 +479,7 @@ final answer ──> TUI (SpeechState) ──tts/synthesize──> morpheus-ttsd
                                                         │
                                     WAV + bass envelope ◄┘
                      TUI stores `<sessions>/session-<id>.audio/closure-<id>.wav`
-                     and plays it with the system player (pause/rewind)
+                     and plays it through the system output device (pause/rewind)
 ```
 
 - `src/speak` - the engine. `voice.rs` owns the published speaker tables and
@@ -485,7 +489,7 @@ final answer ──> TUI (SpeechState) ──tts/synthesize──> morpheus-ttsd
   The daemon reads the `voice` section once; per-request overrides exist only
   for `voice` and `speed`.
 - `src/tui` - the controls, the picker and playback. Playback lives in the TUI
-  process so `pause`/`rewind` can signal the player.
+  process so `pause`/`rewind` can pause the output stream.
 
 Known limits:
 

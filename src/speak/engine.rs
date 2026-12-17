@@ -149,7 +149,7 @@ impl Speak {
         Ok(speech)
     }
 
-    /// Synthesize `text` and play it through the system audio player,
+    /// Synthesize `text` and play it through the audio output device,
     /// blocking until playback finishes.
     ///
     /// Call this from a worker thread: generation and playback together take
@@ -219,7 +219,7 @@ impl Speech {
         }
     }
 
-    /// Play the utterance through the system player, blocking until done.
+    /// Play the utterance through the audio output device, blocking until done.
     pub fn play(&self) -> Result<(), SpeakError> {
         player::play(self)
     }

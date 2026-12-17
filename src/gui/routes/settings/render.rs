@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     keymap::Cancel,
+    routes::{ROUTE_INSET, route_title},
     theme::{self, Theme},
     ui::{button, header_divider},
 };
@@ -43,11 +44,14 @@ impl Render for Settings {
 
         let nav = div()
             .id("settings-categories")
+            .relative()
             .flex()
             .flex_shrink_0()
             .gap(px(4.))
             .p(px(12.))
+            .pt(ROUTE_INSET)
             .bg(theme.canvas)
+            .child(route_title("Settings"))
             .when(narrow, |nav| {
                 nav.flex_wrap().border_b_1().border_color(theme.border)
             })

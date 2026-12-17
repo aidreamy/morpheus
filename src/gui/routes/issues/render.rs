@@ -1,5 +1,6 @@
 use gpui::{
-    ClipboardItem, Context, Div, FontWeight, Modifiers, Window, div, prelude::*, px, relative,
+    ClipboardItem, Context, Div, FontWeight, KeyDownEvent, Modifiers, MouseButton, ScrollHandle,
+    Window, div, prelude::*, px, relative,
 };
 use morpheus::github::{
     DiffSide, ProvenanceRole, ReportAssessment, ReviewReason,
@@ -7,11 +8,11 @@ use morpheus::github::{
     issues::{CheckedReport, HistoryProblem, InboxEntry, Problem, report_text},
 };
 
-use super::{Issues, Navigate, Page, ReportSelection, Review, Selection};
+use super::{Issues, Navigate, OverlayKind, Page, ReportSelection, Review, Selection};
 use crate::{
     component::detail_box::render as card,
     keymap::Cancel,
-    routes::{activate, content, handle_tab, message, section},
+    routes::{activate, content, handle_tab, message, section, titled_section},
     theme::{self, Theme},
     ui::{button, button_with_content},
 };
@@ -34,80 +35,146 @@ impl Render for Issues {
             self.detail(&theme, cx)
         };
 
-        content()
-            .track_focus(&self.focus)
-            .track_scroll(scroll)
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
             .bg(theme.surface)
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if matches!(this.page, Page::Dashboard)
-                    && event.keystroke.key == "h"
-                    && event.keystroke.modifiers
-                        == (Modifiers {
-                            control: true,
-                            ..Modifiers::none()
-                        })
-                    && let Some(index) = this
-                        .metric_focus
-                        .iter()
-                        .position(|focus| focus.contains_focused(window, cx))
-                {
-                    this.toggle_metric_help(index, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                let scroll = if matches!(this.page, Page::Dashboard) {
-                    &this.dashboard_scroll
-                } else {
-                    &this.detail_scroll
-                };
-                let page = scroll.bounds().size.height;
-                let step = match event.keystroke.key.as_str() {
-                    "up" => Some(px(24.)),
-                    "down" => Some(px(-24.)),
-                    "pageup" => Some(page),
-                    "pagedown" => Some(-page),
-                    _ => None,
-                };
-                if event.keystroke.modifiers == Modifiers::none()
-                    && let Some(step) = step
-                    && !matches!(this.page, Page::EditReport(_, _))
-                {
-                    let mut offset = scroll.offset();
-                    offset.y = (offset.y + step).clamp(-scroll.max_offset().y, px(0.));
-                    scroll.set_offset(offset);
-                    cx.stop_propagation();
-                    cx.notify();
-                } else {
-                    handle_tab(event, window, cx);
-                }
-            }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 if !this.back(window, cx) {
                     cx.propagate();
                 }
             }))
             .child(
-                section()
-                    .max_w(px(if dashboard { 1160. } else { 760. }))
-                    .gap(px(14.))
-                    .when(!dashboard, |body| {
-                        body.child(controls().child(button(&theme, "back", "← Back").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.back(window, cx);
-                            }),
-                        )))
-                    })
-                    .children(
-                        self.feedback
-                            .as_deref()
-                            .map(|text| message(&theme, text.to_owned())),
-                    )
-                    .child(body),
+                content()
+                    .track_focus(&self.focus)
+                    .track_scroll(scroll)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if matches!(this.page, Page::Dashboard)
+                            && is_help_shortcut(event)
+                            && let Some(index) = this
+                                .metric_focus
+                                .iter()
+                                .position(|focus| focus.contains_focused(window, cx))
+                        {
+                            this.open_overlay(
+                                OverlayKind::MetricHelp(Metric::ALL[index]),
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                            return;
+                        }
+                        let scroll = if matches!(this.page, Page::Dashboard) {
+                            &this.dashboard_scroll
+                        } else {
+                            &this.detail_scroll
+                        };
+                        if matches!(this.page, Page::EditReport(_, _))
+                            || !scroll_on_key(scroll, event, cx)
+                        {
+                            handle_tab(event, window, cx);
+                        }
+                    }))
+                    .child(titled_section(
+                        "Issues",
+                        section()
+                            .max_w(px(if dashboard { 1160. } else { 760. }))
+                            .gap(px(14.))
+                            .children(
+                                self.feedback
+                                    .as_deref()
+                                    .map(|text| message(&theme, text.to_owned())),
+                            )
+                            .child(body),
+                    )),
             )
+            .children(self.render_overlay(theme, cx))
     }
 }
 
 impl Issues {
+    fn render_overlay(&self, theme: Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let overlay = self.overlay.as_ref()?;
+        let (label, width, body) = match overlay.kind {
+            OverlayKind::History => (
+                "Issues history",
+                px(760.),
+                self.loaded.as_ref().map_or_else(
+                    || message(&theme, "No history available."),
+                    |data| history(&theme, &data.history),
+                ),
+            ),
+            OverlayKind::MetricHelp(metric) => (metric.title(), px(480.), prose(metric.help())),
+        };
+        let close = cx.listener(|this, _, window, cx| {
+            this.close_overlay(window, cx);
+        });
+        Some(
+            div()
+                .id("issues-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.))
+                .bg(theme.scrim)
+                .on_mouse_down(MouseButton::Left, close)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let Some(overlay) = &this.overlay else { return };
+                    if matches!(overlay.kind, OverlayKind::MetricHelp(_)) && is_help_shortcut(event)
+                    {
+                        this.close_overlay(window, cx);
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "tab" {
+                        // Close is the only tab stop within this overlay.
+                        cx.stop_propagation();
+                    } else {
+                        scroll_on_key(&overlay.scroll, event, cx);
+                    }
+                }))
+                .child(
+                    card(&theme)
+                        .occlude()
+                        .w_full()
+                        .max_w(width)
+                        .max_h_full()
+                        .min_h_0()
+                        .bg(theme.menu)
+                        .border_color(theme.menu_border)
+                        .shadow_md()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_shrink_0()
+                                .gap(px(8.))
+                                .child(title(label))
+                                .child(
+                                    button(&theme, "close-issues-overlay", "Close")
+                                        .track_focus(&overlay.focus)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_overlay(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("issues-overlay-scroll")
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&overlay.scroll)
+                                .child(body),
+                        ),
+                ),
+        )
+    }
+
     fn dashboard(&self, wide: bool, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let mut activity = card(theme);
         let loading = self.refresh_job.is_some();
@@ -181,7 +248,9 @@ impl Issues {
                         .into_any_element()
                 })
                 .when(has_history, |bar| {
-                    bar.child(navigate(theme, "history", "History", cx, || Page::History))
+                    bar.child(button(theme, "history", "History").on_click(cx.listener(
+                        |this, _, window, cx| this.open_overlay(OverlayKind::History, window, cx),
+                    )))
                 })
                 .when(!self.mock_active(), |bar| {
                     bar.child(activate(
@@ -276,46 +345,42 @@ impl Issues {
         let panel = &data.snapshot.panels[index];
         let row_limit = self.row_limits[index];
         let focus = &self.metric_focus[index];
-        let body =
-            card(&theme)
-                .track_focus(focus)
-                .tab_stop(true)
-                .in_focus(move |style| style.border_color(theme.focus))
-                .flex_1()
-                .flex_basis(px(0.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .min_w_0()
-                        .child(title(metric.title()).flex_1())
-                        .child(
-                            div()
-                                .id(("metric-help", index))
-                                .bg(theme.warning)
-                                .text_color(theme::contrast_text(theme.warning))
-                                .font_weight(FontWeight::BOLD)
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(4.))
-                                .focusable()
-                                .tab_stop(true)
-                                .focus(|style| style.underline())
-                                .hover(|style| style.underline())
-                                .tooltip(move |_, cx| {
-                                    crate::left_panel::tooltip(theme, "Metric help · Ctrl+H", cx)
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_metric_help(index, cx)
-                                }))
-                                .child("!"),
-                        ),
-                )
-                .when(self.metric_help == Some(index), |body| {
-                    body.child(prose(metric.help()))
-                });
+        let body = card(&theme)
+            .track_focus(focus)
+            .tab_stop(true)
+            .in_focus(move |style| style.border_color(theme.focus))
+            .flex_1()
+            .flex_basis(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(title(metric.title()).flex_1())
+                    .child(
+                        div()
+                            .id(("metric-help", index))
+                            .bg(theme.warning)
+                            .text_color(theme::contrast_text(theme.warning))
+                            .font_weight(FontWeight::BOLD)
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .focusable()
+                            .tab_stop(true)
+                            .focus(|style| style.underline())
+                            .hover(|style| style.underline())
+                            .tooltip(move |_, cx| {
+                                crate::left_panel::tooltip(theme, "Metric help · Ctrl+H", cx)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_overlay(OverlayKind::MetricHelp(metric), window, cx)
+                            }))
+                            .child("!"),
+                    ),
+            );
         if metric == Metric::Practices
             && let Some(notice) = data.snapshot.practice_catalog.notice()
         {
@@ -381,7 +446,6 @@ impl Issues {
         };
         match &self.page {
             Page::Dashboard => div(),
-            Page::History => history(theme, &data.history),
             Page::Row(selection) => {
                 let selection = *selection;
                 let Some(row) = self.row(selection) else {
@@ -761,6 +825,35 @@ fn title(text: impl Into<gpui::SharedString>) -> Div {
         .text_size(px(18.))
 }
 
+fn is_help_shortcut(event: &KeyDownEvent) -> bool {
+    event.keystroke.key == "h"
+        && event.keystroke.modifiers
+            == (Modifiers {
+                control: true,
+                ..Modifiers::none()
+            })
+}
+
+fn scroll_on_key(scroll: &ScrollHandle, event: &KeyDownEvent, cx: &mut Context<Issues>) -> bool {
+    if event.keystroke.modifiers != Modifiers::none() {
+        return false;
+    }
+    let page = scroll.bounds().size.height;
+    let step = match event.keystroke.key.as_str() {
+        "up" => px(24.),
+        "down" => px(-24.),
+        "pageup" => page,
+        "pagedown" => -page,
+        _ => return false,
+    };
+    let mut offset = scroll.offset();
+    offset.y = (offset.y + step).clamp(-scroll.max_offset().y, px(0.));
+    scroll.set_offset(offset);
+    cx.stop_propagation();
+    cx.notify();
+    true
+}
+
 fn heading(text: impl Into<gpui::SharedString>) -> Div {
     prose(text).font_weight(FontWeight::SEMIBOLD)
 }
@@ -915,7 +1008,6 @@ fn coverage(theme: &Theme, label: &'static str, sample: &SampleCoverage) -> Div 
 
 fn history(theme: &Theme, months: &[Month]) -> Div {
     div().flex().flex_col().gap(px(14.))
-        .child(title("Issues history"))
         .child(message(theme, "UTC months · — unmeasured · ≥ minimum observed"))
         .child(message(theme, "Practices and regressions count first observations. Reopenings count events by date. To clarify uses the latest collection in each month."))
         .children(months.iter().map(|month| {

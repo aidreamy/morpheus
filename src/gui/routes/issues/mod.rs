@@ -49,7 +49,6 @@ enum ReportSelection {
 
 enum Page {
     Dashboard,
-    History,
     Row(Selection),
     Evidence(Selection, usize),
     Draft(Selection),
@@ -57,6 +56,19 @@ enum Page {
     Report(usize),
     EditReport(usize, Entity<Prompt>),
     Review(ReportSelection, Review),
+}
+
+#[derive(Clone, Copy)]
+enum OverlayKind {
+    History,
+    MetricHelp(Metric),
+}
+
+struct Overlay {
+    kind: OverlayKind,
+    focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
+    scroll: ScrollHandle,
 }
 
 enum Review {
@@ -71,7 +83,7 @@ pub(crate) struct Issues {
     settings: GitHubSettings,
     focus: FocusHandle,
     metric_focus: [FocusHandle; Metric::ALL.len()],
-    metric_help: Option<usize>,
+    overlay: Option<Overlay>,
     dashboard_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
     page: Page,
@@ -113,7 +125,7 @@ impl Issues {
             settings: Setup::load().github,
             focus: cx.focus_handle(),
             metric_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            metric_help: None,
+            overlay: None,
             dashboard_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             page: Page::Dashboard,
@@ -182,7 +194,6 @@ impl Issues {
         self.cwd = cwd.clone();
         self.settings = settings;
         self.draft = None;
-        self.metric_help = None;
         self.inbox_limit = render::ROWS_PER_PAGE;
         self.change_page(Page::Dashboard, cx);
         self.problem = None;
@@ -275,14 +286,13 @@ impl Issues {
         cx.notify();
     }
 
-    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.close_overlay(window, cx) {
+            return true;
+        }
         let page = match self.page {
-            Page::Dashboard if self.metric_help.take().is_some() => {
-                cx.notify();
-                return true;
-            }
             Page::Dashboard => return false,
-            Page::History | Page::Row(_) => Page::Dashboard,
+            Page::Row(_) => Page::Dashboard,
             Page::Report(_) => {
                 self.draft = None;
                 Page::Dashboard
@@ -302,13 +312,30 @@ impl Issues {
         true
     }
 
-    fn toggle_metric_help(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.metric_help = if self.metric_help == Some(index) {
-            None
-        } else {
-            Some(index)
-        };
+    fn open_overlay(&mut self, kind: OverlayKind, window: &mut Window, cx: &mut Context<Self>) {
+        let return_focus = window.focused(cx);
+        let focus = cx.focus_handle().tab_stop(true);
+        focus.focus(window, cx);
+        self.overlay = Some(Overlay {
+            kind,
+            focus,
+            return_focus,
+            scroll: ScrollHandle::new(),
+        });
         cx.notify();
+    }
+
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(overlay) = self.overlay.take() else {
+            return false;
+        };
+        overlay
+            .return_focus
+            .as_ref()
+            .unwrap_or(&self.focus)
+            .focus(window, cx);
+        cx.notify();
+        true
     }
 
     fn row(&self, selection: Selection) -> Option<&Row> {

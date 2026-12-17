@@ -8,7 +8,7 @@ use morpheus::{
     },
 };
 
-use super::{Saved, activate, button, content, handle_tab, message, row, section};
+use super::{Saved, activate, button, content, handle_tab, message, row, section, titled_section};
 use crate::theme;
 
 pub(crate) struct Preferences {
@@ -147,6 +147,6 @@ impl Render for Preferences {
             .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {
                 handle_tab(event, window, cx);
             }))
-            .child(body)
+            .child(titled_section("Tools", body))
     }
 }

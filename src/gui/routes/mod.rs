@@ -6,8 +6,8 @@ pub(crate) mod session;
 pub(crate) mod settings;
 
 use gpui::{
-    App, ClickEvent, Context, Div, KeyDownEvent, Modifiers, Stateful, WeakEntity, Window, div,
-    prelude::*, px,
+    App, ClickEvent, Context, Div, FontWeight, KeyDownEvent, Modifiers, Pixels, Stateful,
+    WeakEntity, Window, div, prelude::*, px,
 };
 
 use crate::{theme::Theme, ui::button};
@@ -78,6 +78,27 @@ pub(super) fn content() -> Stateful<Div> {
         .overflow_y_scroll()
 }
 
+pub(super) const ROUTE_INSET: Pixels = px(20.);
+
+pub(super) fn route_title(title: &'static str) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left(ROUTE_INSET)
+        .h(ROUTE_INSET)
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .line_height(px(16.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
+
+pub(super) fn titled_section(title: &'static str, section: Div) -> Div {
+    div().relative().child(section).child(route_title(title))
+}
+
 pub(super) fn section() -> Div {
     div()
         .flex()
@@ -87,7 +108,7 @@ pub(super) fn section() -> Div {
         .max_w(px(760.))
         .min_w_0()
         .mx(gpui::auto())
-        .p(px(20.))
+        .p(ROUTE_INSET)
 }
 
 pub(super) fn row(theme: &Theme, label: impl Into<gpui::SharedString>) -> Div {

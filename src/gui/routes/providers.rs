@@ -9,7 +9,7 @@ use morpheus::{
     setup::{LocalEndpoint, Setup},
 };
 
-use super::{Saved, button, content, message, row, section};
+use super::{Saved, button, content, message, row, section, titled_section};
 use crate::component::prompt::{Prompt, Submitted};
 use crate::theme;
 
@@ -289,7 +289,8 @@ impl Render for Providers {
                 )
                 .child(field);
         }
-        content().track_scroll(&self.scroll).child(
+        content().track_scroll(&self.scroll).child(titled_section(
+            "Providers",
             body.children(self.feedback.clone().map(|text| message(&theme, text)))
                 .child(
                     div().flex().flex_col().gap(px(6.)).children(
@@ -316,6 +317,6 @@ impl Render for Providers {
                             }),
                     ),
                 ),
-        )
+        ))
     }
 }

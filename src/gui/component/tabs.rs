@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use gpui::{
-    App, ClickEvent, Div, EntityId, Hsla, PathBuilder, ScrollHandle, Stateful, Window, canvas, div,
-    point, prelude::*, px, relative,
+    App, ClickEvent, Div, EntityId, Hsla, NavigationDirection, PathBuilder, ScrollHandle, Stateful,
+    Window, canvas, div, point, prelude::*, px, relative,
 };
 
 use crate::{left_panel::tooltip, routes::session::Attention, theme::Theme, ui::header_divider};
@@ -174,18 +174,44 @@ pub(crate) fn sidebar_button(theme: &Theme, active: bool) -> Stateful<Div> {
         .when(active, |button| button.bg(theme.selected))
 }
 
+pub(crate) fn navigation_button(
+    theme: Theme,
+    direction: NavigationDirection,
+    enabled: bool,
+) -> Stateful<Div> {
+    let id = match direction {
+        NavigationDirection::Back => "navigate-back",
+        NavigationDirection::Forward => "navigate-forward",
+    };
+    let glyph = Icon::Navigate(direction);
+    let button = if enabled {
+        icon_button(&theme, id, glyph)
+            .focusable()
+            .tab_stop(true)
+            .focus(move |style| style.bg(theme.focus))
+            .on_key_down(crate::routes::handle_tab)
+    } else {
+        icon_slot(id).child(icon(glyph, theme.muted.opacity(0.45)))
+    };
+    button.size(HEADER_BUTTON_SIZE)
+}
+
 fn icon_button(theme: &Theme, id: &'static str, glyph: Icon) -> Stateful<Div> {
     let hover = theme.hover;
+    icon_slot(id)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(icon(glyph, theme.muted))
+}
+
+fn icon_slot(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .cursor_pointer()
         .rounded(px(5.))
-        .hover(move |style| style.bg(hover))
-        .child(icon(glyph, theme.muted))
 }
 
 enum Icon {
@@ -194,6 +220,7 @@ enum Icon {
     Close,
     Chat,
     Menu,
+    Navigate(NavigationDirection),
     Sidebar,
 }
 
@@ -251,6 +278,23 @@ fn icon(glyph: Icon, color: Hsla) -> impl IntoElement {
                         path.move_to(at(2., y));
                         path.line_to(at(14., y));
                     }
+                }
+                Icon::Navigate(direction) => {
+                    let at = |x, y| {
+                        at(
+                            if direction == NavigationDirection::Back {
+                                x
+                            } else {
+                                16. - x
+                            },
+                            y,
+                        )
+                    };
+                    path.move_to(at(8., 3.));
+                    path.line_to(at(3., 8.));
+                    path.line_to(at(8., 13.));
+                    path.move_to(at(3., 8.));
+                    path.line_to(at(13., 8.));
                 }
             }
             if let Ok(path) = path.build() {

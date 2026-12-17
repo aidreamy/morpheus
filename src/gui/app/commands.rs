@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
 use gpui::{
-    AnyView, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Subscription,
-    Window, prelude::*,
+    AnyView, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    NavigationDirection, Subscription, Window, prelude::*,
 };
 use morpheus::{
     ModelEntry, agent_profiles::ConfidenceCommand, assembly::config::AgentConfig,
     commands::Command, config, setup::Setup, tools_config::save_tool_call_mode,
 };
 
-use super::Desktop;
+use super::{Desktop, navigation::Page};
 use crate::{
     component::toast::{Toast, ToastVariant},
     keymap::{ChooseModel, MessageHistory, RunCommand},
@@ -27,7 +27,6 @@ use crate::{
 };
 
 pub(super) struct Route {
-    pub(super) title: &'static str,
     pub(super) view: AnyView,
     _event: Subscription,
 }
@@ -288,28 +287,11 @@ impl Desktop {
                 }
             }
             (Command::Undo, _) => self.open_undo(window, cx),
-            (Command::Router, _) => {
-                let view = cx.new(Router::new);
-                view.read(cx).focus_handle(cx).focus(window, cx);
-                self.show_route("Model routing", view, window, cx);
-            }
-            (Command::Providers, _) => {
-                let view = cx.new(|cx| Providers::new(window, cx));
-                view.read(cx).focus_handle(cx).focus(window, cx);
-                self.show_route("Providers", view, window, cx);
-            }
-            (Command::Issues, _) => self.open_issues(window, cx),
-            (Command::Settings, _) => {
-                let view = cx.new(Settings::new);
-                view.read(cx).focus_handle(cx).focus(window, cx);
-                self.show_route("Settings", view, window, cx);
-            }
-            (Command::Tools, _) => {
-                let cwd = chat.read(cx).cwd().to_owned();
-                let view = cx.new(|cx| Preferences::new(cwd, cx));
-                view.read(cx).focus_handle(cx).focus(window, cx);
-                self.show_route("Tools", view, window, cx);
-            }
+            (Command::Router, _) => self.open_page(Page::Router, window, cx),
+            (Command::Providers, _) => self.open_page(Page::Providers, window, cx),
+            (Command::Issues, _) => self.open_page(Page::Issues, window, cx),
+            (Command::Settings, _) => self.open_page(Page::Settings, window, cx),
+            (Command::Tools, _) => self.open_page(Page::Tools, window, cx),
             (Command::ToolCall, _) => {
                 let mode = chat.read(cx).tool_call_mode();
                 self.show_dialog(window, cx, |cx| CommandDialog::tool_call(mode, cx));
@@ -556,7 +538,71 @@ impl Desktop {
         }
     }
 
-    pub(super) fn open_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_navigation[self.active].open(page);
+        self.display_page(page, window, cx);
+    }
+
+    pub(super) fn navigate(
+        &mut self,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if direction == NavigationDirection::Back
+            && let Some(issues) = self
+                .route
+                .as_ref()
+                .and_then(|route| route.view.clone().downcast::<Issues>().ok())
+            && issues.update(cx, |issues, cx| issues.back(window, cx))
+        {
+            return true;
+        }
+        let Some(page) = self.chat_navigation[self.active].step(direction) else {
+            return false;
+        };
+        self.display_page(page, window, cx);
+        true
+    }
+
+    fn display_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_menu = None;
+        match page {
+            Page::Chat => {
+                self.route = None;
+                self.focus_chat(window, cx);
+                cx.notify();
+            }
+            Page::Router => {
+                let view = cx.new(Router::new);
+                view.read(cx).focus_handle(cx).focus(window, cx);
+                self.show_route(view, window, cx);
+            }
+            Page::Providers => {
+                let view = cx.new(|cx| Providers::new(window, cx));
+                view.read(cx).focus_handle(cx).focus(window, cx);
+                self.show_route(view, window, cx);
+            }
+            Page::Settings | Page::Integrations => {
+                let view = cx.new(if page == Page::Settings {
+                    Settings::new
+                } else {
+                    Settings::integrations
+                });
+                view.read(cx).focus_handle(cx).focus(window, cx);
+                self.show_route(view, window, cx);
+            }
+            Page::Tools => {
+                let cwd = self.chats[self.active].read(cx).cwd().to_owned();
+                let view = cx.new(|cx| Preferences::new(cwd, cx));
+                view.read(cx).focus_handle(cx).focus(window, cx);
+                self.show_route(view, window, cx);
+            }
+            Page::Issues => self.show_issues(window, cx),
+        }
+    }
+
+    fn show_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
         let mock = self.mock_issues;
         #[cfg(not(debug_assertions))]
@@ -573,11 +619,7 @@ impl Desktop {
                 return;
             }
             match event {
-                Navigate::Settings => {
-                    let settings = cx.new(Settings::integrations);
-                    settings.read(cx).focus_handle(cx).focus(window, cx);
-                    desktop.show_route("Settings", settings, window, cx);
-                }
+                Navigate::Settings => desktop.open_page(Page::Integrations, window, cx),
                 Navigate::Send { human_approved } => {
                     if desktop.dialog.is_some() || desktop.menu.is_open() {
                         view.update(cx, |issues, cx| {
@@ -598,9 +640,7 @@ impl Desktop {
                 }
             }
         });
-        self.explorer_menu = None;
         self.route = Some(Route {
-            title: "Issues",
             view: view.into(),
             _event: event,
         });
@@ -609,12 +649,10 @@ impl Desktop {
 
     fn show_route<V: Render + EventEmitter<Saved>>(
         &mut self,
-        title: &'static str,
         view: Entity<V>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.explorer_menu = None;
         let saved = cx.subscribe_in(&view, window, |desktop, _, saved, _, cx| {
             desktop.reload_configuration(&Setup::load(), cx);
             if let Some(change) = &saved.provider_change {
@@ -629,7 +667,6 @@ impl Desktop {
             }
         });
         self.route = Some(Route {
-            title,
             view: view.into(),
             _event: saved,
         });
@@ -637,14 +674,11 @@ impl Desktop {
     }
 
     pub(super) fn close_route(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.route.take().is_none() {
+        if self.route.is_none() {
             return false;
         }
-        self.chats[self.active]
-            .read(cx)
-            .prompt_focus_handle(cx)
-            .focus(window, cx);
-        cx.notify();
+        self.chat_navigation[self.active].return_to_chat();
+        self.display_page(Page::Chat, window, cx);
         true
     }
 

@@ -1,13 +1,10 @@
-use gpui::{ClipboardItem, FontWeight, KeyDownEvent, Window, deferred, div, prelude::*, px};
+use gpui::{
+    ClipboardItem, KeyDownEvent, MouseButton, MouseDownEvent, NavigationDirection, Window,
+    deferred, div, prelude::*, px,
+};
 
 use super::Desktop;
-use crate::{
-    component::tabs,
-    keymap::*,
-    left_panel::tooltip,
-    theme,
-    ui::{header_divider, panel::Side},
-};
+use crate::{component::tabs, keymap::*, left_panel::tooltip, theme, ui::panel::Side};
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -52,39 +49,8 @@ impl Render for Desktop {
                 .flex()
                 .flex_col()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .flex_shrink_0()
-                        .px(px(20.))
-                        .py(px(12.))
-                        .child(header_divider(&theme))
-                        .child(
-                            div()
-                                .id("back-to-chat")
-                                .cursor_pointer()
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(5.))
-                                .hover(move |style| style.bg(theme.hover))
-                                .text_color(theme.muted)
-                                .text_size(px(13.))
-                                .child("← Chat")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_route(window, cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(route.title),
-                        ),
-                )
                 .child(route.view.clone())
         } else {
             let sidebar = self.sidebar.visible.then(|| {
@@ -117,6 +83,21 @@ impl Render for Desktop {
                 let _ = desktop.update(cx, |desktop, cx| desktop.dismiss_toast(id, cx));
             })
         };
+        let navigation = div()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .children(
+                [NavigationDirection::Back, NavigationDirection::Forward].map(|direction| {
+                    let enabled = self.chat_navigation[self.active].can_step(direction);
+                    tabs::navigation_button(theme, direction, enabled).when(enabled, |button| {
+                        button.on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate(direction, window, cx);
+                        }))
+                    })
+                }),
+            );
 
         div()
             .size_full()
@@ -133,6 +114,13 @@ impl Render for Desktop {
                 "Desktop"
             })
             .child(gpui_base::TextSelectionLayer)
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if let MouseButton::Navigate(direction) = event.button
+                    && this.navigate(direction, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
                 if event.keystroke.key == "c"
@@ -238,7 +226,8 @@ impl Render for Desktop {
                         tabs::new_button(&theme).on_click(
                             cx.listener(|this, _, window, cx| this.open_chat(window, cx)),
                         ),
-                    ),
+                    )
+                    .child(navigation),
             )
             .child(body)
             .children(self.explorer_menu_dismiss_layer(cx))

@@ -9,7 +9,10 @@ use morpheus::{
     setup::{FallbackEntry, Setup},
 };
 
-use super::{Saved, activate, activate_weak, button, content, handle_tab, message, row, section};
+use super::{
+    Saved, activate, activate_weak, button, content, handle_tab, message, row, section,
+    titled_section,
+};
 use crate::component::prompt::{Prompt, Submitted};
 use crate::theme;
 
@@ -270,7 +273,8 @@ impl Render for Router {
             .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {
                 handle_tab(event, window, cx);
             }))
-            .child(
+            .child(titled_section(
+                "Model routing",
                 section()
                     .child(controls)
                     .children(self.feedback.clone().map(|text| message(&theme, text)))
@@ -334,6 +338,6 @@ impl Render for Router {
                             .w_full(),
                         )
                     }),
-            )
+            ))
     }
 }

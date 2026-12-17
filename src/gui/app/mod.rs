@@ -1,6 +1,7 @@
 mod commands;
 mod explorer_menu;
 mod menu;
+mod navigation;
 mod render;
 mod sidebar;
 mod worktrees;
@@ -28,6 +29,7 @@ pub(crate) struct Desktop {
     config: Arc<AgentConfig>,
     chats: Vec<Entity<Chat>>,
     chat_subscriptions: Vec<[Subscription; 3]>,
+    chat_navigation: Vec<navigation::History>,
     active: usize,
     tab_scroll: ScrollHandle,
     menu: menu::ApplicationMenu,
@@ -74,6 +76,7 @@ impl Desktop {
             config,
             chats: vec![chat],
             chat_subscriptions: vec![subscriptions],
+            chat_navigation: vec![navigation::History::default()],
             active: 0,
             tab_scroll: ScrollHandle::new(),
             menu: menu::ApplicationMenu::new(cx),
@@ -105,7 +108,7 @@ impl Desktop {
     #[cfg(debug_assertions)]
     pub(crate) fn open_mock_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mock_issues = true;
-        self.open_issues(window, cx);
+        self.open_page(navigation::Page::Issues, window, cx);
     }
 
     fn watch_attention(chat: &Entity<Chat>, cx: &mut Context<Self>) -> Subscription {
@@ -161,6 +164,7 @@ impl Desktop {
 
     fn add_chat(&mut self, chat: Entity<Chat>, cx: &mut Context<Self>) {
         self.chat_subscriptions.push(Self::watch_chat(&chat, cx));
+        self.chat_navigation.push(navigation::History::default());
         self.chats.push(chat);
     }
 
@@ -178,6 +182,7 @@ impl Desktop {
             chat.update(cx, Chat::leave_speech);
         }
         self.active = index;
+        self.chat_navigation[index].return_to_chat();
         self.route = None;
         self.dialog = None;
         self.explorer_menu = None;
@@ -197,6 +202,7 @@ impl Desktop {
     fn close_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chats.remove(index);
         drop(self.chat_subscriptions.remove(index));
+        self.chat_navigation.remove(index);
         if self.chats.is_empty() {
             self.open_chat(window, cx);
         } else if index == self.active {

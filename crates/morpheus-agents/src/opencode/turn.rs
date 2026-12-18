@@ -279,9 +279,12 @@ impl<'a> TurnEvents<'a> {
         let Some(event) = self.stream.next().await? else {
             return Ok(None);
         };
+        let root = self.mapper.is_root_event(&event, self.session);
         let (events, signals) = self.mapper.map(&event, self.session);
         for event in events {
-            self.closure.observe(&event);
+            if root {
+                self.closure.observe(&event);
+            }
             let _ = self.chunks.send(event);
         }
         Ok(Some(signals))
@@ -726,6 +729,71 @@ mod tests {
                 text: "Partial answer".to_string()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn child_session_text_is_shown_but_not_reported() {
+        let (http, listener) = test_server().await;
+        let (sse, mut stream) = open_events(&http, &listener).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut events = TurnEvents::new("ses_1", sse, &tx);
+        let serve = async {
+            emit(
+                &mut stream,
+                json!({
+                    "type": "session.created",
+                    "properties": { "sessionID": "ses_child",
+                                    "info": { "id": "ses_child", "parentID": "ses_1" } }
+                }),
+            )
+            .await;
+            emit(
+                &mut stream,
+                json!({
+                    "type": "message.updated",
+                    "properties": { "sessionID": "ses_child",
+                                    "info": { "id": "msg_c", "sessionID": "ses_child", "role": "assistant" } }
+                }),
+            )
+            .await;
+            emit(
+                &mut stream,
+                json!({
+                    "type": "message.part.delta",
+                    "properties": { "sessionID": "ses_child", "messageID": "msg_c",
+                                    "partID": "prt_c", "field": "text", "delta": "child work" }
+                }),
+            )
+            .await;
+            emit(
+                &mut stream,
+                json!({ "type": "session.idle", "properties": { "sessionID": "ses_child" } }),
+            )
+            .await;
+            emit(
+                &mut stream,
+                json!({ "type": "session.idle", "properties": { "sessionID": "ses_1" } }),
+            )
+            .await;
+        };
+        let run = async {
+            while let Some(signals) = events.next().await.unwrap() {
+                if signals.iter().any(|signal| matches!(signal, Signal::Idle)) {
+                    return;
+                }
+            }
+            panic!("the root session never went idle");
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, serve) })
+            .await
+            .expect("the root idle should end the turn");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            SubagentEvent::Message {
+                text: "child work".to_string()
+            }
+        );
+        assert_eq!(events.closure.output(), "");
     }
 
     #[test]

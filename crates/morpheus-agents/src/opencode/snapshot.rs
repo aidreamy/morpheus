@@ -321,7 +321,7 @@ async fn replay_from(
         // user's side of the conversation from the assistant's.
         mapper.observe_message(&message.info);
         for part in message.parts {
-            for event in mapper.observe_part(&part, None) {
+            for event in mapper.observe_part(&part) {
                 if chunk_tx.send(event).is_err() {
                     return Ok(());
                 }

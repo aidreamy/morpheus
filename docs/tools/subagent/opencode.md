@@ -38,7 +38,8 @@ GET  /session/:id/todo            (seed the plan of a resumed session)
 GET  /event                       (subscribe first: no missed parts)
 POST /session/:id/prompt_async    (204; the answer arrives as events)
   or POST /session/:id/command    (a `/name` the server advertises)
-  └── message.part.updated        → Message / Thought / ToolCall(+Update)
+  └── message.part.delta          → Message / Thought (incremental stream)
+  └── message.part.updated        → ToolCall(+Update), part kind and snapshot
   └── message.updated             → Usage (context window + tokens)
   └── todo.updated                → Plan
   └── permission.asked             → PermissionRequest, answered via
@@ -50,10 +51,17 @@ POST /session/:id/abort           (caller's stop signal → cancelled)
 ```
 
 The report contract matches ACP's: only the assistant text written after the
-last tool call is returned (see `closure`). Text parts arrive as growing
-snapshots, sometimes with a `delta` hint; the mapper remembers how much of
-each part it already emitted and forwards only the growth, so the pane and
-the report never see duplicates.
+last tool call is returned (see `closure`). Text and reasoning stream as
+`message.part.delta` increments. The full `message.part.updated` snapshot
+teaches the part's kind, drops synthetic and ignored parts, and reconciles
+any growth the deltas did not cover, so the pane and the report never see
+duplicates.
+
+A tool such as `task` runs in a child session. Its text, reasoning, tool
+calls and plan stream into the same pane timeline; its user prompt stays
+hidden. Child usage, errors and idle are not turn signals: the root turn
+continues with its own report, and a child error surfaces on the `task`
+tool call itself.
 
 Older servers can send `permission.updated`. For that event the client
 replies through `POST /session/:id/permissions/:permissionID`.

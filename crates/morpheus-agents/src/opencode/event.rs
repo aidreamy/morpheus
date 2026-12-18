@@ -8,9 +8,13 @@
 //! - `message.updated` establishes each message's ROLE, which the part
 //!   events do not carry; the user's own prompt echo is therefore filtered
 //!   out of a live turn instead of appearing as an assistant message.
-//! - text fragments arrive as full snapshots (with an optional `delta`
-//!   hint), so the mapper remembers how much of each part it already
-//!   emitted and forwards only the growth.
+//! - text and reasoning stream as `message.part.delta` increments. The full
+//!   `message.part.updated` snapshot teaches the part's kind (and ignores
+//!   synthetic parts) and reconciles any growth the deltas did not cover, so
+//!   the mapper remembers how much of each part it already emitted.
+//! - a child session spawned by a tool (such as `task`) streams into the
+//!   same timeline. Only the root session ends the turn or reports usage and
+//!   fatal errors; a child's frames never enter the turn's report.
 //! - a tool call is announced once (`ToolCall`) and patched afterwards
 //!   (`ToolCallUpdate`), matching what the ACP path emits. File edits carry
 //!   their unified diff in the tool's `metadata`, which is turned into the
@@ -114,6 +118,15 @@ pub enum Signal {
     Title(String),
 }
 
+/// What an incremental `message.part.delta` should produce. The delta event
+/// carries no part type, so it is learned from the part's snapshot.
+#[derive(Debug, Clone, Copy)]
+enum PartKind {
+    Text,
+    Reasoning,
+    Ignored,
+}
+
 /// Scroll one server event into display events plus turn signals.
 pub struct Mapper {
     /// Whether user message text is emitted (the history replay wants it; a
@@ -127,6 +140,8 @@ pub struct Mapper {
     announced_tools: HashSet<String>,
     /// Child session id → parent session id, learned from session events.
     session_parents: HashMap<String, String>,
+    /// `part id` → what its stream deltas represent.
+    part_kinds: HashMap<String, PartKind>,
 }
 
 impl Mapper {
@@ -138,13 +153,15 @@ impl Mapper {
             emitted: HashMap::new(),
             announced_tools: HashSet::new(),
             session_parents: HashMap::new(),
+            part_kinds: HashMap::new(),
         }
     }
 
-    /// Map one event belonging to `session`.
+    /// Map one event of the turn's session tree.
     ///
-    /// Events from every other session (the stream is server-wide) are
-    /// dropped without touching the mapper's state.
+    /// The stream is server-wide: unrelated sessions are dropped without
+    /// touching the mapper's state, while child sessions spawned under
+    /// `session` are mapped into the same timeline.
     pub fn map(&mut self, event: &Value, session: &str) -> (Vec<SubagentEvent>, Vec<Signal>) {
         if is_idle_event(event, session) {
             return (Vec::new(), vec![Signal::Idle]);
@@ -159,11 +176,16 @@ impl Mapper {
                 let Some(info) = decode::<api::MessageInfo>(&properties, "info") else {
                     return (Vec::new(), Vec::new());
                 };
-                if !session.is_empty() && !info.session_id.is_empty() && info.session_id != session
-                {
+                if !self.session_allowed(&info.session_id, session) {
                     return (Vec::new(), Vec::new());
                 }
-                (Vec::new(), self.observe_message(&info))
+                let signals = self.observe_message(&info);
+                // A child session's usage and errors are display-only: the
+                // root turn continues and keeps its own model accounting.
+                if !self.belongs_session(&info.session_id, session) {
+                    return (Vec::new(), Vec::new());
+                }
+                (Vec::new(), signals)
             }
             "message.part.updated" => {
                 let Some(part) = properties.get("part") else {
@@ -172,17 +194,16 @@ impl Mapper {
                 let Ok(part) = serde_json::from_value::<Part>(part.clone()) else {
                     return (Vec::new(), Vec::new());
                 };
-                if !session.is_empty()
-                    && !part.session_id().is_empty()
-                    && part.session_id() != session
-                {
+                if !self.session_allowed(part.session_id(), session) {
                     return (Vec::new(), Vec::new());
                 }
-                let delta = properties
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                (self.observe_part(&part, delta.as_deref()), Vec::new())
+                (self.observe_part(&part), Vec::new())
+            }
+            "message.part.delta" => {
+                if !self.session_allowed(frame_session(&properties), session) {
+                    return (Vec::new(), Vec::new());
+                }
+                (self.observe_delta(&properties), Vec::new())
             }
             "todo.updated" => {
                 if !self.belongs(&properties, session) {
@@ -206,8 +227,8 @@ impl Mapper {
                 // A tool such as `task` runs in a child session under ours;
                 // its permission request carries the child's session id.
                 if !session.is_empty()
-                    && permission.session_id != session
-                    && !self.is_descendant(&permission.session_id, session)
+                    && (permission.session_id.is_empty()
+                        || !self.session_allowed(&permission.session_id, session))
                 {
                     return (Vec::new(), Vec::new());
                 }
@@ -265,7 +286,9 @@ impl Mapper {
                 }
             }
             "session.error" => {
-                if !self.belongs(&properties, session) {
+                // Child-session errors surface on their parent's tool call;
+                // they must not end the root turn.
+                if !self.belongs_session(frame_session(&properties), session) {
                     return (Vec::new(), Vec::new());
                 }
                 let message = properties
@@ -316,11 +339,12 @@ impl Mapper {
         signals
     }
 
-    /// Scroll one message part into display events.
+    /// Scroll one message part snapshot into display events.
     ///
-    /// `delta` is the stream's own growth hint, when the frame carries one;
-    /// the REST history has no such hint and relies on snapshot diffing.
-    pub fn observe_part(&mut self, part: &Part, delta: Option<&str>) -> Vec<SubagentEvent> {
+    /// The live turn also receives the incremental `message.part.delta`
+    /// frames; this snapshot reconciles them and is the only source for the
+    /// REST history replay.
+    pub fn observe_part(&mut self, part: &Part) -> Vec<SubagentEvent> {
         match part {
             Part::Text(text) => {
                 // Synthetic and ignored parts are server-injected progress
@@ -329,7 +353,16 @@ impl Mapper {
                 // They are not conversation content: emitting them would
                 // leak the spinner into the transcript and, because each
                 // replacement is emitted whole, repeat it in a loop.
-                if text.synthetic || text.ignored {
+                let ignored = text.synthetic || text.ignored;
+                self.part_kinds.insert(
+                    text.id.clone(),
+                    if ignored {
+                        PartKind::Ignored
+                    } else {
+                        PartKind::Text
+                    },
+                );
+                if ignored {
                     return Vec::new();
                 }
                 let role = self
@@ -345,14 +378,17 @@ impl Mapper {
                         text: text.text.clone(),
                     }];
                 }
-                self.growth(&text.id, &text.text, delta)
+                self.growth(&text.id, &text.text)
                     .map(|text| vec![SubagentEvent::Message { text }])
                     .unwrap_or_default()
             }
-            Part::Reasoning(reasoning) => self
-                .growth(&reasoning.id, &reasoning.text, delta)
-                .map(|text| vec![SubagentEvent::Thought { text }])
-                .unwrap_or_default(),
+            Part::Reasoning(reasoning) => {
+                self.part_kinds
+                    .insert(reasoning.id.clone(), PartKind::Reasoning);
+                self.growth(&reasoning.id, &reasoning.text)
+                    .map(|text| vec![SubagentEvent::Thought { text }])
+                    .unwrap_or_default()
+            }
             Part::Tool(tool) => {
                 let state = &tool.state;
                 let id = if tool.call_id.is_empty() {
@@ -404,36 +440,94 @@ impl Mapper {
         }
     }
 
-    /// The not-yet-emitted growth of a snapshot-style part.
+    /// Scroll one `message.part.delta` frame into display events.
     ///
-    /// Prefers the server's own `delta`; otherwise diffs against the last
-    /// text seen for that part. A part whose text no longer extends the
-    /// previous snapshot (a replacement) is emitted whole.
-    fn growth(&mut self, part_id: &str, full: &str, delta: Option<&str>) -> Option<String> {
-        let previous = self.emitted.insert(part_id.to_string(), full.to_string());
-        let text = match delta {
-            Some(delta) if !delta.is_empty() => delta.to_string(),
-            _ => match previous {
-                Some(previous) if full.starts_with(&previous) => full[previous.len()..].to_string(),
-                Some(_) => full.to_string(),
-                None => full.to_string(),
+    /// Deltas of synthetic/ignored parts and of the user's own message are
+    /// dropped. The emitted text is accumulated so the final snapshot only
+    /// adds what the deltas missed.
+    fn observe_delta(&mut self, properties: &Value) -> Vec<SubagentEvent> {
+        let part_id = properties
+            .get("partID")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let message_id = properties
+            .get("messageID")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let delta = properties
+            .get("delta")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if part_id.is_empty()
+            || delta.is_empty()
+            || properties.get("field").and_then(Value::as_str) != Some("text")
+        {
+            return Vec::new();
+        }
+        let kind = self.part_kinds.get(part_id).copied();
+        if matches!(kind, Some(PartKind::Ignored)) {
+            return Vec::new();
+        }
+        if self
+            .roles
+            .get(message_id)
+            .is_some_and(|role| role != "assistant")
+        {
+            return Vec::new();
+        }
+        self.emitted
+            .entry(part_id.to_string())
+            .or_default()
+            .push_str(delta);
+        let event = match kind {
+            Some(PartKind::Reasoning) => SubagentEvent::Thought {
+                text: delta.to_string(),
+            },
+            _ => SubagentEvent::Message {
+                text: delta.to_string(),
             },
         };
-        if text.is_empty() { None } else { Some(text) }
+        vec![event]
+    }
+
+    /// The not-yet-emitted growth of a snapshot-style part.
+    ///
+    /// Diffs the snapshot against the text already emitted (from deltas or
+    /// an earlier snapshot). A snapshot that does not extend what was
+    /// already emitted is treated as a replacement and emitted whole.
+    fn growth(&mut self, part_id: &str, full: &str) -> Option<String> {
+        let previous = self.emitted.insert(part_id.to_string(), full.to_string());
+        let text = match previous {
+            Some(previous) if full.starts_with(&previous) => full[previous.len()..].to_string(),
+            Some(_) => full.to_string(),
+            None => full.to_string(),
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Whether the frame belongs to the turn's root session. Child-session
+    /// work shows in the pane but never enters the turn's report.
+    #[must_use]
+    pub fn is_root_event(&self, event: &Value, session: &str) -> bool {
+        let properties = event.get("properties").unwrap_or(&Value::Null);
+        self.belongs_session(frame_session(properties), session)
     }
 
     fn belongs(&self, properties: &Value, session: &str) -> bool {
-        if session.is_empty() {
-            return true;
-        }
         match properties.get("sessionID").and_then(Value::as_str) {
-            Some(id) => id == session,
+            Some(id) => self.session_allowed(id, session),
             None => true,
         }
     }
 
     fn belongs_session(&self, id: &str, session: &str) -> bool {
         session.is_empty() || id.is_empty() || id == session
+    }
+
+    /// Whether a frame's session belongs to this turn: the root session, a
+    /// child session spawned under it, or an omitted id.
+    fn session_allowed(&self, id: &str, root: &str) -> bool {
+        self.belongs_session(id, root) || self.is_descendant(id, root)
     }
 
     /// Whether `session` is a child (or deeper descendant) of `root`.
@@ -451,6 +545,26 @@ impl Mapper {
         }
         false
     }
+}
+
+/// The session id a frame addresses, from the known wire paths.
+fn frame_session(properties: &Value) -> &str {
+    properties
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            properties
+                .get("info")
+                .and_then(|info| info.get("sessionID"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            properties
+                .get("part")
+                .and_then(|part| part.get("sessionID"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default()
 }
 
 /// One todo item as a plan entry (shared by the live `todo.updated` frame
@@ -691,6 +805,19 @@ mod tests {
         json!({ "type": "message.part.updated", "properties": { "part": part } })
     }
 
+    fn delta(part_id: &str, field: &str, delta: &str) -> Value {
+        json!({
+            "type": "message.part.delta",
+            "properties": {
+                "sessionID": "ses_1",
+                "messageID": "msg_a",
+                "partID": part_id,
+                "field": field,
+                "delta": delta
+            }
+        })
+    }
+
     fn text_part(id: &str, text: &str) -> Value {
         json!({
             "type": "text",
@@ -772,18 +899,160 @@ mod tests {
     }
 
     #[test]
-    fn the_server_delta_wins_when_present() {
+    fn text_deltas_stream_and_the_final_snapshot_does_not_repeat_them() {
         let mut mapper = Mapper::new(false);
         register_assistant(&mut mapper);
-        let mut event = update(text_part("prt_1", "Hello world"));
-        event["properties"]["delta"] = json!(" world");
-        let (events, _) = mapper.map(&event, "ses_1");
+        // The part is created empty, then grows by deltas.
+        let (events, _) = mapper.map(&update(text_part("prt_1", "")), "ses_1");
+        assert!(events.is_empty());
+        let (events, _) = mapper.map(&delta("prt_1", "text", "Hel"), "ses_1");
+        assert_eq!(
+            events,
+            vec![SubagentEvent::Message {
+                text: "Hel".to_string()
+            }]
+        );
+        let (events, _) = mapper.map(&delta("prt_1", "text", "lo"), "ses_1");
+        assert_eq!(
+            events,
+            vec![SubagentEvent::Message {
+                text: "lo".to_string()
+            }]
+        );
+        // The final snapshot carries the whole text: it adds nothing.
+        let (events, _) = mapper.map(&update(text_part("prt_1", "Hello")), "ses_1");
+        assert!(events.is_empty(), "{events:?}");
+        // A delta that follows a snapshot still streams.
+        let (events, _) = mapper.map(&delta("prt_1", "text", " world"), "ses_1");
         assert_eq!(
             events,
             vec![SubagentEvent::Message {
                 text: " world".to_string()
             }]
         );
+        let (events, _) = mapper.map(&update(text_part("prt_1", "Hello world")), "ses_1");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn reasoning_deltas_become_thoughts() {
+        let mut mapper = Mapper::new(false);
+        register_assistant(&mut mapper);
+        let reasoning = |text: &str| {
+            json!({
+                "type": "reasoning", "id": "prt_r", "sessionID": "ses_1",
+                "messageID": "msg_a", "text": text
+            })
+        };
+        mapper.map(&update(reasoning("")), "ses_1");
+        let (events, _) = mapper.map(&delta("prt_r", "text", "pon"), "ses_1");
+        assert_eq!(
+            events,
+            vec![SubagentEvent::Thought {
+                text: "pon".to_string()
+            }]
+        );
+        let (events, _) = mapper.map(&delta("prt_r", "text", "der"), "ses_1");
+        assert_eq!(
+            events,
+            vec![SubagentEvent::Thought {
+                text: "der".to_string()
+            }]
+        );
+        let (events, _) = mapper.map(&update(reasoning("ponder")), "ses_1");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn synthetic_and_ignored_parts_drop_their_deltas() {
+        let mut mapper = Mapper::new(false);
+        register_assistant(&mut mapper);
+        let mut progress = text_part("prt_progress", "");
+        progress["synthetic"] = json!(true);
+        assert!(mapper.map(&update(progress), "ses_1").0.is_empty());
+        let (events, _) = mapper.map(&delta("prt_progress", "text", "⠋"), "ses_1");
+        assert!(events.is_empty(), "{events:?}");
+        let mut ignored = text_part("prt_ignored", "");
+        ignored["ignored"] = json!(true);
+        mapper.map(&update(ignored), "ses_1");
+        let (events, _) = mapper.map(&delta("prt_ignored", "text", "internal"), "ses_1");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn child_sessions_stream_in_the_pane_without_signal_to_the_turn() {
+        let mut mapper = Mapper::new(false);
+        let created = json!({
+            "type": "session.created",
+            "properties": { "sessionID": "ses_child",
+                            "info": { "id": "ses_child", "parentID": "ses_1" } }
+        });
+        mapper.map(&created, "ses_1");
+
+        // The child's message roles are learned (its user prompt stays hidden).
+        let user = json!({
+            "type": "message.updated",
+            "properties": { "sessionID": "ses_child",
+                            "info": { "id": "msg_u", "sessionID": "ses_child", "role": "user" } }
+        });
+        mapper.map(&user, "ses_1");
+        let prompt = json!({
+            "type": "text", "id": "prt_u", "sessionID": "ses_child",
+            "messageID": "msg_u", "text": "child prompt"
+        });
+        assert!(mapper.map(&update(prompt), "ses_1").0.is_empty());
+
+        // Its assistant text streams; its usage and errors never signal the root.
+        let assistant = json!({
+            "type": "message.updated",
+            "properties": { "sessionID": "ses_child",
+                            "info": { "id": "msg_c", "sessionID": "ses_child", "role": "assistant",
+                                      "tokens": { "input": 10, "output": 5, "reasoning": 0,
+                                                  "cache": { "read": 0, "write": 0 } } } }
+        });
+        assert!(mapper.map(&assistant, "ses_1").1.is_empty());
+        let text_delta = json!({
+            "type": "message.part.delta",
+            "properties": { "sessionID": "ses_child", "messageID": "msg_c",
+                            "partID": "prt_c", "field": "text", "delta": "child work" }
+        });
+        let (events, _) = mapper.map(&text_delta, "ses_1");
+        assert_eq!(
+            events,
+            vec![SubagentEvent::Message {
+                text: "child work".to_string()
+            }]
+        );
+
+        // Its idle and error must not finish or fail the root turn.
+        let idle = json!({
+            "type": "session.idle", "properties": { "sessionID": "ses_child" }
+        });
+        assert!(mapper.map(&idle, "ses_1").1.is_empty());
+        let idle_status = json!({
+            "type": "session.status",
+            "properties": { "sessionID": "ses_child", "status": { "type": "idle" } }
+        });
+        assert!(mapper.map(&idle_status, "ses_1").1.is_empty());
+        let error = json!({
+            "type": "session.error",
+            "properties": { "sessionID": "ses_child",
+                            "error": { "name": "APIError", "data": { "message": "boom" } } }
+        });
+        assert!(mapper.map(&error, "ses_1").1.is_empty());
+
+        // An unrelated session is still dropped.
+        let unrelated = json!({
+            "type": "message.part.updated",
+            "properties": { "part": {
+                "type": "text", "id": "prt_x", "sessionID": "ses_other",
+                "messageID": "msg_x", "text": "no"
+            } }
+        });
+        assert!(mapper.map(&unrelated, "ses_1").0.is_empty());
+        // Child frames are not part of the turn's report.
+        assert!(!mapper.is_root_event(&text_delta, "ses_1"));
+        assert!(mapper.is_root_event(&update(text_part("prt_1", "root")), "ses_1"));
     }
 
     #[test]

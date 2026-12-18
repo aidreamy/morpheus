@@ -164,8 +164,8 @@ impl MessageError {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Part {
-    /// Assistant or user prose. `text` is the FULL text so far; the stream
-    /// event may carry a `delta` next to it.
+    /// Assistant or user prose. `text` is the full text so far; the live
+    /// stream also sends the growth as `message.part.delta` frames.
     Text(TextPart),
     /// The model's internal reasoning.
     Reasoning(ReasoningPart),

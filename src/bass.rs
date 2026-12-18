@@ -176,7 +176,6 @@ pub fn band_levels(samples: &[f32], sample_rate: u32, bars: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Fixed gain applied to live band RMS values before clamping to `0..=1`.
 const LIVE_GAIN: f32 = 24.0;
 
 #[cfg(test)]

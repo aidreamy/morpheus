@@ -4,7 +4,6 @@ use super::{App, AppMode};
 use crate::ui::toast::{ToastOptions, ToastVariant};
 
 impl App {
-    /// Toggle the microphone from the prompt button or Alt+V.
     pub(crate) fn toggle_voice_input(&mut self) {
         if !matches!(self.mode(), AppMode::Session) {
             return;

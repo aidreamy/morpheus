@@ -1264,7 +1264,6 @@ impl App {
             if let Some(finished) = self.speech.tick() {
                 self.on_speech_finished(finished);
             }
-            // Voice input: apply live transcript updates and surface failures.
             self.poll_voice_input();
             // Pane voices: reap finished players and surface synthesis
             // failures (a pane keeps its WAV locally, so success has

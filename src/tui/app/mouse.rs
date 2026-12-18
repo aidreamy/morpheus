@@ -660,7 +660,6 @@ impl App {
                     // Clicking back into the prompt hands keyboard control
                     // over from the right panel.
                     self.state.right_panel.panel_focus = None;
-                    // Microphone toggle next to the mode label.
                     if self.prompt_view.voice_button_at(x, y) {
                         self.voice_button_pressed = true;
                         self.toggle_voice_input();

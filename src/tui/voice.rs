@@ -27,7 +27,7 @@ use morpheus_tui::core::lib::rgba::RGBA;
 pub const VOICE_BARS: usize = 8;
 
 /// How often the worker samples the microphone levels.
-const LEVEL_TICK: Duration = Duration::from_millis(50);
+const LEVEL_TICK: Duration = Duration::from_millis(33);
 /// How often a live transcript is requested while recording.
 const LIVE_TRANSCRIBE_EVERY: Duration = Duration::from_millis(1_200);
 /// Minimum audio before the first live transcription.
@@ -44,6 +44,14 @@ enum VoiceEvent {
     Finished(Result<String, String>),
 }
 
+/// Work handed from the capture loop to the transcription thread.
+#[cfg(feature = "listen")]
+enum Job {
+    Live(morpheus::listen::Recording),
+    /// Ends the session once its transcript arrives.
+    Final(morpheus::listen::Recording),
+}
+
 #[cfg(feature = "listen")]
 struct Session {
     stop: Arc<AtomicBool>,
@@ -52,7 +60,6 @@ struct Session {
 
 /// Voice-input state attached to the App.
 pub struct VoiceState {
-    /// Toggle state: true while the user has the microphone switched on.
     enabled: bool,
     #[cfg(feature = "listen")]
     session: Option<Session>,
@@ -92,7 +99,6 @@ impl Drop for VoiceState {
 }
 
 impl VoiceState {
-    /// Whether the microphone toggle is on.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.enabled
@@ -111,8 +117,6 @@ impl VoiceState {
         }
     }
 
-    /// Toggle recording: turn on starts capture, turn off stops it and asks
-    /// for the final transcript.
     pub fn toggle(&mut self, prompt: &mut PromptView) {
         if !AVAILABLE {
             let _ = prompt;
@@ -143,8 +147,7 @@ impl VoiceState {
         }
     }
 
-    /// Apply ready worker events to the prompt. Returns an error to surface
-    /// as a toast; `None` otherwise.
+    /// Apply worker events to the prompt; returns an error to show as a toast.
     pub fn tick(&mut self, prompt: &mut PromptView) -> Option<String> {
         #[cfg(feature = "listen")]
         {
@@ -259,7 +262,6 @@ fn spawn_worker() -> Session {
 
 #[cfg(feature = "listen")]
 fn run_worker(tx: std::sync::mpsc::Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
-    use morpheus::daemon::stt::SttClient;
     use morpheus::listen::{ListenError, Recorder};
 
     let recorder = match Recorder::start() {
@@ -269,23 +271,71 @@ fn run_worker(tx: std::sync::mpsc::Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
             return;
         }
     };
-    let client = SttClient::new();
     let sample_rate = recorder.sample_rate();
     let min_new_samples = ((u64::from(sample_rate) * MIN_NEW_AUDIO.as_millis() as u64) / 1000)
         .max(1) as usize;
+
+    // Transcription runs on its own thread: a slow Whisper pass must never
+    // stall the level loop, or the equalizer freezes between requests.
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
+    // Whether the transcription thread is busy; live snapshots are skipped
+    // while it is, so stale requests never pile up.
+    let busy = Arc::new(AtomicBool::new(false));
+    // Set when the transcription thread ends the session (final result or error).
+    let done = Arc::new(AtomicBool::new(false));
+    let busy_transcriber = Arc::clone(&busy);
+    let done_transcriber = Arc::clone(&done);
+    let transcribe_tx = tx.clone();
+    std::thread::spawn(move || {
+        use morpheus::daemon::stt::SttClient;
+
+        let client = SttClient::new();
+        let mut last_text = String::new();
+        while let Ok(job) = job_rx.recv() {
+            let recording = match job {
+                Job::Live(recording) => recording,
+                Job::Final(recording) => {
+                    let result = client
+                        .transcribe(recording.samples(), recording.sample_rate())
+                        .map(|result| result.text);
+                    let _ = transcribe_tx.send(VoiceEvent::Finished(result));
+                    done_transcriber.store(true, Ordering::Relaxed);
+                    return;
+                }
+            };
+            busy_transcriber.store(true, Ordering::Relaxed);
+            let outcome = client.transcribe(recording.samples(), recording.sample_rate());
+            busy_transcriber.store(false, Ordering::Relaxed);
+            match outcome {
+                Ok(result) => {
+                    if result.text != last_text {
+                        last_text = result.text.clone();
+                        let _ = transcribe_tx.send(VoiceEvent::Transcript(result.text));
+                    }
+                }
+                Err(error) => {
+                    let _ = transcribe_tx.send(VoiceEvent::Finished(Err(error)));
+                    done_transcriber.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    });
+
     let mut last_transcribe = Instant::now()
         .checked_sub(LIVE_TRANSCRIBE_EVERY)
         .unwrap_or_else(Instant::now);
     let mut last_samples = 0usize;
-    let mut last_text = String::new();
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
         std::thread::sleep(LEVEL_TICK);
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
             break;
         }
         let _ = tx.send(VoiceEvent::Levels(recorder.bass_levels(VOICE_BARS)));
-        if last_transcribe.elapsed() < LIVE_TRANSCRIBE_EVERY {
+        if last_transcribe.elapsed() < LIVE_TRANSCRIBE_EVERY
+            || busy.load(Ordering::Relaxed)
+        {
             continue;
         }
         let Some(snapshot) = recorder.snapshot() else {
@@ -297,26 +347,25 @@ fn run_worker(tx: std::sync::mpsc::Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
         }
         last_transcribe = Instant::now();
         last_samples = snapshot.samples().len();
-        match client.transcribe(snapshot.samples(), snapshot.sample_rate()) {
-            Ok(result) => {
-                if result.text != last_text {
-                    last_text = result.text.clone();
-                    let _ = tx.send(VoiceEvent::Transcript(result.text));
-                }
-            }
-            Err(error) => {
-                let _ = tx.send(VoiceEvent::Finished(Err(error)));
-                return;
-            }
+        if job_tx.send(Job::Live(snapshot)).is_err() {
+            break;
         }
     }
 
-    let result = match recorder.stop() {
-        Ok(recording) => client
-            .transcribe(recording.samples(), recording.sample_rate())
-            .map(|result| result.text),
-        Err(ListenError::NoAudio) => Ok(last_text),
-        Err(error) => Err(error.to_string()),
-    };
-    let _ = tx.send(VoiceEvent::Finished(result));
+    // Error already reported by the transcription thread; dropping the
+    // recorder ends capture.
+    if done.load(Ordering::Relaxed) {
+        return;
+    }
+    match recorder.stop() {
+        Ok(recording) => {
+            let _ = job_tx.send(Job::Final(recording));
+        }
+        Err(ListenError::NoAudio) => {
+            let _ = tx.send(VoiceEvent::Finished(Ok(String::new())));
+        }
+        Err(error) => {
+            let _ = tx.send(VoiceEvent::Finished(Err(error.to_string())));
+        }
+    }
 }

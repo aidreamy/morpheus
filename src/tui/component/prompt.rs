@@ -101,8 +101,14 @@ const IMAGE_PREVIEW_H: u16 = IMAGE_THUMB_H + 1;
 
 /// Whether the voice-input button is compiled in.
 const VOICE_AVAILABLE: bool = cfg!(feature = "listen");
-/// Single-cell microphone/record glyph shown next to the mode label.
-const VOICE_GLYPH: char = '◉';
+const VOICE_LABEL: &str = "mic";
+
+fn voice_button_width() -> u16 {
+    if !VOICE_AVAILABLE {
+        return 0;
+    }
+    VOICE_LABEL.chars().count() as u16 + 2
+}
 
 const fn prompt_border_chars() -> BorderCharacters {
     BorderCharacters {
@@ -479,10 +485,8 @@ pub struct PromptView {
     /// [`MAX_PROMPT_LINES`]. Kept from the last render so mouse hit-testing
     /// (`char_pos_at_mouse`) can map screen rows back to content lines.
     scroll_top: usize,
-    /// Whether the microphone toggle is currently on (painted with an opaque
-    /// background next to the mode label).
     voice_active: bool,
-    /// Last painted microphone button cell, for mouse hit-testing.
+    /// Painted microphone button, for mouse hit-testing.
     voice_button_rect: Option<Rect>,
 }
 
@@ -507,12 +511,10 @@ impl PromptView {
         }
     }
 
-    /// Update the microphone toggle's on/off visual state.
     pub const fn set_voice_active(&mut self, active: bool) {
         self.voice_active = active;
     }
 
-    /// Whether a cell is the microphone button painted next to the mode label.
     #[must_use]
     pub fn voice_button_at(&self, x: u16, y: u16) -> bool {
         self.voice_button_rect
@@ -520,9 +522,7 @@ impl PromptView {
     }
 
     /// Replace `start..end` of the draft with `text`, moving the cursor to the
-    /// end of the replacement. Used by live voice transcription as it streams
-    /// into the prompt. Returns `false` for out-of-range or non-UTF-8-boundary
-    /// positions.
+    /// end. Returns `false` for out-of-range or non-UTF-8-boundary positions.
     pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
         if start > end
             || end > self.input.len()
@@ -1763,26 +1763,27 @@ impl PromptView {
             .add_modifier(Modifier::ITALIC);
         draw_text_line(buf, &agent_label, x_off, label_y, max_line_w, label_style);
 
-        // Microphone toggle, one cell to the right of the mode label. On when
-        // it carries an opaque mode-coloured background; off keeps just the
-        // muted glyph.
-        let voice_button_w: u16 = if VOICE_AVAILABLE { 2 } else { 0 };
+        let voice_button_w: u16 = voice_button_width();
         if VOICE_AVAILABLE {
             let button_x = x_off.saturating_add(agent_label.chars().count() as u16 + 1);
-            if button_x < input_area.right().saturating_sub(1)
-                && let Some(cell) = buf.cell_mut((button_x, label_y))
-            {
-                cell.set_char(VOICE_GLYPH);
-                if self.voice_active {
-                    cell.set_style(
-                        Style::default()
-                            .fg(contrast_color(agent_color))
-                            .bg(rgba_color(agent_color)),
-                    );
+            if button_x + voice_button_w <= input_area.right() {
+                let button_style = if self.voice_active {
+                    Style::default()
+                        .fg(contrast_color(agent_color))
+                        .bg(rgba_color(agent_color))
                 } else {
-                    cell.set_style(row_bg.fg(rgba_color(theme.text_muted)));
+                    row_bg.fg(rgba_color(theme.text_muted))
                 }
-                self.voice_button_rect = Some(Rect::new(button_x, label_y, 1, 1));
+                .add_modifier(Modifier::BOLD);
+                for cx in button_x..button_x + voice_button_w {
+                    if let Some(cell) = buf.cell_mut((cx, label_y)) {
+                        cell.set_char(' ');
+                        cell.set_style(button_style);
+                    }
+                }
+                buf.set_string(button_x + 1, label_y, VOICE_LABEL, button_style);
+                self.voice_button_rect =
+                    Some(Rect::new(button_x, label_y, voice_button_w, 1));
             }
         }
 
@@ -1958,9 +1959,8 @@ impl PromptView {
             let reason_w = reason.map(|r| r.chars().count()).unwrap_or(0);
             let model_w = model_name.chars().count();
 
-            // Interior width mirrors `max_line_w`: 3 columns of chrome on
-            // each side (border + 2 padding). Reserve room for the agent
-            // label plus one spacer column - and the brand name segment.
+            // Mirrors `max_line_w` chrome; reserve the mode label, voice
+            // button and brand segment.
             let interior_w = input_area.width.saturating_sub(6) as usize;
             let label_w = agent_label.chars().count() + 1 + voice_button_w as usize;
             let avail = interior_w.saturating_sub(label_w).saturating_sub(agent_w);

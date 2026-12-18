@@ -118,8 +118,7 @@ impl App {
         // synthesis must be polled); without this the bars would freeze
         // between unrelated input events.
         live = live || self.speech.is_animating();
-        // Voice input keeps frames flowing while recording and while the final
-        // transcript is still on its way from the daemon.
+        // Keep frames flowing while voice input records or finishes.
         live = live || self.voice.is_busy();
         self.live_requested = live;
         let area = frame.area();

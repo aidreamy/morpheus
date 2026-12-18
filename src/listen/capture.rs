@@ -127,6 +127,30 @@ impl Recorder {
         self.sample_rate
     }
 
+    /// A copy of everything captured so far, without stopping the stream.
+    /// Returns `None` before the device has produced any sample.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Recording> {
+        let samples = lock(&self.samples).clone();
+        if samples.is_empty() {
+            return None;
+        }
+        Some(Recording::new(samples, self.sample_rate))
+    }
+
+    /// Live low-band levels for a short recent window, one value per bar in
+    /// `0.0..=1.0`. Used by the voice-input equalizer while recording.
+    #[must_use]
+    pub fn bass_levels(&self, bars: usize) -> Vec<f32> {
+        if self.sample_rate == 0 || bars == 0 {
+            return vec![0.0; bars];
+        }
+        let window = (u64::from(self.sample_rate) / 12).max(1) as usize;
+        let samples = lock(&self.samples);
+        let start = samples.len().saturating_sub(window);
+        crate::bass::band_levels(&samples[start..], self.sample_rate, bars)
+    }
+
     /// Stop capturing and return everything recorded so far.
     ///
     /// Returns [`ListenError::NoAudio`] when the device produced no samples

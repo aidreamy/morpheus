@@ -3,6 +3,8 @@ pub const KEYRING_SERVICE: &str = "morpheus";
 pub mod agent_cwd;
 pub mod agent_profiles;
 pub mod assembly;
+#[cfg(any(feature = "speak", feature = "listen"))]
+pub mod bass;
 pub mod commands;
 pub mod config;
 pub mod coordinator;

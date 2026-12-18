@@ -99,6 +99,11 @@ const IMAGE_THUMB_H: u16 = 5;
 /// Vertical rows reserved for the preview band below the prompt.
 const IMAGE_PREVIEW_H: u16 = IMAGE_THUMB_H + 1;
 
+/// Whether the voice-input button is compiled in.
+const VOICE_AVAILABLE: bool = cfg!(feature = "listen");
+/// Single-cell microphone/record glyph shown next to the mode label.
+const VOICE_GLYPH: char = '◉';
+
 const fn prompt_border_chars() -> BorderCharacters {
     BorderCharacters {
         top_left: ' ',
@@ -474,6 +479,11 @@ pub struct PromptView {
     /// [`MAX_PROMPT_LINES`]. Kept from the last render so mouse hit-testing
     /// (`char_pos_at_mouse`) can map screen rows back to content lines.
     scroll_top: usize,
+    /// Whether the microphone toggle is currently on (painted with an opaque
+    /// background next to the mode label).
+    voice_active: bool,
+    /// Last painted microphone button cell, for mouse hit-testing.
+    voice_button_rect: Option<Rect>,
 }
 
 impl PromptView {
@@ -492,7 +502,42 @@ impl PromptView {
             attached_images: Vec::new(),
             history: EditHistory::new(),
             scroll_top: 0,
+            voice_active: false,
+            voice_button_rect: None,
         }
+    }
+
+    /// Update the microphone toggle's on/off visual state.
+    pub const fn set_voice_active(&mut self, active: bool) {
+        self.voice_active = active;
+    }
+
+    /// Whether a cell is the microphone button painted next to the mode label.
+    #[must_use]
+    pub fn voice_button_at(&self, x: u16, y: u16) -> bool {
+        self.voice_button_rect
+            .is_some_and(|rect| rect.contains((x, y).into()))
+    }
+
+    /// Replace `start..end` of the draft with `text`, moving the cursor to the
+    /// end of the replacement. Used by live voice transcription as it streams
+    /// into the prompt. Returns `false` for out-of-range or non-UTF-8-boundary
+    /// positions.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
+        if start > end
+            || end > self.input.len()
+            || !self.input.is_char_boundary(start)
+            || !self.input.is_char_boundary(end)
+        {
+            return false;
+        }
+        self.input.replace_range(start..end, text);
+        self.cursor_pos = start + text.len();
+        self.reset_history_index();
+        self.clear_selection();
+        self.record_edit(EditKind::Replace);
+        self.note_activity();
+        true
     }
 
     pub const fn focus(&mut self) {
@@ -1521,6 +1566,8 @@ impl PromptView {
             result
         };
 
+        self.voice_button_rect = None;
+
         // Growth limit + scroll-up window. The box height is already capped
         // responsively by `required_height` (`area.height` here); derive the
         // visible line count from it so a small screen caps the window low and
@@ -1716,6 +1763,29 @@ impl PromptView {
             .add_modifier(Modifier::ITALIC);
         draw_text_line(buf, &agent_label, x_off, label_y, max_line_w, label_style);
 
+        // Microphone toggle, one cell to the right of the mode label. On when
+        // it carries an opaque mode-coloured background; off keeps just the
+        // muted glyph.
+        let voice_button_w: u16 = if VOICE_AVAILABLE { 2 } else { 0 };
+        if VOICE_AVAILABLE {
+            let button_x = x_off.saturating_add(agent_label.chars().count() as u16 + 1);
+            if button_x < input_area.right().saturating_sub(1)
+                && let Some(cell) = buf.cell_mut((button_x, label_y))
+            {
+                cell.set_char(VOICE_GLYPH);
+                if self.voice_active {
+                    cell.set_style(
+                        Style::default()
+                            .fg(contrast_color(agent_color))
+                            .bg(rgba_color(agent_color)),
+                    );
+                } else {
+                    cell.set_style(row_bg.fg(rgba_color(theme.text_muted)));
+                }
+                self.voice_button_rect = Some(Rect::new(button_x, label_y, 1, 1));
+            }
+        }
+
         let mut cap_border_box = BoxRenderable::new();
         cap_border_box.set_border_color(Some(agent_color.into()));
         cap_border_box.set_border_sides(BorderSidesConfig {
@@ -1892,7 +1962,7 @@ impl PromptView {
             // each side (border + 2 padding). Reserve room for the agent
             // label plus one spacer column - and the brand name segment.
             let interior_w = input_area.width.saturating_sub(6) as usize;
-            let label_w = agent_label.chars().count() + 1;
+            let label_w = agent_label.chars().count() + 1 + voice_button_w as usize;
             let avail = interior_w.saturating_sub(label_w).saturating_sub(agent_w);
 
             // Fit order: drop the provider first, then shrink the model name

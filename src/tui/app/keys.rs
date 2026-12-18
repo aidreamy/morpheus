@@ -2038,6 +2038,12 @@ impl App {
                     }
                 }
                 Some(crate::keymap::Action::ToggleMode) => self.cycle_harness_mode(),
+                Some(crate::keymap::Action::ToggleVoiceInput) => {
+                    if matches!(self.mode(), AppMode::Session) {
+                        self.toggle_voice_input();
+                        return Ok(false);
+                    }
+                }
                 Some(crate::keymap::Action::HistoryUp) => {
                     self.prompt_view.note_activity();
                     let user_msgs = self.input_history();

@@ -118,6 +118,9 @@ impl App {
         // synthesis must be polled); without this the bars would freeze
         // between unrelated input events.
         live = live || self.speech.is_animating();
+        // Voice input keeps frames flowing while recording and while the final
+        // transcript is still on its way from the daemon.
+        live = live || self.voice.is_busy();
         self.live_requested = live;
         let area = frame.area();
 
@@ -602,11 +605,14 @@ impl App {
             // Both spinners share the row above the prompt. The correction
             // indicator yields to the agent loop rather than replacing it.
             let agent_spinner_active = self.agent_spinner_active();
-            let correction_spinner_active = self.prompt_correction_active && !agent_spinner_active;
+            let voice_spinner_active = self.voice.is_active() && !agent_spinner_active;
+            let correction_spinner_active = self.prompt_correction_active
+                && !agent_spinner_active
+                && !voice_spinner_active;
             let spinner_h = u16::from(
                 is_session
                     && !hide_prompt_and_spinner
-                    && (agent_spinner_active || correction_spinner_active),
+                    && (agent_spinner_active || voice_spinner_active || correction_spinner_active),
             );
 
             // Long queued messages wrap into several rows; clamp the strip so
@@ -820,6 +826,8 @@ impl App {
                         for _ in 0..animation_ticks {
                             spinner.advance();
                         }
+                    } else if voice_spinner_active {
+                        self.voice.advance(animation_ticks);
                     } else if correction_spinner_active
                         && let Some(spinner) = &mut self.prompt_correction_spinner
                     {
@@ -971,11 +979,20 @@ impl App {
                         let spinner_x = spinner_area.x + SPINNER_X_OFFSET;
                         if agent_spinner_active && let Some(spinner) = &self.agent_spinner {
                             spinner.render(buf, spinner_x, spinner_area.y);
+                        } else if voice_spinner_active {
+                            self.voice.render_spinner(
+                                buf,
+                                spinner_x,
+                                spinner_area.y,
+                                &self.theme,
+                                cap_color,
+                            );
                         } else if correction_spinner_active
                             && let Some(spinner) = &self.prompt_correction_spinner
                         {
                             spinner.render(buf, spinner_x, spinner_area.y);
                         }
+                        self.prompt_view.set_voice_active(self.voice.is_active());
                         let provider = self.llm_config.provider.as_str();
                         let model_name = self.llm_config.model.as_deref().unwrap_or("");
                         let reasoning = self.llm_config.reasoning.as_deref();

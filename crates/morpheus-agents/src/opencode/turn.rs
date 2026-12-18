@@ -313,7 +313,7 @@ async fn consume_events(
                     } else {
                         api::answer::ONCE
                     };
-                    let (path, payload) = notice.reply(events.session, answer);
+                    let (path, payload) = notice.reply(answer);
                     http.post_ack(&path, &payload).await.map_err(|error| {
                         format!("opencode: could not answer permission: {error}")
                     })?;

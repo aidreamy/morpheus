@@ -34,6 +34,10 @@ pub struct Session {
     /// The agent (mode) the session runs with, when the server records one.
     #[serde(default)]
     pub agent: Option<String>,
+    /// The parent session when this is a child session a tool spawned (for
+    /// example OpenCode's `task` sub-agent).
+    #[serde(default, rename = "parentID")]
+    pub parent_id: Option<String>,
     /// The session's model, when the server records one.
     #[serde(default)]
     pub model: Option<SessionModel>,
@@ -369,7 +373,7 @@ pub struct Permission {
     /// The tool category (`bash`, `edit`, `webfetch`, …).
     #[serde(rename = "permission", alias = "type")]
     pub kind: String,
-    #[serde(rename = "sessionID")]
+    #[serde(default, rename = "sessionID")]
     pub session_id: String,
     #[serde(default)]
     pub title: String,

@@ -34,6 +34,9 @@ use crate::events::{
 #[derive(Debug, Clone)]
 pub struct PermissionNotice {
     pub id: String,
+    /// The session the request belongs to. It can be a child session that a
+    /// tool (such as `task`) spawned under the turn's session.
+    pub session_id: String,
     /// Human-readable summary of what is being asked.
     pub title: String,
     /// The tool category behind the request.
@@ -54,10 +57,10 @@ fn is_idle_event(event: &Value, session: &str) -> bool {
 }
 
 impl PermissionNotice {
-    pub(super) fn reply(&self, session: &str, answer: &str) -> (String, Value) {
+    pub(super) fn reply(&self, answer: &str) -> (String, Value) {
         if self.legacy {
             (
-                format!("/session/{session}/permissions/{}", self.id),
+                format!("/session/{}/permissions/{}", self.session_id, self.id),
                 serde_json::json!({ "response": answer }),
             )
         } else {
@@ -122,6 +125,8 @@ pub struct Mapper {
     emitted: HashMap<String, String>,
     /// Tool call ids already announced as a `ToolCall`.
     announced_tools: HashSet<String>,
+    /// Child session id → parent session id, learned from session events.
+    session_parents: HashMap<String, String>,
 }
 
 impl Mapper {
@@ -132,6 +137,7 @@ impl Mapper {
             roles: HashMap::new(),
             emitted: HashMap::new(),
             announced_tools: HashSet::new(),
+            session_parents: HashMap::new(),
         }
     }
 
@@ -194,7 +200,15 @@ impl Mapper {
                 let Some(permission) = decode::<api::Permission>(&properties, "") else {
                     return (Vec::new(), Vec::new());
                 };
-                if permission.id.is_empty() || permission.session_id != session {
+                if permission.id.is_empty() {
+                    return (Vec::new(), Vec::new());
+                }
+                // A tool such as `task` runs in a child session under ours;
+                // its permission request carries the child's session id.
+                if !session.is_empty()
+                    && permission.session_id != session
+                    && !self.is_descendant(&permission.session_id, session)
+                {
                     return (Vec::new(), Vec::new());
                 }
                 let title = if !permission.title.is_empty() {
@@ -206,6 +220,7 @@ impl Mapper {
                 };
                 let notice = PermissionNotice {
                     id: permission.id,
+                    session_id: permission.session_id,
                     title,
                     kind: kind_from_tool(&permission.kind),
                     raw_input: Some(permission.metadata).filter(|value| !value.is_null()),
@@ -213,11 +228,20 @@ impl Mapper {
                 };
                 (Vec::new(), vec![Signal::Permission(notice)])
             }
-            "session.updated" => {
+            "session.created" | "session.updated" => {
                 let Some(info) = decode::<api::Session>(&properties, "info") else {
                     return (Vec::new(), Vec::new());
                 };
-                if !self.belongs_session(&info.id, session) || info.title.is_empty() {
+                if !info.id.is_empty()
+                    && let Some(parent) = info.parent_id.as_deref().filter(|id| !id.is_empty())
+                {
+                    self.session_parents
+                        .insert(info.id.clone(), parent.to_string());
+                }
+                if kind != "session.updated"
+                    || !self.belongs_session(&info.id, session)
+                    || info.title.is_empty()
+                {
                     return (Vec::new(), Vec::new());
                 }
                 (Vec::new(), vec![Signal::Title(info.title)])
@@ -410,6 +434,22 @@ impl Mapper {
 
     fn belongs_session(&self, id: &str, session: &str) -> bool {
         session.is_empty() || id.is_empty() || id == session
+    }
+
+    /// Whether `session` is a child (or deeper descendant) of `root`.
+    fn is_descendant(&self, session: &str, root: &str) -> bool {
+        let mut current = session;
+        let mut seen = HashSet::new();
+        while let Some(parent) = self.session_parents.get(current) {
+            if parent == root {
+                return true;
+            }
+            if !seen.insert(current) {
+                return false;
+            }
+            current = parent;
+        }
+        false
     }
 }
 
@@ -1035,6 +1075,70 @@ mod tests {
     }
 
     #[test]
+    fn permissions_from_child_sessions_are_accepted() {
+        let mut mapper = Mapper::new(false);
+        // The `task` tool runs a child session under the turn's session.
+        let created = json!({
+            "type": "session.created",
+            "properties": { "info": { "id": "ses_child", "parentID": "ses_1" } }
+        });
+        mapper.map(&created, "ses_1");
+        // A deeper descendant (child of the child) is accepted too.
+        let nested = json!({
+            "type": "session.updated",
+            "properties": { "info": { "id": "ses_grandchild", "parentID": "ses_child" } }
+        });
+        mapper.map(&nested, "ses_1");
+
+        let child = json!({
+            "type": "permission.asked",
+            "properties": {
+                "id": "per_child", "permission": "bash", "sessionID": "ses_child",
+                "patterns": ["cargo test"]
+            }
+        });
+        let (_, signals) = mapper.map(&child, "ses_1");
+        let [Signal::Permission(notice)] = signals.as_slice() else {
+            panic!("expected the child permission, got {signals:?}");
+        };
+        assert_eq!(notice.id, "per_child");
+        assert_eq!(notice.session_id, "ses_child");
+        assert_eq!(
+            notice.reply("once"),
+            (
+                "/permission/per_child/reply".into(),
+                json!({ "reply": "once" })
+            )
+        );
+
+        let mut legacy = child.clone();
+        legacy["type"] = json!("permission.updated");
+        legacy["properties"]["id"] = json!("per_grandchild");
+        legacy["properties"]["sessionID"] = json!("ses_grandchild");
+        let (_, signals) = mapper.map(&legacy, "ses_1");
+        let [Signal::Permission(notice)] = signals.as_slice() else {
+            panic!("expected the descendant permission, got {signals:?}");
+        };
+        // The legacy endpoint is session-scoped: it must use the child id.
+        assert_eq!(
+            notice.reply("always"),
+            (
+                "/session/ses_grandchild/permissions/per_grandchild".into(),
+                json!({ "response": "always" })
+            )
+        );
+
+        // An unrelated session is still dropped.
+        let other = json!({
+            "type": "permission.asked",
+            "properties": {
+                "id": "per_other", "permission": "bash", "sessionID": "ses_other"
+            }
+        });
+        assert!(mapper.map(&other, "ses_1").1.is_empty());
+    }
+
+    #[test]
     fn permissions_carry_their_own_answer_vocabulary() {
         let mut mapper = Mapper::new(false);
         let event = json!({
@@ -1051,7 +1155,7 @@ mod tests {
         assert_eq!(notice.id, "per_1");
         assert_eq!(notice.kind, ToolKind::Execute);
         assert_eq!(
-            notice.reply("ses_1", "always"),
+            notice.reply("always"),
             (
                 "/session/ses_1/permissions/per_1".into(),
                 json!({ "response": "always" })

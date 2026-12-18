@@ -34,7 +34,7 @@ pub fn default_model_dir() -> PathBuf {
 }
 
 /// Root where new model bundles live.
-fn models_dir() -> PathBuf {
+pub(crate) fn models_dir() -> PathBuf {
     let root = directories::BaseDirs::new()
         .map(|dirs| dirs.cache_dir().to_path_buf())
         .unwrap_or_else(env::temp_dir);
@@ -51,15 +51,20 @@ pub struct WhisperConfig {
     /// `*-decoder.onnx`, `*-tokens.txt`).
     pub model_dir: PathBuf,
     /// Spoken language code, e.g. `"pt"`, `"en"`. `None` detects the language
-    /// from the audio; this works only with multilingual models.
+    /// from the audio; this works only with multilingual models. The default
+    /// reads `MORPHEUS_WHISPER_LANGUAGE` when set.
     pub language: Option<String>,
 }
 
 impl Default for WhisperConfig {
     fn default() -> Self {
+        let language = env::var("MORPHEUS_WHISPER_LANGUAGE")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         Self {
             model_dir: default_model_dir(),
-            language: None,
+            language,
         }
     }
 }

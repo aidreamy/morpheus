@@ -285,6 +285,7 @@ fn run_worker(tx: std::sync::mpsc::Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
     let done = Arc::new(AtomicBool::new(false));
     let busy_transcriber = Arc::clone(&busy);
     let done_transcriber = Arc::clone(&done);
+    let stop_transcriber = Arc::clone(&stop);
     let transcribe_tx = tx.clone();
     std::thread::spawn(move || {
         use morpheus::daemon::stt::SttClient;
@@ -293,7 +294,12 @@ fn run_worker(tx: std::sync::mpsc::Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
         let mut last_text = String::new();
         while let Ok(job) = job_rx.recv() {
             let recording = match job {
-                Job::Live(recording) => recording,
+                Job::Live(recording) => {
+                    if stop_transcriber.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    recording
+                }
                 Job::Final(recording) => {
                     let result = client
                         .transcribe(recording.samples(), recording.sample_rate())
@@ -310,7 +316,9 @@ fn run_worker(tx: std::sync::mpsc::Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
                 Ok(result) => {
                     if result.text != last_text {
                         last_text = result.text.clone();
-                        let _ = transcribe_tx.send(VoiceEvent::Transcript(result.text));
+                        if !stop_transcriber.load(Ordering::Relaxed) {
+                            let _ = transcribe_tx.send(VoiceEvent::Transcript(result.text));
+                        }
                     }
                 }
                 Err(error) => {

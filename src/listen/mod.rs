@@ -28,7 +28,17 @@
 //! it to `<cache>/morpheus/models/sherpa-onnx-whisper-small`, or point
 //! [`MODEL_DIR_ENV`] at the extracted directory. The bundle must contain
 //! `*-encoder.onnx`, `*-decoder.onnx` and `*-tokens.txt`; when a bundle carries
-//! both precisions, the int8 checkpoints are loaded.
+//! both precisions, the int8 checkpoints are loaded. Set
+//! `MORPHEUS_WHISPER_LANGUAGE` (for example `pt`) to pin the spoken language
+//! instead of letting the model auto-detect it on every utterance.
+//!
+//! # Speech gating
+//!
+//! Silence and non-speech audio are removed before any backend runs, using an
+//! energy gate followed by Silero VAD when [`VAD_MODEL_FILE`] is installed in
+//! the model cache (or [`VAD_MODEL_ENV`] points to it). Download the model from
+//! <https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx>.
+//! Without the VAD model the energy gate still rejects silent input.
 //!
 //! # Example
 //!
@@ -57,10 +67,13 @@ mod backend;
 mod capture;
 mod config;
 mod engine;
+mod quality;
+mod speech;
 
 pub use backend::{
     Backend, DEFAULT_MODEL_DIR_NAME, MODEL_DIR_ENV, WhisperConfig, default_model_dir,
 };
+pub use speech::{VAD_MODEL_ENV, VAD_MODEL_FILE};
 pub use capture::{Recorder, Recording};
 pub use config::{ListenConfig, ListenError};
 pub use engine::{Listen, Transcript};

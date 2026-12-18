@@ -12,7 +12,8 @@ use super::backend::Backend;
 ///
 /// [`Default`] selects the Whisper backend pointed at its
 /// [`default_model_dir`](super::default_model_dir), with automatic language
-/// detection and two inference threads.
+/// detection (overridable through `MORPHEUS_WHISPER_LANGUAGE`) and two
+/// inference threads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListenConfig {
     /// Which model family to load and where its files are. See [`Backend`].

@@ -15,6 +15,7 @@ use std::time::Duration;
 use super::backend::BackendEngine;
 use super::capture::Recorder;
 use super::config::{ListenConfig, ListenError};
+use super::{quality, speech::SpeechGate};
 
 /// A speech-to-text engine bound to one model configuration.
 ///
@@ -23,6 +24,7 @@ use super::config::{ListenConfig, ListenError};
 /// loaded engine.
 pub struct Listen {
     engine: Box<dyn BackendEngine>,
+    gate: SpeechGate,
     config: ListenConfig,
 }
 
@@ -34,7 +36,12 @@ impl Listen {
     /// generic failure.
     pub fn load(config: ListenConfig) -> Result<Self, ListenError> {
         let engine = config.backend.load(&config)?;
-        Ok(Self { engine, config })
+        let gate = SpeechGate::load();
+        Ok(Self {
+            engine,
+            gate,
+            config,
+        })
     }
 
     /// The configuration this engine was loaded with.
@@ -46,8 +53,9 @@ impl Listen {
     /// Recognize one complete utterance of mono `samples` at `sample_rate` Hz.
     ///
     /// The audio does not have to be 16 kHz: sherpa-onnx resamples it to the
-    /// feature rate before decoding. Returning a [`Transcript`] with empty
-    /// text is valid (silence or noise); an empty buffer is [`ListenError::NoAudio`].
+    /// feature rate before decoding. Silence and non-speech audio are filtered
+    /// before the backend runs, so returning an empty [`Transcript`] is normal;
+    /// an empty buffer is [`ListenError::NoAudio`].
     pub fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<Transcript, ListenError> {
         if samples.is_empty() {
             return Err(ListenError::NoAudio);
@@ -55,7 +63,16 @@ impl Listen {
         if sample_rate == 0 || sample_rate > i32::MAX as u32 {
             return Err(ListenError::BadSampleRate);
         }
-        self.engine.transcribe(samples, sample_rate)
+        let Some((speech, rate)) = self.gate.filter(samples, sample_rate) else {
+            return Ok(Transcript::empty());
+        };
+        let mut transcript = self.engine.transcribe(&speech, rate)?;
+        let cleaned = quality::clean_text(transcript.text());
+        transcript.text = cleaned;
+        if transcript.text.is_empty() {
+            transcript.tokens.clear();
+        }
+        Ok(transcript)
     }
 
     /// Record the default input device for `duration`, then transcribe it.
@@ -82,6 +99,14 @@ impl Transcript {
     /// Wrap the text and tokens returned by a backend.
     pub(crate) fn new(text: String, tokens: Vec<String>) -> Self {
         Self { text, tokens }
+    }
+
+    /// No speech recognized.
+    pub(crate) fn empty() -> Self {
+        Self {
+            text: String::new(),
+            tokens: Vec::new(),
+        }
     }
 
     /// The recognized text.

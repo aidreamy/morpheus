@@ -14,14 +14,19 @@
 //!                  sockets on Unix, AF_UNIX on Windows)
 //!   ipc.rs         the protocol: listen/connect, length-prefixed JSON-RPC 2.0
 //!                  framing, per-connection request loop
+//!   protocol.rs    shared wire types: handshake, shutdown, common methods
 //!   activation.rs  lifecycle: socket activation (spawn-on-demand), the
 //!                  bind-as-lock race resolution, the idle shutdown timer
+//!   server.rs      shared server runtime: bind, accept loop, handshake,
+//!                  client liveness, drain, idle exit and the engine slot
 //!   client.rs      the generic client handle (connect, request/response
 //!                  correlation, reconnect); protocol types stay per-daemon
 //!   decision/      the decision-model daemon (`morpheus-decisiond`): protocol,
 //!                  server, resident model registry, and the `Checkup` client
 //!   tts/           the voice daemon (`morpheus-ttsd`): protocol, server,
 //!                  resident TTS model, and the synthesis client
+//!   stt/           the speech-to-text daemon (`morpheus-sttd`): protocol,
+//!                  server, resident Whisper model, and the transcription client
 //! ```
 //!
 //! ## How to add a new daemon
@@ -41,10 +46,11 @@
 //! `client.rs` are the exact boundary to lift into a `morpheus-ipc` crate.
 //!
 //! The shared layer is gated on the features of the daemons it carries: it
-//! compiles when either the decision engine (`onnx`) or the voice engine
-//! (`speak`) is enabled, and each daemon subdirectory keeps its own gate. A
-//! build with neither feature compiles none of this (no dead code, no
-//! warnings - the module tree IS the feature boundary).
+//! compiles when the decision engine (`onnx`), the voice engine (`speak`) or
+//! the speech-input engine (`listen`) is enabled, and each daemon
+//! subdirectory keeps its own gate. A build with none of them compiles none
+//! of this (no dead code, no warnings - the module tree IS the feature
+//! boundary).
 //!
 //! ## Platforms
 //!
@@ -53,12 +59,14 @@
 //! (Windows 10 1803+ / Server 2019+), so the protocol, the framing, the
 //! timeouts and the activation flow are identical on both. The Windows
 //! activation lock is `LockFileEx`, the `flock` equivalent.
-#![cfg(any(feature = "onnx", feature = "speak"))]
+#![cfg(any(feature = "onnx", feature = "speak", feature = "listen"))]
 
 pub(crate) mod activation;
 pub(crate) mod client;
 pub(crate) mod ipc;
 pub(crate) mod ipc_error;
+pub(crate) mod protocol;
+pub(crate) mod server;
 pub(crate) mod transport;
 
 /// The decision daemon (see the module docs above for the layout and the
@@ -69,3 +77,8 @@ pub mod decision;
 /// The voice daemon: synthesis behind the same cross-platform transport.
 #[cfg(feature = "speak")]
 pub mod tts;
+
+/// The speech-to-text daemon: one resident recognition model behind the same
+/// cross-platform transport.
+#[cfg(feature = "listen")]
+pub mod stt;

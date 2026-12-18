@@ -7,6 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Shared handshake and shutdown wire types, re-exported at this protocol's
+/// usual path.
+pub use crate::daemon::protocol::{HelloParams, HelloResult, ShutdownResult};
+
 /// The daemon's name - the socket file stem and the activation key.
 pub const NAME: &str = "tts";
 
@@ -15,10 +19,8 @@ pub const PROTOCOL: u32 = 1;
 
 /// Method names on the wire.
 pub mod method {
-    pub const HELLO: &str = "hello";
+    pub use crate::daemon::protocol::method::{HEALTH, HELLO, SHUTDOWN};
     pub const SYNTHESIZE: &str = "tts/synthesize";
-    pub const HEALTH: &str = "health";
-    pub const SHUTDOWN: &str = "shutdown";
 }
 
 /// Application error codes (JSON-RPC reserved codes live in `ipc::RpcError`).
@@ -34,26 +36,6 @@ pub mod code {
     pub const SYNTHESIS: i32 = -32104;
     /// The daemon is draining for shutdown; the next call re-activates it.
     pub const DRAINING: i32 = -32105;
-}
-
-/// `hello` params: the first message on every connection.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HelloParams {
-    /// The client's protocol version.
-    pub protocol: u32,
-    /// The connecting process - diagnostics only.
-    pub pid: u32,
-}
-
-/// `hello` result.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HelloResult {
-    /// The daemon's protocol version.
-    pub protocol: u32,
-    /// Always [`NAME`] - guards against a foreign daemon on our socket.
-    pub daemon: String,
-    /// The daemon binary's version.
-    pub version: String,
 }
 
 /// `tts/synthesize` params.
@@ -113,13 +95,6 @@ pub struct HealthResult {
     pub requests_served: u64,
     /// Failed loads + failed syntheses since start.
     pub failed: u64,
-}
-
-/// `shutdown` result: the daemon accepted the drain.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ShutdownResult {
-    /// Always true on the success path.
-    pub draining: bool,
 }
 
 #[cfg(test)]

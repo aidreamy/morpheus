@@ -13,14 +13,22 @@
 //! static ONNX Runtime (`~100 MB`). `speak-and-listen` enables both voice
 //! directions at once; `speak` and `listen` still work separately.
 //!
+//! # Daemon
+//!
+//! The speech daemon (`morpheus-sttd`, in `daemon::stt`) owns one resident
+//! model shared by every app instance. Capture stays with the app; the app
+//! sends mono samples to the daemon and gets a transcript back. Use
+//! [`crate::daemon::stt::SttClient`] for that path, or [`Listen`] directly for
+//! in-process use.
+//!
 //! # Model
 //!
 //! Install a Whisper bundle from
 //! <https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models> and extract
-//! it to `<cache>/morpheus/models/sherpa-onnx-whisper-base`, or point
+//! it to `<cache>/morpheus/models/sherpa-onnx-whisper-small`, or point
 //! [`MODEL_DIR_ENV`] at the extracted directory. The bundle must contain
-//! `*-encoder.onnx`, `*-decoder.onnx` and `*-tokens.txt` (the int8 checkpoints
-//! are accepted).
+//! `*-encoder.onnx`, `*-decoder.onnx` and `*-tokens.txt`; when a bundle carries
+//! both precisions, the int8 checkpoints are loaded.
 //!
 //! # Example
 //!

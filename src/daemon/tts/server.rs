@@ -1,45 +1,33 @@
-//! The voice daemon's server: accept loop, protocol routing, resident model,
-//! synthesis serialization, drain.
+//! The voice daemon's service: protocol routing, the resident model and the
+//! single synthesis slot. The accept loop, handshake, client liveness and
+//! drain live in the shared `daemon::server` runtime.
 //!
-//! Threading model mirrors the decision daemon: the accept loop runs on the
-//! main thread and each connection gets a thread. The engine state is a mutex
-//! that holds BOTH the lazily-loaded [`Speak`] and the synthesis slot - two
-//! syntheses would only contend for the same cores, so serializing at the
-//! engine is free. A call that cannot acquire the engine within the queue
-//! window answers [`code::BUSY`]; the client retries once.
+//! The engine state is a mutex that holds BOTH the lazily-loaded [`Speak`] and
+//! the synthesis slot - two syntheses would only contend for the same cores,
+//! so serializing at the engine is free. A call that cannot acquire the
+//! engine within the queue window answers [`code::BUSY`]; the client retries
+//! once.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::daemon::ipc::{self, Message, RpcError};
-use crate::daemon::transport::Listener;
+use crate::daemon::server::{DaemonService, acquire_lock};
 use crate::speak::{BassEnvelope, KokoroConfig, Phonemizer, Speak, SpeakConfig};
 
 use super::protocol::{
-    self, HealthResult, HelloParams, HelloResult, ShutdownResult, SynthesizeParams,
-    SynthesizeResult, code, method,
+    self, HealthResult, SynthesizeParams, SynthesizeResult, code, method,
 };
 
 /// How long a synthesis waits for the engine before BUSY.
 const SYNTH_QUEUE_WINDOW: Duration = Duration::from_secs(30);
 
 /// Per-call read/write budget. The first call may load the model (seconds).
-const CONNECTION_BUDGET: Duration = Duration::from_secs(180);
-
-/// Idle shutdown default (the backstop for a daemon whose clients never
-/// greeted): long enough that a working session never bounces the daemon,
-/// short enough that an abandoned one does not linger. A daemon whose
-/// greeted clients all exited does not wait for this - see
-/// [`Server::clients_gone`].
-pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// The daemon's version, from the crate itself.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REQUEST_BUDGET: Duration = Duration::from_secs(180);
 
 /// Load-time settings the daemon reads from `setup.json` at startup.
 #[derive(Debug, Clone)]
@@ -161,21 +149,9 @@ impl Engine {
     const LOAD_RETRY: Duration = Duration::from_secs(60);
 }
 
-/// Per-connection handler state (the `S` of `ipc::serve_connection`).
-struct ConnState {
-    handshaken: bool,
-}
-
 pub(crate) struct Server {
     settings: Settings,
     engine: Mutex<Engine>,
-    /// The `morpheus` processes that greeted this daemon, from each
-    /// connection's `hello`. Once none is alive the daemon exits, so closing
-    /// the app does not leave a resident process holding the `.exe`.
-    clients: Mutex<HashSet<u32>>,
-    draining: AtomicBool,
-    started: Instant,
-    last_request_millis: AtomicU64,
     requests_served: AtomicU64,
     failed: AtomicU64,
 }
@@ -188,200 +164,9 @@ impl Server {
                 speak: None,
                 failed_at: None,
             }),
-            clients: Mutex::new(HashSet::new()),
-            draining: AtomicBool::new(false),
-            started: Instant::now(),
-            last_request_millis: AtomicU64::new(0),
             requests_served: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         }
-    }
-
-    /// Serve until the listener errors, the idle budget is exceeded, or
-    /// `shutdown` drains the server.
-    pub(crate) fn serve(self: Arc<Self>, listener: Listener, idle_timeout: Duration) {
-        listener
-            .set_nonblocking(true)
-            .expect("listener nonblocking");
-        let mut last_activity = Instant::now();
-        let mut connections = Vec::new();
-
-        loop {
-            match listener.accept() {
-                Ok((stream, _addr)) => {
-                    last_activity = Instant::now();
-                    let server = Arc::clone(&self);
-                    connections.push(std::thread::spawn(move || {
-                        stream.set_nonblocking(false).ok();
-                        stream.set_read_timeout(Some(CONNECTION_BUDGET)).ok();
-                        stream.set_write_timeout(Some(CONNECTION_BUDGET)).ok();
-                        let mut state = ConnState { handshaken: false };
-                        if let Err(e) =
-                            ipc::serve_connection(stream, &mut state, |state, request| {
-                                server.handle(request, &mut state.handshaken)
-                            })
-                        {
-                            log::debug!("tts daemon: connection ended: {e}");
-                        }
-                    }));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    connections.retain(|handle| !handle.is_finished());
-                    if self.clients_gone() {
-                        log::info!("tts daemon: every client exited, exiting");
-                        break;
-                    }
-                    if self.idle_for(last_activity) >= idle_timeout {
-                        log::info!("tts daemon: idle for {idle_timeout:?}, exiting");
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    log::warn!("tts daemon: accept failed: {e}");
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                Err(e) => {
-                    log::warn!("tts daemon: accept failed: {e}");
-                    break;
-                }
-            }
-
-            if self.draining.load(Ordering::SeqCst) {
-                break;
-            }
-        }
-
-        for handle in connections.drain(..) {
-            let _ = handle.join();
-        }
-    }
-
-    /// Register a greeting client and forget the ones that died.
-    ///
-    /// `true` only after at least one client was seen and all of them are
-    /// gone: a daemon that was activated but never greeted stays on the idle
-    /// budget, so the activation race cannot make it exit under a client
-    /// that is still connecting.
-    fn clients_gone(&self) -> bool {
-        let mut clients = self
-            .clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if clients.is_empty() {
-            return false;
-        }
-        clients.retain(|pid| crate::daemon::activation::is_process_alive(*pid));
-        clients.is_empty()
-    }
-
-    fn note_client(&self, pid: u32) {
-        self.clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(pid);
-    }
-
-    fn idle_for(&self, last_accept: Instant) -> Duration {
-        let last_request_millis = self.last_request_millis.load(Ordering::Relaxed);
-        if last_request_millis == 0 {
-            last_accept.elapsed()
-        } else {
-            let since_request =
-                Instant::now() - self.started - Duration::from_millis(last_request_millis);
-            since_request.min(last_accept.elapsed())
-        }
-    }
-
-    fn handle(&self, request: Message, handshaken: &mut bool) -> Option<Message> {
-        let id = request.request_id()?.clone();
-        let Message::Request { method, params, .. } = request else {
-            return Some(Message::err(
-                id,
-                RpcError::new(RpcError::INVALID_REQUEST, "not a request"),
-            ));
-        };
-
-        if !*handshaken && method != method::HELLO {
-            return Some(Message::err(
-                id,
-                RpcError::new(code::HANDSHAKE, "handshake required: send hello first"),
-            ));
-        }
-
-        self.last_request_millis
-            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
-
-        if self.draining.load(Ordering::SeqCst) && method == method::SYNTHESIZE {
-            return Some(Message::err(
-                id,
-                RpcError::new(code::DRAINING, "daemon is draining for shutdown"),
-            ));
-        }
-
-        let response = match method.as_str() {
-            method::HELLO => self.hello(id, params),
-            method::SYNTHESIZE => self.synthesize(id, params),
-            method::HEALTH => self.health(id),
-            method::SHUTDOWN => self.shutdown(id),
-            _ => Message::err(
-                id,
-                RpcError::new(
-                    RpcError::METHOD_NOT_FOUND,
-                    format!("unknown method: {method}"),
-                ),
-            ),
-        };
-        if method == method::HELLO
-            && matches!(
-                response,
-                Message::Response {
-                    result: Some(_),
-                    error: None,
-                    ..
-                }
-            )
-        {
-            *handshaken = true;
-        }
-        Some(response)
-    }
-
-    fn hello(&self, id: Value, params: Option<Value>) -> Message {
-        let params: HelloParams = match params.map(ipc::from_value) {
-            Some(Ok(params)) => params,
-            _ => {
-                return Message::err(
-                    id,
-                    RpcError::new(RpcError::INVALID_PARAMS, "hello params required"),
-                );
-            }
-        };
-        if params.protocol > protocol::PROTOCOL {
-            return Message::err(
-                id,
-                RpcError::new(
-                    code::HANDSHAKE,
-                    format!(
-                        "protocol {} newer than daemon {}",
-                        params.protocol,
-                        protocol::PROTOCOL
-                    ),
-                ),
-            );
-        }
-        // A greeted client keeps the daemon alive; once the last one exits
-        // the serve loop returns, so no resident process holds the `.exe`.
-        self.note_client(params.pid);
-        Message::ok(
-            id,
-            ipc::to_value(&HelloResult {
-                protocol: protocol::PROTOCOL,
-                daemon: protocol::NAME.to_owned(),
-                version: VERSION.to_owned(),
-            })
-            .unwrap_or(Value::Null),
-        )
     }
 
     fn synthesize(&self, id: Value, params: Option<Value>) -> Message {
@@ -402,14 +187,11 @@ impl Server {
             );
         }
 
-        let mut engine = match acquire_engine(&self.engine, SYNTH_QUEUE_WINDOW) {
-            Ok(engine) => engine,
-            Err(()) => {
-                return Message::err(
-                    id,
-                    RpcError::new(code::BUSY, "synthesis slot not acquired in time"),
-                );
-            }
+        let Some(mut engine) = acquire_lock(&self.engine, SYNTH_QUEUE_WINDOW) else {
+            return Message::err(
+                id,
+                RpcError::new(code::BUSY, "synthesis slot not acquired in time"),
+            );
         };
 
         // Lazy load, with a retry window after a failure so one broken bundle
@@ -539,7 +321,24 @@ impl Server {
         )
     }
 
-    fn health(&self, id: Value) -> Message {
+}
+
+impl DaemonService for Server {
+    const NAME: &'static str = protocol::NAME;
+    const PROTOCOL: u32 = protocol::PROTOCOL;
+    const LOG_NAME: &'static str = "tts daemon";
+    const HANDSHAKE_CODE: i32 = code::HANDSHAKE;
+    const DRAINING_CODE: i32 = code::DRAINING;
+    const CONNECTION_BUDGET: Duration = REQUEST_BUDGET;
+
+    fn dispatch(&self, name: &str, id: Value, params: Option<Value>) -> Option<Message> {
+        if name != method::SYNTHESIZE {
+            return None;
+        }
+        Some(self.synthesize(id, params))
+    }
+
+    fn health(&self, id: Value, uptime_secs: u64) -> Message {
         let loaded = self
             .engine
             .lock()
@@ -548,41 +347,13 @@ impl Server {
         Message::ok(
             id,
             ipc::to_value(&HealthResult {
-                uptime_secs: self.started.elapsed().as_secs(),
+                uptime_secs,
                 loaded,
                 requests_served: self.requests_served.load(Ordering::Relaxed),
                 failed: self.failed.load(Ordering::Relaxed),
             })
             .unwrap_or(Value::Null),
         )
-    }
-
-    fn shutdown(&self, id: Value) -> Message {
-        self.draining.store(true, Ordering::SeqCst);
-        Message::ok(
-            id,
-            ipc::to_value(&ShutdownResult { draining: true }).unwrap_or(Value::Null),
-        )
-    }
-}
-
-/// Poll for the engine/synthesis slot.
-fn acquire_engine<'a>(
-    slot: &'a Mutex<Engine>,
-    window: Duration,
-) -> Result<std::sync::MutexGuard<'a, Engine>, ()> {
-    let deadline = Instant::now() + window;
-    loop {
-        match slot.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(());
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(()),
-        }
     }
 }
 
@@ -753,32 +524,4 @@ mod tests {
         }
     }
 
-    /// The serve loop must keep the daemon alive while one greeted client is
-    /// alive and close it once none is - this is what stops a closed TUI from
-    /// leaving `morpheus-ttsd.exe` resident (and locked) on Windows.
-    #[test]
-    fn the_daemon_exits_only_after_every_greeted_client_is_gone() {
-        let server = Server::new(Settings::default());
-        assert!(
-            !server.clients_gone(),
-            "a daemon nobody greeted is the idle timer's business"
-        );
-
-        server.note_client(std::process::id());
-        assert!(!server.clients_gone(), "the test process itself is alive");
-
-        server.note_client(u32::MAX);
-        assert!(
-            !server.clients_gone(),
-            "one live client is enough to keep the daemon"
-        );
-
-        server
-            .clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        server.note_client(u32::MAX);
-        assert!(server.clients_gone(), "no live client left");
-    }
 }

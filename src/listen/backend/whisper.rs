@@ -17,13 +17,14 @@ use crate::listen::engine::Transcript;
 /// Environment variable that overrides [`default_model_dir`].
 pub const MODEL_DIR_ENV: &str = "MORPHEUS_WHISPER_MODEL_DIR";
 
-/// Bundle name of the default Whisper model: multilingual base, a balance
-/// between accuracy and size for dictation.
-pub const DEFAULT_MODEL_DIR_NAME: &str = "sherpa-onnx-whisper-base";
+/// Bundle name of the default Whisper model: multilingual small, a balance
+/// between accuracy and size for dictation. The loader prefers the int8
+/// checkpoints when a bundle carries both precisions.
+pub const DEFAULT_MODEL_DIR_NAME: &str = "sherpa-onnx-whisper-small";
 
 /// Where the Whisper bundle is expected when no explicit directory is given:
 /// `$MORPHEUS_WHISPER_MODEL_DIR` when set, otherwise
-/// `<user cache>/morpheus/models/sherpa-onnx-whisper-base`.
+/// `<user cache>/morpheus/models/sherpa-onnx-whisper-small`.
 #[must_use]
 pub fn default_model_dir() -> PathBuf {
     if let Some(dir) = env::var_os(MODEL_DIR_ENV).filter(|value| !value.is_empty()) {
@@ -118,7 +119,11 @@ impl ModelFiles {
     fn resolve(config: &WhisperConfig) -> Result<Self, ListenError> {
         let dir = &config.model_dir;
         if !dir.is_dir() {
-            return Err(ListenError::ModelDir(dir.clone()));
+            return Err(ListenError::ModelDir {
+                backend: "Whisper",
+                path: dir.clone(),
+                env: MODEL_DIR_ENV,
+            });
         }
         if dir.to_str().is_none() {
             return Err(ListenError::NonUtf8Path(dir.clone()));
@@ -170,10 +175,11 @@ fn encoder_prefixes(names: &[String]) -> Vec<String> {
     prefixes
 }
 
-/// `{prefix}-{part}.onnx`, preferring the full-precision file over int8.
+/// `{prefix}-{part}.onnx`, preferring the int8 file over full precision so a
+/// downloaded bundle keeps the lighter footprint by default.
 fn pick(names: &[String], prefix: &str, part: &str) -> Option<String> {
     let stem = format!("{prefix}-{part}");
-    [format!("{stem}.onnx"), format!("{stem}.int8.onnx")]
+    [format!("{stem}.int8.onnx"), format!("{stem}.onnx")]
         .into_iter()
         .find(|candidate| names.binary_search(candidate).is_ok())
 }
@@ -219,7 +225,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("not-downloaded");
         let error = resolve(&missing).unwrap_err();
-        assert!(matches!(error, ListenError::ModelDir(ref path) if path == &missing));
+        assert!(matches!(
+            error,
+            ListenError::ModelDir { ref path, .. } if path == &missing
+        ));
         let message = error.to_string();
         assert!(message.contains("releases/tag/asr-models"));
         assert!(message.contains(MODEL_DIR_ENV));
@@ -252,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn the_full_precision_checkpoint_wins_over_int8() {
+    fn the_int8_checkpoint_wins_over_full_precision() {
         let dir = bundle(&[
             "base-encoder.int8.onnx",
             "base-encoder.onnx",
@@ -261,8 +270,13 @@ mod tests {
             "base-tokens.txt",
         ]);
         let files = resolve(dir.path()).unwrap();
-        assert!(files.encoder.ends_with("base-encoder.onnx"));
-        assert!(files.decoder.ends_with("base-decoder.onnx"));
+        assert!(files.encoder.ends_with("base-encoder.int8.onnx"));
+        assert!(files.decoder.ends_with("base-decoder.int8.onnx"));
+    }
+
+    #[test]
+    fn the_default_bundle_is_whisper_small() {
+        assert_eq!(DEFAULT_MODEL_DIR_NAME, "sherpa-onnx-whisper-small");
     }
 
     #[test]

@@ -52,7 +52,7 @@ impl Listen {
         if samples.is_empty() {
             return Err(ListenError::NoAudio);
         }
-        if sample_rate == 0 {
+        if sample_rate == 0 || sample_rate > i32::MAX as u32 {
             return Err(ListenError::BadSampleRate);
         }
         self.engine.transcribe(samples, sample_rate)

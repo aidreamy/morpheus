@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use super::backend::{Backend, MODEL_DIR_ENV};
+use super::backend::Backend;
 
 /// One speech-to-text engine configuration.
 ///
@@ -37,12 +37,15 @@ impl Default for ListenConfig {
 #[derive(Debug, thiserror::Error)]
 pub enum ListenError {
     #[error(
-        "model directory `{0}` does not exist. Download a Whisper bundle from \
+        "model directory `{path}` does not exist. Download a {backend} bundle from \
          https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models and extract \
-         it there, or point `{env}` at an existing extracted bundle",
-        env = MODEL_DIR_ENV
+         it there, or point `{env}` at an existing extracted bundle"
     )]
-    ModelDir(PathBuf),
+    ModelDir {
+        backend: &'static str,
+        path: PathBuf,
+        env: &'static str,
+    },
     #[error(
         "`{0}` is missing from `{1}`. Expected a Whisper bundle with \
          *-encoder.onnx, *-decoder.onnx and *-tokens.txt"
@@ -56,7 +59,7 @@ pub enum ListenError {
     NoResult,
     #[error("nothing to recognize: the recording is empty")]
     NoAudio,
-    #[error("the recording has a sample rate of zero")]
+    #[error("the recording has an invalid sample rate (expected 1 to 2147483647 Hz)")]
     BadSampleRate,
     #[error("could not use the input audio device: {0}")]
     Capture(String),

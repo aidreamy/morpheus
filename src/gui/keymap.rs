@@ -1,4 +1,4 @@
-use gpui::{Action, App, EntityId, KeyBinding, KeyBindingContextPredicate, actions};
+use gpui::{Action, App, EntityId, KeyBinding, actions};
 use morpheus::{ModelEntry, commands::Command};
 
 use crate::{left_panel, routes::session::PanelView};
@@ -6,8 +6,6 @@ use crate::{left_panel, routes::session::PanelView};
 actions!(
     desktop,
     [
-        NewTab,
-        CloseTab,
         NextTab,
         PreviousTab,
         ToggleSidebar,
@@ -15,8 +13,11 @@ actions!(
         ToggleCommands,
         ToggleShortcuts,
         ToggleApplicationMenu,
+        ToggleThinking,
         ShowSubagentList,
         TogglePaneZoom,
+        HideAgentPane,
+        RestoreAgentPane,
         StopAgentPane,
         RevealAttention,
         Cancel
@@ -69,17 +70,6 @@ pub(crate) struct ShortcutGroup {
     pub(crate) entries: &'static [(&'static str, &'static str)],
 }
 
-const NEW_TAB: &str = if cfg!(target_os = "macos") {
-    "⌘T"
-} else {
-    "Ctrl+T"
-};
-const CLOSE_TAB: &str = if cfg!(target_os = "macos") {
-    "⌘W"
-} else {
-    "Ctrl+W"
-};
-
 pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
     ShortcutGroup {
         title: "General",
@@ -87,8 +77,6 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
             ("Ctrl+K", "Toggle keyboard shortcuts"),
             ("Ctrl+Shift+P", "Toggle slash commands"),
             ("F10", "Toggle the application menu"),
-            (NEW_TAB, "Open a new chat tab"),
-            (CLOSE_TAB, "Close the current tab"),
             ("Ctrl+Tab", "Go to the next tab"),
             ("Ctrl+Shift+Tab", "Go to the previous tab"),
         ],
@@ -100,7 +88,10 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
             ("Alt+0", "Focus the main agent"),
             ("Alt+1–9", "Focus an agent by its roster number"),
             ("Ctrl+O", "Expand or restore the agent in the sidebar"),
+            ("Ctrl+D", "Hide the focused agent pane"),
+            ("Ctrl+Z outside the prompt", "Restore the last hidden agent pane"),
             ("Ctrl+Shift+A", "Jump to a pending question or approval"),
+            ("Ctrl+T", "Expand or collapse reasoning blocks"),
             ("Tab", "Cycle the composer mode"),
             ("Enter", "Send or queue the prompt"),
             #[cfg(feature = "speak")]
@@ -109,6 +100,7 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
             ("Ctrl+Z", "Undo the prompt edit"),
             ("Ctrl+Y / Ctrl+Shift+Z", "Redo the prompt edit"),
             ("↑ / ↓ at the edge, Ctrl+↑/↓", "Browse sent messages"),
+            ("Ctrl+W", "Delete the word before the caret"),
             ("Ctrl+Backspace", "Delete the word before the caret"),
             ("Ctrl+← / Ctrl+→", "Move the caret by word"),
             ("Ctrl+C", "Copy the selection or clear the prompt"),
@@ -153,16 +145,6 @@ pub(crate) fn bind(cx: &mut App) {
         SpeakLatest,
         Some("Session"),
     )]);
-    let desktop = std::rc::Rc::new(KeyBindingContextPredicate::parse("Desktop").unwrap());
-    let tab_bindings = [
-        ("secondary-t", Box::new(NewTab) as Box<dyn Action>),
-        ("secondary-w", Box::new(CloseTab)),
-    ]
-    .map(|(key, action)| {
-        KeyBinding::load(key, action, Some(desktop.clone()), false, None, cx)
-            .expect("the desktop tab shortcut is valid")
-    });
-    cx.bind_keys(tab_bindings);
     cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextTab, Some("Desktop")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Desktop")),
@@ -194,6 +176,9 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("shift-n", CycleSubagentQueue(true), Some("PanelHistory")),
         KeyBinding::new("ctrl-alt-l", ShowSubagentList, Some("Session")),
         KeyBinding::new("ctrl-o", TogglePaneZoom, Some("AgentPane")),
+        KeyBinding::new("ctrl-d", HideAgentPane, Some("Session")),
+        KeyBinding::new("ctrl-z", RestoreAgentPane, Some("Session")),
+        KeyBinding::new("ctrl-t", ToggleThinking, Some("Session")),
         KeyBinding::new("ctrl-x", StopAgentPane, Some("Session")),
         KeyBinding::new("ctrl-k", ToggleShortcuts, Some("Desktop")),
         KeyBinding::new("ctrl-k", ToggleShortcuts, Some("ShortcutsDialog")),

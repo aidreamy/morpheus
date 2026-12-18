@@ -15,8 +15,8 @@ streaming output, cancellation and approvals, and its own panel state.
 
 | Action | Shortcut |
 | --- | --- |
-| New chat tab | `Ctrl+T` (`⌘T` on macOS) |
-| Close current tab | `Ctrl+W` (`⌘W` on macOS) |
+| New chat tab | **+** button or `/new` |
+| Close current tab | Close button on the tab |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Toggle slash command palette | `Ctrl+Shift+P` |
 | Toggle keyboard shortcut guide | `Ctrl+K` |
@@ -156,6 +156,15 @@ the footer.
 - **Focus panes** - `Alt+0` focuses the main agent, `Alt+1`–`Alt+9` focus an
   agent by its roster number, and `Ctrl+O` expands or restores the agent in
   the sidebar.
+- **Hide and restore panes** - `Ctrl+D` hides the focused pane without
+  deleting its bound session. `Ctrl+Z` outside the prompt restores the most
+  recently hidden pane at its old position; inside the prompt, `Ctrl+Z`
+  remains the edit undo.
+- **Horizontal scroll** - when the panes are wider than the chat area, a
+  horizontal scrollbar appears below them. Drag its thumb with the mouse.
+  Click or focus the scrollbar to scroll horizontally with the mouse wheel;
+  clicking a pane moves focus out of the scrollbar, so the wheel scrolls the
+  pane vertically again.
 
 Tabs and panes show when they are waiting for an answer or a permission. A
 clickable indicator, or `Ctrl+Shift+A`, reveals the pending request without
@@ -169,9 +178,10 @@ changing normal tab navigation.
 | `Shift+Enter` / `Ctrl+J` | Insert a new line. |
 | `Ctrl+Z` | Undo the prompt edit. |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo the prompt edit. |
-| `↑` / `↓` at the draft edge, `Ctrl+↑`/`↓` | Browse sent messages. |
+| `↑` / `↓` at the draft edge, `Ctrl+↑`/`↓` | Browse sent messages in every prompt. |
+| `Ctrl+T` | Expand or collapse the reasoning blocks of the current conversation. |
+| `Ctrl+W` / `Ctrl+Backspace` | Delete the word before the caret. |
 | `Ctrl+←` / `Ctrl+→` | Move the caret by word. |
-| `Ctrl+Backspace` | Delete the word before the caret. |
 | `Ctrl+C` | Copy the selection, or clear the prompt when nothing is selected. |
 | `Ctrl+V` | Paste text, or attach a copied image or an image path. |
 | `Tab` | Cycle the composer mode. |
@@ -205,8 +215,9 @@ acknowledgment arrives.
 - **Generic tool calls** - calls without a dedicated card render as a generic
   card and keep their results in the session transcript.
 - **Reasoning** - streamed reasoning blocks are collapsible, with a graphical
-  disclosure button that works with mouse and keyboard. Reasoning is preserved
-  in live and restored transcripts.
+  disclosure button that works with mouse and keyboard. `Ctrl+T` toggles every
+  block in the current conversation. Reasoning is preserved in live and
+  restored transcripts.
 - **Questions** - the question tool opens in the chat with inline choices,
   custom responses, required fields and cancellation.
 - **Permission approvals** - requests offer a one-time approval, a remembered
@@ -364,8 +375,8 @@ when delegating, and approval prompts follow the pane's selected mode.
 
 - The terminal has a model and voice bundle installer and a recall database
   management view. Those workflows still use the TUI.
-- The TUI supports prompt steering for running turns, hiding and restoring
-  individual panes, and reverting or forking a pane's own conversation.
+- The TUI supports prompt steering for running turns and reverting or
+  forking a pane's own conversation.
 - The TUI also builds ACP provider and reasoning controls. The GUI uses the
   model picker and any additional controls the agent exposes as commands.
 - Programmatic coworker worktree changes and context compaction still use the

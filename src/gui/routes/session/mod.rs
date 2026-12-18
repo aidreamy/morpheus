@@ -40,7 +40,8 @@ use crate::{
     component::prompt::{CorrectRequested, Delivery, ModeChanged, Prompt, Submitted},
     component::toast::{Toast, ToastVariant},
     keymap::{
-        Cancel, CycleSubagentQueue, ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom,
+        Cancel, CycleSubagentQueue, HideAgentPane, RestoreAgentPane, ShowSubagentList, StepPanel,
+        StopAgentPane, TogglePaneZoom, ToggleThinking,
     },
     theme,
     ui::button,
@@ -208,7 +209,12 @@ impl Chat {
         let status_owner = chat.clone();
         let prompt = cx.new(|cx| {
             let prompt = if is_agent_pane {
-                Prompt::agent(config.initial_mode, false, cx)
+                let history = chat.clone();
+                Prompt::agent(config.initial_mode, false, cx).with_input_history(move |cx| {
+                    history
+                        .read_with(cx, |chat, _| chat.input_history())
+                        .unwrap_or_default()
+                })
             } else {
                 let mut prompt = Prompt::new(cx);
                 let mode = Setup::load()
@@ -223,7 +229,7 @@ impl Chat {
                     })
                     .with_input_history(move |cx| {
                         history
-                            .read_with(cx, |chat, _| chat.session.input_history.clone())
+                            .read_with(cx, |chat, _| chat.input_history())
                             .unwrap_or_default()
                     })
                     .with_image_attachments()
@@ -247,7 +253,7 @@ impl Chat {
             })
         });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text, delivery), cx| {
-            if let Some(pane) = chat.focused_chat_agent(cx) {
+            if let Some(id) = chat.focused_chat_agent(cx).map(|pane| pane.id()) {
                 let mode = chat.prompt.read(cx).mode();
                 // A pane accepts the same attachments the main agent does; a
                 // command turn is text-only either way.
@@ -256,7 +262,10 @@ impl Chat {
                 } else {
                     chat.prompt.update(cx, |prompt, _| prompt.take_images())
                 };
-                pane.submit(text, mode, images, *delivery, None, cx);
+                chat.record_input_history(text);
+                if let Some(pane) = chat.agents.panes.iter().find(|pane| pane.id() == id) {
+                    pane.submit(text, mode, images, *delivery, None, cx);
+                }
             } else {
                 let images = if chat.prompt.read(cx).main_mode() == morpheus::harness::Mode::Command
                 {
@@ -696,7 +705,7 @@ impl Chat {
         self.notice = None;
         let mut parts = Vec::new();
         if !text.trim().is_empty() {
-            self.session.input_history.push(text.to_owned());
+            self.push_input_history(text, false);
             parts.push(Part::Text(TextPart {
                 text: text.to_owned(),
                 synthetic: false,
@@ -799,6 +808,52 @@ impl Chat {
             cx.emit(AttentionChanged);
             cx.notify();
         }
+    }
+
+    /// Durable prompt history for the composer, oldest first. Older sessions
+    /// recorded before the durable list existed fall back to their user
+    /// transcript messages.
+    pub(super) fn input_history(&self) -> Vec<String> {
+        if !self.session.input_history.is_empty() {
+            return self.session.input_history.clone();
+        }
+        self.session
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .map(|message| {
+                message
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Part::Text(part) => Some(part.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .collect()
+    }
+
+    fn push_input_history(&mut self, text: &str, persist: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.session.input_history.is_empty() {
+            let seed = self.input_history();
+            self.session.input_history = seed;
+        }
+        self.session.input_history.push(text.to_owned());
+        if persist && let Some(store) = &self.session_store {
+            store.save_session(&self.session);
+        }
+    }
+
+    /// Record a prompt sent to an agent pane or a delegated chat pane in the
+    /// chat's own history, so it survives a restart and feeds the composer's
+    /// ↑/↓ history.
+    pub(super) fn record_input_history(&mut self, text: &str) {
+        self.push_input_history(text, true);
     }
 
     pub(crate) fn title(&self) -> &str {
@@ -1513,6 +1568,19 @@ impl Render for Chat {
                     }))
                     .on_action(cx.listener(|this, _: &TogglePaneZoom, window, cx| {
                         this.toggle_agent_zoom(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &HideAgentPane, window, cx| {
+                        if !this.hide_focused_agent(window, cx) {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &RestoreAgentPane, window, cx| {
+                        if !this.restore_last_hidden_agent(window, cx) {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleThinking, window, cx| {
+                        this.toggle_thinking(window, cx);
                     }))
                     .on_action(cx.listener(|this, _: &StopAgentPane, window, cx| {
                         if !this.interrupt_focused_agent(false, window, cx) {

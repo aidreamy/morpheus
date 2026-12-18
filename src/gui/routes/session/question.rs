@@ -77,6 +77,12 @@ impl Form {
             .map(|field| field.read(cx).focus_handle(cx))
     }
 
+    pub(super) fn has_focus(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
+        self.fields
+            .iter()
+            .any(|field| field.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     pub(super) fn focus_first(&self, window: &mut Window, cx: &mut gpui::App) {
         if let Some(focus) = self.first_focus(cx) {
             focus.focus(window, cx);

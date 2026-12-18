@@ -14,7 +14,7 @@ This document catalogs **substantial functional differences** — features in th
 ### 1.2 Hide / Restore Individual Panes (LIFO Stack)
 - **Files**: `src/tui/app/commands.rs:605-756`
 - **Capability**: `hide_focused_agents_pane()` (Ctrl+D) moves focused pane to `agents_hidden` LIFO stack **without deleting**; running turn stopped, bound session stays on disk. `restore_last_hidden_agents_pane()` (Ctrl+Z) pops stack, re-inserts at old position, rehydrates transcript from agent's own replay.
-- **GUI status**: Absent.
+- **GUI status**: Present — `Ctrl+D` pushes the focused pane onto `session.agents_hidden`; `Ctrl+Z` outside the prompt restores it at the saved index.
 
 ### 1.3 Agent Pane Epoch (Stale-Event Guard)
 - **Files**: `src/tui/app/mod.rs:309-319`, `commands.rs:477-483`
@@ -278,7 +278,7 @@ This document catalogs **substantial functional differences** — features in th
 | Feature Category | TUI | GUI | Notes |
 |------------------|-----|-----|-------|
 | **Parked Agents Split** | ✅ Full | ❌ | Persists running turns, re-attaches mid-stream |
-| **Hide/Restore Panes** | ✅ Ctrl+D/Z | ❌ | LIFO stack, rehydrate from agent replay |
+| **Hide/Restore Panes** | ✅ Ctrl+D/Z | ✅ | LIFO stack, rehydrate from agent replay |
 | **Agent Pane Epoch** | ✅ | ❌ | Stale-event guard on split lifecycle |
 | **Registry Sync** | ✅ Full | Partial | Harness-side, epoch-gated |
 | **Pane Mirrors** | ✅ Index-routed | ❌ | Worktree pins, brand logos |

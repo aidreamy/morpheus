@@ -136,12 +136,6 @@ impl Render for Desktop {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
-                this.open_chat(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                this.close_chat(this.active, window, cx);
-            }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 this.activate((this.active + 1) % this.chats.len(), window, cx);
             }))

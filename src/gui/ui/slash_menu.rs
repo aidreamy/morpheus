@@ -246,13 +246,6 @@ impl Menu {
                         .track_scroll(&self.scroll)
                         .children(options.into_iter().enumerate().map(|(index, command)| {
                             let (name, description) = command.label();
-                            let shortcut = (command == Entry::Builtin(Command::New)).then_some(
-                                if cfg!(target_os = "macos") {
-                                    "⌘T"
-                                } else {
-                                    "Ctrl+T"
-                                },
-                            );
                             let on_pick = on_pick.clone();
                             div()
                                 .id(("slash-command", index))
@@ -285,18 +278,6 @@ impl Menu {
                                                 .child(description.to_owned()),
                                         ),
                                 )
-                                .children(shortcut.map(|shortcut| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(5.))
-                                        .border_1()
-                                        .border_color(theme.focus)
-                                        .text_size(px(11.))
-                                        .text_color(theme.text)
-                                        .child(shortcut)
-                                }))
                                 .on_click(move |event, window, cx| {
                                     on_pick(command.clone(), event, window, cx)
                                 })

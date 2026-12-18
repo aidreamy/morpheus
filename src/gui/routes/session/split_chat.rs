@@ -1,8 +1,12 @@
-use std::rc::{Rc, Weak};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
 
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Div, EmptyView, EntityId, FocusHandle, Pixels,
-    ScrollHandle, Stateful, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, EmptyView, EntityId,
+    FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent,
+    ScrollHandle, Stateful, Subscription, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use morpheus::harness::Mode;
 
@@ -15,6 +19,27 @@ use crate::{
 
 const MIN_PANE_WIDTH: Pixels = px(180.);
 const DIVIDER_WIDTH: Pixels = px(8.);
+
+fn scrollbar_thumb(width: Pixels, max: Pixels) -> (Pixels, Pixels) {
+    let ratio = width / (width + max);
+    let thumb = (width * ratio).max(px(24.)).min(width);
+    (thumb, (width - thumb).max(px(0.)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_thumb_tracks_content_and_stays_grabbable() {
+        let (thumb, travel) = scrollbar_thumb(px(400.), px(400.));
+        assert_eq!(thumb, px(200.));
+        assert_eq!(travel, px(200.));
+        let (thumb, travel) = scrollbar_thumb(px(400.), px(1000.));
+        assert!(thumb >= px(24.));
+        assert_eq!(thumb + travel, px(400.));
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum DragSource {
@@ -88,6 +113,8 @@ pub(super) struct SplitChat {
     /// The delegated pane taking the whole split, restored by a second
     /// double-click (or when another pane joins or leaves the split).
     expanded: Option<EntityId>,
+    scrollbar_focus: Option<FocusHandle>,
+    scrollbar_drag: Rc<RefCell<Option<(Pixels, Pixels)>>>,
 }
 
 struct ChatPane {
@@ -349,23 +376,8 @@ impl Chat {
             }
         };
         let Some(id) = id else { return };
-        if !self.agents.chat.contains(id) {
-            let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) else {
-                return;
-            };
-            self.agents.chat.expanded = None;
-            pane.set_shared_prompt(Some(self.prompt.clone()), cx);
-            self.agents.set_zoomed(false, cx);
-            if self.agents.selected == Some(id) {
-                self.agents.selected = None;
-            }
-            if self.agents.chat.is_empty() {
-                self.agents.chat.panes.push(ChatPane::new(None, window, cx));
-            }
-            self.agents
-                .chat
-                .panes
-                .push(ChatPane::new(Some(id), window, cx));
+        if !self.agents.chat.contains(id) && !self.ensure_chat_pane(id, window, cx) {
+            return;
         }
         self.select_agent(id, window, cx);
     }
@@ -463,7 +475,7 @@ impl Chat {
     }
 
     pub(super) fn render_chat_split(
-        &self,
+        &mut self,
         theme: &Theme,
         transcript: AnyElement,
         feedback: Div,
@@ -482,13 +494,14 @@ impl Chat {
         );
         let panes = &self.agents.chat.panes;
         let expanded = self.agents.chat.expanded();
-        div()
+        let split = div()
             .id("chat-split")
             .flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.agents.chat.scroll)
             .children(panes.iter().enumerate().filter_map(|(index, slot)| {
                 if expanded.is_some_and(|id| slot.agent != Some(id)) {
@@ -530,7 +543,236 @@ impl Chat {
                     None
                 };
                 Some(pane.children(divider))
-            }))
+            }));
+        let scrollbar = self.render_scrollbar(theme, cx);
+        div()
+            .id("chat-split-column")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(split)
+            .child(scrollbar)
+    }
+
+    fn render_scrollbar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let focus = self
+            .agents
+            .chat
+            .scrollbar_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false))
+            .clone();
+        let scroll = self.agents.chat.scroll.clone();
+        let drag = self.agents.chat.scrollbar_drag.clone();
+        let view = cx.entity_id();
+        let track_color = theme.border;
+        let thumb_color = theme.muted;
+        let focused_color = theme.text;
+        let hover_color = theme.hover;
+        div()
+            .id("chat-split-scrollbar")
+            .track_focus(&focus)
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(10.))
+            .px(px(8.))
+            .rounded(px(4.))
+            .hover(move |style| style.bg(hover_color.opacity(0.5)))
+            .child(
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |track, _, window, _cx| {
+                        let max = scroll.max_offset().x;
+                        if max <= px(0.) {
+                            return;
+                        }
+                        let width = track.size.width.max(px(1.));
+                        let (thumb, travel) = scrollbar_thumb(width, max);
+                        let offset = scroll.offset().x.clamp(-max, px(0.));
+                        let thumb_x = if travel > px(0.) {
+                            track.left() + travel * (-offset / max)
+                        } else {
+                            track.left()
+                        };
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(track.left(), track.top() + px(3.)),
+                                size(width, px(4.)),
+                            ),
+                            track_color,
+                        ));
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(thumb_x, track.top() + px(2.)),
+                                size(thumb, px(6.)),
+                            ),
+                            if focus.is_focused(window) {
+                                focused_color
+                            } else {
+                                thumb_color
+                            },
+                        ));
+                        let drag_state = drag.clone();
+                        let focus_handle = focus.clone();
+                        let scroll_handle = scroll.clone();
+                        let view_id = view;
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble
+                                || event.button != MouseButton::Left
+                                || !track.contains(&event.position)
+                            {
+                                return;
+                            }
+                            focus_handle.focus(window, cx);
+                            let max = scroll_handle.max_offset().x;
+                            if max <= px(0.) {
+                                return;
+                            }
+                            let width = track.size.width.max(px(1.));
+                            let (thumb, travel) = scrollbar_thumb(width, max);
+                            let x = if travel > px(0.) {
+                                (event.position.x - track.left() - thumb / 2.)
+                                    .clamp(px(0.), travel)
+                            } else {
+                                px(0.)
+                            };
+                            let offset_x = if travel > px(0.) {
+                                -max * (x / travel)
+                            } else {
+                                px(0.)
+                            };
+                            let mut offset = scroll_handle.offset();
+                            offset.x = offset_x;
+                            scroll_handle.set_offset(offset);
+                            *drag_state.borrow_mut() = Some((event.position.x, offset_x));
+                            cx.notify(view_id);
+                            cx.stop_propagation();
+                        });
+                        let drag_state = drag.clone();
+                        let scroll_handle = scroll.clone();
+                        window.on_mouse_event(
+                            move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                let Some((start_x, start_offset)) = *drag_state.borrow()
+                                else {
+                                    return;
+                                };
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    drag_state.borrow_mut().take();
+                                    return;
+                                }
+                                let max = scroll_handle.max_offset().x;
+                                if max <= px(0.) {
+                                    return;
+                                }
+                                let width = track.size.width.max(px(1.));
+                                let (_, travel) = scrollbar_thumb(width, max);
+                                let shift = if travel > px(0.) {
+                                    (event.position.x - start_x) * (max / travel)
+                                } else {
+                                    px(0.)
+                                };
+                                let offset_x = (start_offset + shift).clamp(-max, px(0.));
+                                let mut offset = scroll_handle.offset();
+                                if offset.x != offset_x {
+                                    offset.x = offset_x;
+                                    scroll_handle.set_offset(offset);
+                                    cx.notify(view_id);
+                                }
+                                cx.stop_propagation();
+                            },
+                        );
+                        let drag_state = drag.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture
+                                && event.button == MouseButton::Left
+                                && drag_state.borrow_mut().take().is_some()
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
+                        let focus_handle = focus.clone();
+                        let scroll_handle = scroll.clone();
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture || !focus_handle.is_focused(window) {
+                                return;
+                            }
+                            let split_bounds = scroll_handle.bounds();
+                            let over_split = split_bounds.contains(&event.position);
+                            let over_bar = event.position.x >= split_bounds.left()
+                                && event.position.x <= split_bounds.right()
+                                && event.position.y >= track.top() - px(4.)
+                                && event.position.y <= track.bottom() + px(4.);
+                            if !over_split && !over_bar {
+                                return;
+                            }
+                            let max = scroll_handle.max_offset().x;
+                            if max <= px(0.) {
+                                return;
+                            }
+                            let delta = event.delta.pixel_delta(px(20.));
+                            let scroll = if delta.x == px(0.) {
+                                delta.y
+                            } else {
+                                delta.x
+                            };
+                            let mut offset = scroll_handle.offset();
+                            let next = (offset.x + scroll).clamp(-max, px(0.));
+                            if next != offset.x {
+                                offset.x = next;
+                                scroll_handle.set_offset(offset);
+                                cx.notify(view_id);
+                            }
+                            cx.stop_propagation();
+                        });
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    /// Add an existing pane to the chat split, creating the main slot when the
+    /// split was empty. Returns false when the pane is absent or already there.
+    fn ensure_chat_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.agents.chat.contains(id) {
+            return false;
+        }
+        let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == id) else {
+            return false;
+        };
+        self.agents.chat.expanded = None;
+        pane.set_shared_prompt(Some(self.prompt.clone()), cx);
+        self.agents.set_zoomed(false, cx);
+        if self.agents.selected == Some(id) {
+            self.agents.selected = None;
+        }
+        if self.agents.chat.is_empty() {
+            self.agents.chat.panes.push(ChatPane::new(None, window, cx));
+        }
+        self.agents
+            .chat
+            .panes
+            .push(ChatPane::new(Some(id), window, cx));
+        true
+    }
+
+    /// Attach an existing pane back into the chat split. Used when a hidden
+    /// pane is restored.
+    pub(super) fn attach_chat_pane(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ensure_chat_pane(id, window, cx) {
+            self.focus_chat_pane(Some(id), window, cx);
+        }
     }
 
     fn pane_divider(

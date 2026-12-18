@@ -124,7 +124,8 @@ impl Prompt {
             "z" if (secondary || control) && modifiers.shift => self.redo(),
             "z" if secondary || control => self.undo(),
             "y" if secondary || control => self.redo(),
-            // Ctrl+Backspace, and Option+Backspace on macOS.
+            // Ctrl+W, Ctrl+Backspace, and Option+Backspace on macOS.
+            "w" if secondary || control => self.delete_word_before_cursor(),
             "backspace" if control || alt => self.delete_word_before_cursor(),
             "left" if control => self.cursor_word_left(modifiers.shift),
             "right" if control => self.cursor_word_right(modifiers.shift),

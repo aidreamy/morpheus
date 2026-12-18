@@ -11,7 +11,7 @@ use std::{
 
 use gpui::{
     AnyView, App, AppContext as _, Context, Div, Entity, EntityId, EventEmitter, FocusHandle,
-    Render, Subscription, Window, div, prelude::*, px,
+    Render, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_base::ElementExt;
 use morpheus::{
@@ -22,7 +22,7 @@ use morpheus::{
     },
     git::worktree::PaneWorktree,
     harness::{Mode, agent_mode::map_mode_to_agent},
-    types::{AgentActivity, AgentPaneRef},
+    types::{AgentActivity, AgentPaneRef, HiddenPane, Part},
 };
 use morpheus_agents::{
     acp::{self, SessionHandle, TurnOutcome},
@@ -64,6 +64,9 @@ pub(super) struct AgentsSplit {
     /// Search bar for the `/agents` picker, created on first open. It is the
     /// same `Prompt` field the other filter views use.
     pub(super) picker_filter: Option<Entity<Prompt>>,
+    /// Old entity ids of hidden panes that belonged to the chat split, so a
+    /// restore can reattach them to the same layout within the running app.
+    hidden_in_chat: Vec<u64>,
 }
 
 impl AgentsSplit {
@@ -489,17 +492,30 @@ impl ExternalPane {
             .is_some_and(|turn| turn.permission.is_some())
     }
 
-    pub(super) fn new(agent: String, cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        agent: String,
+        cwd: PathBuf,
+        owner: WeakEntity<Chat>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let workspace = cwd.clone();
         let pane = cx.weak_entity();
+        let history_owner = owner.clone();
         let prompt = cx.new(|cx| {
-            Prompt::agent(Mode::Build, true, cx).with_turn_status(move |_, cx| {
-                pane.read_with(cx, |pane, cx| pane.prompt_status(theme::current(cx)))
-                    .ok()
-                    .flatten()
-            })
+            Prompt::agent(Mode::Build, true, cx)
+                .with_input_history(move |cx| {
+                    history_owner
+                        .read_with(cx, |chat, _| chat.input_history())
+                        .unwrap_or_default()
+                })
+                .with_turn_status(move |_, cx| {
+                    pane.read_with(cx, |pane, cx| pane.prompt_status(theme::current(cx)))
+                        .ok()
+                        .flatten()
+                })
         });
-        let submitted = cx.subscribe(&prompt, |pane, _, Submitted(text, delivery), cx| {
+        let submitted = cx.subscribe(&prompt, move |pane, _, Submitted(text, delivery), cx| {
+            let _ = owner.update(cx, |chat, _| chat.record_input_history(text));
             let images = if pane.prompt.read(cx).mode() == Mode::Command {
                 Vec::new()
             } else {
@@ -1499,7 +1515,7 @@ impl Chat {
             );
             return None;
         }
-        let id = self.insert_agent(agent, None, cx)?;
+        let id = self.insert_agent(agent, None, None, cx)?;
         self.persist_panes(cx);
         Some(id)
     }
@@ -1508,6 +1524,7 @@ impl Chat {
         &mut self,
         agent: &str,
         reference: Option<&AgentPaneRef>,
+        at: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Option<EntityId> {
         let pane = if agent.eq_ignore_ascii_case(MORPHEUS) {
@@ -1534,7 +1551,10 @@ impl Chat {
                 }
             };
             let cwd = self.workspace_cwd.clone();
-            AgentPane::External(cx.new(|cx| ExternalPane::new(agent.to_owned(), cwd, cx)))
+            let owner = cx.weak_entity();
+            AgentPane::External(cx.new(|cx| {
+                ExternalPane::new(agent.to_owned(), cwd, owner, cx)
+            }))
         };
         let id = pane.id();
         if let Some(reference) = reference {
@@ -1621,7 +1641,8 @@ impl Chat {
             }));
         }
         self.agents.pane_subscriptions.insert(id, subscriptions);
-        self.agents.panes.push(pane);
+        let at = at.map_or(self.agents.panes.len(), |at| at.min(self.agents.panes.len()));
+        self.agents.panes.insert(at, pane);
         self.sync_coworkers(cx);
         self.agents.picking = false;
         Some(id)
@@ -1661,7 +1682,7 @@ impl Chat {
     pub(super) fn restore_panes(&mut self, cx: &mut Context<Self>) {
         let references = self.session.agents_panes.clone().unwrap_or_default();
         for reference in references.iter().take(MAX_PANES) {
-            self.insert_agent(reference.agent(), Some(reference), cx);
+            self.insert_agent(reference.agent(), Some(reference), None, cx);
         }
         for pane in &self.agents.panes {
             let AgentPane::External(pane) = pane else {
@@ -1926,6 +1947,187 @@ impl Chat {
         }
     }
 
+    /// Hide the focused pane without deleting it: stop its turn, push a
+    /// `HiddenPane` onto the session's LIFO stack at its current index, and
+    /// remove it from the visible roster and chat split. The bound agent
+    /// session stays on disk for a later restore.
+    fn focused_pane_id(&self, window: &Window, cx: &App) -> Option<EntityId> {
+        if self.is_agent_pane {
+            return None;
+        }
+        if let Some(id) = self
+            .prompt
+            .read(cx)
+            .target()
+            .filter(|id| self.agents.chat.contains(*id))
+        {
+            return Some(id);
+        }
+        if let Some(id) = self.agents.chat.focused_agent(window, cx).flatten() {
+            return Some(id);
+        }
+        let pane = self.agents.selected()?;
+        let focused = self.agents.zoomed
+            || self.right_panel.agent_focus.contains_focused(window, cx)
+            || pane.prompt(cx).read(cx).is_focused(window);
+        focused.then(|| pane.id())
+    }
+
+    pub(super) fn hide_focused_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.focused_pane_id(window, cx) else {
+            return false;
+        };
+        let Some(index) = self
+            .agents
+            .panes
+            .iter()
+            .position(|pane| pane.id() == id)
+        else {
+            return false;
+        };
+        let pane = &self.agents.panes[index];
+        let mode = self.pane_mode(pane, cx);
+        let reference = pane.reference(mode, cx);
+        let in_chat = self.agents.chat.contains(id);
+        if in_chat {
+            self.agents.hidden_in_chat.push(id.as_u64());
+        }
+        self.session.agents_hidden.push(HiddenPane {
+            pane: reference,
+            index,
+            pane_id: id.as_u64(),
+        });
+        self.detach_agent(id, index, window, cx);
+        true
+    }
+
+    /// Restore the last hidden pane at its saved position. While a prompt has
+    /// focus, Ctrl+Z stays with the editor's undo instead.
+    pub(super) fn restore_last_hidden_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_agent_pane {
+            return false;
+        }
+        let prompt_focused = self.prompt.read(cx).is_focused(window)
+            || self
+                .agents
+                .panes
+                .iter()
+                .any(|pane| pane.prompt(cx).read(cx).is_focused(window))
+            || self
+                .agents
+                .picker_filter
+                .as_ref()
+                .is_some_and(|field| field.read(cx).is_focused(window))
+            || self
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.question.as_ref())
+                .is_some_and(|form| form.has_focus(window, cx));
+        if prompt_focused {
+            return false;
+        }
+        let Some(hidden) = self.session.agents_hidden.pop() else {
+            return false;
+        };
+        let agent = hidden.pane.agent().to_owned();
+        let reference = hidden.pane.clone();
+        let index = hidden.index;
+        let in_chat = self
+            .agents
+            .hidden_in_chat
+            .iter()
+            .rposition(|id| *id == hidden.pane_id)
+            .map(|position| self.agents.hidden_in_chat.remove(position))
+            .is_some();
+        let Some(id) = self.insert_agent(&agent, Some(&reference), Some(index), cx) else {
+            self.session.agents_hidden.push(hidden);
+            return false;
+        };
+        self.persist_panes(cx);
+        if in_chat {
+            self.attach_chat_pane(id, window, cx);
+        } else {
+            self.select_agent(id, window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Toggle every reasoning block in the focused conversation. When some
+    /// block is expanded, collapse all; when all are collapsed, expand all.
+    pub(super) fn toggle_thinking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_agent_pane {
+            self.toggle_reasoning(cx);
+            return;
+        }
+        if let Some(id) = self
+            .prompt
+            .read(cx)
+            .target()
+            .filter(|id| self.agents.chat.contains(*id))
+        {
+            if let Some(chat) = self.morpheus_pane(id) {
+                chat.update(cx, |chat, cx| chat.toggle_reasoning(cx));
+            }
+            return;
+        }
+        if let Some(id) = self.agents.chat.focused_agent(window, cx).flatten() {
+            if let Some(chat) = self.morpheus_pane(id) {
+                chat.update(cx, |chat, cx| chat.toggle_reasoning(cx));
+            }
+            return;
+        }
+        if !self.prompt.read(cx).is_focused(window)
+            && let Some(AgentPane::Morpheus(chat)) = self.agents.selected()
+        {
+            let chat = chat.clone();
+            chat.update(cx, |chat, cx| chat.toggle_reasoning(cx));
+            return;
+        }
+        if self.agents.selected.is_some() && !self.prompt.read(cx).is_focused(window) {
+            return;
+        }
+        self.toggle_reasoning(cx);
+    }
+
+    fn toggle_reasoning(&mut self, cx: &mut Context<Self>) {
+        let any_expanded = self.session.messages.iter().any(|message| {
+            message.parts.iter().any(|part| {
+                matches!(part, Part::Reasoning(part) if !part.text.trim().is_empty() && !part.collapsed)
+            })
+        });
+        let collapse = any_expanded;
+        let mut changed = false;
+        for (index, message) in self.session.messages.iter_mut().enumerate() {
+            let mut modified = false;
+            for part in &mut message.parts {
+                if let Part::Reasoning(part) = part
+                    && !part.text.trim().is_empty()
+                    && part.collapsed != collapse
+                {
+                    part.collapsed = collapse;
+                    modified = true;
+                }
+            }
+            if modified {
+                self.transcript.get_mut().invalidate(index);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist(None);
+            cx.notify();
+        }
+    }
+
     pub(super) fn select_agent(
         &mut self,
         id: EntityId,
@@ -1966,6 +2168,16 @@ impl Chat {
         let Some(index) = self.agents.panes.iter().position(|pane| pane.id() == id) else {
             return;
         };
+        self.detach_agent(id, index, window, cx);
+    }
+
+    fn detach_agent(
+        &mut self,
+        id: EntityId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.agents.chat.remove(id);
         if self.prompt.read(cx).target() == Some(id) {
             self.focus_chat_pane(None, window, cx);

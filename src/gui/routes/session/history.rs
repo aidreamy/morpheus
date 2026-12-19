@@ -296,9 +296,6 @@ impl Chat {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        if *self.primary_harness() != morpheus::session::execution::PrimaryHarness::Morpheus {
-            return Err("Use the external harness's own controls to rewind its context.");
-        }
         if !self.has_checkpoint(message) {
             return Err("The message is unavailable while the session is working.");
         }
@@ -323,6 +320,7 @@ impl Chat {
             return Err("Could not record the revert.");
         }
         self.reload_projection(cx)?;
+        self.prepare_external_rewind();
         self.focus_agent_slot(0, window, cx);
         if self.prompt.read(cx).value().is_empty() && !self.prompt.read(cx).has_images() {
             self.prompt.update(cx, |prompt, cx| {
@@ -332,14 +330,30 @@ impl Chat {
         Ok(())
     }
 
+    /// After a revert/rollback/fork changed the local transcript, abandon the
+    /// external primary session and schedule a fresh provider context primed
+    /// with the kept/restored prefix. No-op for the Morpheus harness.
+    pub(super) fn prepare_external_rewind(&mut self) {
+        let workspace = std::path::PathBuf::from(&self.config.cwd);
+        let summary = morpheus::session::rewind::conversation_summary(&self.session.messages);
+        if !morpheus::session::rewind::prepare_external_rewind(
+            &mut self.session,
+            &workspace,
+            summary,
+        ) {
+            return;
+        }
+        self.external_primary = None;
+        if let Some(store) = &self.session_store {
+            store.save_session(&self.session);
+        }
+    }
+
     pub(crate) fn restore_version(
         &mut self,
         version: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        if *self.primary_harness() != morpheus::session::execution::PrimaryHarness::Morpheus {
-            return Err("Use the external harness's own controls to rewind its context.");
-        }
         if self.is_busy() {
             return Err("Wait for the main agent to finish.");
         }
@@ -347,7 +361,9 @@ impl Chat {
         if !store.rollback_session(&self.session.id, version) {
             return Err("Could not restore this version.");
         }
-        self.reload_projection(cx)
+        self.reload_projection(cx)?;
+        self.prepare_external_rewind();
+        Ok(())
     }
 
     fn reload_projection(&mut self, cx: &mut Context<Self>) -> Result<(), &'static str> {

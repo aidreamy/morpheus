@@ -109,12 +109,12 @@ impl Desktop {
     ) {
         let chat = self.chats[self.active].clone();
         if pane.is_none()
-            && matches!(command, Command::Compact | Command::Undo)
+            && matches!(command, Command::Compact)
             && *chat.read(cx).primary_harness()
                 != morpheus::session::execution::PrimaryHarness::Morpheus
         {
             self.toast_active(
-                Toast::new("This command requires the Morpheus harness. Use the external harness's own controls for its context and model.", ToastVariant::Warning).title("Primary harness"),
+                Toast::new("This command requires the Morpheus harness. Use the external harness's own controls for its compaction and model.", ToastVariant::Warning).title("Primary harness"),
                 cx,
             );
             return;
@@ -346,10 +346,8 @@ impl Desktop {
     ) {
         let chat = &self.chats[self.active];
         if chat.entity_id() == action.0 && chat.read(cx).has_checkpoint(&action.1) {
-            let can_revert = *chat.read(cx).primary_harness()
-                == morpheus::session::execution::PrimaryHarness::Morpheus;
             self.show_dialog(window, cx, |cx| {
-                CommandDialog::history_actions(action.1.clone(), can_revert, cx)
+                CommandDialog::history_actions(action.1.clone(), cx)
             });
         }
     }

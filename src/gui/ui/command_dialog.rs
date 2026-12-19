@@ -182,19 +182,12 @@ impl CommandDialog {
         )
     }
 
-    pub(crate) fn history_actions(
-        message: String,
-        can_revert: bool,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut items = Vec::new();
-        if can_revert {
-            items.push(Choice {
-                label: "Revert".into(),
-                detail: Some("Restore prompt, drop later messages"),
-                value: Confirmed::RevertMessage(message.clone()),
-            });
-        }
+    pub(crate) fn history_actions(message: String, cx: &mut Context<Self>) -> Self {
+        let mut items = vec![Choice {
+            label: "Revert".into(),
+            detail: Some("Restore prompt, drop later messages"),
+            value: Confirmed::RevertMessage(message.clone()),
+        }];
         items.push(Choice {
             label: "Copy".into(),
             detail: Some("Copy message text to clipboard"),

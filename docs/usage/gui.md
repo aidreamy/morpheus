@@ -303,9 +303,9 @@ background.
 The desktop composer offers the shared command catalog. Commands that take
 arguments are handled before a chat message is submitted. Unsupported
 terminal-only commands (`/background`, `/wallpaper`, `/spinner`, `/bell`) show
-a toast saying they control the terminal interface. `/compact` and `/undo`
-require the Morpheus harness; with an external primary harness they show a
-warning to use the harness's own controls.
+a toast saying they control the terminal interface. `/compact` requires the
+Morpheus harness; with an external primary harness it shows a warning to use
+the harness's own compaction controls.
 
 Desktop routes include `/providers`, `/router`, `/settings`, `/tools`,
 `/toolcall`, `/issues`, `/themes`, `/models`, `/harness`, `/manager`,
@@ -342,7 +342,9 @@ blockers, and artifact references on a peer task. The session remembers
 the harness and assignments when reopened. An external Manager can look
 up saved reports by receipt.
 Use `/models` once the external harness advertises model choices. Use the
-harness's own controls for its compaction and rewind operations.
+harness's own controls for compaction. Revert, Fork and `/undo` work from the
+local transcript; when the external harness cannot truncate its own context,
+the next turn opens a fresh provider session with the kept history.
 
 When a saved provider session is unavailable, the chat opens a fresh context
 and asks you to resend the prompt. Finish active turns and queued prompts

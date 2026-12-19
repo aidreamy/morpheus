@@ -61,6 +61,12 @@ pub fn scope_worker_label(agent: &str, label: &str, cwd: &Path, owner: Option<&s
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct ExternalRewind {
+    harness: PrimaryHarness,
+    summary: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct ExternalBinding {
     harness: PrimaryHarness,
     workspace: PathBuf,
@@ -83,6 +89,10 @@ pub struct SessionExecution {
     /// Legacy sessions leave this unset and use the surface's existing mode.
     pub primary_mode: Option<Mode>,
     external_bindings: Vec<ExternalBinding>,
+    /// Kept transcript summary for the fresh provider session opened after a
+    /// revert, fork, or rollback abandoned the bound one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_rewind: Option<ExternalRewind>,
     /// Keys and worker IDs are durable pane instance IDs.
     pane_managers: BTreeMap<String, ManagerScope>,
     pub(crate) receipts: BTreeMap<String, CoordinationReceipt>,
@@ -202,6 +212,7 @@ impl SessionExecution {
             primary_harness: self.primary_harness.clone(),
             primary_mode: self.primary_mode,
             external_bindings: self.external_bindings.clone(),
+            external_rewind: self.external_rewind.clone(),
             pane_managers: self.pane_managers.clone(),
             receipts: BTreeMap::new(),
         }
@@ -215,6 +226,49 @@ impl SessionExecution {
     pub fn primary_binding(&self, workspace: &Path) -> Option<&str> {
         self.selected_binding(workspace)
             .map(|binding| binding.session_id.as_str())
+    }
+
+    /// Forget the external provider session bound for the selected harness at
+    /// `workspace`, so the next turn opens a fresh context instead of resuming
+    /// history the user rewound away.
+    pub fn clear_primary_binding(&mut self, workspace: &Path) -> bool {
+        let harness = self.primary_harness.clone();
+        if !matches!(harness, PrimaryHarness::External { .. }) {
+            return false;
+        }
+        let before = self.external_bindings.len();
+        self.external_bindings.retain(|binding| {
+            !(binding.harness == harness && binding.workspace == workspace)
+        });
+        self.external_bindings.len() != before
+    }
+
+    /// Schedule the one-shot handoff block for the next fresh external
+    /// session. `None` or an empty summary clears any pending handoff.
+    pub fn set_primary_rewind(&mut self, summary: Option<String>) {
+        self.external_rewind = match (&self.primary_harness, summary) {
+            (PrimaryHarness::External { .. }, Some(summary))
+                if !summary.trim().is_empty() =>
+            {
+                Some(ExternalRewind {
+                    harness: self.primary_harness.clone(),
+                    summary,
+                })
+            }
+            _ => None,
+        };
+    }
+
+    /// Consume the pending handoff for `harness`, if one was scheduled for it.
+    pub fn take_primary_rewind(&mut self, harness: &PrimaryHarness) -> Option<String> {
+        if self
+            .external_rewind
+            .as_ref()
+            .is_some_and(|rewind| &rewind.harness == harness)
+        {
+            return self.external_rewind.take().map(|rewind| rewind.summary);
+        }
+        None
     }
 
     pub fn primary_config_picks(&self, workspace: &Path) -> Vec<(String, String)> {
@@ -365,6 +419,7 @@ impl SessionExecution {
 
     pub(crate) fn reset_for_fork(&mut self) {
         self.external_bindings.clear();
+        self.external_rewind = None;
         self.pane_managers.clear();
         self.receipts.clear();
     }
@@ -487,5 +542,44 @@ mod tests {
         state.primary_harness = acp;
         state.reset_for_fork();
         assert_eq!(state.primary_binding(workspace), None);
+    }
+
+    #[test]
+    fn clearing_a_binding_and_scheduling_a_rewind_are_scoped_to_the_harness() {
+        let acp = PrimaryHarness::External {
+            agent: "opencode".into(),
+            transport: AgentTransport::Acp,
+        };
+        let native = PrimaryHarness::External {
+            agent: "opencode".into(),
+            transport: AgentTransport::Native,
+        };
+        let mut state = SessionExecution {
+            primary_harness: acp.clone(),
+            ..Default::default()
+        };
+        let workspace = Path::new("/workspace");
+        state.bind_external(acp.clone(), workspace.into(), "acp-1".into());
+        state.bind_external(native.clone(), workspace.into(), "native-1".into());
+
+        assert!(state.clear_primary_binding(workspace));
+        assert_eq!(state.primary_binding(workspace), None);
+        state.primary_harness = native.clone();
+        assert_eq!(state.primary_binding(workspace), Some("native-1"));
+        state.primary_harness = acp.clone();
+
+        state.set_primary_rewind(Some("user: keep me".into()));
+        assert_eq!(state.take_primary_rewind(&native), None);
+        assert_eq!(
+            state.take_primary_rewind(&acp),
+            Some("user: keep me".into())
+        );
+        assert_eq!(state.take_primary_rewind(&acp), None);
+
+        state.set_primary_rewind(Some("   ".into()));
+        assert_eq!(state.take_primary_rewind(&acp), None);
+        state.primary_harness = PrimaryHarness::Morpheus;
+        state.set_primary_rewind(Some("ignored".into()));
+        assert_eq!(state.take_primary_rewind(&PrimaryHarness::Morpheus), None);
     }
 }

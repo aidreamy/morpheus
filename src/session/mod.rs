@@ -10,5 +10,6 @@ pub mod export;
 pub mod external;
 pub mod history;
 pub mod reply;
+pub mod rewind;
 pub mod snapshots;
 pub mod store;

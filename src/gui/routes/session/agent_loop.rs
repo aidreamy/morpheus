@@ -166,7 +166,7 @@ impl Chat {
     fn prepare_external(
         &mut self,
         mode: Mode,
-    ) -> Result<(ExternalPrimary, PrimaryHarness, std::path::PathBuf), String> {
+    ) -> Result<(ExternalPrimary, PrimaryHarness, std::path::PathBuf, Option<String>), String> {
         use morpheus::harness::agent_coworkers::PRIMARY_MANAGER_ID;
         use morpheus::mcp_server::ManagerEndpoint;
 
@@ -186,7 +186,7 @@ impl Chat {
                 .is_none_or(morpheus::mcp_server::ManagerEndpoint::is_active)
             && connection.live.is_alive()
         {
-            return Ok((connection.live.clone(), harness, workspace));
+            return Ok((connection.live.clone(), harness, workspace, None));
         }
         self.external_primary = None;
         let manager = managing
@@ -225,7 +225,15 @@ impl Chat {
             manager,
             live: live.clone(),
         });
-        Ok((live, harness, workspace))
+        // A reverted/forked/rolled-back chat binds no provider session; carry
+        // the kept transcript summary on the fresh session's first prompt.
+        let rewind = self.session.execution.take_primary_rewind(&harness);
+        if rewind.is_some()
+            && let Some(store) = &self.session_store
+        {
+            store.save_session_async(&self.session);
+        }
+        Ok((live, harness, workspace, rewind))
     }
 
     pub(super) fn run_turn(&mut self, mut input: TurnInput, cx: &mut Context<Self>) {
@@ -270,7 +278,7 @@ impl Chat {
         let external_picks = external
             .as_ref()
             .and_then(|prepared| prepared.as_ref().ok())
-            .map(|(_, _, workspace)| self.session.execution.primary_config_picks(workspace))
+            .map(|(_, _, workspace, _)| self.session.execution.primary_config_picks(workspace))
             .unwrap_or_default();
         let dispatching_report = matches!(input, TurnInput::GitHub(_));
         let has_report =
@@ -313,9 +321,17 @@ impl Chat {
         let worker = async move {
             if let Some(external) = external {
                 match external {
-                    Ok((connection, harness, workspace)) => {
+                    Ok((connection, harness, workspace, rewind)) => {
                         let TurnInput::Composer { text, images, .. } = input else {
                             return;
+                        };
+                        let text = match rewind.as_deref() {
+                            Some(summary) => format!(
+                                "{}{}",
+                                morpheus::session::rewind::rewind_prompt_block(summary),
+                                text
+                            ),
+                            None => text,
                         };
                         let outcome = connection
                             .run(

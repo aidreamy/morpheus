@@ -91,17 +91,6 @@ impl App {
     /// 2 = Fork (same order as the opencode dialog).
     pub(in crate::app) fn run_message_action(&mut self, action: usize, message_id: &str) {
         use crate::ui::toast::{ToastOptions, ToastVariant};
-        if action == 0
-            && self.state.current_session().is_some_and(|session| {
-                session.execution.primary_harness
-                    != morpheus::session::execution::PrimaryHarness::Morpheus
-            })
-        {
-            self.primary_harness_notice(
-                "Use the external harness's own controls to rewind its context.",
-            );
-            return;
-        }
         let working = self.state.status == SessionStatus::Working;
         let session = self.state.current_session();
         let msg_idx = session.and_then(|s| s.messages.iter().position(|m| m.id == message_id));
@@ -127,6 +116,18 @@ impl App {
                     return;
                 }
                 let prompt_text = message_prompt_text(msg);
+                // An external primary chat cannot truncate its provider
+                // context: keep the summary of the transcript that survives,
+                // then abandon the provider session so the next turn starts
+                // fresh primed with it (the same rewind contract as a pane).
+                let external_rewind = (session.execution.primary_harness
+                    != morpheus::session::execution::PrimaryHarness::Morpheus)
+                    .then(|| {
+                        (
+                            morpheus::session::rewind::conversation_summary(&session.messages[..idx]),
+                            self.state.main_agent_cwd(),
+                        )
+                    });
                 // Flush the current display projection first so the reference
                 // is valid even for a session that has not completed its
                 // first persisted agent loop yet.
@@ -141,6 +142,13 @@ impl App {
                     return;
                 }
                 let session = self.state.current_session_mut().expect("session");
+                let has_external_rewind = external_rewind.is_some();
+                if let Some((summary, workspace)) = external_rewind {
+                    morpheus::session::rewind::prepare_external_rewind(
+                        session, &workspace, summary,
+                    );
+                    self.external_primary = None;
+                }
                 session.messages.truncate(idx);
                 // Keep the in-memory display projection aligned with the
                 // reference selected by the appended Revert delta. The input
@@ -153,6 +161,11 @@ impl App {
                 session
                     .ctx_ids
                     .retain(|k, _| remaining.contains(k.as_str()));
+                if has_external_rewind {
+                    // Persist the abandoned binding and the pending handoff
+                    // with the truncated head.
+                    self.session_store.save_session(session);
+                }
                 self.finalize_stale_compaction_lines();
                 self.session_view.hovered_msg_idx = None;
                 if !prompt_text.is_empty() {

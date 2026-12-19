@@ -33,12 +33,6 @@ impl App {
             self.open_pane_undo_dialog(pane);
             return;
         }
-        if self.external_primary_focused() {
-            self.primary_harness_notice(
-                "Use the external harness's own controls to rewind its context.",
-            );
-            return;
-        }
         let Some(session_id) = self.state.current_session_id.clone() else {
             self.toast_state.show(ToastOptions {
                 title: Some("Undo".into()),
@@ -221,6 +215,28 @@ impl App {
         self.state
             .ensure_session_cached(session_id, &self.session_store);
         self.state.session_summaries = self.session_store.list_sessions();
+        // An external primary chat cannot truncate its provider context: the
+        // rollback restores the local transcript, so abandon the provider
+        // session and prime the next fresh one with the restored prefix.
+        if self.state.current_session_id.as_deref() == Some(session_id) {
+            let workspace = self.state.main_agent_cwd();
+            let rewind = self.state.current_session().and_then(|session| {
+                (session.execution.primary_harness
+                    != morpheus::session::execution::PrimaryHarness::Morpheus)
+                    .then(|| {
+                        morpheus::session::rewind::conversation_summary(&session.messages)
+                    })
+            });
+            if let Some(summary) = rewind {
+                if let Some(session) = self.state.current_session_mut() {
+                    morpheus::session::rewind::prepare_external_rewind(
+                        session, &workspace, summary,
+                    );
+                    self.session_store.save_session(session);
+                }
+                self.external_primary = None;
+            }
+        }
         self.session_view.scroll_to_bottom();
         self.toast_state.show(ToastOptions {
             title: Some("Undo".into()),

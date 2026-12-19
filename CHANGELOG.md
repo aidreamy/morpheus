@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Revert, Fork and `/undo` work on the primary chat when `/harness` selects
+  an external agent. They truncate the local transcript and start a fresh
+  provider session primed with the kept history when the harness cannot
+  truncate its own context.
+
 ### Added
 
 - `/skill:<name>` starts the agent with the selected skill's prompt in the

@@ -218,6 +218,13 @@ async fn external_primary_fork_replays_without_parent_bindings() {
     assert_eq!(fork.execution.primary_binding(&workspace), None);
     assert!(!fork.execution.is_pane_manager("parent-manager"));
     assert!(fork.agents_panes.is_none());
+    let mut fork = fork.clone();
+    let rewind = fork
+        .execution
+        .take_primary_rewind(&harness)
+        .expect("the forked external provider starts from the prefix summary");
+    assert!(rewind.contains("user: hello world"), "{rewind}");
+    assert!(rewind.contains("user: second"), "{rewind}");
     let parent = app.session_store.load_session("t").unwrap();
     assert_eq!(
         parent.execution.primary_binding(&workspace),
@@ -227,6 +234,42 @@ async fn external_primary_fork_replays_without_parent_bindings() {
         parent.agents_panes.unwrap()[0].session_id(),
         Some("parent-pane-context")
     );
+}
+
+#[tokio::test]
+async fn external_primary_revert_truncates_and_resets_provider_context() {
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = app_with_user_message();
+    let workspace = app.state.main_agent_cwd();
+    let harness = PrimaryHarness::External {
+        agent: "opencode".into(),
+        transport: AgentTransport::Native,
+    };
+    let session = app.state.current_session_mut().unwrap();
+    session.execution.primary_harness = harness.clone();
+    session
+        .execution
+        .bind_external(harness.clone(), workspace.clone(), "old-context".into());
+    app.session_store.save_session(app.state.current_session().unwrap());
+
+    app.run_message_action(0, "u2");
+
+    let session = app.state.current_session().unwrap();
+    let ids: Vec<&str> = session.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["u1", "a1"]);
+    assert_eq!(app.prompt_view.input, "second");
+    assert_eq!(session.execution.primary_binding(&workspace), None);
+    let mut session = session.clone();
+    let rewind = session
+        .execution
+        .take_primary_rewind(&harness)
+        .expect("the kept prefix primes the fresh provider session");
+    assert!(rewind.contains("user: hello world"), "{rewind}");
+    assert!(rewind.contains("reply: reply"), "{rewind}");
+    assert!(!rewind.contains("second"), "{rewind}");
 }
 
 #[tokio::test]

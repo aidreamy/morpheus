@@ -1,0 +1,83 @@
+//! Shared helpers for resetting an external primary chat context after a
+//! history action (Revert, Fork, or `/undo`).
+//!
+//! ACP and native harnesses cannot truncate their own provider context. The
+//! honest equivalent is to abandon the provider session and prime a fresh one
+//! with a bounded summary of the kept transcript - the same contract the
+//! `/agents` panes already use.
+
+use std::path::Path;
+
+use crate::types::{Message, MessageRole, Part, Session};
+
+use super::execution::PrimaryHarness;
+
+const MAX_ENTRIES: usize = 12;
+const MAX_LINE: usize = 200;
+
+/// Keep only the newest entries of a chronological summary, one per line.
+/// Shared by the primary chat and the `/agents` panes so both handoffs stay
+/// bounded the same way.
+pub fn bounded_summary(lines: Vec<String>) -> String {
+    let skip = lines.len().saturating_sub(MAX_ENTRIES);
+    lines.into_iter().skip(skip).collect::<Vec<_>>().join("\n")
+}
+
+/// The conversation transcript as a bounded summary for a fresh external
+/// provider session: one prose line per kept user/assistant message, newest
+/// last, with synthetic parts and non-text parts skipped.
+pub fn conversation_summary(messages: &[Message]) -> String {
+    let lines = messages
+        .iter()
+        .filter_map(conversation_line)
+        .collect::<Vec<_>>();
+    bounded_summary(lines)
+}
+
+fn conversation_line(message: &Message) -> Option<String> {
+    let text = message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text(part) if !part.synthetic => Some(part.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.trim().is_empty() {
+        return None;
+    }
+    let prefix = match message.role {
+        MessageRole::User => "user: ",
+        MessageRole::Assistant => "reply: ",
+    };
+    let line = format!("{prefix}{text}");
+    if line.chars().count() > MAX_LINE {
+        let cut: String = line.chars().take(MAX_LINE).collect();
+        return Some(format!("{cut}…"));
+    }
+    Some(line)
+}
+
+/// The one-shot handoff block prepended to the next external prompt after the
+/// provider session was abandoned.
+pub fn rewind_prompt_block(summary: &str) -> String {
+    format!(
+        "[conversation rewound] The user rolled this conversation back to an \
+         earlier point. Everything after that point was discarded - treat the \
+         history below as the whole conversation so far:\n\n{summary}\n\n"
+    )
+}
+
+/// Abandon the bound external primary session and schedule the kept transcript
+/// summary for the next turn. Returns `false` for a Morpheus primary chat
+/// (nothing to abandon or prime).
+pub fn prepare_external_rewind(session: &mut Session, workspace: &Path, summary: String) -> bool {
+    if session.execution.primary_harness == PrimaryHarness::Morpheus {
+        return false;
+    }
+    session.execution.clear_primary_binding(workspace);
+    session.execution.set_primary_rewind(Some(summary));
+    true
+}

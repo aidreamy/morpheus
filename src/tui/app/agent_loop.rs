@@ -244,6 +244,17 @@ impl App {
         let Some(session) = self.state.current_session_mut() else {
             return;
         };
+        // A reverted/forked/rolled-back external chat opens a fresh provider
+        // session: carry the kept transcript summary on this prompt once.
+        let rewind = session.execution.take_primary_rewind(&harness);
+        let prompt_text = match rewind.as_deref() {
+            Some(summary) => format!(
+                "{}{}",
+                morpheus::session::rewind::rewind_prompt_block(summary),
+                input
+            ),
+            None => input.clone(),
+        };
         let mut parts = vec![Part::Text(TextPart {
             text: input.clone(),
             synthetic: false,
@@ -264,6 +275,10 @@ impl App {
             model: None,
         });
         self.external_primary_turn_start = Some(session.messages.len());
+        if rewind.is_some() {
+            // The handoff rode this turn: persist its one-shot consumption.
+            self.session_store.save_session(session);
+        }
         self.session_view.scroll_to_bottom();
         self.mirror_main_input(&input);
         self.stop_signal.store(false, Ordering::Relaxed);
@@ -285,7 +300,7 @@ impl App {
             let outcome = live
                 .run(
                     ExternalPrompt {
-                        text: input,
+                        text: prompt_text,
                         images,
                         picks,
                         mode,

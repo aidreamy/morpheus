@@ -2293,13 +2293,8 @@ impl App {
             // (the protocol has no way to truncate it) and leaves the kept
             // prefix here: this turn opens a FRESH session, so the block is
             // its only memory.
-            let rewind_block = rewind.map(|summary| {
-                format!(
-                    "[conversation rewound] The user rolled this conversation back to an \
-                     earlier point. Everything after that point was discarded - treat the \
-                     history below as the whole conversation so far:\n\n{summary}\n\n"
-                )
-            });
+            let rewind_block = rewind
+                .map(|summary| morpheus::session::rewind::rewind_prompt_block(&summary));
             // Both blocks can be pending on the same turn (a revert right
             // after a worktree move, before the first turn), and each says
             // something the other does not: WHERE the pane works, and WHAT
@@ -3674,17 +3669,12 @@ fn pane_handoff_summary_line(entry: &SubagentTimelineEntry) -> Option<String> {
 /// same order the pane renders. An empty or all-noise timeline yields an
 /// empty string: the block still announces the move, just carries nothing.
 pub(in crate::app) fn pane_handoff_summary(timeline: &[SubagentTimelineEntry]) -> String {
-    const MAX_ENTRIES: usize = 12;
-    timeline
-        .iter()
-        .rev()
-        .filter_map(pane_handoff_summary_line)
-        .take(MAX_ENTRIES)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
+    morpheus::session::rewind::bounded_summary(
+        timeline
+            .iter()
+            .filter_map(pane_handoff_summary_line)
+            .collect(),
+    )
 }
 
 /// A pane's EFFECTIVE working directory - the ONE resolution every

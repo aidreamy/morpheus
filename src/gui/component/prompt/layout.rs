@@ -300,11 +300,18 @@ impl Element for Editor {
             layout.text != text || layout.caret != prompt.caret || layout.bounds.size != bounds.size
         });
         let scroll = if reveal {
-            let caret_y = layout.position_at(prompt.caret).y - bounds.top();
-            scroll.clamp(
-                (caret_y + LINE_HEIGHT - bounds.size.height.max(LINE_HEIGHT)).max(px(0.)),
-                caret_y,
-            )
+            // `layout` may carry the previous frame's cached scroll, which
+            // `position_at` subtracts via `origin()`. Add it back so `caret_y`
+            // is an unscrolled content coordinate; otherwise the reveal math
+            // double-counts scroll and can clamp to a wrong (or inverted)
+            // range, panicking at the top of the document.
+            let caret_y = layout.position_at(prompt.caret).y - bounds.top() + scroll;
+            let min_scroll = (caret_y + LINE_HEIGHT - bounds.size.height.max(LINE_HEIGHT))
+                .max(px(0.));
+            // Guard against an inverted range for caret positions at the very
+            // top, where floating point / clamping could otherwise make the
+            // lower bound exceed the upper bound.
+            scroll.clamp(min_scroll, caret_y.max(min_scroll))
         } else {
             scroll
         };

@@ -138,6 +138,19 @@ impl Recorder {
         Some(Recording::new(samples, self.sample_rate))
     }
 
+    /// Root-mean-square level of the trailing audio in the last `window`.
+    /// Returns `0.0` when no samples have arrived.
+    #[must_use]
+    pub fn recent_rms(&self, window: Duration) -> f32 {
+        if self.sample_rate == 0 {
+            return 0.0;
+        }
+        let count = (u64::from(self.sample_rate) * window.as_millis() as u64 / 1000).max(1);
+        let samples = lock(&self.samples);
+        let start = samples.len().saturating_sub(count as usize);
+        rms(&samples[start..])
+    }
+
     /// Live low-band levels for a short recent window, one value per bar in
     /// `0.0..=1.0`.
     #[must_use]
@@ -170,6 +183,15 @@ impl Recorder {
         }
         Ok(Recording::new(samples, self.sample_rate))
     }
+}
+
+/// Root-mean-square level of `samples`, or `0.0` when empty.
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = samples.iter().map(|sample| sample * sample).sum();
+    (sum / samples.len() as f32).sqrt()
 }
 
 /// Lock a buffer shared with the audio callback. The callback never panics,
@@ -283,6 +305,13 @@ mod tests {
         let mut out = vec![0.25];
         append_mono(&mut out, &[1.0f32, 1.0], 0);
         assert_eq!(out, vec![0.25]);
+    }
+
+    #[test]
+    fn rms_measures_level_and_is_zero_for_empty_audio() {
+        assert_eq!(rms(&[]), 0.0);
+        assert_eq!(rms(&[0.0, 0.0]), 0.0);
+        assert!((rms(&[0.5, -0.5]) - 0.5).abs() < 1e-6);
     }
 
     #[test]

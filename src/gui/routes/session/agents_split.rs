@@ -496,6 +496,7 @@ impl ExternalPane {
     pub(super) fn new(
         agent: String,
         cwd: PathBuf,
+        skills_config: morpheus::setup::SkillsConfig,
         owner: WeakEntity<Chat>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -503,9 +504,6 @@ impl ExternalPane {
         let pane = cx.weak_entity();
         let history_owner = owner.clone();
         let toast_owner = owner.clone();
-        let skills_config = owner
-            .read_with(cx, |chat, _| chat.config.skills_config.clone())
-            .unwrap_or_default();
         let skills_cwd = cwd.to_string_lossy().into_owned();
         let prompt = cx.new(|cx| {
             Prompt::agent(Mode::Build, true, cx)
@@ -1570,9 +1568,10 @@ impl Chat {
                 }
             };
             let cwd = self.workspace_cwd.clone();
+            let skills_config = self.config.skills_config.clone();
             let owner = cx.weak_entity();
             AgentPane::External(cx.new(|cx| {
-                ExternalPane::new(agent.to_owned(), cwd, owner, cx)
+                ExternalPane::new(agent.to_owned(), cwd, skills_config, owner, cx)
             }))
         };
         let id = pane.id();

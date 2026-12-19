@@ -339,36 +339,11 @@ impl App {
         if !cfg!(test) {
             morpheus::agent_profiles::discover(&probe, &self.tokio_handle);
         }
-        let access = self.state.current_session().and_then(|session| {
-            let execution = &session.execution;
-            execution.primary_mode?;
-            let panes = either_split(&self.agents_split, &self.parked_agents_split)
-                .map(|split| split.panes.as_slice())
-                .unwrap_or_default();
-            let targets = |manager| {
-                panes
-                    .iter()
-                    .filter_map(|pane| {
-                        let worker = pane.instance_id.as_deref().unwrap_or_default();
-                        execution.may_delegate(manager, worker).then_some(pane.id)
-                    })
-                    .collect()
-            };
-            Some(morpheus::harness::agent_coworkers::CoordinationAccess {
-                primary_enabled: execution.primary_mode == Some(morpheus::harness::Mode::Manager),
-                primary: targets(None),
-                panels: panes
-                    .iter()
-                    .filter_map(|pane| {
-                        let id = pane.instance_id.as_deref()?;
-                        execution
-                            .is_pane_manager(id)
-                            .then(|| (pane.id, targets(Some(id))))
-                    })
-                    .collect(),
-            })
-        });
-        morpheus::harness::agent_coworkers::set_coworkers_with_access(panes, access);
+        let execution = self
+            .state
+            .current_session()
+            .map(|session| &session.execution);
+        morpheus::harness::agent_coworkers::set_session_coworkers(panes, execution);
         self.wake_main_agent_with_reports(None);
     }
 

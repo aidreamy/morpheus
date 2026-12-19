@@ -47,7 +47,9 @@
 //! submit path routes into the split while it is open), but a delivery can
 //! outlive its requester's turn, and the wrong loop must never inject it.
 
-use crate::session::execution::{CoordinationLog, CoordinationReceipt, CoordinationWorkflow};
+use crate::session::execution::{
+    CoordinationLog, CoordinationReceipt, CoordinationWorkflow, SessionExecution,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -523,7 +525,40 @@ pub struct CoordinationAccess {
     pub panels: HashMap<u64, HashSet<u64>>,
 }
 
+fn pane_instance_id(pane: &AgentCoworkerDescriptor) -> Option<&str> {
+    pane.profile.as_ref()?.instance_id.as_deref()
+}
+
 impl CoordinationAccess {
+    fn for_session(
+        execution: &SessionExecution,
+        coworkers: &[AgentCoworkerDescriptor],
+    ) -> Option<Self> {
+        let mode = execution.primary_mode?;
+        let targets = |manager| {
+            coworkers
+                .iter()
+                .filter(|pane| {
+                    execution.may_delegate(manager, pane_instance_id(pane).unwrap_or_default())
+                })
+                .map(|pane| pane.coworker_id)
+                .collect()
+        };
+        Some(Self {
+            primary_enabled: mode == super::Mode::Manager,
+            primary: targets(None),
+            panels: coworkers
+                .iter()
+                .filter_map(|pane| {
+                    let id = pane_instance_id(pane)?;
+                    execution
+                        .is_pane_manager(id)
+                        .then(|| (pane.coworker_id, targets(Some(id))))
+                })
+                .collect(),
+        })
+    }
+
     fn manager_active(&self, id: u64) -> bool {
         if id == PRIMARY_MANAGER_ID {
             self.primary_enabled
@@ -980,6 +1015,17 @@ pub fn set_coworkers(coworkers: Vec<AgentCoworkerDescriptor>) {
     set_coworkers_with_access(coworkers, None);
 }
 
+/// Publish coworkers with grants derived from their durable pane identities.
+/// Sessions without a recorded primary mode use legacy registry access.
+pub fn set_session_coworkers(
+    coworkers: Vec<AgentCoworkerDescriptor>,
+    execution: Option<&SessionExecution>,
+) {
+    let access =
+        execution.and_then(|execution| CoordinationAccess::for_session(execution, &coworkers));
+    set_coworkers_with_access(coworkers, access);
+}
+
 pub fn set_coworkers_with_access(
     coworkers: Vec<AgentCoworkerDescriptor>,
     access: Option<CoordinationAccess>,
@@ -1297,12 +1343,7 @@ fn stable_participant(state: &RegistryState, id: u64) -> &str {
         .coworkers
         .iter()
         .find(|pane| pane.coworker_id == id)
-        .map_or("removed", |pane| {
-            pane.profile
-                .as_ref()
-                .and_then(|profile| profile.instance_id.as_deref())
-                .unwrap_or(&pane.id)
-        })
+        .map_or("removed", |pane| pane_instance_id(pane).unwrap_or(&pane.id))
 }
 
 fn authorized_peer_task<'a>(
@@ -3640,6 +3681,56 @@ pub fn agents_task_list_tool() -> super::core::HarnessTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_publication_resolves_grants_through_durable_pane_identity() {
+        let registry = CoworkerRegistry::default();
+        let mut execution = SessionExecution::default();
+        execution.primary_mode = Some(crate::harness::Mode::Manager);
+        execution
+            .set_manager_workers("manager", BTreeSet::from(["assigned".into()]))
+            .unwrap();
+        let mut coworkers = vec![
+            with_identity("claude#1", "claude", 10),
+            with_identity("claude#2", "claude", 20),
+            with_identity("claude#3", "claude", 30),
+            with_identity("claude#4", "claude", 40),
+        ];
+        for (pane, instance_id) in coworkers
+            .iter_mut()
+            .zip(["manager", "assigned", "unassigned"])
+        {
+            pane.profile = Some(crate::agent_profiles::AgentProfile {
+                instance_id: Some(instance_id.into()),
+                ..Default::default()
+            });
+        }
+
+        let worker_ids = |manager| {
+            registry.external_manager_workers(manager).map(|panes| {
+                panes
+                    .into_iter()
+                    .map(|pane| pane.coworker_id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        registry.scope(|| {
+            set_session_coworkers(coworkers.clone(), Some(&execution));
+            assert_eq!(worker_ids(10), Some(vec![20]));
+            assert_eq!(worker_ids(PRIMARY_MANAGER_ID), Some(vec![30, 40]));
+
+            coworkers.swap(1, 2);
+            coworkers[1].id = "claude#2".into();
+            coworkers[2].id = "claude#3".into();
+            set_session_coworkers(coworkers.clone(), Some(&execution));
+            assert_eq!(worker_ids(10), Some(vec![20]));
+            assert_eq!(worker_ids(PRIMARY_MANAGER_ID), Some(vec![30, 40]));
+
+            set_session_coworkers(coworkers, Some(&SessionExecution::default()));
+            assert_eq!(worker_ids(10), Some(vec![30, 20, 40]));
+            assert_eq!(worker_ids(PRIMARY_MANAGER_ID), None);
+        });
+    }
 
     #[test]
     fn worktree_progress_stays_with_the_requesting_session() {

@@ -250,40 +250,8 @@ impl Chat {
             .collect();
         self.coworkers.scope(|| {
             let execution = &self.session.execution;
-            if let Some(mode) = execution.primary_mode {
-                let targets = |manager| {
-                    coworkers
-                        .iter()
-                        .filter_map(|pane| {
-                            let worker = pane
-                                .profile
-                                .as_ref()
-                                .and_then(|profile| profile.instance_id.as_deref())
-                                .unwrap_or_default();
-                            execution
-                                .may_delegate(manager, worker)
-                                .then_some(pane.coworker_id)
-                        })
-                        .collect()
-                };
-                agent_coworkers::set_coworkers_with_access(
-                    coworkers.clone(),
-                    Some(agent_coworkers::CoordinationAccess {
-                        primary_enabled: mode == morpheus::harness::Mode::Manager,
-                        primary: targets(None),
-                        panels: coworkers
-                            .iter()
-                            .filter_map(|pane| {
-                                let id = pane.profile.as_ref()?.instance_id.as_deref()?;
-                                execution
-                                    .is_pane_manager(id)
-                                    .then(|| (pane.coworker_id, targets(Some(id))))
-                            })
-                            .collect(),
-                    }),
-                );
-            } else if agent_coworkers::list_coworkers() != coworkers {
-                agent_coworkers::set_coworkers(coworkers);
+            if execution.primary_mode.is_some() || agent_coworkers::list_coworkers() != coworkers {
+                agent_coworkers::set_session_coworkers(coworkers, Some(execution));
             }
         });
     }

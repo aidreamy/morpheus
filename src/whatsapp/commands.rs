@@ -46,6 +46,11 @@ pub struct CommandSpec {
 /// commands stay out (see [`TUI_ONLY_COMMANDS`]).
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "skill",
+        summary: "List available skills or run one with /skill:<name>",
+        usage: "/skill | /skill:<name>",
+    },
+    CommandSpec {
         name: "help",
         summary: "List the commands available on WhatsApp",
         usage: "/help",
@@ -103,6 +108,10 @@ pub struct IncomingCommand {
 pub enum Action {
     /// Render the command list.
     Help,
+    /// List the available skills and how to invoke them.
+    SkillsList,
+    /// Run a skill as a prompt.
+    Skill(String),
     /// Switch the harness mode.
     SetMode(Mode),
     /// Inspect or change the external-agent roster.
@@ -174,6 +183,35 @@ pub fn parse(text: &str) -> Option<IncomingCommand> {
     let mut parts = rest.splitn(2, char::is_whitespace);
     let raw_name = parts.next().unwrap_or_default();
     let args = parts.next().unwrap_or_default().trim();
+
+    // `/skill` and `/skills` show the skills card; `/skill:<name>` runs one
+    // skill. The trailing colon is what selects a named skill (a bare
+    // `/skill` never guesses).
+    let lower = raw_name.to_ascii_lowercase();
+    if lower == "skill" || lower == "skills" {
+        return Some(IncomingCommand {
+            name: "skill".to_string(),
+            args: args.to_string(),
+        });
+    }
+    if let Some(skill) = lower.strip_prefix("skill:") {
+        if skill.is_empty() {
+            return Some(IncomingCommand {
+                name: "skill".to_string(),
+                args: String::new(),
+            });
+        }
+        if !skill
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return None;
+        }
+        return Some(IncomingCommand {
+            name: format!("skill:{skill}"),
+            args: args.to_string(),
+        });
+    }
 
     // A bare name only. This is what rejects paths: `/usr/bin` has a `/`
     // inside the name and is never considered a command.
@@ -277,6 +315,16 @@ impl IncomingCommand {
     /// Validate the arguments and resolve what to run.
     #[must_use]
     pub fn action(&self) -> Action {
+        if self.name == "skill" {
+            return Action::SkillsList;
+        }
+        if let Some(skill) = self.name.strip_prefix("skill:") {
+            return if skill.is_empty() {
+                Action::SkillsList
+            } else {
+                Action::Skill(skill.to_string())
+            };
+        }
         match self.name.as_str() {
             "help" => {
                 if self.args.is_empty() {
@@ -350,7 +398,7 @@ pub fn help_text() -> String {
     for command in COMMANDS {
         text.push_str(&format!("• {} - {}\n", command.usage, command.summary));
     }
-    text.push_str("\nWorking directories:\n");
+    text.push_str("\nSkills:\n• `/skill` or `/skills` lists the available skills.\n• `/skill:<name>` starts the agent with that skill's prompt.\n\nWorking directories:\n");
     if let Some(cwd) = lookup("cwd") {
         text.push_str(&format!("• {} - {}\n", cwd.usage, cwd.summary));
     }
@@ -447,6 +495,22 @@ mod tests {
         ] {
             assert_eq!(parse(text), None, "{text:?} must stay a normal message");
         }
+    }
+
+    #[test]
+    fn skill_and_skills_show_the_skills_card_and_named_skill_runs_one() {
+        assert_eq!(parse("/skill"), Some(cmd("skill", "")));
+        assert_eq!(parse("/SKILLS"), Some(cmd("skill", "")));
+        assert_eq!(parse("/Skill:"), Some(cmd("skill", "")));
+        assert_eq!(parse("/skill:deploy"), Some(cmd("skill:deploy", "")));
+        assert_eq!(parse("/SKILL:My-Skill"), Some(cmd("skill:my-skill", "")));
+        assert_eq!(parse("/skill").unwrap().action(), Action::SkillsList);
+        assert_eq!(
+            parse("/skill:deploy").unwrap().action(),
+            Action::Skill("deploy".to_string())
+        );
+        // Colon form with an invalid skill name stays ordinary text.
+        assert_eq!(parse("/skill:a/b"), None);
     }
 
     #[test]

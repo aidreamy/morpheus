@@ -39,6 +39,8 @@ use crate::{
     },
 };
 
+use morpheus::skill_command::{self, SkillEntry};
+
 const TAB_HEIGHT: Pixels = px(28.);
 const TAB_LIFT: Pixels = px(4.);
 const TAB_TRANSITION: Duration = Duration::from_millis(120);
@@ -104,6 +106,9 @@ pub(crate) struct Prompt {
     /// The main chat prompt opts in; form, dialog and agent-pane fields do not,
     /// so a path typed into those stays text.
     allow_images: bool,
+    /// Skill discovery config + workspace cwd used by the `/skill:` menu and
+    /// to resolve a picked skill into its prompt.
+    skills: Option<(morpheus::setup::SkillsConfig, String)>,
     tab_lift: TabLift,
 }
 
@@ -136,10 +141,13 @@ pub(crate) struct ModeChanged;
 /// The chat owns the model route, so the request leaves the composer as an
 /// event instead of being run here.
 pub(crate) struct CorrectRequested;
+/// A picked `/skill:<name>` could not be resolved into a prompt.
+pub(crate) struct SkillFailed(pub(crate) String);
 
 impl EventEmitter<Submitted> for Prompt {}
 impl EventEmitter<ModeChanged> for Prompt {}
 impl EventEmitter<CorrectRequested> for Prompt {}
+impl EventEmitter<SkillFailed> for Prompt {}
 
 impl Prompt {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
@@ -173,8 +181,36 @@ impl Prompt {
             history: EditHistory::new(),
             images: Vec::new(),
             allow_images: false,
+            skills: None,
             tab_lift: TabLift::default(),
         }
+    }
+
+    fn apply_skills(&mut self, config: morpheus::setup::SkillsConfig, cwd: String) {
+        self.menu
+            .set_skills(skill_command::entries(&config, &cwd));
+        self.skills = Some((config, cwd));
+    }
+
+    /// Enable the `/skill:` menu and skill resolution for this prompt.
+    pub(crate) fn with_skills(
+        mut self,
+        config: morpheus::setup::SkillsConfig,
+        cwd: String,
+    ) -> Self {
+        self.apply_skills(config, cwd);
+        self
+    }
+
+    /// Re-scan skills after settings or the working directory changed.
+    pub(crate) fn refresh_skills(
+        &mut self,
+        config: morpheus::setup::SkillsConfig,
+        cwd: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_skills(config, cwd);
+        cx.notify();
     }
 
     pub(crate) fn with_model_label(
@@ -663,7 +699,39 @@ impl Prompt {
                 cx.notify();
             }
             Entry::Native(_) => {}
+            Entry::Skill(skill) => self.pick_skill(skill, window, cx),
         }
+    }
+
+    fn pick_skill(&mut self, skill: SkillEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let resolved = match &self.skills {
+            Some((config, cwd)) => skill_command::resolve_prompt(config, cwd, &skill.name),
+            None => Err(format!("Skill `{}` is not available.", skill.name)),
+        };
+        let prompt = match resolved {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                cx.emit(SkillFailed(error));
+                cx.notify();
+                return;
+            }
+        };
+        if self.busy() && !self.queueable() {
+            return;
+        }
+        if self.menu.consumes_draft() {
+            self.text.clear();
+            if self.target.is_none() {
+                self.images.clear();
+            }
+            self.history.clear();
+            self.history_index = None;
+            self.reset_editing();
+        }
+        self.menu.dismiss(&self.text);
+        self.focus(window, cx);
+        cx.emit(Submitted(prompt, Delivery::Turn));
+        cx.notify();
     }
 
     fn pick(
@@ -673,6 +741,13 @@ impl Prompt {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if command == Command::Skill {
+            // `/skill` is the visible entry that leads into the `/skill:`
+            // menu: pre-fill the colon so the skill list opens for picking.
+            self.set_text(format!("/{}", skill_command::PREFIX), cx);
+            self.focus(window, cx);
+            return;
+        }
         if self.menu.consumes_draft() {
             self.text.clear();
             if self.target.is_none() && command != Command::Issues {

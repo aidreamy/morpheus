@@ -37,7 +37,7 @@ use morpheus::{
 
 use crate::{
     component::mini_explorer::{ExplorerEvent, MiniExplorer},
-    component::prompt::{CorrectRequested, Delivery, ModeChanged, Prompt, Submitted},
+    component::prompt::{CorrectRequested, Delivery, ModeChanged, Prompt, SkillFailed, Submitted},
     component::toast::{Toast, ToastVariant},
     keymap::{
         Cancel, CycleSubagentQueue, HideAgentPane, RestoreAgentPane, ShowSubagentList, StepPanel,
@@ -133,6 +133,7 @@ pub(crate) struct Chat {
     _prompt_submission: Subscription,
     _prompt_mode: Subscription,
     _prompt_correction: Subscription,
+    _prompt_skill_failed: Subscription,
     /// The in-flight one-shot correction of the composer's draft, if any.
     /// Held here so it means "running", and so dropping the chat drops it.
     prompt_correction: Option<gpui::Task<()>>,
@@ -207,6 +208,8 @@ impl Chat {
         });
         let chat = cx.weak_entity();
         let status_owner = chat.clone();
+        let skills_config = config.skills_config.clone();
+        let skills_cwd = config.cwd.clone();
         let prompt = cx.new(|cx| {
             let prompt = if is_agent_pane {
                 let history = chat.clone();
@@ -234,7 +237,9 @@ impl Chat {
                     })
                     .with_image_attachments()
             };
-            prompt.with_turn_status(move |agent, cx| {
+            prompt
+                .with_skills(skills_config, skills_cwd)
+                .with_turn_status(move |agent, cx| {
                 status_owner
                     .read_with(cx, |chat, cx| {
                         let theme = theme::current(cx);
@@ -290,6 +295,14 @@ impl Chat {
         let prompt_correction = cx.subscribe(&prompt, |chat, _, _: &CorrectRequested, cx| {
             chat.correct_prompt(cx);
         });
+        let prompt_skill_failed = cx.subscribe(&prompt, |chat, _, SkillFailed(error), cx| {
+            chat.toast(
+                Toast::new(format!("Skill: {error}"), ToastVariant::Warning)
+                    .title("Skill")
+                    .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
+        });
         let coworkers = morpheus::harness::agent_coworkers::CoworkerRegistry::default();
         let coworker_watch = (!is_agent_pane).then(|| Self::watch_coworkers(coworkers.clone(), cx));
         Self {
@@ -297,6 +310,7 @@ impl Chat {
             _prompt_submission: prompt_submission,
             _prompt_mode: prompt_mode,
             _prompt_correction: prompt_correction,
+            _prompt_skill_failed: prompt_skill_failed,
             prompt_correction: None,
             shared_prompt: None,
             cwd_explorer: None,
@@ -906,6 +920,11 @@ impl Chat {
             reasoning: config.reasoning.clone(),
             base_url: next.local_base_urls.get(&config.provider).cloned(),
             ..next
+        });
+        let skills_config = self.config.skills_config.clone();
+        let skills_cwd = self.config.cwd.clone();
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.refresh_skills(skills_config, skills_cwd, cx);
         });
         self.agents.update_workspace(&Arc::new(shared.clone()), cx);
         self.sync_coworkers(cx);

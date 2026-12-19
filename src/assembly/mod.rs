@@ -263,7 +263,7 @@ pub async fn assemble(
         .with_fallbacks(remaining)
         .with_summarization_models(a.summarization_models)
         .with_local_base_urls(a.local_base_urls)
-        .with_skills(a.skills_config.to_skills())
+        .with_skills(a.skills_config.to_skills_in(&a.cwd))
         .with_mcp_config(a.mcp_config)
         .with_effective_context(a.effective_context);
     if let Some(session_id) = a.cache_key {

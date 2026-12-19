@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `/skill:<name>` starts the agent with the selected skill's prompt in the
+  TUI, the desktop app and WhatsApp. Typing `/skill:` lists the installed
+  skills with fuzzy name filtering, and choosing a skill sends its prompt
+  as a normal user message. `/skill` is a regular entry in the slash-command
+  menu; picking it pre-fills `/skill:` and opens the skill list. WhatsApp
+  also accepts `/skill` and `/skills` without a name to show an information
+  card with the available skills. Skills installed by the Vercel CLI under
+  `~/.agents/skills` and `<workspace>/.agents/skills` are discovered in
+  addition to the configured sources.
+
 - `/harness` lets the terminal and desktop primary chat use Morpheus, an
   installed ACP agent, or an available native server. The session remembers
   the selected harness and resumes its provider context when available.

@@ -1,6 +1,7 @@
 use gpui::{App, ClickEvent, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px};
 
 pub(crate) use morpheus::commands::Command;
+use morpheus::skill_command::{self, SkillEntry};
 use morpheus_agents::events::AgentCommand;
 
 use crate::theme::Theme;
@@ -20,16 +21,21 @@ fn parsed(text: &str) -> Option<(&str, &str)> {
 pub(crate) enum Entry {
     Builtin(Command),
     Native(AgentCommand),
+    Skill(SkillEntry),
 }
 
 impl Entry {
-    fn label(&self) -> (&str, &str) {
+    fn label(&self) -> (String, &str) {
         match self {
             Self::Builtin(command) => {
                 let (name, description, _) = command.metadata();
-                (name, description)
+                (format!("/{name}"), description)
             }
-            Self::Native(command) => (&command.name, &command.description),
+            Self::Native(command) => (format!("/{}", command.name), &command.description),
+            Self::Skill(skill) => (
+                format!("/{}", skill.command_name()),
+                &skill.description,
+            ),
         }
     }
 }
@@ -45,6 +51,7 @@ pub(crate) struct Menu {
     local_pane: bool,
     native: Vec<AgentCommand>,
     native_models: bool,
+    skills: Vec<SkillEntry>,
 }
 
 impl Menu {
@@ -56,6 +63,13 @@ impl Menu {
         if self.native != commands || self.native_models != models {
             self.native = commands;
             self.native_models = models;
+            self.input_changed();
+        }
+    }
+
+    pub(crate) fn set_skills(&mut self, skills: Vec<SkillEntry>) {
+        if self.skills != skills {
+            self.skills = skills;
             self.input_changed();
         }
     }
@@ -116,6 +130,17 @@ impl Menu {
         if self.dismissed {
             return Vec::new();
         }
+        if !self.forced
+            && let Some(query) = skill_command::menu_query(text)
+        {
+            return self
+                .skills
+                .iter()
+                .filter(|skill| skill_command::matches_name(&skill.name, query))
+                .cloned()
+                .map(Entry::Skill)
+                .collect();
+        }
         let query = if self.forced {
             ""
         } else if let Some((name, args)) = parsed(text) {
@@ -163,6 +188,14 @@ impl Menu {
                     .find(|command| command.name.eq_ignore_ascii_case(name))
                     .cloned()
                     .map(Entry::Native)
+            })
+            .or_else(|| {
+                let skill_name = skill_command::name_from_command(name)?;
+                self.skills
+                    .iter()
+                    .find(|skill| skill.name.eq_ignore_ascii_case(skill_name))
+                    .cloned()
+                    .map(Entry::Skill)
             })
     }
 
@@ -245,7 +278,7 @@ impl Menu {
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
                         .children(options.into_iter().enumerate().map(|(index, command)| {
-                            let (name, description) = command.label();
+                            let (label, description) = command.label();
                             let on_pick = on_pick.clone();
                             div()
                                 .id(("slash-command", index))
@@ -268,7 +301,7 @@ impl Menu {
                                                 .line_height(px(19.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.text)
-                                                .child(format!("/{name}")),
+                                                .child(label),
                                         )
                                         .child(
                                             div()
@@ -378,6 +411,56 @@ mod tests {
         );
         assert_eq!(menu.submit("/tmp/my-tree"), None);
         assert_eq!(menu.submit("/models\nDocument these commands."), None);
+    }
+
+    #[test]
+    fn skill_mode_lists_only_skills_after_the_colon_and_filters_by_name() {
+        let mut menu = Menu::default();
+        menu.set_skills(vec![
+            SkillEntry {
+                name: "code-review".into(),
+                description: "Review changes".into(),
+            },
+            SkillEntry {
+                name: "deploy".into(),
+                description: "Deploy the app".into(),
+            },
+        ]);
+        assert_eq!(
+            menu.options("/skill:"),
+            [
+                Entry::Skill(SkillEntry {
+                    name: "code-review".into(),
+                    description: "Review changes".into(),
+                }),
+                Entry::Skill(SkillEntry {
+                    name: "deploy".into(),
+                    description: "Deploy the app".into(),
+                }),
+            ]
+        );
+        assert_eq!(
+            menu.options("/skill:dep"),
+            [Entry::Skill(SkillEntry {
+                name: "deploy".into(),
+                description: "Deploy the app".into(),
+            })]
+        );
+        assert_eq!(
+            menu.options("/skill"),
+            [Entry::Builtin(Command::Skill)],
+            "without the colon the normal `/skill` command is offered again"
+        );
+        assert_eq!(
+            menu.submit("/skill:dep"),
+            Some((
+                Entry::Skill(SkillEntry {
+                    name: "deploy".into(),
+                    description: "Deploy the app".into(),
+                }),
+                ""
+            ))
+        );
     }
 
     #[test]

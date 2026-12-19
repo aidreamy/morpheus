@@ -20,7 +20,7 @@ use morpheus_agents::acp::{self, SessionHandle};
 use morpheus_agents::model_picks::ModelPicks;
 
 use crate::harness::{ContextManagerState, Mode};
-use crate::setup::{Setup, data_dir_override};
+use crate::setup::{Setup, SkillsConfig, data_dir_override};
 
 use super::commands::{self, Action, AgentCommand, CwdCommand, IncomingCommand};
 use super::executor;
@@ -60,6 +60,9 @@ pub struct ChatControl {
     /// it and installs a fresh one for the next turn.
     stop: Arc<AtomicBool>,
     running: usize,
+    /// Skill discovery config + workspace cwd for `/skill` and `/skill:<name>`.
+    skills_config: SkillsConfig,
+    skills_cwd: String,
 }
 
 impl ChatControl {
@@ -69,6 +72,8 @@ impl ChatControl {
         chat_key: String,
         initial_mode: Mode,
         humanize_default: bool,
+        skills_config: SkillsConfig,
+        skills_cwd: String,
     ) -> Self {
         let installed = acp::installed_agents_snapshot()
             .into_iter()
@@ -78,7 +83,7 @@ impl ChatControl {
             .into_iter()
             .map(str::to_string)
             .collect();
-        Self::with_agents_at(
+        let mut control = Self::with_agents_at(
             store,
             chat_key,
             initial_mode,
@@ -87,7 +92,10 @@ impl ChatControl {
             data_dir_override().join("agents"),
             humanize_default,
         )
-        .await
+        .await;
+        control.skills_config = skills_config;
+        control.skills_cwd = skills_cwd;
+        control
     }
 
     /// [`Self::load`] with the agent registry, model-pick directory and the
@@ -120,6 +128,8 @@ impl ChatControl {
             handles: HashMap::new(),
             stop: Arc::new(AtomicBool::new(false)),
             running: 0,
+            skills_config: SkillsConfig::default(),
+            skills_cwd: String::new(),
         }
     }
 
@@ -228,6 +238,11 @@ impl ChatControl {
     pub async fn handle_command(&mut self, command: IncomingCommand) -> String {
         match command.action() {
             Action::Help => commands::help_text(),
+            Action::SkillsList => self.skills_card(),
+            Action::Skill(name) => match self.resolve_skill_prompt(&name) {
+                Ok(prompt) => prompt,
+                Err(message) => message,
+            },
             Action::SetMode(mode) => self.set_mode(mode),
             Action::Agent(command) => self.agent_command(command).await,
             Action::Confidence(command) => self.confidence_command(command).await,
@@ -236,6 +251,20 @@ impl ChatControl {
             Action::Cwd(command) => self.cwd_command(command).await,
             Action::Usage(message) => message,
         }
+    }
+
+    /// Resolve a skill name into the prompt that runs on the agent.
+    ///
+    /// # Errors
+    /// Returns the user-facing reason when the skill does not exist.
+    pub fn resolve_skill_prompt(&self, name: &str) -> Result<String, String> {
+        crate::skill_command::resolve_prompt(&self.skills_config, &self.skills_cwd, name)
+    }
+
+    /// The `/skill` / `/skills` information card.
+    fn skills_card(&self) -> String {
+        let entries = crate::skill_command::entries(&self.skills_config, &self.skills_cwd);
+        crate::skill_command::info_card(&entries)
     }
 
     /// The `/mode` behavior, unchanged from the single-agent surface: the

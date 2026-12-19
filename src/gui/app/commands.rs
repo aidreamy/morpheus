@@ -53,6 +53,7 @@ fn unavailable(command: Command) -> Option<&'static str> {
         }
         Command::Manager => None,
         Command::Harness => None,
+        Command::Skill => None,
         Command::Themes
         | Command::New
         | Command::Agents
@@ -330,6 +331,9 @@ impl Desktop {
                 let title = chat.read(cx).title().to_owned();
                 self.show_dialog(window, cx, |cx| CommandDialog::rename(title, cx));
             }
+            // `/skill` is intercepted by the prompt: picking it pre-fills
+            // `/skill:` and opens the skill menu there.
+            (Command::Skill, _) => {}
             _ => unreachable!("unsupported desktop command handled above"),
         }
     }

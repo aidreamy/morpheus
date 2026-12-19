@@ -22,6 +22,7 @@ pub mod prompt_eye;
 pub mod providers;
 pub mod session;
 pub mod setup;
+pub mod skill_command;
 /// Local voice output (Kokoro TTS through sherpa-onnx). Gated behind the
 /// `speak` feature: sherpa-onnx statically links ONNX Runtime.
 #[cfg(feature = "speak")]

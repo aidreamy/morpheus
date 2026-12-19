@@ -101,24 +101,43 @@ impl WhatsAppAgent {
         // Commands are control-plane traffic: they are answered from the
         // chat's control state and never enter the turn queue. That is what
         // keeps `/help` and `/agent ls` responsive during a long turn.
+        // `/skill:<name>` is the exception: it resolves a skill into the
+        // prompt and runs it as a normal main-agent turn.
+        let mut skill_prompt = None;
         if let Some(command) = commands::parse(text) {
-            if own_chat && matches!(command.action(), commands::Action::Humanize(_)) {
-                return ReplyBatch::plain(vec![
-                    "Simulated typing only applies to replies in other chats; your own chat \
-                     is never paced."
-                        .to_string(),
-                ]);
+            match command.action() {
+                commands::Action::Skill(name) => {
+                    let control = self.control_for(&key).await;
+                    match control.lock().await.resolve_skill_prompt(&name) {
+                        Ok(prompt) => skill_prompt = Some(prompt),
+                        Err(message) => return ReplyBatch::plain(vec![message]),
+                    }
+                }
+                commands::Action::Humanize(_) if own_chat => {
+                    return ReplyBatch::plain(vec![
+                        "Simulated typing only applies to replies in other chats; your own chat \
+                         is never paced."
+                            .to_string(),
+                    ]);
+                }
+                _ => {
+                    let control = self.control_for(&key).await;
+                    // Commands are control-plane traffic: they are answered
+                    // without a typing window, so `/help` and `/human` never
+                    // wait.
+                    return ReplyBatch::plain(vec![
+                        control.lock().await.handle_command(command).await
+                    ]);
+                }
             }
-            let control = self.control_for(&key).await;
-            // Commands are control-plane traffic: they are answered without a
-            // typing window, so `/help` and `/human` never wait.
-            return ReplyBatch::plain(vec![control.lock().await.handle_command(command).await]);
         }
 
         let control = self.control_for(&key).await;
         let (route, humanize) = {
             let control = control.lock().await;
-            let route = if control.mode() == crate::harness::Mode::Command {
+            let route = if let Some(prompt) = skill_prompt {
+                Route::Main { body: prompt }
+            } else if control.mode() == crate::harness::Mode::Command {
                 // Every message is a shell command in Command mode; routing
                 // would strip an address the shell should see verbatim.
                 Route::Main {
@@ -198,6 +217,8 @@ impl WhatsAppAgent {
                 chat_key.to_string(),
                 self.config.agent.initial_mode,
                 self.config.humanize_default,
+                self.config.agent.skills_config.clone(),
+                self.config.agent.cwd.clone(),
             )
             .await,
         ));

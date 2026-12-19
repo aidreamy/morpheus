@@ -75,6 +75,15 @@ impl From<Command> for SlashCommand {
     }
 }
 
+impl From<morpheus::skill_command::SkillEntry> for SlashCommand {
+    fn from(entry: morpheus::skill_command::SkillEntry) -> Self {
+        Self {
+            name: entry.command_name(),
+            desc: entry.description,
+        }
+    }
+}
+
 /// The `/undo` slash entry for an ACP PANE's menu.
 ///
 /// `/undo` is a Global-scoped command (the App handles it, never the pane),
@@ -131,6 +140,11 @@ pub struct SlashMenu {
     pub query: String,
     pub selected: usize,
     pub commands: Vec<SlashCommand>,
+    /// The user's skills, shown as `/skill:<name>` entries when the input is
+    /// the `/skill:` form.
+    pub skills: Vec<SlashCommand>,
+    /// True while the menu serves the skill list instead of `commands`.
+    pub skill_mode: bool,
     /// Which list `commands` currently holds (see [`Source`]).
     pub source: Source,
     /// True while an agent command snapshot is being fetched for the
@@ -149,6 +163,8 @@ impl SlashMenu {
             query: String::new(),
             selected: 0,
             commands: Self::morpheus_commands(),
+            skills: Vec::new(),
+            skill_mode: false,
             source: Source::Morpheus,
             loading: false,
             spinner: SpinnerState::new(),
@@ -172,6 +188,32 @@ impl SlashMenu {
             })
             .map(SlashCommand::from)
             .collect()
+    }
+
+    /// Replace the skill list served in `/skill:` mode. Idempotent by
+    /// content so repeated syncs keep the user's selection.
+    pub fn set_skills(&mut self, skills: Vec<SlashCommand>) {
+        let changed = self.skills.len() != skills.len()
+            || self
+                .skills
+                .iter()
+                .zip(skills.iter())
+                .any(|(a, b)| a.name != b.name || a.desc != b.desc);
+        if changed {
+            self.skills = skills;
+            if self.skill_mode {
+                self.selected = 0;
+            }
+        }
+    }
+
+    /// The active entry list: skills in `/skill:` mode, commands otherwise.
+    fn entries(&self) -> &[SlashCommand] {
+        if self.skill_mode {
+            &self.skills
+        } else {
+            &self.commands
+        }
     }
 
     /// Swap the command source to an agent's own list (the pane's cached
@@ -257,23 +299,39 @@ impl SlashMenu {
     }
 
     pub fn update(&mut self, input: &str) {
-        let (should_be_visible, query) = Self::check_state(input);
-        self.visible = should_be_visible;
-        self.query = query;
+        if let Some(query) = morpheus::skill_command::menu_query(input) {
+            self.visible = true;
+            self.skill_mode = true;
+            self.query = query.to_string();
+        } else {
+            let (should_be_visible, query) = Self::check_state(input);
+            self.visible = should_be_visible;
+            self.skill_mode = false;
+            self.query = query;
+        }
         if self.visible {
             self.selected = self.filtered_indices().first().copied().unwrap_or(0);
         }
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
+        let entries = self.entries();
         if self.query.is_empty() {
-            return (0..self.commands.len()).collect();
+            return (0..entries.len()).collect();
         }
-        let needle = self.query.to_lowercase();
-        self.commands
+        entries
             .iter()
             .enumerate()
-            .filter(|(_, cmd)| cmd.name.to_lowercase().contains(&needle))
+            .filter(|(_, cmd)| {
+                let name = if self.skill_mode {
+                    cmd.name
+                        .strip_prefix(morpheus::skill_command::PREFIX)
+                        .unwrap_or(&cmd.name)
+                } else {
+                    &cmd.name
+                };
+                morpheus::skill_command::matches_name(name, &self.query)
+            })
             .map(|(i, _)| i)
             .collect()
     }
@@ -315,7 +373,7 @@ impl SlashMenu {
             return None;
         }
         let pos = idxs.iter().position(|&i| i == self.selected)?;
-        Some(&self.commands[idxs[pos]])
+        Some(&self.entries()[idxs[pos]])
     }
 
     /// The slice of filtered indices shown in the menu's MAX_ROWS window,
@@ -462,9 +520,10 @@ impl SlashMenu {
         // Keep the menu's normal rows on the same fill as the prompt box.
         let row_fill = rgba_color(theme.background_element);
         let border_fg = rgba_color(mode_color);
+        let entries = self.entries();
         let command_column_width = idxs
             .iter()
-            .map(|&i| format!("/{}", self.commands[i].name).chars().count())
+            .map(|&i| format!("/{}", entries[i].name).chars().count())
             .max()
             .unwrap_or(0);
 
@@ -482,7 +541,7 @@ impl SlashMenu {
                 )
             } else {
                 let i = idxs[start + row];
-                let cmd = &self.commands[i];
+                let cmd = &entries[i];
                 let is_selected = i == self.selected;
                 let row_bg = if is_selected {
                     rgba_color(mode_color)
@@ -626,6 +685,7 @@ mod tests {
             "bell",
             "voice",
             "settings",
+            "skill",
             "themes",
             "spinner",
             "router",
@@ -767,6 +827,51 @@ mod tests {
         );
         // The tail reader refuses argument-less commands too.
         assert_eq!(SlashMenu::command_arg_tail("/sty add feat", "sty"), None);
+    }
+
+    #[test]
+    fn skill_mode_needs_the_colon_and_filters_only_skill_names() {
+        let mut menu = SlashMenu::new();
+        menu.set_skills(vec![
+            SlashCommand {
+                name: "skill:deploy".into(),
+                desc: "Deploy the app".into(),
+            },
+            SlashCommand {
+                name: "skill:code-review".into(),
+                desc: "Review changes".into(),
+            },
+        ]);
+        menu.update("/skill:");
+        assert!(menu.visible);
+        assert!(menu.skill_mode);
+        assert_eq!(menu.filtered_indices().len(), 2);
+        menu.update("/skill:dep");
+        assert_eq!(menu.filtered_indices().len(), 1);
+        assert_eq!(
+            menu.get_selected_command().map(|command| command.name.as_str()),
+            Some("skill:deploy")
+        );
+        // The prefix itself must not match every skill.
+        menu.update("/skill:kill");
+        assert!(menu.filtered_indices().is_empty());
+        // Removing the colon leaves skill mode and returns to the normal
+        // command menu, where `/skill` itself is listed as a command.
+        menu.update("/skill");
+        assert!(menu.visible);
+        assert!(!menu.skill_mode);
+        let names: Vec<&str> = menu
+            .filtered_indices()
+            .into_iter()
+            .map(|i| menu.commands[i].name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"skill"),
+            "`/skill` must be offered as a normal command: {names:?}"
+        );
+        menu.update("/");
+        assert!(!menu.skill_mode);
+        assert_eq!(menu.filtered_indices().len(), menu.commands.len());
     }
 
     #[test]

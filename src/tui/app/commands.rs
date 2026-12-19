@@ -1628,6 +1628,18 @@ impl App {
     /// says which list the user was LOOKING at, while the scope says who the
     /// command belongs to.
     pub(super) fn run_slash_command(&mut self, cmd: &crate::ui::slash_menu::SlashCommand) {
+        if let Some(name) = morpheus::skill_command::name_from_command(&cmd.name) {
+            self.run_skill_command(name);
+            return;
+        }
+        if cmd.name == "skill" {
+            // The visible `/skill` entry leads into the `/skill:<name>` menu:
+            // pre-fill the colon so the skill list opens for picking.
+            self.prompt_view
+                .set_draft(format!("/{}", morpheus::skill_command::PREFIX));
+            self.slash_menu_refresh();
+            return;
+        }
         if morpheus::commands::Command::from_name(&cmd.name.to_ascii_lowercase()).is_none()
             && self.external_primary_focused()
             && let Some(metadata) = self.external_primary_metadata()
@@ -1876,6 +1888,34 @@ impl App {
             self.prompt_view.set_draft(cmd_name);
         }
         self.slash_menu.visible = false;
+    }
+
+    /// Run a skill selected from the `/skill:` menu: resolve its prompt and
+    /// submit it as the next message to the focused target (or the main
+    /// agent), exactly like a user-submitted prompt.
+    fn run_skill_command(&mut self, name: &str) {
+        use crate::ui::toast::{ToastOptions, ToastVariant};
+
+        let cwd = super::agents_dispatch::main_agent_effective_cwd(self);
+        let resolved =
+            morpheus::skill_command::resolve_prompt(&self.setup.skills, &cwd.to_string_lossy(), name);
+        self.slash_menu.visible = false;
+        self.prompt_view.clear_all();
+        match resolved {
+            Ok(prompt) => {
+                if self.agents_split.is_some() {
+                    self.dispatch_to_agents_split(prompt, Vec::new());
+                } else {
+                    self.submit_prompt_message(prompt);
+                }
+            }
+            Err(message) => self.toast_state.show(ToastOptions {
+                title: Some("Skill".into()),
+                message,
+                variant: ToastVariant::Warning,
+                duration_ms: 4000,
+            }),
+        }
     }
 
     /// User-triggered `/export`: write the CURRENT agent-visible transcript

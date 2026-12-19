@@ -1003,17 +1003,43 @@ impl SkillsConfig {
     /// [`Self::resolved_dirs`] (existing directories only - discovery is a
     /// hard error for unreadable sources, so a missing path is skipped),
     /// plus the recursion and name filters.
+    ///
+    /// The Vercel `skills` CLI (`npx skills add`) stores canonical copies in
+    /// `.agents/skills`. Its global directory (`~/.agents/skills`) and the
+    /// project directory under the current workspace (`<cwd>/.agents/skills`)
+    /// are appended after the configured/default sources when they exist.
     #[must_use]
     pub fn to_skills(&self) -> morpheus_tools::skills::Skills {
+        self.to_skills_in("")
+    }
+
+    /// [`Self::to_skills`] with the workspace directory injected so project
+    /// skills installed by the Vercel CLI are discovered too.
+    #[must_use]
+    pub fn to_skills_in(&self, cwd: &str) -> morpheus_tools::skills::Skills {
         use morpheus_tools::skills::{SkillSource, normalize_shell_path};
-        let sources: Vec<SkillSource> = self
-            .resolved_dirs()
+        let mut dirs = self.resolved_dirs();
+        if let Some(home) = morpheus_tools::skills::home_dir() {
+            let global = format!("{home}/.agents/skills");
+            if std::path::Path::new(&global).is_dir() {
+                dirs.push(global);
+            }
+        }
+        if !cwd.is_empty() {
+            let project = std::path::Path::new(cwd).join(".agents/skills");
+            if project.is_dir() {
+                dirs.push(project.to_string_lossy().into_owned());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let sources: Vec<SkillSource> = dirs
             .into_iter()
             // Normalize before the existence probe: an MSYS-spelled entry
             // ("/c/...") would fail `is_dir` natively on Windows and be
             // silently dropped.
             .map(|d| normalize_shell_path(&d))
             .filter(|native| std::path::Path::new(native).is_dir())
+            .filter(|native| seen.insert(native.clone()))
             .map(|native| SkillSource::Directory { path: native })
             .collect();
         morpheus_tools::skills::Skills::new()

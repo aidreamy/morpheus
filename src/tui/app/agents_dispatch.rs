@@ -1333,7 +1333,24 @@ impl App {
     /// the main agent - and a pick then executed against the WRONG harness.
     pub(in crate::app) fn slash_menu_refresh(&mut self) {
         sync_slash_source(self);
-        self.slash_menu.update(&self.prompt_view.input);
+        let input = self.prompt_view.input.clone();
+        // Skill discovery reads the filesystem: scan only when the input
+        // ENTERS the `/skill:` mode, never on every keystroke or while the
+        // prompt is ordinary text.
+        if morpheus::skill_command::menu_query(&input).is_some()
+            && (!self.slash_menu.skill_mode || !self.slash_menu.visible)
+        {
+            let cwd = main_agent_effective_cwd(self);
+            let skills = morpheus::skill_command::entries(
+                &self.setup.skills,
+                &cwd.to_string_lossy(),
+            )
+            .into_iter()
+            .map(crate::ui::slash_menu::SlashCommand::from)
+            .collect();
+            self.slash_menu.set_skills(skills);
+        }
+        self.slash_menu.update(&input);
     }
 
     /// The current session's durable input history (main-agent prompts,

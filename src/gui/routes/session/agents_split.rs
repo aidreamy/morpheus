@@ -42,7 +42,7 @@ use super::{
     tool_render, transcript, turn_activity,
 };
 use crate::{
-    component::prompt::{Delivery, ModeChanged, Prompt, Submitted},
+    component::prompt::{Delivery, ModeChanged, Prompt, SkillFailed, Submitted},
     component::toast::{Toast, ToastVariant},
     theme,
     ui::button,
@@ -451,6 +451,7 @@ pub(super) struct ExternalPane {
     changing_worktree: bool,
     prompt: Entity<Prompt>,
     _submitted: Subscription,
+    _skill_failed: Subscription,
     shared_prompt: Option<Entity<Prompt>>,
     session: Option<Arc<LiveSession>>,
     manager: Option<Arc<morpheus::mcp_server::ManagerEndpoint>>,
@@ -501,6 +502,11 @@ impl ExternalPane {
         let workspace = cwd.clone();
         let pane = cx.weak_entity();
         let history_owner = owner.clone();
+        let toast_owner = owner.clone();
+        let skills_config = owner
+            .read_with(cx, |chat, _| chat.config.skills_config.clone())
+            .unwrap_or_default();
+        let skills_cwd = cwd.to_string_lossy().into_owned();
         let prompt = cx.new(|cx| {
             Prompt::agent(Mode::Build, true, cx)
                 .with_input_history(move |cx| {
@@ -508,6 +514,7 @@ impl ExternalPane {
                         .read_with(cx, |chat, _| chat.input_history())
                         .unwrap_or_default()
                 })
+                .with_skills(skills_config, skills_cwd)
                 .with_turn_status(move |_, cx| {
                     pane.read_with(cx, |pane, cx| pane.prompt_status(theme::current(cx)))
                         .ok()
@@ -523,6 +530,17 @@ impl ExternalPane {
             };
             pane.submit(text, images, *delivery, None, cx)
         });
+        let skill_failed = cx.subscribe(&prompt, move |_, _, SkillFailed(error), cx| {
+            let _ = toast_owner.update(cx, |chat, cx| {
+                chat.toast(
+                    Toast::new(format!("Skill: {error}"), ToastVariant::Warning)
+                        .title("Skill")
+                        .duration(std::time::Duration::from_secs(4)),
+                    cx,
+                );
+            });
+            cx.notify();
+        });
         Self {
             agent,
             instance_id: Some(pane_instance_id(cx.entity_id())),
@@ -534,6 +552,7 @@ impl ExternalPane {
             changing_worktree: false,
             prompt,
             _submitted: submitted,
+            _skill_failed: skill_failed,
             shared_prompt: None,
             session: None,
             manager: None,

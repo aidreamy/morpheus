@@ -251,13 +251,15 @@ fn default_skill_sources_for(home: Option<&str>) -> Vec<SkillSource> {
     // ("/c/Users/..."), which native filesystem calls cannot resolve on
     // Windows - normalize it before the `is_dir` probe, or the default
     // source would be silently dropped (empty skills list).
-    let dir = format!("{home}/.skills");
-    let dir = morpheus_tools::skills::normalize_shell_path(&dir);
-    if std::path::Path::new(&dir).is_dir() {
-        vec![SkillSource::Directory { path: dir }]
-    } else {
-        Vec::new()
+    let mut sources = Vec::new();
+    for suffix in [".skills", ".agents/skills"] {
+        let dir = format!("{home}/{suffix}");
+        let dir = morpheus_tools::skills::normalize_shell_path(&dir);
+        if std::path::Path::new(&dir).is_dir() {
+            sources.push(SkillSource::Directory { path: dir });
+        }
     }
+    sources
 }
 
 impl MorpheusTools {

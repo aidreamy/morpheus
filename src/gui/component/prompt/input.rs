@@ -40,7 +40,8 @@ impl Prompt {
             && !self.busy()
             && self.model_draft.is_none()
             && (self.mode() == morpheus::harness::Mode::Command && !self.menu.is_forced()
-                || self.menu.options(&self.text).is_empty())
+                || (!self.menu.shows_loading(&self.text)
+                    && self.menu.options(&self.text).is_empty()))
         {
             if !event.is_held {
                 self.cycle_mode_preview(cx);

@@ -143,8 +143,13 @@ impl WhatsAppAgent {
                 Route::Main {
                     body: text.to_string(),
                 }
+            } else if let Some((name, args)) = commands::split_slash(text)
+                && let Some(route) = control.external_slash_route(&name, &args)
+            {
+                route
             } else {
-                selection::route(text, control.roster(), control.installed())
+                let route = selection::route(text, control.roster(), control.installed());
+                control.map_external_route(route)
             };
             (route, control.humanize() && !own_chat)
         };

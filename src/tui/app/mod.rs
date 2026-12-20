@@ -303,6 +303,9 @@ pub struct App {
     primary_harness_choices: Option<Vec<morpheus::session::execution::PrimaryHarness>>,
     primary_config_edit: Option<String>,
     external_primary: Option<agent_loop::PrimaryExternalConnection>,
+    external_primary_snapshot: Option<agent_loop::PrimaryExternalSnapshot>,
+    external_primary_snapshot_loading: Option<agent_loop::PrimarySnapshotKey>,
+    external_primary_pending_slash: Option<agent_loop::PendingPrimarySlash>,
     external_primary_turn_start: Option<usize>,
     /// Multi-select dialog behind `/agents`: picks which agent CLIs receive
     /// delegated work. Owns its own visibility (`visible` flag) and mark
@@ -965,6 +968,9 @@ impl App {
             primary_harness_choices: None,
             primary_config_edit: None,
             external_primary: None,
+            external_primary_snapshot: None,
+            external_primary_snapshot_loading: None,
+            external_primary_pending_slash: None,
             external_primary_turn_start: None,
             agents_picker: crate::ui::agents_picker::AgentsPicker::new(),
             agents_split: None,

@@ -1,10 +1,16 @@
 use gpui::{App, ClickEvent, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px};
 
 pub(crate) use morpheus::commands::Command;
+use morpheus::coordinator::agent_commands::{
+    COMMAND_GROUPS, CommandGroup, external_extras, is_blocked, option_for_group, published_command,
+    resolve,
+};
+use morpheus::coordinator::turn::{ConfigTarget, match_option};
 use morpheus::skill_command::{self, SkillEntry};
-use morpheus_agents::events::AgentCommand;
+use morpheus_agents::events::{AgentCommand, AgentConfigOption};
+use tokio::sync::oneshot;
 
-use crate::theme::Theme;
+use crate::{component::spinner::spinner, theme::Theme};
 
 fn parsed(text: &str) -> Option<(&str, &str)> {
     let command = text.trim().strip_prefix('/')?;
@@ -20,6 +26,7 @@ fn parsed(text: &str) -> Option<(&str, &str)> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
     Builtin(Command),
+    Config(&'static CommandGroup),
     Native(AgentCommand),
     Skill(SkillEntry),
 }
@@ -31,6 +38,7 @@ impl Entry {
                 let (name, description, _) = command.metadata();
                 (format!("/{name}"), description)
             }
+            Self::Config(group) => (format!("/{}", group.id), group.desc),
             Self::Native(command) => (format!("/{}", command.name), &command.description),
             Self::Skill(skill) => (
                 format!("/{}", skill.command_name()),
@@ -50,7 +58,10 @@ pub(crate) struct Menu {
     confidence: bool,
     local_pane: bool,
     native: Vec<AgentCommand>,
-    native_models: bool,
+    native_options: Vec<AgentConfigOption>,
+    native_agent: String,
+    native_loading: bool,
+    pending_catalog: Option<oneshot::Sender<()>>,
     skills: Vec<SkillEntry>,
 }
 
@@ -59,12 +70,83 @@ impl Menu {
         self.local_pane = true;
     }
 
-    pub(crate) fn set_native(&mut self, commands: Vec<AgentCommand>, models: bool) {
-        if self.native != commands || self.native_models != models {
-            self.native = commands;
-            self.native_models = models;
-            self.input_changed();
+    pub(crate) fn set_native_context(
+        &mut self,
+        commands: Vec<AgentCommand>,
+        options: Vec<AgentConfigOption>,
+        agent: String,
+        loading: bool,
+    ) {
+        if self.native_agent != agent {
+            self.cancel_pending();
         }
+        if self.native != commands || self.native_options != options || self.native_agent != agent {
+            self.native = commands;
+            self.native_options = options;
+            self.native_agent = agent;
+            self.selected = 0;
+            self.scroll.scroll_to_item(0);
+        }
+        self.native_loading = loading;
+        if !loading && let Some(pending) = self.pending_catalog.take() {
+            let _ = pending.send(());
+        }
+    }
+
+    pub(crate) fn waits_for_catalog(&self, text: &str) -> bool {
+        self.native_loading
+            && (self.forced
+                || parsed(text).is_some_and(|(name, _)| {
+                    skill_command::menu_query(text).is_none()
+                        && skill_command::name_from_command(name).is_none()
+                        && matches!(
+                            Command::from_name(&name.to_ascii_lowercase()),
+                            None | Some(Command::Models | Command::Compact)
+                        )
+                }))
+    }
+
+    pub(crate) fn shows_loading(&self, text: &str) -> bool {
+        !self.dismissed && self.waits_for_catalog(text)
+    }
+
+    pub(crate) fn wait_for_catalog(&mut self, text: &str) -> Option<oneshot::Receiver<()>> {
+        if self.forced || !self.waits_for_catalog(text) || parsed(text)?.0.is_empty() {
+            return None;
+        }
+        self.dismissed = false;
+        let (sender, receiver) = oneshot::channel();
+        self.pending_catalog = Some(sender);
+        Some(receiver)
+    }
+
+    pub(crate) fn cancel_pending(&mut self) {
+        self.pending_catalog = None;
+    }
+
+    fn config_group_available(&self, group: &CommandGroup) -> bool {
+        option_for_group(group, &self.native_options).is_some()
+    }
+
+    fn local_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Command::ALL
+            .iter()
+            .copied()
+            .filter(|command| self.offers(*command))
+            .map(|command| command.metadata().0.to_string())
+            .collect();
+        names.push("manager".to_string());
+        names.push("harness".to_string());
+        names
+    }
+
+    fn visible_native(&self) -> Vec<AgentCommand> {
+        external_extras(
+            &self.native,
+            &self.native_agent,
+            &self.native_options,
+            &self.local_names(),
+        )
     }
 
     pub(crate) fn set_skills(&mut self, skills: Vec<SkillEntry>) {
@@ -89,7 +171,11 @@ impl Menu {
             Command::Confidence => self.confidence,
             Command::Manager => self.pane || self.local_pane,
             Command::Harness => !self.pane && !self.local_pane,
-            Command::Models => !self.confidence || self.native_models,
+            Command::Models => {
+                !self.confidence
+                    || match_option(&self.native_options, ConfigTarget::ByCategory("model"))
+                        .is_some_and(|option| !option.values.is_empty())
+            }
             Command::Compact | Command::Export => !self.confidence,
             _ => {
                 !self.local_pane
@@ -100,6 +186,7 @@ impl Menu {
     }
 
     pub(crate) fn input_changed(&mut self) {
+        self.cancel_pending();
         self.forced = false;
         self.dismissed = false;
         self.selected = 0;
@@ -118,8 +205,9 @@ impl Menu {
     }
 
     pub(crate) fn dismiss(&mut self, text: &str) -> bool {
-        let open = !self.options(text).is_empty();
+        let open = self.shows_loading(text) || !self.options(text).is_empty();
         if open {
+            self.cancel_pending();
             self.dismissed = true;
             self.forced = false;
         }
@@ -152,25 +240,29 @@ impl Menu {
             return Vec::new();
         };
         let query = query.to_ascii_lowercase();
-        Command::ALL
+        let mut entries: Vec<Entry> = Command::ALL
             .iter()
             .copied()
             .filter(|command| self.offers(*command) && command.metadata().0.contains(&query))
             .map(Entry::Builtin)
-            .chain(
-                self.native
-                    .iter()
-                    .filter(|command| {
-                        let name = command.name.to_ascii_lowercase();
-                        name.contains(&query)
-                            && !matches!(name.as_str(), "manager" | "harness")
-                            && !Command::from_name(&name)
-                                .is_some_and(|builtin| self.offers(builtin))
-                    })
-                    .cloned()
-                    .map(Entry::Native),
-            )
-            .collect()
+            .collect();
+        entries.extend(
+            COMMAND_GROUPS
+                .iter()
+                .filter(|group| {
+                    self.config_group_available(group)
+                        && !Command::from_name(group.id).is_some_and(|builtin| self.offers(builtin))
+                        && group.id.contains(&query)
+                })
+                .map(Entry::Config),
+        );
+        entries.extend(
+            self.visible_native()
+                .into_iter()
+                .filter(|command| command.name.to_ascii_lowercase().contains(&query))
+                .map(Entry::Native),
+        );
+        entries
     }
 
     fn exact(&self, name: &str) -> Option<Entry> {
@@ -183,9 +275,13 @@ impl Menu {
             .filter(|command| self.offers(*command))
             .map(Entry::Builtin)
             .or_else(|| {
-                self.native
-                    .iter()
-                    .find(|command| command.name.eq_ignore_ascii_case(name))
+                let group = resolve(name)?;
+                self.config_group_available(group)
+                    .then_some(Entry::Config(group))
+            })
+            .or_else(|| {
+                published_command(&self.native, name)
+                    .filter(|command| !is_blocked(&self.native_agent, &command.name))
                     .cloned()
                     .map(Entry::Native)
             })
@@ -200,6 +296,9 @@ impl Menu {
     }
 
     pub(crate) fn submit<'a>(&self, text: &'a str) -> Option<(Entry, &'a str)> {
+        if self.waits_for_catalog(text) {
+            return None;
+        }
         let selected = || {
             self.options(text)
                 .into_iter()
@@ -209,21 +308,27 @@ impl Menu {
         if self.forced {
             selected()
         } else {
-            parsed(text)
-                .and_then(|(name, args)| {
-                    self.exact(name)
-                        .or_else(|| {
-                            Command::from_name(&name.to_ascii_lowercase())
-                                .filter(|command| {
-                                    !self.pane
-                                        || matches!(command, Command::Manager | Command::Harness)
-                                })
-                                .map(Entry::Builtin)
-                        })
-                        .map(|entry| (entry, args))
-                })
-                .or_else(selected)
+            self.typed_submission(text).or_else(selected)
         }
+    }
+
+    pub(crate) fn deferred_submission<'a>(&self, text: &'a str) -> Option<(Entry, &'a str)> {
+        if self.dismissed || self.waits_for_catalog(text) {
+            return None;
+        }
+        self.typed_submission(text)
+    }
+
+    fn typed_submission<'a>(&self, text: &'a str) -> Option<(Entry, &'a str)> {
+        let (name, args) = parsed(text)?;
+        let entry = self.exact(name).or_else(|| {
+            Command::from_name(&name.to_ascii_lowercase())
+                .filter(|command| {
+                    !self.pane || matches!(command, Command::Manager | Command::Harness)
+                })
+                .map(Entry::Builtin)
+        })?;
+        Some((entry, args))
     }
 
     pub(crate) fn consumes_draft(&self) -> bool {
@@ -231,6 +336,9 @@ impl Menu {
     }
 
     pub(crate) fn move_selection(&mut self, text: &str, down: bool) -> bool {
+        if self.shows_loading(text) {
+            return true;
+        }
         let count = self.options(text).len();
         if count == 0 {
             return false;
@@ -250,8 +358,13 @@ impl Menu {
     where
         F: Fn(Entry, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
     {
-        let options = self.options(text);
-        if options.is_empty() {
+        let loading = self.shows_loading(text);
+        let options = if loading {
+            Vec::new()
+        } else {
+            self.options(text)
+        };
+        if !loading && options.is_empty() {
             return None;
         }
 
@@ -277,6 +390,11 @@ impl Menu {
                         .p(px(5.))
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
+                        .when(loading, |list| {
+                            list.child(
+                                div().px(px(10.)).py(px(6.)).child(spinner(theme.muted, 14.)),
+                            )
+                        })
                         .children(options.into_iter().enumerate().map(|(index, command)| {
                             let (label, description) = command.label();
                             let on_pick = on_pick.clone();
@@ -325,6 +443,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn external_models_waits_for_catalog() {
+        let mut menu = Menu::default();
+        menu.set_native_context(vec![], vec![], "claude".into(), true);
+        assert!(menu.shows_loading("/models"));
+        assert!(menu.submit("/models").is_none());
+        assert_eq!(
+            menu.submit("/harness"),
+            Some((Entry::Builtin(Command::Harness), ""))
+        );
+        let mut ready = menu.wait_for_catalog("/models").unwrap();
+        assert_eq!(ready.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        menu.set_native_context(vec![], vec![], "claude".into(), false);
+        assert_eq!(ready.try_recv(), Ok(()));
+        assert!(!menu.shows_loading("/models"));
+        assert_eq!(
+            menu.deferred_submission("/models"),
+            Some((Entry::Builtin(Command::Models), ""))
+        );
+    }
+
+    #[test]
+    fn external_command_arrival_resolves_the_original_spelling_and_arguments() {
+        let mut menu = Menu::default();
+        menu.set_target(true, true);
+        menu.set_native_context(vec![], vec![], "claude".into(), true);
+        let draft = "/models fast";
+        let mut ready = menu.wait_for_catalog(draft).unwrap();
+        let model = AgentCommand {
+            name: "model".into(),
+            description: String::new(),
+            input_hint: None,
+        };
+        menu.set_native_context(vec![model.clone()], vec![], "claude".into(), false);
+
+        assert_eq!(ready.try_recv(), Ok(()));
+        assert_eq!(
+            menu.deferred_submission(draft),
+            Some((Entry::Native(model), "fast"))
+        );
+    }
+
+    #[test]
+    fn editing_or_dismissing_the_menu_cancels_submission() {
+        let mut menu = Menu::default();
+        menu.set_native_context(vec![], vec![], "claude".into(), true);
+        let mut edited = menu.wait_for_catalog("/models").unwrap();
+        menu.input_changed();
+        assert_eq!(edited.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+
+        let mut dismissed = menu.wait_for_catalog("/models").unwrap();
+        assert!(menu.dismiss("/models"));
+        menu.set_native_context(vec![], vec![], "claude".into(), false);
+        assert_eq!(dismissed.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert!(menu.options("/models").is_empty());
+        assert!(menu.deferred_submission("/models").is_none());
+    }
+
+    #[test]
+    fn blocked_external_commands_stay_hidden_with_arguments() {
+        let mut menu = Menu::default();
+        menu.set_native_context(
+            vec![AgentCommand {
+                name: "permission-mode".into(),
+                description: "Select permissions".into(),
+                input_hint: Some("mode".into()),
+            }],
+            vec![],
+            "claude".into(),
+            false,
+        );
+        assert!(menu.options("/permission-mode auto").is_empty());
+        assert!(menu.submit("/permission-mode auto").is_none());
+    }
+
+    #[test]
     fn pane_menu_uses_native_commands_and_reserves_local_commands() {
         let native = AgentCommand {
             name: "models".into(),
@@ -334,7 +528,7 @@ mod tests {
         let mut menu = Menu::default();
         assert!(menu.options("/confidence").is_empty());
         menu.set_target(true, true);
-        menu.set_native(
+        menu.set_native_context(
             vec![
                 native.clone(),
                 AgentCommand {
@@ -343,6 +537,8 @@ mod tests {
                     input_hint: None,
                 },
             ],
+            vec![],
+            "claude".into(),
             false,
         );
         assert_eq!(
@@ -358,7 +554,7 @@ mod tests {
             Some((Entry::Native(native), "claude"))
         );
         menu.set_target(false, false);
-        menu.set_native(Vec::new(), false);
+        menu.set_native_context(vec![], vec![], String::new(), false);
         assert_eq!(menu.options("/models"), [Entry::Builtin(Command::Models)]);
     }
 

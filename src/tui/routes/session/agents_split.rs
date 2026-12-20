@@ -1497,38 +1497,18 @@ impl AgentsSplitState {
             morpheus::commands::Command::Skill.into(),
             morpheus::commands::Command::Manager.into(),
         ];
+        let options = pane.config_options.as_deref().unwrap_or_default();
+        entries.extend(super::agent_command_map::synthesized_group_commands(options));
+        let commands = pane.commands.as_deref().unwrap_or_default();
+        let mut local_names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+        // `/harness` is a primary-chat control and never belongs to a pane.
+        local_names.push("harness".to_string());
+        let extras = super::agent_command_map::external_extras(commands, agent, options, &local_names);
         entries.extend(
-            pane.config_options
-                .as_ref()
-                .map(|options| super::agent_command_map::synthesized_group_commands(options))
-                .unwrap_or_default(),
-        );
-        // The synthesized group spellings, normalized once - the dedup
-        // filter below reads this SET, not `entries` itself (the mutable
-        // extend borrow would otherwise conflict with the closure's read).
-        let group_names: std::collections::HashSet<String> = entries
-            .iter()
-            .map(|entry| super::agent_command_map::normalize(&entry.name))
-            .collect();
-        let commands = pane.commands.clone().unwrap_or_default();
-        entries.extend(
-            commands
-                .iter()
-                .filter(|cmd| {
-                    !super::agent_command_map::is_blocked(agent, &cmd.name)
-                && !cmd.name.eq_ignore_ascii_case("harness")
-                // A published command that duplicates a synthesized group
-                // (claude's `/model`, a future fixed opencode) is covered
-                // by the synthesized entry: same box, standardized name.
-                && !group_names
-                    .contains(&super::agent_command_map::normalize(&cmd.name))
-                })
+            extras
+                .into_iter()
                 .map(|cmd| crate::ui::slash_menu::SlashCommand {
-                    name: cmd.name.clone(),
-                    // The agent's command NAME is verbatim; the description is
-                    // unwrapped to ONE line (harnesses publish whole skill
-                    // briefs - opencode's `customize-opencode`, claude's skill
-                    // commands - which flood the row otherwise).
+                    name: cmd.name,
                     desc: super::agent_command_map::menu_description(&cmd.description),
                 }),
         );

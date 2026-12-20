@@ -1,5 +1,5 @@
 use gpui::{Action, App, EntityId, KeyBinding, actions};
-use morpheus::{ModelEntry, commands::Command};
+use morpheus::{ModelEntry, commands::Command, coordinator::turn::ConfigTarget};
 
 use crate::{left_panel, routes::session::PanelView};
 
@@ -50,6 +50,10 @@ pub(crate) struct FocusAgentPane(pub(crate) usize);
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = desktop, no_json)]
 pub(crate) struct RunCommand(pub(crate) Command, pub(crate) String, pub(crate) EntityId);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct OpenAgentConfig(pub(crate) ConfigTarget, pub(crate) EntityId);
 
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = desktop, no_json)]

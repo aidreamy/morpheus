@@ -303,9 +303,9 @@ background.
 The desktop composer offers the shared command catalog. Commands that take
 arguments are handled before a chat message is submitted. Unsupported
 terminal-only commands (`/background`, `/wallpaper`, `/spinner`, `/bell`) show
-a toast saying they control the terminal interface. `/compact` requires the
-Morpheus harness; with an external primary harness it shows a warning to use
-the harness's own compaction controls.
+a toast saying they control the terminal interface. `/compact` is forwarded to
+an external primary harness when it publishes a compact command; otherwise it
+shows a warning to use the harness's own compaction controls.
 
 Desktop routes include `/providers`, `/router`, `/settings`, `/tools`,
 `/toolcall`, `/issues`, `/themes`, `/models`, `/harness`, `/manager`,
@@ -314,6 +314,14 @@ Desktop routes include `/providers`, `/router`, `/settings`, `/tools`,
 effort open in overlays that keep the chat draft and mark the active choice.
 Git worktrees can be listed, attached and left from a desktop chat, and the
 worktree directory applies to later turns in the same tab.
+
+With an external primary harness or external agent pane, the slash menu merges
+Morpheus commands with the commands published by the agent. Commands without a
+local equivalent keep the agent's exact spelling. `/models` opens the agent's
+model config box when model choices are advertised, and equivalent spellings
+such as `/model` or `/llm` map to the same box. Other published commands are
+dispatched verbatim with their arguments; permission toggles are hidden and
+local Morpheus commands keep their local behavior.
 
 ## Primary harness and Managers
 

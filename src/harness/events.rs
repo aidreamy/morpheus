@@ -118,6 +118,13 @@ pub enum HarnessEvent {
         model: Option<String>,
     },
     ExternalPrimaryMetadata,
+    ExternalPrimarySnapshot {
+        session_id: String,
+        harness: crate::session::execution::PrimaryHarness,
+        workspace: std::path::PathBuf,
+        commands: Vec<morpheus_agents::events::AgentCommand>,
+        options: Vec<morpheus_agents::events::AgentConfigOption>,
+    },
     /// Intermediate output from a running tool (e.g. bash streaming).
     ToolOutput {
         /// The tool name that produced this output.

@@ -310,7 +310,12 @@ impl SlashMenu {
             self.query = query;
         }
         if self.visible {
-            self.selected = self.filtered_indices().first().copied().unwrap_or(0);
+            let exact = self.commands.iter().position(|command| {
+                !self.skill_mode && command.name.eq_ignore_ascii_case(&self.query)
+            });
+            self.selected = exact
+                .or_else(|| self.filtered_indices().first().copied())
+                .unwrap_or_default();
         }
     }
 
@@ -736,6 +741,20 @@ mod tests {
         assert_eq!(cwd_command_entry().name, "cwd");
         assert!(SlashMenu::takes_args("cwd"));
         assert_eq!(command_scope("cwd"), CommandScope::Agent);
+    }
+
+    #[test]
+    fn exact_agent_command_wins_over_a_partial_builtin_match() {
+        let mut menu = SlashMenu::new();
+        menu.set_agent_commands(vec![
+            Command::Providers.into(),
+            SlashCommand {
+                name: "provider".into(),
+                desc: "Select the agent's provider".into(),
+            },
+        ]);
+        menu.update("/provider");
+        assert_eq!(menu.get_selected_command().unwrap().name, "provider");
     }
 
     #[test]

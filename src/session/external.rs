@@ -70,6 +70,8 @@ pub struct ExternalMetadata {
     pub commands: Vec<AgentCommand>,
     pub options: Vec<AgentConfigOption>,
     pub usage: Option<(u64, u64)>,
+    commands_received: bool,
+    options_received: bool,
 }
 
 pub struct ExternalPrompt {
@@ -81,14 +83,45 @@ pub struct ExternalPrompt {
 }
 
 impl ExternalMetadata {
-    pub fn model_option(&self) -> Option<AgentConfigOption> {
-        self.options
-            .iter()
-            .find(|option| {
-                !option.values.is_empty()
-                    && (option.category.as_deref() == Some("model") || option.id == "model")
-            })
-            .cloned()
+    pub fn from_snapshot(commands: Vec<AgentCommand>, options: Vec<AgentConfigOption>) -> Self {
+        let mut metadata = Self::default();
+        metadata.set_commands(commands);
+        metadata.set_options(options);
+        metadata
+    }
+
+    /// Use the probe catalog until the live session publishes each list.
+    pub fn with_snapshot(self: Arc<Self>, snapshot: &Self) -> Arc<Self> {
+        if self.commands_received && self.options_received {
+            return self;
+        }
+        let mut metadata = (*self).clone();
+        if !metadata.commands_received {
+            metadata.commands.clone_from(&snapshot.commands);
+        }
+        if !metadata.options_received {
+            metadata.options.clone_from(&snapshot.options);
+        }
+        Arc::new(metadata)
+    }
+
+    fn set_commands(&mut self, mut commands: Vec<AgentCommand>) {
+        for command in &mut commands {
+            command.name = command.name.trim().trim_start_matches('/').to_owned();
+        }
+        commands.retain(|command| {
+            !command.name.is_empty()
+                && !command
+                    .name
+                    .contains(|ch: char| ch.is_whitespace() || ch.is_control())
+        });
+        self.commands = commands;
+        self.commands_received = true;
+    }
+
+    fn set_options(&mut self, options: Vec<AgentConfigOption>) {
+        self.options = options;
+        self.options_received = true;
     }
 }
 
@@ -285,21 +318,8 @@ impl ExternalPrimary {
                 metadata.usage =
                     (context_window > 0).then_some((tokens_in_context, context_window));
             }
-            SubagentEvent::Commands { mut commands } => {
-                for command in &mut commands {
-                    command.name = command.name.trim().trim_start_matches('/').to_owned();
-                }
-                commands.retain(|command| {
-                    !command.name.is_empty()
-                        && !command
-                            .name
-                            .contains(|ch: char| ch.is_whitespace() || ch.is_control())
-                        && crate::commands::Command::from_name(&command.name.to_ascii_lowercase())
-                            .is_none()
-                });
-                metadata.commands = commands;
-            }
-            SubagentEvent::ConfigOptions { options } => metadata.options = options,
+            SubagentEvent::Commands { commands } => metadata.set_commands(commands),
+            SubagentEvent::ConfigOptions { options } => metadata.set_options(options),
             _ => {}
         }
     }

@@ -13,6 +13,7 @@ use crate::routes::session::agents_split::AgentsSplitState;
 use crate::routes::session::permission::PermissionAction as DialogPermission;
 use crate::routes::session::queue_choice::QueueTarget;
 use crate::ui::dialogs::{ConfirmAction, DialogType};
+use crate::ui::slash_menu::SlashCommand;
 use crate::util::edit_history::{RedoOutcome, UndoOutcome};
 use crate::util::selection;
 
@@ -1674,6 +1675,10 @@ impl App {
                         self.prompt_view.clear_all();
                         return Ok(false);
                     }
+                    if let Some(command) = self.typed_external_slash() {
+                        self.run_slash_command(&command);
+                        return Ok(false);
+                    }
                     // The /agents split intercepts the shared prompt: the
                     // FOCUSED pane receives the message as its own turn -
                     // EVEN WHILE the main agent is working (issue 3:
@@ -2639,7 +2644,17 @@ impl App {
             }
             KeyCode::Enter => {
                 self.prompt_view.note_activity();
-                if let Some(cmd) = self.slash_menu.get_selected_command().cloned() {
+                let command = self.slash_menu.get_selected_command().cloned().or_else(|| {
+                    if self.slash_menu.loading && self.external_primary_focused() {
+                        self.typed_slash_name().map(|name| SlashCommand {
+                            name: name.to_ascii_lowercase(),
+                            desc: String::new(),
+                        })
+                    } else {
+                        self.typed_external_slash()
+                    }
+                });
+                if let Some(cmd) = command {
                     self.run_slash_command(&cmd);
                 }
                 Ok(Some(false))
@@ -2650,6 +2665,10 @@ impl App {
                 // with it (nothing to undo back to).
                 self.prompt_view.clear_draft();
                 self.slash_menu.visible = false;
+                if self.slash_menu.loading {
+                    self.external_primary_pending_slash = None;
+                    self.slash_menu.set_loading(false);
+                }
                 Ok(Some(false))
             }
             KeyCode::Backspace => {
@@ -2702,5 +2721,49 @@ impl App {
             // Not the menu's key: let the caller's normal handling have it.
             _ => Ok(None),
         }
+    }
+
+    pub(super) fn typed_slash_name(&self) -> Option<&str> {
+        let input = self.prompt_view.input.trim();
+        if input.contains(['\n', '\r']) {
+            return None;
+        }
+        input
+            .strip_prefix('/')?
+            .split(char::is_whitespace)
+            .next()
+            .filter(|name| !name.is_empty())
+    }
+
+    pub(super) fn typed_external_slash(&self) -> Option<SlashCommand> {
+        use morpheus::coordinator::agent_commands::{is_blocked, resolve_external};
+
+        let name = self.typed_slash_name()?.to_ascii_lowercase();
+        let known = if let Some(pane) = self
+            .agents_split
+            .as_ref()
+            .and_then(|split| split.focused_pane())
+        {
+            if is_blocked(&pane.agent, &name) {
+                return None;
+            }
+            resolve_external(
+                &name,
+                pane.config_options.as_deref().unwrap_or_default(),
+                pane.commands.as_deref().unwrap_or_default(),
+            )
+            .is_some()
+        } else {
+            let agent = self.external_primary_agent()?;
+            if is_blocked(agent, &name) {
+                return None;
+            }
+            let metadata = self.external_primary_metadata()?;
+            resolve_external(&name, &metadata.options, &metadata.commands).is_some()
+        };
+        known.then_some(SlashCommand {
+            name,
+            desc: String::new(),
+        })
     }
 }

@@ -17,6 +17,13 @@ or `-j` flags yourself**, they are already handled.
 - If the machine feels sluggish mid-build, it is swap pressure; wait instead
   of starting a second cargo process in parallel.
 
+# UI feedback rule
+
+Toasts only inform. Never use a toast to show a loading or progress state.
+For a loading state, render a spinner in the component or screen that owns
+the work. In the TUI, use the shared `SpinnerState` component; in the GUI,
+use the shared spinner component (`src/gui/component/spinner.rs`).
+
 # COMMIT INSTRUCTION.
 
 Follow the project's commit conventional: `type(escopo)`

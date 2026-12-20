@@ -95,6 +95,7 @@ impl App {
                 && (self.issues_view.is_refreshing() || self.issues_view.is_checking_report()));
         live = live || has_active_spinner;
         live = live || has_active_pane_spinner;
+        live = live || (self.slash_menu.visible && self.slash_menu.loading);
         // Free-gateway recommendation: its fake-streaming text advances per
         // rendered frame (wall-clock-compensated, so no chars are lost, but a
         // 200 ms idle gap made it visibly chunky).

@@ -310,10 +310,32 @@ impl AgentPane {
         }
     }
 
+    pub(super) fn commands_loading(&self, cx: &App) -> bool {
+        matches!(self, Self::External(pane) if pane.read(cx).snapshot_pending)
+    }
+
     pub(super) fn external_model_option(&self, cx: &App) -> Option<AgentConfigOption> {
         match self {
             Self::Morpheus(_) => None,
             Self::External(pane) => pane.read(cx).model_option().cloned(),
+        }
+    }
+
+    pub(super) fn external_config_option(
+        &self,
+        target: ConfigTarget,
+        cx: &App,
+    ) -> Option<AgentConfigOption> {
+        match self {
+            Self::Morpheus(_) => None,
+            Self::External(pane) => pane.read(cx).config_option(target),
+        }
+    }
+
+    pub(super) fn native_config_options(&self, cx: &App) -> Vec<AgentConfigOption> {
+        match self {
+            Self::Morpheus(_) => Vec::new(),
+            Self::External(pane) => pane.read(cx).config_options.clone(),
         }
     }
 
@@ -652,6 +674,9 @@ impl ExternalPane {
                     Ok(Err(error)) => pane.result = Some(error),
                     Err(error) => pane.result = Some(error.to_string()),
                 }
+                if std::mem::take(&mut pane.snapshot_pending) {
+                    pane.probe_commands(cx);
+                }
                 cx.notify();
             });
         })
@@ -659,7 +684,12 @@ impl ExternalPane {
     }
 
     fn probe_commands(&mut self, cx: &mut Context<Self>) {
-        if self.commands_loaded || self.snapshot_pending || self.turn.is_some() || self.restoring {
+        if self.commands_loaded || self.snapshot_pending || self.turn.is_some() {
+            return;
+        }
+        self.snapshot_pending = true;
+        self.refresh_native_menu(cx);
+        if self.restoring {
             return;
         }
         let agent = self.agent.clone();
@@ -667,7 +697,6 @@ impl ExternalPane {
         let cwd = self.cwd.clone();
         let requested_cwd = cwd.clone();
         let generation = self.generation;
-        self.snapshot_pending = true;
         let worker =
             agent_runtime().spawn(async move { acp::session_snapshot(&agent, session, cwd).await });
         cx.spawn(async move |pane, cx| {
@@ -682,10 +711,18 @@ impl ExternalPane {
                     pane.config_options = snapshot.config_options;
                     pane.mode_current = Some(snapshot.current_mode);
                     pane.set_commands(snapshot.commands, cx);
+                } else {
+                    pane.refresh_native_menu(cx);
                 }
             });
         })
         .detach();
+    }
+
+    fn config_option(&self, target: ConfigTarget) -> Option<AgentConfigOption> {
+        match_option(&self.config_options, target)
+            .filter(|option| !option.values.is_empty())
+            .cloned()
     }
 
     fn model_option(&self) -> Option<&AgentConfigOption> {
@@ -712,56 +749,74 @@ impl ExternalPane {
     }
 
     fn refresh_native_menu(&self, cx: &mut Context<Self>) {
-        let configures_model = self.model_option().is_some();
         self.prompt.update(cx, |prompt, cx| {
-            prompt.set_native_commands(self.commands.clone(), configures_model, cx);
+            prompt.set_native_context(
+                self.commands.clone(),
+                self.config_options.clone(),
+                self.agent.clone(),
+                self.snapshot_pending,
+                cx,
+            );
         });
         cx.emit(ProfileChanged);
         cx.notify();
     }
 
-    fn select_model(
+    fn select_config(
         &mut self,
         id: &str,
         value: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let is_model = model_option_id(&self.config_options) == Some(id);
         if self.turn.is_some() || self.restoring || self.changing_worktree {
-            return Err("Wait for the pane to finish before changing its model.".into());
-        }
-        if model_option_id(&self.config_options) != Some(id) {
-            return Err("The pane's model options changed. Open /models again.".into());
+            let message = if is_model {
+                "Wait for the pane to finish before changing its model."
+            } else {
+                "Wait for the pane to finish before changing its settings."
+            };
+            return Err(message.into());
         }
         let option = self
             .config_options
             .iter_mut()
             .find(|option| option.id == id)
             .filter(|option| option.values.iter().any(|item| item.value == value))
-            .ok_or("The selected model is no longer available.")?;
-        let mut picks = ModelPicks::new(&morpheus::setup::data_dir_override().join("agents"));
-        picks.set(&self.agent, value)?;
+            .ok_or(if is_model {
+                "The selected model is no longer available."
+            } else {
+                "The selected value is no longer available."
+            })?;
+        if is_model {
+            let mut picks = ModelPicks::new(&morpheus::setup::data_dir_override().join("agents"));
+            picks.set(&self.agent, value)?;
+        }
         option.current = value.to_owned();
         if !self.picked_config_ids.iter().any(|picked| picked == id) {
             self.picked_config_ids.push(id.to_owned());
         }
-        self.model_label = option
-            .values
-            .iter()
-            .find(|item| item.value == value)
-            .map(|item| item.name.clone());
-        if self.observation.model.as_deref() != Some(value) {
-            self.observation.tools.clear();
-            self.reasoning = None;
-            self.observation.reasoning = None;
-            self.observation.provider = if morpheus_agents::opencode::is_native(&self.agent) {
-                value
-                    .split_once('/')
-                    .map(|(provider, _)| provider.to_owned())
-            } else {
-                None
-            };
+        if is_model {
+            self.model_label = option
+                .values
+                .iter()
+                .find(|item| item.value == value)
+                .map(|item| item.name.clone());
+            if self.observation.model.as_deref() != Some(value) {
+                self.observation.tools.clear();
+                self.reasoning = None;
+                self.observation.reasoning = None;
+                self.observation.provider = if morpheus_agents::opencode::is_native(&self.agent) {
+                    value
+                        .split_once('/')
+                        .map(|(provider, _)| provider.to_owned())
+                } else {
+                    None
+                };
+            }
+            self.observation.model = Some(value.to_owned());
+        } else if id == "provider" {
+            self.observation.provider = Some(value.to_owned());
         }
-        self.observation.model = Some(value.to_owned());
         cx.emit(ProfileChanged);
         cx.notify();
         Ok(())
@@ -1685,6 +1740,16 @@ impl Chat {
         value: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.select_external_config(pane_id, option, value, cx)
+    }
+
+    pub(crate) fn select_external_config(
+        &mut self,
+        pane_id: EntityId,
+        option: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let pane = self
             .agents
             .panes
@@ -1694,7 +1759,7 @@ impl Chat {
                 _ => None,
             })
             .ok_or("The agent pane was closed.")?;
-        pane.update(cx, |pane, cx| pane.select_model(option, value, cx))
+        pane.update(cx, |pane, cx| pane.select_config(option, value, cx))
     }
 
     pub(super) fn restore_panes(&mut self, cx: &mut Context<Self>) {

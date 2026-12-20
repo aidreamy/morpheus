@@ -12,7 +12,10 @@ use morpheus::harness::Mode;
 
 use super::{Chat, agents_split::AgentPane};
 use crate::{
-    component::{agent_logo, prompt::AgentTarget},
+    component::{
+        agent_logo,
+        prompt::{AgentTarget, Delivery},
+    },
     theme::{self, Theme},
     ui::button,
 };
@@ -294,31 +297,103 @@ impl Chat {
         cx.notify();
     }
 
-    pub(super) fn refresh_native_commands(&self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_native_commands(&mut self, cx: &mut Context<Self>) {
+        if self.focused_chat_agent(cx).is_none() {
+            self.ensure_external_primary_snapshot(cx);
+        }
         let pane = self.focused_chat_agent(cx);
-        let commands = pane
-            .map(|pane| pane.native_commands(cx))
-            .unwrap_or_else(|| {
-                self.primary_metadata()
-                    .map_or_else(Vec::new, |metadata| metadata.commands.clone())
+        let (commands, options, agent, loading) = if let Some(pane) = pane {
+            (
+                pane.native_commands(cx),
+                pane.native_config_options(cx),
+                pane.name(cx).to_owned(),
+                pane.commands_loading(cx),
+            )
+        } else {
+            let metadata = self.primary_metadata();
+            let commands = metadata
+                .as_ref()
+                .map_or_else(Vec::new, |metadata| metadata.commands.clone());
+            let options = metadata
+                .as_ref()
+                .map_or_else(Vec::new, |metadata| metadata.options.clone());
+            let agent = match self.primary_harness() {
+                morpheus::session::execution::PrimaryHarness::External { agent, .. } => {
+                    agent.clone()
+                }
+                morpheus::session::execution::PrimaryHarness::Morpheus => String::new(),
+            };
+            let loading = self.external_primary_snapshot_key().is_some_and(|key| {
+                self.external_primary_snapshot_loading.as_ref() == Some(&key)
             });
-        let models = pane
-            .and_then(|pane| pane.external_model_option(cx))
-            .is_some();
+            (commands, options, agent, loading)
+        };
         self.prompt.update(cx, |prompt, cx| {
-            prompt.set_native_commands(commands, models, cx)
+            prompt.set_native_context(commands, options, agent, loading, cx)
         });
     }
 
-    pub(super) fn primary_metadata(
+    pub(crate) fn external_config_option(
+        &self,
+        pane_id: EntityId,
+        target: morpheus::coordinator::turn::ConfigTarget,
+        cx: &App,
+    ) -> Option<morpheus_agents::events::AgentConfigOption> {
+        self.agents
+            .panes
+            .iter()
+            .find(|item| item.id() == pane_id)?
+            .external_config_option(target, cx)
+    }
+
+    pub(crate) fn external_pane_context(
+        &self,
+        pane_id: EntityId,
+        cx: &App,
+    ) -> Option<(
+        Vec<morpheus_agents::events::AgentConfigOption>,
+        Vec<morpheus_agents::events::AgentCommand>,
+    )> {
+        let pane = self.agents.panes.iter().find(|pane| pane.id() == pane_id)?;
+        Some((pane.native_config_options(cx), pane.native_commands(cx)))
+    }
+
+    pub(crate) fn submit_external_command(
+        &mut self,
+        pane: Option<EntityId>,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane_id) = pane {
+            if let Some(pane) = self.agents.panes.iter().find(|pane| pane.id() == pane_id) {
+                let mode = pane.prompt(cx).read(cx).mode();
+                pane.submit(&text, mode, Vec::new(), Delivery::Turn, None, cx);
+            }
+        } else {
+            self.submit(text, Vec::new(), Delivery::Turn, cx);
+        }
+    }
+
+    pub(crate) fn primary_metadata(
         &self,
     ) -> Option<std::sync::Arc<morpheus::session::external::ExternalMetadata>> {
-        let connection = self.external_primary.as_ref()?;
-        // Prompt rendering calls back into the chat while the prompt is
-        // being updated. The session owns this harness mode.
-        (self.session.execution.primary_mode != Some(Mode::Command)
-            && connection.works_in(std::path::Path::new(&self.config.cwd)))
-        .then(|| connection.metadata())
+        let key = self.external_primary_snapshot_key()?;
+        let live = self
+            .external_primary
+            .as_ref()
+            .filter(|live| live.harness == key.harness && live.workspace == key.workspace);
+        let snapshot = self
+            .external_primary_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.key == key);
+        if let Some(live) = live {
+            let metadata = live.metadata();
+            if let Some(snapshot) = snapshot {
+                return Some(metadata.with_snapshot(&snapshot.metadata));
+            }
+            return Some(metadata);
+        }
+        snapshot.map(|snapshot| snapshot.metadata.clone())
     }
 
     pub(super) fn focus_chat_pane(

@@ -189,6 +189,11 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, command: &RunCommand, window, cx| {
                 this.run_prompt_command(command, window, cx);
             }))
+            .on_action(cx.listener(
+                |this, action: &crate::keymap::OpenAgentConfig, window, cx| {
+                    this.open_prompt_config(action, window, cx);
+                },
+            ))
             .on_action(cx.listener(|this, action: &MessageHistory, window, cx| {
                 this.open_message_history(action, window, cx);
             }))

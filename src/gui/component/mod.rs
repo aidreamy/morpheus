@@ -4,5 +4,6 @@ pub(crate) mod detail_box;
 pub(crate) mod image_preview;
 pub(crate) mod mini_explorer;
 pub(crate) mod prompt;
+pub(crate) mod spinner;
 pub(crate) mod tabs;
 pub(crate) mod toast;

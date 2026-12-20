@@ -13,7 +13,7 @@ use morpheus::harness::{
 use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
 use morpheus::session::{
     execution::PrimaryHarness,
-    external::{ExternalPrimary, ExternalPrompt},
+    external::{ExternalMetadata, ExternalPrimary, ExternalPrompt},
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
 use morpheus::types::{AgentActivity, MessageRole, Part, ToolPart, ToolStatus};
@@ -25,6 +25,19 @@ use super::{
     tool_render, usage,
 };
 use crate::component::toast::{self, Toast};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PrimarySnapshotKey {
+    pub(crate) session_id: String,
+    pub(crate) harness: PrimaryHarness,
+    pub(crate) workspace: std::path::PathBuf,
+}
+
+#[derive(Clone)]
+pub(crate) struct PrimaryExternalSnapshot {
+    pub(crate) key: PrimarySnapshotKey,
+    pub(crate) metadata: Arc<ExternalMetadata>,
+}
 
 pub(super) struct Turn {
     stop: Arc<AtomicBool>,
@@ -44,8 +57,8 @@ pub(super) struct Turn {
 }
 
 pub(super) struct PrimaryExternalConnection {
-    harness: PrimaryHarness,
-    workspace: std::path::PathBuf,
+    pub(super) harness: PrimaryHarness,
+    pub(super) workspace: std::path::PathBuf,
     manager: Option<morpheus::mcp_server::ManagerEndpoint>,
     live: ExternalPrimary,
 }
@@ -59,10 +72,6 @@ impl Drop for PrimaryExternalConnection {
 impl PrimaryExternalConnection {
     pub(super) fn metadata(&self) -> Arc<morpheus::session::external::ExternalMetadata> {
         self.live.metadata()
-    }
-
-    pub(super) fn works_in(&self, cwd: &std::path::Path) -> bool {
-        self.workspace == cwd
     }
 
     pub(super) fn manager_discovery(&self) -> Option<bool> {
@@ -564,6 +573,117 @@ impl Chat {
             cx.emit(AttentionChanged);
             cx.notify();
         }
+    }
+
+    pub(crate) fn external_primary_snapshot_key(&self) -> Option<PrimarySnapshotKey> {
+        if self.session.execution.primary_mode == Some(Mode::Command) {
+            return None;
+        }
+        let harness = self.session.execution.primary_harness.clone();
+        if !matches!(harness, PrimaryHarness::External { .. }) {
+            return None;
+        }
+        Some(PrimarySnapshotKey {
+            session_id: self.session.id.clone(),
+            harness,
+            workspace: std::path::PathBuf::from(&self.config.cwd),
+        })
+    }
+
+    pub(crate) fn external_primary_focused(&self, cx: &gpui::App) -> bool {
+        self.focused_chat_agent(cx).is_none()
+            && matches!(
+                self.session.execution.primary_harness,
+                PrimaryHarness::External { .. }
+            )
+            && self.session.execution.primary_mode != Some(Mode::Command)
+    }
+
+    pub(crate) fn ensure_external_primary_snapshot(&mut self, cx: &mut Context<Self>) {
+        if !self.external_primary_focused(cx) {
+            return;
+        }
+        let Some(key) = self.external_primary_snapshot_key() else {
+            return;
+        };
+        if self
+            .external_primary_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.key == key)
+            || self.external_primary_snapshot_loading.as_ref() == Some(&key)
+        {
+            return;
+        }
+        if self.external_primary.as_ref().is_some_and(|live| {
+            live.harness == key.harness && live.workspace == key.workspace && live.live.is_alive()
+        }) {
+            return;
+        }
+        let PrimaryHarness::External { agent, transport } = &key.harness else {
+            return;
+        };
+        let agent = agent.clone();
+        let transport = *transport;
+        let resume = self
+            .session
+            .execution
+            .primary_binding(&key.workspace)
+            .map(str::to_owned);
+        self.external_primary_snapshot_loading = Some(key.clone());
+        let cwd = key.workspace.clone();
+        let event_key = key;
+        let chat = cx.entity().downgrade();
+        let task = agent_runtime().spawn(async move {
+            match transport {
+                morpheus::session::execution::AgentTransport::Native => {
+                    morpheus_agents::opencode::snapshot(&agent, resume, cwd).await
+                }
+                morpheus::session::execution::AgentTransport::Acp => {
+                    morpheus_agents::acp::session_snapshot_acp(&agent, resume, cwd).await
+                }
+            }
+        });
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let (commands, options, error) = match result {
+                Ok(Ok(snapshot)) => (snapshot.commands, snapshot.config_options, None),
+                Ok(Err(err)) => (Vec::new(), Vec::new(), Some(err)),
+                Err(err) => (Vec::new(), Vec::new(), Some(format!("{err}"))),
+            };
+            let _ = chat.update(cx, |chat, cx| {
+                let was_loading = chat.external_primary_snapshot_loading.as_ref() == Some(&event_key);
+                if was_loading {
+                    chat.external_primary_snapshot_loading = None;
+                }
+                let current = chat.external_primary_snapshot_key().as_ref() == Some(&event_key);
+                if was_loading && chat.external_primary_focused(cx) && (!current || error.is_some()) {
+                    chat.prompt
+                        .update(cx, |prompt, _| prompt.cancel_pending_catalog());
+                }
+                if current {
+                    chat.external_primary_snapshot = Some(PrimaryExternalSnapshot {
+                        key: event_key.clone(),
+                        metadata: Arc::new(ExternalMetadata::from_snapshot(commands, options)),
+                    });
+                }
+                if current && let Some(err) = error {
+                    let agent = match &event_key.harness {
+                        PrimaryHarness::External { agent, .. } => agent.clone(),
+                        _ => String::new(),
+                    };
+                    chat.toast(
+                        Toast::new(
+                            format!("Command list for {agent} unavailable: {err}"),
+                            toast::ToastVariant::Info,
+                        ),
+                        cx,
+                    );
+                }
+                chat.refresh_native_commands(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn handle_agent_event(&mut self, event: HarnessEvent, cx: &mut Context<Self>) -> bool {

@@ -165,6 +165,9 @@ impl App {
         {
             wait = wait.min(Duration::from_millis(33));
         }
+        if self.slash_menu.visible && self.slash_menu.loading {
+            wait = wait.min(Duration::from_millis(33));
+        }
 
         wait.max(MIN)
     }
@@ -1539,6 +1542,48 @@ impl App {
 
                 HarnessEvent::ExternalPrimaryMetadata => {
                     super::agents_dispatch::sync_slash_source(self);
+                }
+                HarnessEvent::ExternalPrimarySnapshot {
+                    session_id,
+                    harness,
+                    workspace,
+                    commands,
+                    options,
+                } => {
+                    let key = super::agent_loop::PrimarySnapshotKey {
+                        session_id,
+                        harness,
+                        workspace,
+                    };
+                    if self.external_primary_snapshot_loading.as_ref() == Some(&key) {
+                        self.external_primary_snapshot_loading = None;
+                    }
+                    let current_key = self.external_primary_snapshot_key();
+                    if current_key.as_ref() == Some(&key) {
+                        let metadata = std::sync::Arc::new(
+                            morpheus::session::external::ExternalMetadata::from_snapshot(
+                                commands, options,
+                            ),
+                        );
+                        self.external_primary_snapshot =
+                            Some(super::agent_loop::PrimaryExternalSnapshot {
+                                key: key.clone(),
+                                metadata,
+                            });
+                    }
+                    super::agents_dispatch::sync_slash_source(self);
+                    if self
+                        .external_primary_pending_slash
+                        .as_ref()
+                        .is_some_and(|pending| pending.key == key)
+                        && let Some(pending) = self.external_primary_pending_slash.take()
+                        && current_key.as_ref() == Some(&key)
+                        && self.external_primary_focused()
+                        && self.prompt_view.input.is_empty()
+                    {
+                        self.prompt_view.set_draft(pending.input);
+                        self.run_slash_command(&pending.command);
+                    }
                 }
                 HarnessEvent::ExternalPrimaryDone {
                     session_id,

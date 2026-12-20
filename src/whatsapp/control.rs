@@ -237,7 +237,7 @@ impl ChatControl {
     /// Answer one slash command. Never runs a turn.
     pub async fn handle_command(&mut self, command: IncomingCommand) -> String {
         match command.action() {
-            Action::Help => commands::help_text(),
+            Action::Help => self.help_text(),
             Action::SkillsList => self.skills_card(),
             Action::Skill(name) => match self.resolve_skill_prompt(&name) {
                 Ok(prompt) => prompt,
@@ -250,6 +250,169 @@ impl ChatControl {
             Action::Stop => self.stop_running(),
             Action::Cwd(command) => self.cwd_command(command).await,
             Action::Usage(message) => message,
+        }
+    }
+
+    /// The `/help` body, merged with the commands advertised by the selected
+    /// external agents. Local commands come first; each selected instance
+    /// keeps the agent's exact published spellings under its own label.
+    #[must_use]
+    pub fn help_text(&self) -> String {
+        let mut text = commands::help_text();
+        let mut sections = Vec::new();
+        for entry in selection::entries(&self.roster) {
+            let key = selection::instance_key(&entry.agent, entry.index);
+            let Some(advertised) = self
+                .observations
+                .get(&key)
+                .and_then(|observed| observed.commands.as_ref())
+            else {
+                continue;
+            };
+            let commands: Vec<String> = advertised
+                .iter()
+                .filter(|name| !crate::coordinator::agent_commands::is_blocked(&entry.agent, name))
+                .map(|name| format!("/{}", name.trim_start_matches('/')))
+                .collect();
+            if commands.is_empty() {
+                continue;
+            }
+            sections.push(format!(
+                "• *{}*: {}",
+                selection::instance_label(&entry.agent, entry.index, entry.total),
+                commands.join(", ")
+            ));
+        }
+        if !sections.is_empty() {
+            text.push_str("\n\nExternal agent commands:\n");
+            text.push_str(&sections.join("\n"));
+            text.push_str(
+                "\nAddress an agent explicitly: `@claude /command` (commands without a matching \
+                 local command can also be sent unaddressed).",
+            );
+        }
+        text
+    }
+
+    fn observed_commands(
+        &self,
+        agent: &str,
+        index: usize,
+    ) -> Vec<morpheus_agents::events::AgentCommand> {
+        let key = selection::instance_key(agent, index);
+        self.observations
+            .get(&key)
+            .and_then(|observed| observed.commands.as_ref())
+            .map(|commands| {
+                commands
+                    .iter()
+                    .map(|name| morpheus_agents::events::AgentCommand {
+                        name: name.trim_start_matches('/').to_owned(),
+                        description: String::new(),
+                        input_hint: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn map_external_command(
+        &self,
+        agent: &str,
+        index: usize,
+        name: &str,
+        args: &str,
+    ) -> Option<String> {
+        use crate::coordinator::agent_commands::{is_blocked, published_command};
+
+        if is_blocked(agent, name) {
+            return None;
+        }
+        let advertised = self.observed_commands(agent, index);
+        let name = &published_command(&advertised, name)?.name;
+        if is_blocked(agent, name) {
+            return None;
+        }
+        Some(if args.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {args}")
+        })
+    }
+
+    /// Map an addressed external-agent route's body to the exact command
+    /// spelling that agent advertised (e.g. `@claude /models` -> `/model`).
+    #[must_use]
+    pub fn map_external_route(&self, route: selection::Route) -> selection::Route {
+        match route {
+            selection::Route::Agent {
+                agent,
+                index,
+                total,
+                body,
+            } => selection::Route::Agent {
+                body: commands::split_slash(&body)
+                    .and_then(|(name, args)| self.map_external_command(&agent, index, &name, &args))
+                    .unwrap_or(body),
+                agent,
+                index,
+                total,
+            },
+            selection::Route::Fanout { body } => {
+                let mapped = commands::split_slash(&body).and_then(|(name, args)| {
+                    let entries = selection::entries(&self.roster);
+                    let mut bodies = entries.iter().map(|entry| {
+                        self.map_external_command(&entry.agent, entry.index, &name, &args)
+                    });
+                    let first = bodies.next()??;
+                    bodies
+                        .all(|body| body.as_ref() == Some(&first))
+                        .then_some(first)
+                });
+                selection::Route::Fanout {
+                    body: mapped.unwrap_or(body),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Route an unaddressed slash command to the selected external agent(s)
+    /// that advertise it (or an equivalent mapped spelling). Returns `None`
+    /// when no selected agent knows the command.
+    #[must_use]
+    pub fn external_slash_route(&self, name: &str, args: &str) -> Option<selection::Route> {
+        let mut matches = Vec::new();
+        for entry in selection::entries(&self.roster) {
+            if let Some(body) = self.map_external_command(&entry.agent, entry.index, name, args) {
+                matches.push((entry, body));
+            }
+        }
+        match matches.len() {
+            0 => None,
+            1 => {
+                let (entry, body) = matches.pop()?;
+                Some(selection::Route::Agent {
+                    agent: entry.agent,
+                    index: entry.index,
+                    total: entry.total,
+                    body,
+                })
+            }
+            _ => {
+                let first = matches.first()?.1.clone();
+                if matches.iter().all(|(_, body)| *body == first) {
+                    Some(selection::Route::AgentFanout {
+                        targets: matches.into_iter().map(|(entry, _)| entry).collect(),
+                        body: first,
+                    })
+                } else {
+                    Some(selection::Route::Hint(format!(
+                        "Several external agents advertise `/{name}` with different spellings. Address one explicitly, e.g. `@{} /{name}`.",
+                        matches[0].0.agent
+                    )))
+                }
+            }
         }
     }
 
@@ -1236,6 +1399,118 @@ mod tests {
             chat.pane_cwd_or("claude#1", workspace),
             PathBuf::from(workspace)
         );
+    }
+
+    #[tokio::test]
+    async fn external_commands_are_advertised_mapped_and_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = control(dir.path()).await;
+        command(&mut chat, "/agent claude").await;
+        chat.observations.insert(
+            "claude#1".into(),
+            AgentObservation {
+                commands: Some(vec!["model".into(), "review:pr".into(), "bypass".into()]),
+                ..Default::default()
+            },
+        );
+
+        let help = chat.help_text();
+        assert!(help.contains("• *claude*: /model, /review:pr"), "{help}");
+        assert!(!help.contains("bypass"), "{help}");
+
+        match chat.external_slash_route("models", "fast") {
+            Some(selection::Route::Agent { agent, body, .. }) => {
+                assert_eq!(agent, "claude");
+                assert_eq!(body, "/model fast");
+            }
+            other => panic!("expected mapped agent route, got {other:?}"),
+        }
+        assert_eq!(
+            chat.map_external_route(selection::Route::Agent {
+                agent: "claude".into(),
+                index: 1,
+                total: 1,
+                body: "/models".into(),
+            }),
+            selection::Route::Agent {
+                agent: "claude".into(),
+                index: 1,
+                total: 1,
+                body: "/model".into(),
+            }
+        );
+        assert!(chat.external_slash_route("unknown", "").is_none());
+        let (name, args) = commands::split_slash("/review:pr 418").unwrap();
+        assert_eq!(
+            chat.external_slash_route(&name, &args),
+            Some(selection::Route::Agent {
+                agent: "claude".into(),
+                index: 1,
+                total: 1,
+                body: "/review:pr 418".into(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn external_slash_fanout_uses_only_advertising_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = control(dir.path()).await;
+        command(&mut chat, "/agent claude,claude,codex").await;
+        for key in ["claude#1", "claude#2"] {
+            chat.observations.insert(
+                key.into(),
+                AgentObservation {
+                    commands: Some(vec!["review".into()]),
+                    ..Default::default()
+                },
+            );
+        }
+        let Some(selection::Route::AgentFanout { targets, body }) =
+            chat.external_slash_route("review", "guide")
+        else {
+            panic!("expected a route to the two Claude instances");
+        };
+        assert_eq!(body, "/review guide");
+        assert_eq!(
+            targets,
+            selection::entries(&["claude".into(), "claude".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn differing_external_spellings_require_an_explicit_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = control(dir.path()).await;
+        command(&mut chat, "/agent claude,codex").await;
+        chat.observations.insert(
+            "claude#1".into(),
+            AgentObservation {
+                commands: Some(vec!["model".into(), "review".into()]),
+                ..Default::default()
+            },
+        );
+        chat.observations.insert(
+            "codex#1".into(),
+            AgentObservation {
+                commands: Some(vec!["llm".into()]),
+                ..Default::default()
+            },
+        );
+        match chat.external_slash_route("models", "") {
+            Some(selection::Route::Hint(text)) => {
+                assert!(text.contains("different spellings"), "{text}");
+                assert!(text.contains("@claude"), "{text}");
+            }
+            other => panic!("expected a hint route, got {other:?}"),
+        }
+        match chat.external_slash_route("review", "") {
+            Some(selection::Route::Agent { agent, body, .. }) => {
+                assert_eq!(agent, "claude");
+                assert_eq!(body, "/review");
+            }
+            other => panic!("expected only the advertising agent, got {other:?}"),
+        }
     }
 
     #[test]

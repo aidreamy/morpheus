@@ -60,6 +60,15 @@ Morpheus pane controls. `/harness` belongs to the primary prompt and
 `/manager` belongs to the focused pane. While that pane's slash menu is open,
 the prompt footer shows `alt+0 main agent` to point back to the main agent.
 
+When the primary chat or a pane uses an external harness, its slash menu merges
+Morpheus commands with the commands published by the agent. Commands with no
+local equivalent are listed with the agent's exact spelling. `/models` opens
+the agent's model config box when it advertises model options, and `/compact`
+is forwarded to the agent when it publishes a matching command. Equivalent
+spellings such as `/model` or `/llm` are mapped to the same config box; any
+other published command is sent verbatim with its arguments. Permission-toggle
+commands are hidden, and local Morpheus commands keep their local behavior.
+
 ## Prompt controls
 
 A narrow control band sits directly above the prompt box. At rest it is a
@@ -115,9 +124,10 @@ context. The local transcript remains visible across harness switches.
 An external Manager can look up a saved report by its receipt after
 reopening the session. A task still awaiting a report at exit shows as
 interrupted when reopened.
-Use `/models` once the external harness advertises model choices. Use the
-harness's own controls for compaction. Revert, Fork and `/undo` work from the
-local transcript. With the native OpenCode or Kilo transport, Fork first
+Use `/models` once the external harness advertises model choices; mapped
+spellings such as `/model` and `/llm` open the same picker. `/compact` is
+forwarded to the harness when it publishes a compact command. Revert, Fork and
+`/undo` work from the local transcript. With the native OpenCode or Kilo transport, Fork first
 tries to copy the kept conversation into a new provider session. The next
 turn starts with a summary of the kept history if that copy cannot be
 verified. Revert, `/undo`, and forks over ACP use the summary handoff.

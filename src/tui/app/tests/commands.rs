@@ -183,9 +183,50 @@ fn primary_manager_streams_an_acp_turn_into_the_primary_transcript() {
         .block_on(assert_primary_manager_streams_an_acp_turn());
 }
 
+#[tokio::test]
+async fn pending_primary_slash_does_not_open_a_newly_focused_pane_picker() {
+    use crate::routes::session::agents_split::MORPHEUS_LABEL;
+    use morpheus::harness::HarnessEvent;
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.select_primary_harness(PrimaryHarness::External {
+        agent: "claude".into(),
+        transport: AgentTransport::Acp,
+    });
+    let key = app.external_primary_snapshot_key().unwrap();
+    app.external_primary_pending_slash = Some(super::super::agent_loop::PendingPrimarySlash {
+        key: key.clone(),
+        command: slash_cmd("models"),
+        input: "/models".into(),
+    });
+    app.open_agents_split(vec![crate::ui::agents_picker::AgentPick {
+        name: MORPHEUS_LABEL.into(),
+        instances: 1,
+    }]);
+    assert!(!app.external_primary_focused());
+    app.event_tx
+        .send(HarnessEvent::ExternalPrimarySnapshot {
+            session_id: key.session_id,
+            harness: key.harness,
+            workspace: key.workspace,
+            commands: vec![],
+            options: vec![],
+        })
+        .unwrap();
+    app.poll_events();
+
+    assert!(app.external_primary_pending_slash.is_none());
+    assert!(app.pane_model_edit.is_none());
+}
+
 #[cfg(unix)]
 async fn assert_primary_manager_streams_an_acp_turn() {
     use crate::types::{MessageRole, Part, SessionStatus};
+    use crossterm::event::{KeyEvent, KeyModifiers};
     use morpheus::harness::Mode;
     use morpheus::session::execution::{AgentTransport, PrimaryHarness};
 
@@ -215,17 +256,23 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'protocolVersion': 1, 'agentCapabilities': {}}
     elif method == 'session/new':
-        assert message['params']['mcpServers'][0]['name'] == 'morpheus-coordination'
+        servers = message['params']['mcpServers']
+        if servers:
+            assert servers[0]['name'] == 'morpheus-coordination'
         result = {'sessionId': 'primary-fixture-session', 'configOptions': [model_option('fixture-one')]}
     elif method == 'session/set_config_option':
         result = {'configOptions': [model_option(message['params']['value'])]}
     elif method == 'session/prompt':
         session = message['params']['sessionId']
+        text = message['params']['prompt'][0]['text']
         update(session, sessionUpdate='usage_update', size=4096, used=42)
-        update(session, sessionUpdate='available_commands_update', availableCommands=[
+        command_list = [] if 'fresh context' in text else [
             {'name': '/fixture', 'description': 'Fixture command'},
             {'name': '/manager', 'description': 'Reserved name'},
-        ])
+        ]
+        if 'Review the guide' in text:
+            assert text == '/fixture Review the guide', text
+        update(session, sessionUpdate='available_commands_update', availableCommands=command_list)
         update(session, sessionUpdate='plan', entries=[
             {'content': 'Inspect the fixture', 'priority': 'medium', 'status': 'completed'},
         ])
@@ -235,6 +282,11 @@ for line in sys.stdin:
         send({'id': message['id'], 'error': {'code': -32601, 'message': 'Unknown method'}})
         continue
     send({'id': message['id'], 'result': result})
+    if method == 'session/new':
+        update(result['sessionId'], sessionUpdate='available_commands_update', availableCommands=[
+            {'name': '/fixture', 'description': 'Fixture command'},
+            {'name': '/manager', 'description': 'Reserved name'},
+        ])
 "#).unwrap();
     let workspace = fixture.path().to_string_lossy().into_owned();
     let mut app = App::new(workspace.clone());
@@ -267,7 +319,59 @@ for line in sys.stdin:
         .await
         .unwrap();
     }
-    app.submit_prompt_message("Review the guide".into());
+    app.prompt_view.input = "/models".into();
+    app.slash_menu_refresh();
+    app.run_slash_command(&slash_cmd("models"));
+    assert!(app.external_primary_metadata().is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            app.poll_events();
+            if app.is_agent_config_dialog_visible() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(app.is_agent_config_dialog_visible());
+    assert!(
+        app.slash_menu
+            .commands
+            .iter()
+            .any(|command| command.name == "fixture"),
+        "{:?} / {:?}",
+        app.slash_menu
+            .commands
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>(),
+        app.external_primary_metadata()
+            .map(|metadata| metadata.commands.clone())
+    );
+    app.handle_agent_config_dialog_key(KeyCode::Esc);
+    app.prompt_view.set_draft("/llm".into());
+    app.slash_menu_refresh();
+    app.process_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.is_agent_config_dialog_visible(),
+        "/llm should open the model picker"
+    );
+    app.handle_agent_config_dialog_key(KeyCode::Esc);
+    app.prompt_view.set_draft("/fixture".into());
+    app.slash_menu_refresh();
+    app.process_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.prompt_view.input, "/fixture ");
+    app.prompt_view.set_draft("/fixture Review the guide".into());
+    app.slash_menu_refresh();
+    assert_eq!(app.slash_menu.get_selected_command().unwrap().name, "fixture");
+    // Programmatic draft changes skip the keystrokes that end a paste burst.
+    app.paste_burst = Default::default();
+    app.process_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.state.status, SessionStatus::Working);
     settle(&mut app).await;
     let session = app.state.current_session().unwrap();
     let answer = session.messages.last().unwrap();
@@ -286,8 +390,9 @@ for line in sys.stdin:
     }));
     let metadata = app.external_primary_metadata().unwrap();
     assert_eq!(metadata.usage, Some((42, 4096)));
-    assert_eq!(metadata.commands.len(), 1);
+    assert_eq!(metadata.commands.len(), 2);
     assert_eq!(metadata.commands[0].name, "fixture");
+    assert_eq!(metadata.commands[1].name, "manager");
     app.open_primary_model_picker();
     assert!(app.is_agent_config_dialog_visible());
     app.handle_agent_config_dialog_key(KeyCode::Down);
@@ -341,6 +446,7 @@ for line in sys.stdin:
     assert_eq!(reply.role, MessageRole::Assistant);
     assert_eq!(reply.model.as_deref(), Some("fixture-two"));
     morpheus_agents::acp::register_custom_agents(&[]).unwrap();
+    assert!(app.external_primary_metadata().unwrap().commands.is_empty());
 }
 
 #[tokio::test]

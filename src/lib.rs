@@ -3,6 +3,8 @@ pub const KEYRING_SERVICE: &str = "morpheus";
 pub mod agent_cwd;
 pub mod agent_profiles;
 pub mod assembly;
+#[cfg(any(feature = "speak", feature = "listen"))]
+pub mod bass;
 pub mod commands;
 pub mod config;
 pub mod coordinator;
@@ -11,6 +13,11 @@ pub mod fallback;
 pub mod git;
 pub mod github;
 pub mod harness;
+/// Local voice input (microphone capture through `cpal` and Whisper speech
+/// recognition through sherpa-onnx). Gated behind the `listen` feature:
+/// sherpa-onnx statically links ONNX Runtime.
+#[cfg(feature = "listen")]
+pub mod listen;
 pub mod mcp;
 #[path = "mcp-server/mod.rs"]
 pub mod mcp_server;

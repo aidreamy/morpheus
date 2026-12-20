@@ -18,12 +18,10 @@ pub const NAME: &str = "decision";
 /// Protocol version. Monotonic; a major bump means an incompatible change.
 pub const PROTOCOL: u32 = 1;
 
-/// Method names on the wire.
+/// Method names on the wire. `hello`, `health` and `shutdown` live in the
+/// shared `daemon::protocol::method` module.
 pub mod method {
-    pub const HELLO: &str = "hello";
     pub const DECIDE: &str = "decision/decide";
-    pub const HEALTH: &str = "health";
-    pub const SHUTDOWN: &str = "shutdown";
 }
 
 /// Application error codes (JSON-RPC reserved codes live in `ipc::RpcError`).
@@ -185,27 +183,6 @@ impl Kind {
     }
 }
 
-/// `hello` params: the first message on every connection.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HelloParams {
-    /// The client's protocol version.
-    pub protocol: u32,
-    /// The connecting process - diagnostics only.
-    pub pid: u32,
-}
-
-/// `hello` result.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HelloResult {
-    /// The daemon's protocol version; a major mismatch makes the client
-    /// fail open for the session.
-    pub protocol: u32,
-    /// Always [`NAME`] - guards against a foreign daemon on our socket.
-    pub daemon: String,
-    /// The daemon binary's version.
-    pub version: String,
-}
-
 /// `decision/decide` params - [`morpheus_onnx::DecisionModel::decide`] verbatim.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DecideParams {
@@ -238,13 +215,6 @@ pub struct HealthResult {
     pub requests_served: u64,
     /// Failed loads + failed inferences since start.
     pub failed: u64,
-}
-
-/// `shutdown` result: the daemon accepted the drain.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ShutdownResult {
-    /// Always true on the success path.
-    pub draining: bool,
 }
 
 #[cfg(test)]

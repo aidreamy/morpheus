@@ -27,6 +27,12 @@ speak = ["dep:sherpa-onnx", "dep:cpal"]
 # es, fr, ...). That crate is GPL-3.0-or-later and adds an espeak-ng
 # build dependency, so it stays opt-in.
 speak-phonemize = ["speak", "dep:piper-phonemize", "dep:sabiyomi"]
+# Local voice input (`src/listen`): microphone capture through `cpal` and
+# offline speech-to-text through `sherpa-onnx`.
+listen = ["dep:sherpa-onnx", "dep:cpal"]
+# Shortcut for builds that want both voice directions; `speak` and `listen`
+# still work separately.
+speak-and-listen = ["speak", "listen"]
 
 [package]
 description = "Morpheus - coding agent for the terminal"
@@ -135,6 +141,13 @@ required-features = ["onnx"]
 name = "morpheus-ttsd"
 path = "src/daemon/tts/main.rs"
 required-features = ["speak"]
+
+# The speech-to-text daemon exists only when the speech-input feature does;
+# it owns the resident recognition model shared by every morpheus instance.
+[[bin]]
+name = "morpheus-sttd"
+path = "src/daemon/stt/main.rs"
+required-features = ["listen"]
 
 # ---
 [dependencies]

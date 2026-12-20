@@ -18,8 +18,6 @@ pub(crate) mod server;
 
 pub(crate) mod client;
 
-use std::time::Duration;
-
 // The public surface the app binary (and future consumers) attaches with:
 // the daemon-backed Checkup and the wire kind. The transport, the server
 // and the registry stay internal - they are the daemon's implementation.
@@ -41,46 +39,30 @@ pub fn run() -> i32 {
     // read-only temp dir must never stop the daemon from serving.
     let _ = crate::util::logger::try_init("decisiond");
 
-    // The activation lock first (M1 fix): a live daemon HOLDS this flock
-    // for its lifetime, so contending here means one already owns the
-    // socket path - this spawner lost the activation race and exits 0
-    // WITHOUT ever touching the socket file. Holding the lock is what
-    // makes the probe/remove/bind below race-free (two crash-recovery
-    // binders can no longer interleave probe and unlink).
-    let _activation_lock = match crate::daemon::activation::acquire_activation_lock(protocol::NAME)
-    {
-        crate::daemon::activation::ActivationLock::Contended => return 0,
-        crate::daemon::activation::ActivationLock::Held(file) => file,
-    };
-
-    let path = crate::daemon::activation::socket_path(protocol::NAME);
-    // m11 note: a live daemon can die between a CLIENT's connect-probe and
-    // this bind - the client then burns its activation window and fails
-    // open once; its next call re-activates a fresh daemon. Self-healing,
-    // one wasted review, by design (no watcher process, ever).
-    std::fs::create_dir_all(path.parent().unwrap_or(&path)).ok();
-    let listener = match crate::daemon::ipc::bind(&path) {
-        Ok(listener) => listener,
-        // Under the lock this means a stale socket file a crashed daemon
-        // left AND whose connect-probe raced us - the loser of that probe
-        // is about to bind; treat as contended (the winner serves).
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            return 0;
-        }
-        Err(e) => {
-            eprintln!("morpheus-decisiond: cannot bind {}: {e}", path.display());
+    // The shared bind takes the activation lock first and keeps it alive for
+    // the daemon's lifetime, making the stale-socket probe/remove/bind
+    // race-free. `Ok(None)` means a live daemon already owns the path: this
+    // spawner lost the activation race and exits 0 without touching it.
+    let bound = match crate::daemon::server::bind(protocol::NAME, "morpheus-decisiond") {
+        Ok(Some(bound)) => bound,
+        Ok(None) => return 0,
+        Err(message) => {
+            eprintln!("{message}");
             return 1;
         }
     };
+    let crate::daemon::server::Bound {
+        listener,
+        path,
+        _lock,
+    } = bound;
 
-    let idle_timeout = std::env::var("MORPHEUS_DECISIOND_IDLE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(server::DEFAULT_IDLE_TIMEOUT);
+    let idle_timeout = crate::daemon::server::idle_timeout("MORPHEUS_DECISIOND_IDLE_SECS");
 
     log::info!("decision daemon: serving at {}", path.display());
-    let server = std::sync::Arc::new(server::Server::new());
+    let server = std::sync::Arc::new(crate::daemon::server::DaemonServer::new(
+        server::Server::new(),
+    ));
     server.serve(listener, idle_timeout);
 
     // Clean exit: the socket goes with us (the bind removes any stale file

@@ -99,6 +99,17 @@ const IMAGE_THUMB_H: u16 = 5;
 /// Vertical rows reserved for the preview band below the prompt.
 const IMAGE_PREVIEW_H: u16 = IMAGE_THUMB_H + 1;
 
+/// Whether the voice-input button is compiled in.
+const VOICE_AVAILABLE: bool = cfg!(feature = "listen");
+const VOICE_LABEL: &str = "mic";
+
+fn voice_button_width() -> u16 {
+    if !VOICE_AVAILABLE {
+        return 0;
+    }
+    VOICE_LABEL.chars().count() as u16 + 2
+}
+
 const fn prompt_border_chars() -> BorderCharacters {
     BorderCharacters {
         top_left: ' ',
@@ -474,6 +485,9 @@ pub struct PromptView {
     /// [`MAX_PROMPT_LINES`]. Kept from the last render so mouse hit-testing
     /// (`char_pos_at_mouse`) can map screen rows back to content lines.
     scroll_top: usize,
+    voice_active: bool,
+    /// Painted microphone button, for mouse hit-testing.
+    voice_button_rect: Option<Rect>,
 }
 
 impl PromptView {
@@ -492,7 +506,38 @@ impl PromptView {
             attached_images: Vec::new(),
             history: EditHistory::new(),
             scroll_top: 0,
+            voice_active: false,
+            voice_button_rect: None,
         }
+    }
+
+    pub const fn set_voice_active(&mut self, active: bool) {
+        self.voice_active = active;
+    }
+
+    #[must_use]
+    pub fn voice_button_at(&self, x: u16, y: u16) -> bool {
+        self.voice_button_rect
+            .is_some_and(|rect| rect.contains((x, y).into()))
+    }
+
+    /// Replace `start..end` of the draft with `text`, moving the cursor to the
+    /// end. Returns `false` for out-of-range or non-UTF-8-boundary positions.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
+        if start > end
+            || end > self.input.len()
+            || !self.input.is_char_boundary(start)
+            || !self.input.is_char_boundary(end)
+        {
+            return false;
+        }
+        self.input.replace_range(start..end, text);
+        self.cursor_pos = start + text.len();
+        self.reset_history_index();
+        self.clear_selection();
+        self.record_edit(EditKind::Replace);
+        self.note_activity();
+        true
     }
 
     pub const fn focus(&mut self) {
@@ -1521,6 +1566,8 @@ impl PromptView {
             result
         };
 
+        self.voice_button_rect = None;
+
         // Growth limit + scroll-up window. The box height is already capped
         // responsively by `required_height` (`area.height` here); derive the
         // visible line count from it so a small screen caps the window low and
@@ -1716,6 +1763,30 @@ impl PromptView {
             .add_modifier(Modifier::ITALIC);
         draw_text_line(buf, &agent_label, x_off, label_y, max_line_w, label_style);
 
+        let voice_button_w: u16 = voice_button_width();
+        if VOICE_AVAILABLE {
+            let button_x = x_off.saturating_add(agent_label.chars().count() as u16 + 1);
+            if button_x + voice_button_w <= input_area.right() {
+                let button_style = if self.voice_active {
+                    Style::default()
+                        .fg(contrast_color(agent_color))
+                        .bg(rgba_color(agent_color))
+                } else {
+                    row_bg.fg(rgba_color(theme.text_muted))
+                }
+                .add_modifier(Modifier::BOLD);
+                for cx in button_x..button_x + voice_button_w {
+                    if let Some(cell) = buf.cell_mut((cx, label_y)) {
+                        cell.set_char(' ');
+                        cell.set_style(button_style);
+                    }
+                }
+                buf.set_string(button_x + 1, label_y, VOICE_LABEL, button_style);
+                self.voice_button_rect =
+                    Some(Rect::new(button_x, label_y, voice_button_w, 1));
+            }
+        }
+
         let mut cap_border_box = BoxRenderable::new();
         cap_border_box.set_border_color(Some(agent_color.into()));
         cap_border_box.set_border_sides(BorderSidesConfig {
@@ -1888,11 +1959,10 @@ impl PromptView {
             let reason_w = reason.map(|r| r.chars().count()).unwrap_or(0);
             let model_w = model_name.chars().count();
 
-            // Interior width mirrors `max_line_w`: 3 columns of chrome on
-            // each side (border + 2 padding). Reserve room for the agent
-            // label plus one spacer column - and the brand name segment.
+            // Mirrors `max_line_w` chrome; reserve the mode label, voice
+            // button and brand segment.
             let interior_w = input_area.width.saturating_sub(6) as usize;
-            let label_w = agent_label.chars().count() + 1;
+            let label_w = agent_label.chars().count() + 1 + voice_button_w as usize;
             let avail = interior_w.saturating_sub(label_w).saturating_sub(agent_w);
 
             // Fit order: drop the provider first, then shrink the model name

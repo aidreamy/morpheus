@@ -65,6 +65,7 @@ mod prompt_correction;
 mod providers;
 mod rag;
 pub(crate) mod render;
+mod voice;
 mod terminal;
 
 #[cfg(test)]
@@ -485,6 +486,8 @@ pub struct App {
     /// handle and the equalizer driven by the real bass of the speech. See
     /// [`crate::speech`] for the layout contract.
     pub(crate) speech: crate::speech::SpeechState,
+    /// Microphone toggle and live speech transcription into the prompt.
+    pub(crate) voice: crate::voice::VoiceState,
     /// What the running agent loop is doing right now (drives the spinner
     /// label). Set at loop start, narrowed by the event intake as harness
     /// events arrive, and re-derived at the NEXT loop start (loop end only
@@ -644,6 +647,9 @@ pub struct App {
     /// the matching release is swallowed (the button already fired on the
     /// press) so it can neither click nor blur the prompt.
     control_band_pressed: bool,
+    /// A left press that began on the prompt's microphone button: the matching
+    /// release is swallowed (the toggle already fired on the press).
+    voice_button_pressed: bool,
     /// Visual highlight: anchor (sx,sy) and focus (x,y) - stored without normalisation
     /// so the renderer can apply flow-based selection highlighting (top line from `start_x`
     /// to end, bottom line from start to `end_x`, middle lines fully highlighted).
@@ -946,6 +952,7 @@ impl App {
             #[cfg(feature = "embed")]
             show_rag: false,
             prompt_view: PromptView::new(),
+            voice: crate::voice::VoiceState::default(),
             sidebar: SessionsView::new(),
             native_history: native_history::NativeHistory::default(),
             file_explorer: None,
@@ -1066,6 +1073,7 @@ impl App {
             last_prompt_copy: None,
             scroll_pill_pressed: false,
             control_band_pressed: false,
+            voice_button_pressed: false,
             drag_selection: None,
             live_requested: false,
             last_frame_time: std::time::Instant::now(),
@@ -1265,6 +1273,7 @@ impl App {
             if let Some(finished) = self.speech.tick() {
                 self.on_speech_finished(finished);
             }
+            self.poll_voice_input();
             // Pane voices: reap finished players and surface synthesis
             // failures (a pane keeps its WAV locally, so success has
             // nothing to persist).
@@ -2008,9 +2017,13 @@ impl App {
         // skews every hit-test below the panes). A rehydrating pane counts
         // too - its replay streams through the same layout contract.
         let agent_spinner_active = self.agent_spinner_active();
-        let correction_spinner_active = self.prompt_correction_active && !agent_spinner_active;
+        let voice_spinner_active = self.voice.is_active() && !agent_spinner_active;
+        let correction_spinner_active = self.prompt_correction_active
+            && !agent_spinner_active
+            && !voice_spinner_active;
         let spinner_h = u16::from(
-            (agent_spinner_active || correction_spinner_active) && !self.question_dialog.visible,
+            (agent_spinner_active || voice_spinner_active || correction_spinner_active)
+                && !self.question_dialog.visible,
         );
         let prompt_area_y = footer_y.saturating_sub(prompt_h);
         // The spinner and the question dialog ride above the control band,

@@ -18,6 +18,7 @@ mod theme;
 mod transcript_export;
 mod ui;
 mod util;
+mod voice;
 mod wallpaper;
 // Application modules that live in the library now (moved out of the TUI);
 // aliased at the bin root so `crate::x` paths in the app keep resolving.

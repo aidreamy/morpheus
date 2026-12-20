@@ -272,12 +272,11 @@ fn sibling_path(exe: &Path, name: &str) -> PathBuf {
 /// fr, ...), so a hint that left the feature out would produce a daemon that
 /// fails on exactly those languages - the user's own.
 fn daemon_features(name: &str) -> &'static str {
-    if name != "tts" {
-        "onnx"
-    } else if cfg!(feature = "speak-phonemize") {
-        "speak,speak-phonemize"
-    } else {
-        "speak"
+    match name {
+        "tts" if cfg!(feature = "speak-phonemize") => "speak,speak-phonemize",
+        "tts" => "speak",
+        "stt" => "listen",
+        _ => "onnx",
     }
 }
 
@@ -385,6 +384,7 @@ mod tests {
     #[test]
     fn the_build_hint_names_the_feature_the_daemon_needs() {
         assert_eq!(daemon_features("decision"), "onnx");
+        assert_eq!(daemon_features("stt"), "listen");
         if cfg!(feature = "speak-phonemize") {
             assert_eq!(daemon_features("tts"), "speak,speak-phonemize");
         } else {
@@ -402,10 +402,7 @@ mod tests {
         let message = error.to_string();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(
-            message.contains(&format!(
-                "/tmp/build/target/debug/morpheus-ttsd{}",
-                std::env::consts::EXE_SUFFIX
-            )),
+            message.contains(&sibling_path(exe, "tts").display().to_string()),
             "{message}"
         );
         assert!(

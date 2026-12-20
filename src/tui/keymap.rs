@@ -22,6 +22,8 @@ pub enum Action {
     HistoryUp,
     HistoryDown,
     ToggleMode,
+    /// Toggle the microphone for live speech transcription (Alt+V).
+    ToggleVoiceInput,
     /// Cycle the active model's reasoning effort to the next level
     /// (Ctrl+R): walks the model's reasoning levels in display order and
     /// wraps back to the start - the same levels the reasoning sub-dialog
@@ -182,6 +184,13 @@ impl KeyMap {
                     KeyBinding {
                         key: Tab,
                         modifiers: KeyModifiers::NONE,
+                    },
+                ),
+                (
+                    Action::ToggleVoiceInput,
+                    KeyBinding {
+                        key: Char('v'),
+                        modifiers: KeyModifiers::ALT,
                     },
                 ),
                 (

@@ -593,6 +593,7 @@ impl App {
                 // flag swallow an unrelated future release.
                 self.scroll_pill_pressed = false;
                 self.control_band_pressed = false;
+                self.voice_button_pressed = false;
                 // Scroll-to-bottom pill: a press on the `↓` button jumps back
                 // to the latest content and re-engages the sticky auto-follow.
                 // Checked before any selection/prompt bookkeeping - the pill
@@ -658,6 +659,11 @@ impl App {
                     // Clicking back into the prompt hands keyboard control
                     // over from the right panel.
                     self.state.right_panel.panel_focus = None;
+                    if self.prompt_view.voice_button_at(x, y) {
+                        self.voice_button_pressed = true;
+                        self.toggle_voice_input();
+                        return Ok(true);
+                    }
                     // Preview `✗`: remove the clicked image instead of starting
                     // a text selection.
                     if self.prompt_view.remove_image_at(x, y, prompt_area) {
@@ -973,6 +979,12 @@ impl App {
                 // blur the prompt the press focused.
                 if self.control_band_pressed {
                     self.control_band_pressed = false;
+                    return Ok(true);
+                }
+                // Release of a microphone-button press: the toggle already
+                // ran on the press.
+                if self.voice_button_pressed {
+                    self.voice_button_pressed = false;
                     return Ok(true);
                 }
                 // Release of a scroll-to-bottom pill press: swallow it so the

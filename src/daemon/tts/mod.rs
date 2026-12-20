@@ -20,8 +20,6 @@ pub(crate) mod client;
 pub mod protocol;
 pub(crate) mod server;
 
-use std::time::Duration;
-
 pub use client::TtsClient;
 
 /// The binary entrypoint (`morpheus-ttsd`): bind the daemon's socket and serve
@@ -33,24 +31,22 @@ pub use client::TtsClient;
 pub fn run() -> i32 {
     let _ = crate::util::logger::try_init("ttsd");
 
-    // A live daemon HOLDS this flock for its lifetime, so contending here
-    // means one already owns the socket path; exit without touching it.
-    let _activation_lock = match crate::daemon::activation::acquire_activation_lock(protocol::NAME)
-    {
-        crate::daemon::activation::ActivationLock::Contended => return 0,
-        crate::daemon::activation::ActivationLock::Held(file) => file,
-    };
-
-    let path = crate::daemon::activation::socket_path(protocol::NAME);
-    std::fs::create_dir_all(path.parent().unwrap_or(&path)).ok();
-    let listener = match crate::daemon::ipc::bind(&path) {
-        Ok(listener) => listener,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return 0,
-        Err(e) => {
-            eprintln!("morpheus-ttsd: cannot bind {}: {e}", path.display());
+    // The shared bind holds the activation lock for the daemon's lifetime;
+    // `Ok(None)` means a live daemon already owns the socket path, so this
+    // spawner lost the race and exits without touching it.
+    let bound = match crate::daemon::server::bind(protocol::NAME, "morpheus-ttsd") {
+        Ok(Some(bound)) => bound,
+        Ok(None) => return 0,
+        Err(message) => {
+            eprintln!("{message}");
             return 1;
         }
     };
+    let crate::daemon::server::Bound {
+        listener,
+        path,
+        _lock,
+    } = bound;
 
     // The voice settings are read once at startup: they describe how the
     // model loads, and the client sends per-request voice/speed overrides.
@@ -64,14 +60,12 @@ pub fn run() -> i32 {
         model_dir: voice.model_dir,
     };
 
-    let idle_timeout = std::env::var("MORPHEUS_TTSD_IDLE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(server::DEFAULT_IDLE_TIMEOUT);
+    let idle_timeout = crate::daemon::server::idle_timeout("MORPHEUS_TTSD_IDLE_SECS");
 
     log::info!("tts daemon: serving at {}", path.display());
-    let server = std::sync::Arc::new(server::Server::new(settings));
+    let server = std::sync::Arc::new(crate::daemon::server::DaemonServer::new(
+        server::Server::new(settings),
+    ));
     server.serve(listener, idle_timeout);
 
     let _ = std::fs::remove_file(&path);

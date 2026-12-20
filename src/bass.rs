@@ -132,6 +132,52 @@ pub fn bass_envelope(samples: &[f32], sample_rate: u32, fps: u32, bars: usize) -
     BassEnvelope { fps, bars, values }
 }
 
+/// Live band levels for a short audio window: RMS of each log-spaced low
+/// band, scaled to roughly `0.0..=1.0` with a fixed gain. No peak
+/// normalization - silence stays at the floor and loud speech fills the bars.
+#[must_use]
+pub fn band_levels(samples: &[f32], sample_rate: u32, bars: usize) -> Vec<f32> {
+    if samples.is_empty() || sample_rate == 0 || bars == 0 {
+        return vec![0.0; bars];
+    }
+    let sample_rate = sample_rate as f32;
+    let mut alphas = Vec::with_capacity(bars);
+    for bar in 0..bars {
+        let t = if bars == 1 {
+            0.0
+        } else {
+            bar as f32 / (bars - 1) as f32
+        };
+        let cutoff = MIN_CUTOFF_HZ * (MAX_CUTOFF_HZ / MIN_CUTOFF_HZ).powf(t);
+        let dt = 1.0 / sample_rate;
+        let rc = 1.0 / (std::f32::consts::TAU * cutoff);
+        alphas.push(dt / (rc + dt));
+    }
+
+    let mut states = vec![0.0f32; bars];
+    let mut sum_sq = vec![0.0f32; bars];
+    let count = samples.len() as f32;
+    for &sample in samples {
+        for (state, alpha) in states.iter_mut().zip(&alphas) {
+            *state += alpha * (sample - *state);
+        }
+        for (bar, state) in states.iter().enumerate() {
+            let band = if bar == 0 {
+                *state
+            } else {
+                *state - states[bar - 1]
+            };
+            sum_sq[bar] += band * band;
+        }
+    }
+    sum_sq
+        .into_iter()
+        .map(|sum| ((sum / count).sqrt() * LIVE_GAIN).clamp(0.0, 1.0))
+        .collect()
+}
+
+const LIVE_GAIN: f32 = 24.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;

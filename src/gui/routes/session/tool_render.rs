@@ -1,8 +1,10 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Div, HighlightStyle, Hsla, Pixels, SharedString, TimedTransformation,
-    Transformation, div, prelude::*, px, svg,
+    AnyElement, App, Bounds, DispatchPhase, Div, DivFrameState, Element, ElementId,
+    GlobalElementId, HighlightStyle, Hitbox, Hsla, InspectorElementId, LayoutId, Pixels,
+    ScrollEvent, ScrollHandle, SharedString, Stateful, TimedTransformation, Transformation, Window,
+    div, point, prelude::*, px, svg,
 };
 use morpheus::types::{Message, MessageRole, Part, ToolPart, ToolStatus, now_ms};
 use serde_json::Value;
@@ -387,29 +389,171 @@ pub(super) fn diff_block(theme: &Theme, text: SharedString) -> Div {
 }
 
 fn code_panel(theme: &Theme, id: &'static str, height: Pixels, text: Text) -> Div {
-    div().child(
-        body_panel(theme, id, height)
+    let theme = *theme;
+    div().child(BodyPanel::new(id, theme, height, move |panel| {
+        panel
             .overflow_x_scroll()
             .font_family(markdown::CODE_FONT)
             .whitespace_nowrap()
             .text_color(theme.markdown.code_block)
-            .child(text),
-    )
+            .child(text)
+    }))
 }
 
 fn markdown_block(theme: &Theme, id: &'static str, text: &str) -> Div {
-    div().child(body_panel(theme, id, OUTPUT_HEIGHT).child(markdown::render(theme, text)))
+    let body = markdown::render(theme, text);
+    div().child(BodyPanel::new(id, *theme, OUTPUT_HEIGHT, move |panel| {
+        panel.child(body)
+    }))
 }
 
-fn body_panel(theme: &Theme, id: &'static str, height: Pixels) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .min_w_0()
-        .max_h(height)
-        .overflow_y_scroll()
-        .p(px(7.))
-        .rounded(px(5.))
-        .bg(theme.canvas)
+/// A tool body that scrolls on its own and stops a wheel event while it can
+/// still scroll.
+///
+/// The chat's row list scrolls on every wheel event that reaches it, and a
+/// plain scrollable div does not stop the event. Without this element, a wheel
+/// inside a tool card also moved the chat. It lets the event through at its
+/// edges, so the chat scrolls on once the body cannot.
+struct BodyPanel<F> {
+    id: ElementId,
+    theme: Theme,
+    height: Pixels,
+    build: Option<F>,
+}
+
+impl<F> BodyPanel<F>
+where
+    F: FnOnce(Stateful<Div>) -> Stateful<Div> + 'static,
+{
+    fn new(id: impl Into<ElementId>, theme: Theme, height: Pixels, build: F) -> Self {
+        Self {
+            id: id.into(),
+            theme,
+            height,
+            build: Some(build),
+        }
+    }
+}
+
+struct BodyFrame {
+    inner: Stateful<Div>,
+    frame: DivFrameState,
+    scroll: ScrollHandle,
+}
+
+impl<F> Element for BodyPanel<F>
+where
+    F: FnOnce(Stateful<Div>) -> Stateful<Div> + 'static,
+{
+    type RequestLayoutState = BodyFrame;
+    type PrepaintState = Option<Hitbox>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let global_id = global_id.expect("a body panel needs an element id");
+        let scroll = window.with_element_state(global_id, |state: Option<ScrollHandle>, _| {
+            let scroll = state.unwrap_or_default();
+            (scroll.clone(), scroll)
+        });
+        let build = self.build.take().expect("a body panel is built once");
+        let mut inner = build(
+            div()
+                .id(self.id.clone())
+                .min_w_0()
+                .max_h(self.height)
+                .overflow_y_scroll()
+                .p(px(7.))
+                .rounded(px(5.))
+                .bg(self.theme.canvas),
+        )
+        .track_scroll(&scroll);
+        let (layout_id, frame) = inner.request_layout(Some(global_id), inspector_id, window, cx);
+        (
+            layout_id,
+            BodyFrame {
+                inner,
+                frame,
+                scroll,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Hitbox> {
+        state.inner.prepaint(
+            global_id,
+            inspector_id,
+            bounds,
+            &mut state.frame,
+            window,
+            cx,
+        )
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        hitbox: &mut Option<Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        state.inner.paint(
+            global_id,
+            inspector_id,
+            bounds,
+            &mut state.frame,
+            hitbox,
+            window,
+            cx,
+        );
+        // Registered after the body's own scroll listener so it runs first in
+        // the bubble phase and can stop the event before the chat's list.
+        let Some(hitbox) = hitbox.clone() else {
+            return;
+        };
+        let scroll = state.scroll.clone();
+        let view = window.current_view();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
+                return;
+            }
+            let delta = event.delta.pixel_delta(window.line_height());
+            let offset = scroll.offset();
+            let max = scroll.max_offset();
+            let next = point(
+                (offset.x + delta.x).clamp(-max.x, px(0.)),
+                (offset.y + delta.y).clamp(-max.y, px(0.)),
+            );
+            if next != offset {
+                scroll.set_offset(next);
+                cx.notify(view);
+                cx.stop_propagation();
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -529,6 +673,118 @@ mod tests {
                 ));
                 cx.update(|cx| cx.quit());
             }).detach();
+        });
+        if let Err(error) = outcome
+            .borrow_mut()
+            .take()
+            .expect("graphical test did not run")
+        {
+            panic::resume_unwind(error);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a graphical display"]
+    fn wheel_inside_a_tool_panel_scrolls_the_panel_before_the_chat() {
+        use std::{cell::RefCell, panic, rc::Rc};
+
+        use gpui::{
+            AnyWindowHandle, Bounds, InputEvent, ScrollDelta, ScrollEvent, ScrollHandle,
+            WindowBounds, WindowOptions, point, size,
+        };
+
+        struct Fixture {
+            outer: ScrollHandle,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let theme = crate::theme::morpheus();
+                div()
+                    .size_full()
+                    .id("chat")
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(div().w_full().h(px(100.)))
+                    .child(BodyPanel::new(
+                        "test-panel",
+                        theme,
+                        px(200.),
+                        move |panel| {
+                            panel.child(Text::new(&theme, "panel-body", "line\n".repeat(200)))
+                        },
+                    ))
+                    .child(div().w_full().h(px(500.)))
+            }
+        }
+
+        let outcome = Rc::new(RefCell::new(None));
+        let graphical_outcome = outcome.clone();
+        gpui_platform::application().run(move |cx| {
+            let window = cx.open_window(
+                WindowOptions {
+                    focus: false,
+                    show: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(800.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|_| Fixture {
+                        outer: ScrollHandle::new(),
+                    })
+                },
+            );
+            cx.spawn(async move |cx| {
+                let window = window.await.unwrap();
+                *graphical_outcome.borrow_mut() =
+                    Some(panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                        AnyWindowHandle::from(window)
+                            .update(cx, |view, window, cx| {
+                                let fixture = view.downcast::<Fixture>().ok().unwrap();
+                                let wheel = |delta, window: &mut Window, cx: &mut App| {
+                                    window.dispatch_event(
+                                        ScrollEvent {
+                                            position: point(px(400.), px(50.)),
+                                            delta: ScrollDelta::Pixels(point(px(0.), delta)),
+                                            ..Default::default()
+                                        }
+                                        .to_platform_input(),
+                                        cx,
+                                    );
+                                    window.draw(cx).clear(cx);
+                                };
+                                window.draw(cx).clear(cx);
+                                for _ in 0..40 {
+                                    wheel(-px(180.), window, cx);
+                                }
+                                let bottom = fixture.read(cx).outer.offset().y;
+                                assert!(
+                                    bottom < px(0.),
+                                    "the chat must scroll on once the panel is at its bottom: {bottom}"
+                                );
+
+                                // The panel is at its bottom edge. Wheeling up must
+                                // move the panel, not the chat behind it.
+                                wheel(px(180.), window, cx);
+                                assert_eq!(fixture.read(cx).outer.offset().y, bottom);
+
+                                for _ in 0..40 {
+                                    wheel(px(180.), window, cx);
+                                }
+                                assert!(
+                                    fixture.read(cx).outer.offset().y > bottom,
+                                    "the chat must scroll up once the panel is at its top"
+                                );
+                            })
+                            .unwrap();
+                    })));
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         });
         if let Err(error) = outcome
             .borrow_mut()

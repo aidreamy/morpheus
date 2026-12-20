@@ -682,6 +682,7 @@ mod tests {
                 22,
                 "child",
                 Delta::Fork {
+                    workspace: None,
                     parent: Reference::head("root", 5),
                     metadata: metadata("child"),
                 },

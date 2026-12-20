@@ -1,16 +1,15 @@
 //! Shared helpers for resetting an external primary chat context after a
 //! history action (Revert, Fork, or `/undo`).
 //!
-//! ACP and native harnesses cannot truncate their own provider context. The
-//! honest equivalent is to abandon the provider session and prime a fresh one
-//! with a bounded summary of the kept transcript - the same contract the
-//! `/agents` panes already use.
+//! A fresh provider session can be primed with a bounded summary of the kept
+//! transcript, as in the external panes. Native forks can preserve the
+//! provider's own context when its transcript matches the selected prefix.
 
 use std::path::Path;
 
 use crate::types::{Message, MessageRole, Part, Session};
 
-use super::execution::PrimaryHarness;
+use super::execution::{AgentTransport, NativeFork, PrimaryHarness};
 
 const MAX_ENTRIES: usize = 12;
 const MAX_LINE: usize = 200;
@@ -58,6 +57,41 @@ fn conversation_line(message: &Message) -> Option<String> {
         return Some(format!("{cut}…"));
     }
     Some(line)
+}
+
+/// Prepare a native fork only when every retained prompt can be matched
+/// against the provider's transcript.
+pub(super) fn native_fork_for(parent: &Session, workspace: &Path) -> Option<NativeFork> {
+    let PrimaryHarness::External {
+        transport: AgentTransport::Native,
+        ..
+    } = &parent.execution.primary_harness
+    else {
+        return None;
+    };
+    let parent_session_id = parent.execution.primary_binding(workspace)?;
+    let kept_prompts = parent
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .map(|message| {
+            let mut text = Vec::new();
+            for part in &message.parts {
+                match part {
+                    Part::Text(part) if !part.synthetic => text.push(part.text.as_str()),
+                    Part::Text(_) => {}
+                    _ => return None,
+                }
+            }
+            let text = text.join(" ");
+            (!text.trim().is_empty()).then_some(text)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!kept_prompts.is_empty()).then(|| NativeFork {
+        parent_session_id: parent_session_id.to_owned(),
+        workspace: workspace.to_path_buf(),
+        kept_prompts,
+    })
 }
 
 /// The one-shot handoff block prepended to the next external prompt after the

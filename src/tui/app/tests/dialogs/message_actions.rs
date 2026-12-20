@@ -218,13 +218,26 @@ async fn external_primary_fork_replays_without_parent_bindings() {
     assert_eq!(fork.execution.primary_binding(&workspace), None);
     assert!(!fork.execution.is_pane_manager("parent-manager"));
     assert!(fork.agents_panes.is_none());
-    let mut fork = fork.clone();
+    let mut fork = app.session_store.load_session(&fork.id).unwrap();
     let rewind = fork
         .execution
         .take_primary_rewind(&harness)
         .expect("the forked external provider starts from the prefix summary");
-    assert!(rewind.contains("user: hello world"), "{rewind}");
-    assert!(rewind.contains("user: second"), "{rewind}");
+    assert!(
+        rewind.summary.contains("user: hello world"),
+        "{}",
+        rewind.summary
+    );
+    assert!(
+        rewind.summary.contains("user: second"),
+        "{}",
+        rewind.summary
+    );
+    let native = rewind
+        .fork
+        .expect("a native OpenCode fork is attempted before the summary fallback");
+    assert_eq!(native.parent_session_id, "parent-context");
+    assert_eq!(native.kept_prompts, ["hello world", "second"]);
     let parent = app.session_store.load_session("t").unwrap();
     assert_eq!(
         parent.execution.primary_binding(&workspace),
@@ -253,7 +266,8 @@ async fn external_primary_revert_truncates_and_resets_provider_context() {
     session
         .execution
         .bind_external(harness.clone(), workspace.clone(), "old-context".into());
-    app.session_store.save_session(app.state.current_session().unwrap());
+    app.session_store
+        .save_session(app.state.current_session().unwrap());
 
     app.run_message_action(0, "u2");
 
@@ -267,9 +281,18 @@ async fn external_primary_revert_truncates_and_resets_provider_context() {
         .execution
         .take_primary_rewind(&harness)
         .expect("the kept prefix primes the fresh provider session");
-    assert!(rewind.contains("user: hello world"), "{rewind}");
-    assert!(rewind.contains("reply: reply"), "{rewind}");
-    assert!(!rewind.contains("second"), "{rewind}");
+    assert!(
+        rewind.summary.contains("user: hello world"),
+        "{}",
+        rewind.summary
+    );
+    assert!(
+        rewind.summary.contains("reply: reply"),
+        "{}",
+        rewind.summary
+    );
+    assert!(!rewind.summary.contains("second"), "{}", rewind.summary);
+    assert!(rewind.fork.is_none(), "revert uses the summary fallback");
 }
 
 #[tokio::test]

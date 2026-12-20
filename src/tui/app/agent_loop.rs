@@ -50,10 +50,6 @@ impl PrimaryExternalConnection {
 /// edit or delete a message that sits ahead of the effective send order.
 pub(super) use morpheus::harness::queued_input::QUEUED_ACTIONS_GRACE as QUEUE_ACTIONS_GRACE;
 
-/// Unique `call_id` suffix for Command-mode executions: one per dispatch, so
-/// the hidden call/result pairs never collide in `update_ctx_ids` grouping or
-/// any future call-id-uniqueness assumption (masking, chain-hiding).
-
 /// One tokio runtime for the whole process, shared by the agent loop, the
 /// Command-mode executor and background device sign-ins (gateway
 /// recommendation): the LSP singleton's ingestion/auto-discovery tasks and
@@ -244,17 +240,10 @@ impl App {
         let Some(session) = self.state.current_session_mut() else {
             return;
         };
-        // A reverted/forked/rolled-back external chat opens a fresh provider
-        // session: carry the kept transcript summary on this prompt once.
+        // A reverted/forked/rolled-back external chat opens fresh provider
+        // context. The next turn tries the provider's native fork first and
+        // carries the kept transcript summary only when that is unavailable.
         let rewind = session.execution.take_primary_rewind(&harness);
-        let prompt_text = match rewind.as_deref() {
-            Some(summary) => format!(
-                "{}{}",
-                morpheus::session::rewind::rewind_prompt_block(summary),
-                input
-            ),
-            None => input.clone(),
-        };
         let mut parts = vec![Part::Text(TextPart {
             text: input.clone(),
             synthetic: false,
@@ -300,10 +289,11 @@ impl App {
             let outcome = live
                 .run(
                     ExternalPrompt {
-                        text: prompt_text,
+                        text: input,
                         images,
                         picks,
                         mode,
+                        rewind,
                     },
                     approvals,
                     stop,

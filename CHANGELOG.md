@@ -10,9 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Revert, Fork and `/undo` work on the primary chat when `/harness` selects
-  an external agent. They truncate the local transcript and start a fresh
-  provider session primed with the kept history when the harness cannot
-  truncate its own context.
+  an external agent. Fork uses the native OpenCode or Kilo server when it
+  advertises the operation and the copied history matches the selected
+  prefix. Revert, `/undo`, and forks that cannot use this path start a fresh
+  provider session with a summary of the kept history.
 
 ### Added
 

@@ -60,10 +60,32 @@ pub fn scope_worker_label(agent: &str, label: &str, cwd: &Path, owner: Option<&s
     }
 }
 
+/// Native fork request carried with a rewind handoff. The provider session
+/// named by `parent_session_id` still holds the full history; the next turn
+/// tries to fork it at the branch point and falls back to the summary when
+/// the provider does not advertise the operation or cannot verify the point.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NativeFork {
+    pub parent_session_id: String,
+    pub workspace: PathBuf,
+    pub kept_prompts: Vec<String>,
+}
+
+/// What the next external turn must do after a history action: always carry
+/// the bounded summary as the guaranteed fallback, and optionally try a
+/// native fork first.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PrimaryRewind {
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<NativeFork>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct ExternalRewind {
     harness: PrimaryHarness,
-    summary: String,
+    #[serde(flatten)]
+    rewind: PrimaryRewind,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -237,22 +259,30 @@ impl SessionExecution {
             return false;
         }
         let before = self.external_bindings.len();
-        self.external_bindings.retain(|binding| {
-            !(binding.harness == harness && binding.workspace == workspace)
-        });
+        self.external_bindings
+            .retain(|binding| !(binding.harness == harness && binding.workspace == workspace));
         self.external_bindings.len() != before
     }
 
     /// Schedule the one-shot handoff block for the next fresh external
     /// session. `None` or an empty summary clears any pending handoff.
     pub fn set_primary_rewind(&mut self, summary: Option<String>) {
-        self.external_rewind = match (&self.primary_harness, summary) {
-            (PrimaryHarness::External { .. }, Some(summary))
-                if !summary.trim().is_empty() =>
+        self.set_primary_rewind_with(summary.map(|summary| PrimaryRewind {
+            summary,
+            fork: None,
+        }));
+    }
+
+    /// Schedule a handoff that may also try a native provider fork before
+    /// using the summary fallback.
+    pub fn set_primary_rewind_with(&mut self, rewind: Option<PrimaryRewind>) {
+        self.external_rewind = match (&self.primary_harness, rewind) {
+            (PrimaryHarness::External { .. }, Some(rewind))
+                if !rewind.summary.trim().is_empty() =>
             {
                 Some(ExternalRewind {
                     harness: self.primary_harness.clone(),
-                    summary,
+                    rewind,
                 })
             }
             _ => None,
@@ -260,13 +290,13 @@ impl SessionExecution {
     }
 
     /// Consume the pending handoff for `harness`, if one was scheduled for it.
-    pub fn take_primary_rewind(&mut self, harness: &PrimaryHarness) -> Option<String> {
+    pub fn take_primary_rewind(&mut self, harness: &PrimaryHarness) -> Option<PrimaryRewind> {
         if self
             .external_rewind
             .as_ref()
             .is_some_and(|rewind| &rewind.harness == harness)
         {
-            return self.external_rewind.take().map(|rewind| rewind.summary);
+            return self.external_rewind.take().map(|pending| pending.rewind);
         }
         None
     }
@@ -572,9 +602,31 @@ mod tests {
         assert_eq!(state.take_primary_rewind(&native), None);
         assert_eq!(
             state.take_primary_rewind(&acp),
-            Some("user: keep me".into())
+            Some(PrimaryRewind {
+                summary: "user: keep me".into(),
+                fork: None,
+            })
         );
         assert_eq!(state.take_primary_rewind(&acp), None);
+
+        state.set_primary_rewind_with(Some(PrimaryRewind {
+            summary: "user: keep me".into(),
+            fork: Some(NativeFork {
+                parent_session_id: "ses_parent".into(),
+                workspace: workspace.to_path_buf(),
+                kept_prompts: vec!["keep me".into()],
+            }),
+        }));
+        assert_eq!(
+            state
+                .take_primary_rewind(&acp)
+                .and_then(|rewind| rewind.fork),
+            Some(NativeFork {
+                parent_session_id: "ses_parent".into(),
+                workspace: workspace.to_path_buf(),
+                kept_prompts: vec!["keep me".into()],
+            })
+        );
 
         state.set_primary_rewind(Some("   ".into()));
         assert_eq!(state.take_primary_rewind(&acp), None);

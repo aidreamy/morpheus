@@ -1105,10 +1105,9 @@ mod cwd_preparation_tests {
     use std::path::PathBuf;
 
     /// An EXISTING directory canonicalizes: a RELATIVE spelling resolves
-    /// against the process cwd, and a symlinked root resolves to its target
-    /// - the harness receives the resolved absolute path, never the user's
-    /// typed shorthand (the `.`-in-place `morpheus` shape). Built under the
-    /// process cwd so the relative branch is genuinely exercised.
+    /// against the process cwd, and a symlinked root resolves to its target.
+    /// The test uses a relative spelling so the resolution runs against the
+    /// process cwd.
     #[test]
     fn existing_directory_resolves_to_absolute_and_directory() {
         let base = std::env::current_dir().expect("cwd");
@@ -1166,9 +1165,8 @@ mod cwd_preparation_tests {
         assert_eq!(prepared, ghost, "strict must pass the ghost path through");
     }
 
-    /// An existing FILE (not a directory) is also unusable as a session cwd
-    /// - the harnesses check `is_dir` - so the LENIENT pass takes the home
-    /// fallback too.
+    /// A session cwd must pass `is_dir`, so a file takes the home fallback
+    /// in lenient mode.
     #[test]
     fn existing_file_takes_the_fallback() {
         let file = tempfile::NamedTempFile::new().expect("tempfile");
@@ -1667,6 +1665,31 @@ impl SessionHandle {
         match &self.backend {
             SessionBackend::Acp(_) => Ok(None),
             SessionBackend::OpenCode(session) => session.modes(stop).await,
+        }
+    }
+
+    /// Fork a provider session after the kept prompts and switch this handle to the new
+    /// session. Only transports that can verify the exact fork point support
+    /// this. The ACP SDK in use has no fork cut point, so it returns an error and
+    /// the caller uses its summary fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a readable reason when the provider does not advertise the
+    /// operation, the transcript does not align, or the forked session cannot
+    /// be confirmed.
+    pub async fn fork_from(
+        &self,
+        parent_session_id: &str,
+        kept_prompts: &[String],
+    ) -> Result<String, String> {
+        match &self.backend {
+            SessionBackend::Acp(_) => {
+                Err("the current ACP transport cannot specify a fork point".to_string())
+            }
+            SessionBackend::OpenCode(session) => {
+                session.fork_from(parent_session_id, kept_prompts).await
+            }
         }
     }
 

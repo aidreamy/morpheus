@@ -139,6 +139,8 @@ pub(crate) enum Delta {
     Fork {
         parent: Reference,
         metadata: BranchMetadata,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<std::path::PathBuf>,
     },
     Tombstone,
 }
@@ -817,7 +819,11 @@ impl HistoryProjection {
                 }
                 BranchProjection::from_metadata(metadata.clone(), event.event_id)
             }
-            Delta::Fork { parent, metadata } => {
+            Delta::Fork {
+                parent,
+                metadata,
+                workspace,
+            } => {
                 if self.branches.contains_key(&event.branch_id) {
                     return Err(ReplayError::DuplicateBranch(event.branch_id.clone()));
                 }
@@ -829,13 +835,17 @@ impl HistoryProjection {
                 branch.session.provider = metadata.provider.clone();
                 branch.session.model = metadata.model.clone();
                 branch.session.reasoning = metadata.reasoning.clone();
+                let fork = workspace.as_deref().and_then(|workspace| {
+                    super::rewind::native_fork_for(&branch.session, workspace)
+                });
                 branch.session.execution.reset_for_fork();
                 if branch.session.execution.primary_harness
                     != super::execution::PrimaryHarness::Morpheus
                 {
-                    let summary =
-                        super::rewind::conversation_summary(&branch.session.messages);
-                    branch.session.execution.set_primary_rewind(Some(summary));
+                    let summary = super::rewind::conversation_summary(&branch.session.messages);
+                    branch.session.execution.set_primary_rewind_with(Some(
+                        super::execution::PrimaryRewind { summary, fork },
+                    ));
                 }
                 branch.session.agents_panes = None;
                 branch.session.agents_mode_open = false;
@@ -1612,6 +1622,7 @@ mod tests {
                 6,
                 "fork",
                 Delta::Fork {
+                    workspace: None,
                     parent: Reference {
                         branch_id: "root".into(),
                         event_id: 4,
@@ -1737,6 +1748,7 @@ mod tests {
                 2,
                 "fork",
                 Delta::Fork {
+                    workspace: None,
                     parent: Reference {
                         branch_id: "root".into(),
                         event_id: 0,
@@ -1889,6 +1901,7 @@ not-json"#;
                 2,
                 "fork",
                 Delta::Fork {
+                    workspace: None,
                     parent: Reference::head("root", 99),
                     metadata: metadata("fork"),
                 },

@@ -117,8 +117,10 @@ reopening the session. A task still awaiting a report at exit shows as
 interrupted when reopened.
 Use `/models` once the external harness advertises model choices. Use the
 harness's own controls for compaction. Revert, Fork and `/undo` work from the
-local transcript; when the external harness cannot truncate its own context,
-the next turn opens a fresh provider session with the kept history.
+local transcript. With the native OpenCode or Kilo transport, Fork first
+tries to copy the kept conversation into a new provider session. The next
+turn starts with a summary of the kept history if that copy cannot be
+verified. Revert, `/undo`, and forks over ACP use the summary handoff.
 
 Morpheus keeps a separate provider session for each harness, transport, and
 workspace. When the previously saved provider session is unavailable, Morpheus

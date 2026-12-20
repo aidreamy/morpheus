@@ -124,7 +124,9 @@ impl App {
                     != morpheus::session::execution::PrimaryHarness::Morpheus)
                     .then(|| {
                         (
-                            morpheus::session::rewind::conversation_summary(&session.messages[..idx]),
+                            morpheus::session::rewind::conversation_summary(
+                                &session.messages[..idx],
+                            ),
                             self.state.main_agent_cwd(),
                         )
                     });
@@ -201,6 +203,7 @@ impl App {
                     return;
                 }
                 let parent_id = session.id.clone();
+                let workspace = self.state.main_agent_cwd();
                 let mut forked = session.clone();
                 forked.messages.truncate(idx + 1);
                 // Entry funnel: claim the fork's id (unique + exclusively
@@ -233,10 +236,12 @@ impl App {
                 // since the last harness context snapshot before selecting a
                 // prefix from it.
                 self.session_store.save_session(session);
-                if !self
-                    .session_store
-                    .fork_session(&parent_id, message_id, &forked)
-                {
+                if !self.session_store.fork_session_with_workspace(
+                    &parent_id,
+                    message_id,
+                    &forked,
+                    Some(workspace),
+                ) {
                     // The claim above is THIS process's lock: on a failed
                     // fork it must be released, or the id stays claimed by
                     // us until death (a leak - nothing was created).

@@ -66,6 +66,7 @@ pub(crate) async fn inventory(
     server.ensure_ready().await?;
     Ok(snapshot::inventory(server.http(), model).await)
 }
+mod fork;
 mod turn;
 
 use std::path::PathBuf;

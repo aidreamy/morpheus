@@ -343,8 +343,10 @@ the harness and assignments when reopened. An external Manager can look
 up saved reports by receipt.
 Use `/models` once the external harness advertises model choices. Use the
 harness's own controls for compaction. Revert, Fork and `/undo` work from the
-local transcript; when the external harness cannot truncate its own context,
-the next turn opens a fresh provider session with the kept history.
+local transcript. With the native OpenCode or Kilo transport, Fork first
+tries to copy the kept conversation into a new provider session. The next
+turn starts with a summary of the kept history if that copy cannot be
+verified. Revert, `/undo`, and forks over ACP use the summary handoff.
 
 When a saved provider session is unavailable, the chat opens a fresh context
 and asks you to resend the prompt. Finish active turns and queued prompts

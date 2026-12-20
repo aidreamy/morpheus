@@ -71,6 +71,28 @@ impl Session {
         &self.cwd
     }
 
+    /// Fork `parent_session_id` after the kept prompts and make the new session the one
+    /// this handle resumes. The parent session is left untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns the server or capability error; the caller falls back to the
+    /// summary handoff.
+    pub async fn fork_from(
+        &self,
+        parent_session_id: &str,
+        kept_prompts: &[String],
+    ) -> Result<String, String> {
+        self.server.ensure_ready().await?;
+        let forked =
+            super::fork::fork_session(self.server.http(), parent_session_id, kept_prompts).await?;
+        *self
+            .session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(forked.clone());
+        Ok(forked)
+    }
+
     /// Whether the server child is still running and the handle is open.
     #[must_use]
     pub fn is_alive(&self) -> bool {

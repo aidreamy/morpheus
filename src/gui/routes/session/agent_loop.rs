@@ -166,7 +166,15 @@ impl Chat {
     fn prepare_external(
         &mut self,
         mode: Mode,
-    ) -> Result<(ExternalPrimary, PrimaryHarness, std::path::PathBuf, Option<String>), String> {
+    ) -> Result<
+        (
+            ExternalPrimary,
+            PrimaryHarness,
+            std::path::PathBuf,
+            Option<morpheus::session::execution::PrimaryRewind>,
+        ),
+        String,
+    > {
         use morpheus::harness::agent_coworkers::PRIMARY_MANAGER_ID;
         use morpheus::mcp_server::ManagerEndpoint;
 
@@ -325,14 +333,6 @@ impl Chat {
                         let TurnInput::Composer { text, images, .. } = input else {
                             return;
                         };
-                        let text = match rewind.as_deref() {
-                            Some(summary) => format!(
-                                "{}{}",
-                                morpheus::session::rewind::rewind_prompt_block(summary),
-                                text
-                            ),
-                            None => text,
-                        };
                         let outcome = connection
                             .run(
                                 ExternalPrompt {
@@ -340,6 +340,7 @@ impl Chat {
                                     images,
                                     picks: external_picks,
                                     mode: selected_mode,
+                                    rewind,
                                 },
                                 perm_rx,
                                 stop,

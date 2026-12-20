@@ -404,6 +404,7 @@ impl Chat {
             return Err("The message is unavailable while the session is working.");
         }
         let store = self.session_store.as_ref().ok_or("No open session.")?;
+        let workspace = std::path::PathBuf::from(&self.config.cwd);
         let branch_store = SessionStore::new();
         let (id, created_at) = branch_store
             .claim_fresh_session_id()
@@ -418,7 +419,7 @@ impl Chat {
         branch.agents_mode_open = false;
         branch.agents_hidden.clear();
         store.save_session(&self.session);
-        if !store.fork_session(&self.session.id, message, &branch) {
+        if !store.fork_session_with_workspace(&self.session.id, message, &branch, Some(workspace)) {
             return Err("Could not fork this message.");
         }
         let (session, context) = branch_store

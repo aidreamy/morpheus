@@ -27,7 +27,7 @@ const NO_OUTPUT: &str = "(no output was produced)";
 /// spinner running in the transcript forever.
 const UNREPORTED_RESULT: &str = "The harness ended the turn before it reported this tool's result.";
 
-use super::execution::{AgentTransport, PrimaryHarness};
+use super::execution::{AgentTransport, NativeFork, PrimaryHarness, PrimaryRewind};
 
 pub fn harness_catalog() -> Vec<(PrimaryHarness, String)> {
     let mut catalog = vec![(PrimaryHarness::Morpheus, "Morpheus".into())];
@@ -77,6 +77,7 @@ pub struct ExternalPrompt {
     pub images: Vec<ImageBlock>,
     pub picks: Vec<(String, String)>,
     pub mode: Mode,
+    pub rewind: Option<PrimaryRewind>,
 }
 
 impl ExternalMetadata {
@@ -119,6 +120,29 @@ impl ExternalPrimary {
         })
     }
 
+    async fn apply_fork(&self, fork: &NativeFork) -> Option<String> {
+        if !self.handle.matches_cwd(&fork.workspace) {
+            return None;
+        }
+        match self
+            .handle
+            .fork_from(&fork.parent_session_id, &fork.kept_prompts)
+            .await
+        {
+            Ok(session_id) => {
+                *self
+                    .expected_session
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(session_id.clone());
+                Some(session_id)
+            }
+            Err(error) => {
+                log::debug!("native fork unavailable, using summary fallback: {error}");
+                None
+            }
+        }
+    }
+
     pub fn is_alive(&self) -> bool {
         self.handle.is_alive()
     }
@@ -142,10 +166,11 @@ impl ExternalPrimary {
         events: mpsc::UnboundedSender<HarnessEvent>,
     ) -> TurnOutcome {
         let ExternalPrompt {
-            text,
+            mut text,
             images,
             picks,
             mode,
+            rewind,
         } = prompt;
         let images = match images
             .into_iter()
@@ -162,6 +187,15 @@ impl ExternalPrimary {
                 };
             }
         };
+        let mut forked_session = None;
+        if let Some(rewind) = rewind {
+            if let Some(fork) = rewind.fork {
+                forked_session = self.apply_fork(&fork).await;
+            }
+            if forked_session.is_none() {
+                text.insert_str(0, &super::rewind::rewind_prompt_block(&rewind.summary));
+            }
+        }
         let (chunks, mut updates) = mpsc::unbounded_channel();
         let (permission, permission_rx) = mpsc::unbounded_channel();
         let expected_session = self
@@ -184,7 +218,7 @@ impl ExternalPrimary {
         tokio::pin!(turn);
         let mut external_turn = ExternalTurn::default();
         let _ = events.send(HarnessEvent::BeginAssistant);
-        let outcome = loop {
+        let mut outcome = loop {
             tokio::select! {
                 update = updates.recv() => match update {
                     Some(update) => {
@@ -201,6 +235,9 @@ impl ExternalPrimary {
                 result = &mut turn => break result,
             }
         };
+        if outcome.session_id.is_none() {
+            outcome.session_id = forked_session;
+        }
         while let Ok(update) = updates.try_recv() {
             if !matches!(update, SubagentEvent::PermissionRequest { .. })
                 && let Some(update) = external_turn.translate(update, &events)
@@ -483,6 +520,29 @@ fn tool_output(content: ToolOutputBlock, raw_output: Option<serde_json::Value>) 
     }
 }
 
+fn permission_answer(
+    answer: Option<PermissionAction>,
+    options: &[AgentPermissionOption],
+) -> PanePermissionAnswer {
+    let kind = match answer {
+        Some(PermissionAction::Allow) => "allow_always",
+        Some(PermissionAction::AllowOnce) => "allow_once",
+        Some(PermissionAction::Deny) => "reject_once",
+        None => return PanePermissionAnswer::Cancel,
+    };
+    options
+        .iter()
+        .find(|option| option.kind == kind)
+        .or_else(|| {
+            (kind == "allow_always")
+                .then(|| options.iter().find(|option| option.kind == "allow_once"))
+                .flatten()
+        })
+        .map_or(PanePermissionAnswer::Cancel, |option| {
+            PanePermissionAnswer::Selected(option.id.clone())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,27 +731,4 @@ mod tests {
         turn.finish(&mpsc::unbounded_channel().0);
         assert!(turn.pending_permission.is_none());
     }
-}
-
-fn permission_answer(
-    answer: Option<PermissionAction>,
-    options: &[AgentPermissionOption],
-) -> PanePermissionAnswer {
-    let kind = match answer {
-        Some(PermissionAction::Allow) => "allow_always",
-        Some(PermissionAction::AllowOnce) => "allow_once",
-        Some(PermissionAction::Deny) => "reject_once",
-        None => return PanePermissionAnswer::Cancel,
-    };
-    options
-        .iter()
-        .find(|option| option.kind == kind)
-        .or_else(|| {
-            (kind == "allow_always")
-                .then(|| options.iter().find(|option| option.kind == "allow_once"))
-                .flatten()
-        })
-        .map_or(PanePermissionAnswer::Cancel, |option| {
-            PanePermissionAnswer::Selected(option.id.clone())
-        })
 }

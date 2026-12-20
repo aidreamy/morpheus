@@ -111,6 +111,7 @@ enum StoreJob {
         parent_id: String,
         message_id: String,
         forked: Box<Session>,
+        workspace: Option<PathBuf>,
     },
 }
 
@@ -454,7 +455,8 @@ impl SessionStore {
                 parent_id,
                 message_id,
                 forked,
-            } => self.append_fork(&parent_id, &message_id, &forked),
+                workspace,
+            } => self.append_fork(&parent_id, &message_id, &forked, workspace),
         }
     }
 
@@ -884,7 +886,13 @@ impl SessionStore {
         append_events(&path, &contents, &[event]).is_ok()
     }
 
-    fn append_fork(&self, parent_id: &str, message_id: &str, forked: &Session) -> bool {
+    fn append_fork(
+        &self,
+        parent_id: &str,
+        message_id: &str,
+        forked: &Session,
+        workspace: Option<PathBuf>,
+    ) -> bool {
         let Some((path, contents, projection)) = self.load_history_for_branch(parent_id) else {
             return false;
         };
@@ -924,6 +932,7 @@ impl SessionStore {
                     selection,
                 },
                 metadata: self.branch_metadata(forked),
+                workspace,
             },
         );
         append_events(&path, &contents, &[event]).is_ok()
@@ -1178,11 +1187,24 @@ impl SessionStore {
     /// Append a logical branch based on the parent state through
     /// `message_id`. The child is stored in the same physical JSONL.
     pub fn fork_session(&self, parent_id: &str, message_id: &str, forked: &Session) -> bool {
+        self.fork_session_with_workspace(parent_id, message_id, forked, None)
+    }
+
+    /// Supply the external primary's workspace so replay can schedule a
+    /// provider fork alongside the summary handoff.
+    pub fn fork_session_with_workspace(
+        &self,
+        parent_id: &str,
+        message_id: &str,
+        forked: &Session,
+        workspace: Option<PathBuf>,
+    ) -> bool {
         self.enqueue_job(
             StoreJob::Fork {
                 parent_id: parent_id.to_string(),
                 message_id: message_id.to_string(),
                 forked: Box::new(forked.clone()),
+                workspace,
             },
             true,
         )

@@ -192,7 +192,9 @@ impl AppState {
             model: session.model.clone(),
             title_generated: session.title_generated,
         };
-        self.session_summaries.push(summary);
+        if morpheus::session::native_history::Source::for_session_id(&session.id).is_none() {
+            self.session_summaries.push(summary);
+        }
         self.pending_queues.entry(session.id.clone()).or_default();
         self.put_cached(session.id.clone(), session);
     }
@@ -227,6 +229,9 @@ impl AppState {
     /// Ensure a summary exists in `session_summaries` for the session with the
     /// given id. If it already exists, this is a no-op.
     pub fn ensure_session_summary(&mut self, session_id: &str) {
+        if morpheus::session::native_history::Source::for_session_id(session_id).is_some() {
+            return;
+        }
         if self
             .session_summaries
             .iter()
@@ -297,8 +302,18 @@ impl AppState {
     #[must_use]
     pub fn main_agent_cwd(&self) -> std::path::PathBuf {
         self.current_session()
-            .and_then(|session| session.main_agent_worktree.as_ref())
-            .map(|worktree| worktree.path.clone())
+            .and_then(|session| {
+                session
+                    .main_agent_worktree
+                    .as_ref()
+                    .map(|worktree| worktree.path.clone())
+                    .or_else(|| {
+                        session
+                            .execution
+                            .native_workspace()
+                            .map(std::path::Path::to_path_buf)
+                    })
+            })
             .unwrap_or_else(|| std::path::PathBuf::from(&self.working_directory))
     }
 

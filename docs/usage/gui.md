@@ -303,9 +303,10 @@ background.
 The desktop composer offers the shared command catalog. Commands that take
 arguments are handled before a chat message is submitted. Unsupported
 terminal-only commands (`/background`, `/wallpaper`, `/spinner`, `/bell`) show
-a toast saying they control the terminal interface. `/compact` requires the
-Morpheus harness; with an external primary harness it shows a warning to use
-the harness's own compaction controls.
+a toast saying they control the terminal interface. `/compact` works with
+Morpheus and native OpenCode. For native OpenCode, the server summarizes the
+bound session between turns. Other external harnesses use their own
+compaction controls.
 
 Desktop routes include `/providers`, `/router`, `/settings`, `/tools`,
 `/toolcall`, `/issues`, `/themes`, `/models`, `/harness`, `/manager`,
@@ -341,12 +342,12 @@ each coordinates its own workers. Participants can post clarifications,
 blockers, and artifact references on a peer task. The session remembers
 the harness and assignments when reopened. An external Manager can look
 up saved reports by receipt.
-Use `/models` once the external harness advertises model choices. Use the
-harness's own controls for compaction. Revert, Fork and `/undo` work from the
-local transcript. With the native OpenCode or Kilo transport, Fork first
-tries to copy the kept conversation into a new provider session. The next
-turn starts with a summary of the kept history if that copy cannot be
-verified. Revert, `/undo`, and forks over ACP use the summary handoff.
+Use `/models` once the external harness advertises model choices. Revert,
+Fork and `/undo` work from the
+local transcript. With the native OpenCode or Kilo transport, Fork calls
+the server on the branch's first turn and reports a failure if the server
+cannot complete the fork. Forks over ACP use a summary of the kept history
+for every agent. Revert and `/undo` also use the summary handoff.
 
 When a saved provider session is unavailable, the chat opens a fresh context
 and asks you to resend the prompt. Finish active turns and queued prompts

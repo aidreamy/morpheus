@@ -28,6 +28,7 @@ pub enum SessionsAction {
 
 pub struct SessionsView {
     pub open: bool,
+    native_history: bool,
     /// Shared list-selection state: selected_index + scroll_offset.
     pub selection: ListSelection,
 }
@@ -36,6 +37,15 @@ impl SessionsView {
     pub const fn new() -> Self {
         Self {
             open: false,
+            native_history: false,
+            selection: ListSelection::new(),
+        }
+    }
+
+    pub const fn native() -> Self {
+        Self {
+            open: true,
+            native_history: true,
             selection: ListSelection::new(),
         }
     }
@@ -80,7 +90,8 @@ impl SessionsView {
 
         // Footer button first: it lives on its own reserved row, where the
         // item hit-test below can never reach.
-        if my == SessionListLayout::footer_row(area)
+        if !self.native_history
+            && my == SessionListLayout::footer_row(area)
             && SessionListLayout::footer_span(area).is_some_and(|span| span.contains(&mx))
         {
             return SessionsAction::RequestDeleteAll;
@@ -109,7 +120,7 @@ impl SessionsView {
         let trash_hit = SessionListLayout::trash_span(area, &summary.title)
             .is_some_and(|span| span.contains(&mx));
 
-        if trash_hit {
+        if trash_hit && !self.native_history {
             return SessionsAction::RequestDelete(summary.session_id.clone());
         }
 
@@ -180,7 +191,7 @@ impl SessionsView {
             // Backspace on the selected row mirrors the 🗑 glyph click: it
             // requests deletion of that session (the caller opens the same
             // confirmation dialog).
-            KeyCode::Backspace => {
+            KeyCode::Backspace if !self.native_history => {
                 let idx = self.selection.selected_index;
                 let Some(summary) = summaries.get(idx) else {
                     return SessionsAction::None;
@@ -198,6 +209,29 @@ impl SessionsView {
         summaries: &[SessionSummary],
         theme: &Theme,
     ) {
+        self.render_history(buf, area, summaries, theme, None);
+    }
+
+    pub fn render_native(
+        &mut self,
+        buf: &mut Buffer,
+        area: Rect,
+        summaries: &[SessionSummary],
+        theme: &Theme,
+        agent: &str,
+        active: Option<&str>,
+    ) {
+        self.render_history(buf, area, summaries, theme, Some((agent, active)));
+    }
+
+    fn render_history(
+        &mut self,
+        buf: &mut Buffer,
+        area: Rect,
+        summaries: &[SessionSummary],
+        theme: &Theme,
+        native: Option<(&str, Option<&str>)>,
+    ) {
         if !self.open {
             return;
         }
@@ -206,15 +240,27 @@ impl SessionsView {
         bg_box.set_background_color(Some(theme.background_panel.into()));
         bg_box.render_self(buf, area);
 
-        let header_style = Style::default().fg(rgba_color(theme.text_muted));
-        draw_text_line(
-            buf,
-            " Sessions",
-            area.x + 1,
-            area.y,
-            area.width.saturating_sub(2),
-            header_style,
-        );
+        let header_width = area.width.saturating_sub(2);
+        if let Some((agent, _)) = native {
+            crate::routes::session::agents_split::draw_agent_name(
+                buf,
+                agent,
+                area.x + 2,
+                area.y,
+                header_width,
+                theme,
+                true,
+            );
+        } else {
+            draw_text_line(
+                buf,
+                " Sessions",
+                area.x + 1,
+                area.y,
+                header_width,
+                Style::default().fg(rgba_color(theme.text_muted)),
+            );
+        }
 
         let separator_style = Style::default().fg(rgba_color(theme.border));
         if let Some(cell) = buf.cell_mut((area.x + 1, area.y + 1)) {
@@ -258,7 +304,17 @@ impl SessionsView {
             }
 
             let is_selected = i == self.selection.selected_index;
-            let style = if is_selected { selected_fg } else { normal_fg };
+            let is_active =
+                native.and_then(|(_, active)| active) == Some(summary.session_id.as_str());
+            let mut style = if is_selected || is_active {
+                selected_fg
+            } else {
+                normal_fg
+            };
+            if is_active {
+                style = style.add_modifier(ratatui::style::Modifier::BOLD);
+            }
+
             let px = area.x + left_pad;
 
             // Prefix indicator - drawn manually to avoid draw_text_line breaking wide emoji
@@ -287,7 +343,9 @@ impl SessionsView {
             // 🗑 + cleared cell - one span drives both writes and the
             // hit-test, so a visible glyph is always clickable and vice
             // versa.
-            if let Some(span) = SessionListLayout::trash_span(area, label) {
+            if !self.native_history
+                && let Some(span) = SessionListLayout::trash_span(area, label)
+            {
                 if let Some(cell) = buf.cell_mut((span.start, y)) {
                     cell.set_char('\u{1F5D1}');
                     cell.set_style(Style::default().fg(mute_fg));
@@ -305,7 +363,9 @@ impl SessionsView {
         // store's sessions dir is cwd-scoped by construction) - never other
         // directories' sessions. The whole panel-wide row is painted red
         // with white text on the label; only the label span is clickable.
-        if let Some(span) = SessionListLayout::footer_span(area) {
+        if !self.native_history
+            && let Some(span) = SessionListLayout::footer_span(area)
+        {
             let footer_y = SessionListLayout::footer_row(area);
             let red_bg = Style::default().bg(rgba_color(theme.error));
             // Paint the full row red so list leftovers (a scrolled row

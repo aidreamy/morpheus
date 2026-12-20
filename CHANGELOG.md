@@ -10,12 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Revert, Fork and `/undo` work on the primary chat when `/harness` selects
-  an external agent. Fork uses the native OpenCode or Kilo server when it
-  advertises the operation and the copied history matches the selected
-  prefix. Revert, `/undo`, and forks that cannot use this path start a fresh
+  an external agent. Fork calls the native OpenCode or Kilo server directly
+  and reports failures. Forks over ACP, Revert, and `/undo` start a fresh
   provider session with a summary of the kept history.
 
 ### Added
+
+- Native OpenCode chats show the provider history in the left panel, answer
+  provider questions with the Morpheus dialog, show a message's file diff,
+  list model variants in the model picker, and restore a provider snapshot.
+
+- `/compact` uses the OpenCode HTTP server when the primary chat selects
+  native OpenCode. The server summarizes the bound session and the
+  Morpheus transcript stays available for browsing.
 
 - `/skill:<name>` starts the agent with the selected skill's prompt in the
   TUI, the desktop app and WhatsApp. Typing `/skill:` lists the installed

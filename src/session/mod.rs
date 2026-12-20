@@ -9,6 +9,7 @@ pub mod execution;
 pub mod export;
 pub mod external;
 pub mod history;
+pub mod native_history;
 pub mod reply;
 pub mod rewind;
 pub mod snapshots;

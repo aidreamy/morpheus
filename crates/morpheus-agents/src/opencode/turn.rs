@@ -28,6 +28,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use super::api::{self, PromptBody, PromptPart};
 use super::event::{Mapper, Signal, permission_answer, permission_options};
 use super::http::{EventStream, Http, REQUEST_TIMEOUT};
+use super::question::Queue as QuestionQueue;
 use super::server::Server;
 use crate::acp::TurnOutcome;
 use crate::closure::TurnClosure;
@@ -43,6 +44,7 @@ const ABORT_GRACE: Duration = Duration::from_secs(15);
 pub(super) async fn prepare_session(
     server: &Server,
     resume: Option<&str>,
+    require_existing: bool,
     stop: &AtomicBool,
 ) -> Result<Option<String>, String> {
     tokio::select! {
@@ -50,18 +52,24 @@ pub(super) async fn prepare_session(
         () = wait_for_stop(stop) => Ok(None),
         result = async {
             server.ensure_ready().await?;
-            ensure_session(server.http(), resume).await
+            ensure_session(server.http(), resume, require_existing).await
         } => result.map(Some),
     }
 }
 
-async fn ensure_session(http: &Http, resume: Option<&str>) -> Result<String, String> {
+async fn ensure_session(
+    http: &Http,
+    resume: Option<&str>,
+    require_existing: bool,
+) -> Result<String, String> {
     if let Some(id) = resume.filter(|id| !id.is_empty()) {
         let path = format!("/session/{id}");
         if http.get_optional::<api::Session>(&path).await?.is_some() {
             return Ok(id.to_string());
         }
-        log::debug!("opencode: session '{id}' is gone, opening a new one");
+    }
+    if require_existing {
+        return Err("The provider could not reopen the bound session.".into());
     }
     let session: api::Session = http
         .post("/session", &serde_json::json!({ "title": "morpheus" }))
@@ -79,10 +87,23 @@ async fn ensure_session(http: &Http, resume: Option<&str>) -> Result<String, Str
 /// are `provider/model` - exactly what the server's prompt body takes.
 #[must_use]
 pub(super) fn model_from_picks(picks: &[(String, String)]) -> Option<api::ModelRef> {
-    picks
-        .iter()
-        .find(|(id, _)| id == "model")
-        .and_then(|(_, value)| api::ModelRef::parse(value))
+    model_and_variant_from_picks(picks).0
+}
+
+/// The model option rows may carry a `#variant` suffix (see the snapshot
+/// catalog). Split it so the model goes in `model` and the variant in its own
+/// prompt field.
+pub(super) fn model_and_variant_from_picks(
+    picks: &[(String, String)],
+) -> (Option<api::ModelRef>, Option<String>) {
+    let Some((_, value)) = picks.iter().find(|(id, _)| id == "model") else {
+        return (None, None);
+    };
+    let (model, variant) = match value.split_once('#') {
+        Some((model, variant)) => (model, (!variant.is_empty()).then(|| variant.to_string())),
+        None => (value.as_str(), None),
+    };
+    (api::ModelRef::parse(model), variant)
 }
 
 /// Split a `/command args` message into its command name and its arguments.
@@ -118,8 +139,10 @@ pub(super) async fn run(
     input: &str,
     images: &[Vec<u8>],
     model: Option<api::ModelRef>,
+    variant: Option<&str>,
     agent: Option<&str>,
     permission_rx: Option<UnboundedReceiver<PanePermissionAnswer>>,
+    interactive_questions: bool,
     stop: &AtomicBool,
     chunk_tx: &UnboundedSender<SubagentEvent>,
 ) -> Result<TurnOutcome, String> {
@@ -138,19 +161,26 @@ pub(super) async fn run(
 
     let mut events = TurnEvents::new(session, stream, chunk_tx);
     let mut acknowledged = false;
+    let mut questions = QuestionQueue::new(
+        server.backend() == super::Backend::OpenCode,
+        interactive_questions,
+    );
     let result = tokio::select! {
         biased;
         () = &mut stopped => None,
         result = finish_turn(
-            dispatch(http, session, input, images, model, agent),
-            consume_events(http, &mut events, permission_rx),
+            dispatch(http, session, input, images, model, variant, agent),
+            consume_events(http, &mut events, permission_rx, &mut questions),
             &mut acknowledged,
         ) => Some(result),
     };
 
     match result {
         None => {
-            let confirmed = abort_and_wait(http, &mut events, ABORT_GRACE).await;
+            let (confirmed, _) = tokio::join!(
+                abort_and_wait(http, &mut events, ABORT_GRACE),
+                tokio::time::timeout(REQUEST_TIMEOUT, questions.reject_all(http)),
+            );
             if let Err(error) = &confirmed {
                 log::warn!("opencode: could not confirm cancellation of {session}: {error}");
             }
@@ -167,6 +197,7 @@ pub(super) async fn run(
             failed: false,
         }),
         Some(Err(error)) => {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, questions.reject_all(http)).await;
             server.shutdown();
             let error = auth_hint(error);
             let output = events.closure.output();
@@ -295,13 +326,30 @@ async fn consume_events(
     http: &Http,
     events: &mut TurnEvents<'_>,
     mut permission_rx: Option<UnboundedReceiver<PanePermissionAnswer>>,
+    questions: &mut QuestionQueue,
 ) -> Result<(), String> {
     let mut windows_cache = None;
     let mut last_model = None;
-    while let Some(signals) = events.next().await? {
+    loop {
+        questions.show_next(http, events.chunks).await?;
+        let signals = tokio::select! {
+            biased;
+            answer = questions.answer() => {
+                questions.respond(http, answer).await?;
+                continue;
+            },
+            signals = events.next() => signals?,
+        };
+        let Some(signals) = signals else { break };
         for signal in signals {
             match signal {
-                Signal::Idle => return Ok(()),
+                Signal::Idle => {
+                    let _ = tokio::time::timeout(REQUEST_TIMEOUT, questions.reject_all(http)).await;
+                    return Ok(());
+                }
+                Signal::Question(notice) => questions.enqueue(http, notice).await?,
+                Signal::InvalidQuestion => questions.invalid_request()?,
+                Signal::QuestionResolved(id) => questions.resolved(&id),
                 Signal::Error(error) => return Err(error),
                 Signal::Permission(notice) => {
                     let answer = if let Some(rx) = &mut permission_rx {
@@ -404,6 +452,7 @@ async fn dispatch(
     input: &str,
     images: &[Vec<u8>],
     model: Option<api::ModelRef>,
+    variant: Option<&str>,
     agent: Option<&str>,
 ) -> Result<Dispatch, String> {
     let agent = agent.filter(|agent| !agent.is_empty());
@@ -415,9 +464,10 @@ async fn dispatch(
             arguments,
             agent,
             model: model.map(|model| format!("{}/{}", model.provider, model.model)),
+            variant,
         };
         return http
-            .post_command(&format!("/session/{session}/command"), &body)
+            .post_operation(&format!("/session/{session}/command"), &body)
             .await
             .map(|()| Dispatch::Command)
             .map_err(|error| format!("opencode: command /{command} failed: {error}"));
@@ -425,6 +475,7 @@ async fn dispatch(
     let body = PromptBody {
         parts: prompt_parts(input, images),
         model,
+        variant,
         agent,
     };
     http.post_ack(&format!("/session/{session}/prompt_async"), &body)
@@ -561,15 +612,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_compaction_verifies_a_new_summary_and_surfaces_model_errors() {
+        use super::super::compaction::{CompactionOutcome, compact_with};
+
+        for error in [
+            None,
+            Some(json!({"name": "APIError", "data": {"message": "offline"}})),
+        ] {
+            let (http, listener) = test_server().await;
+            let provider_failed = error.is_some();
+            let serve = async move {
+                let (stream, _) = request(&listener, "GET /session/ses_1").await;
+                reply(stream, "200 OK", r#"{"id":"ses_1"}"#).await;
+                let (stream, _) = request(&listener, "GET /session/ses_1/message").await;
+                let mut history = vec![
+                    json!({"info":{"id":"msg_1","role":"user","model":{"providerID":"p","modelID":"m"}},"parts":[]}),
+                    json!({"info":{"id":"msg_2","role":"assistant"},"parts":[{"type":"text","text":"reply"}]}),
+                ];
+                reply(stream, "200 OK", &json!(history).to_string()).await;
+                let (stream, body) = request(&listener, "POST /session/ses_1/summarize").await;
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    json!({"providerID":"p","modelID":"m","auto":false})
+                );
+                reply(stream, "200 OK", "true").await;
+                let (stream, _) = request(&listener, "GET /session/ses_1/message").await;
+                history.push(json!({
+                    "info":{"id":"msg_3","role":"assistant","summary":true,"error":error},
+                    "parts":[{"type":"text","text":"summary"}]
+                }));
+                reply(stream, "200 OK", &json!(history).to_string()).await;
+            };
+            let (outcome, ()) = tokio::join!(compact_with(&http, "ses_1", None), serve);
+            if provider_failed {
+                assert_eq!(outcome.unwrap_err(), "APIError: offline");
+            } else {
+                assert_eq!(outcome.unwrap(), CompactionOutcome::Compacted);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_compaction_refuses_a_staged_revert() {
+        let (http, listener) = test_server().await;
+        let serve = async move {
+            let (stream, _) = request(&listener, "GET /session/ses_1").await;
+            reply(
+                stream,
+                "200 OK",
+                r#"{"id":"ses_1","revert":{"messageID":"msg_1"}}"#,
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(
+            super::super::compaction::compact_with(&http, "ses_1", None),
+            serve,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "Resolve the pending revert in OpenCode before compacting."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_required_session_fails_without_creating_a_replacement() {
+        let (http, listener) = test_server().await;
+        let serve = async move {
+            let (stream, _) = request(&listener, "GET /session/ses_fork").await;
+            reply(stream, "404 Not Found", "{}").await;
+        };
+        let (result, ()) = tokio::join!(ensure_session(&http, Some("ses_fork"), true), serve);
+        assert_eq!(
+            result.unwrap_err(),
+            "The provider could not reopen the bound session."
+        );
+    }
+
+    #[tokio::test]
     async fn a_command_rejection_ends_the_turn_while_sse_is_open() {
         let (http, listener) = test_server().await;
         let (stream, _live_stream) = open_events(&http, &listener).await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut events = TurnEvents::new("ses_1", stream, &tx);
         let mut acknowledged = false;
+        let mut questions = QuestionQueue::new(false, false);
         let turn = finish_turn(
-            dispatch(&http, "ses_1", "/review changes", &[], None, None),
-            consume_events(&http, &mut events, None),
+            dispatch(&http, "ses_1", "/review changes", &[], None, None, None),
+            consume_events(&http, &mut events, None, &mut questions),
             &mut acknowledged,
         );
         let serve = async {
@@ -594,6 +723,100 @@ mod tests {
         assert!(!acknowledged);
     }
 
+    fn question_frame(id: &str, session: &str) -> serde_json::Value {
+        json!({
+            "type": "question.asked",
+            "properties": {
+                "id": id,
+                "sessionID": session,
+                "questions": [{
+                    "header": "Build",
+                    "question": "Which mode?",
+                    "custom": false,
+                    "options": [{"label":"Fast","description":"Short build"}],
+                }]
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn native_questions_reply_in_order_and_dismiss_child_questions() {
+        let (http, listener) = test_server().await;
+        let (sse, mut stream) = open_events(&http, &listener).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut events = TurnEvents::new("ses_1", sse, &tx);
+        let mut questions = QuestionQueue::new(true, true);
+        let turn = consume_events(&http, &mut events, None, &mut questions);
+        let serve = async {
+            emit(&mut stream, question_frame("que_other", "ses_other")).await;
+            emit(
+                &mut stream,
+                json!({"type":"session.created","properties":{"info":{
+                    "id":"ses_child","parentID":"ses_1","title":"Task"
+                }}}),
+            )
+            .await;
+            emit(&mut stream, question_frame("que_root", "ses_1")).await;
+            emit(&mut stream, question_frame("que_child", "ses_child")).await;
+            let Some(SubagentEvent::NativeQuestion { questions, answer }) = rx.recv().await else {
+                panic!("expected root question");
+            };
+            assert_eq!(questions[0].options[0].label, "Fast");
+            assert!(!questions[0].custom);
+            answer.send(Some(vec![vec!["Fast".into()]])).unwrap();
+            let (reply_stream, body) = request(&listener, "POST /question/que_root/reply").await;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({"answers":[["Fast"]]})
+            );
+            reply(reply_stream, "200 OK", "true").await;
+
+            let Some(SubagentEvent::NativeQuestion { answer, .. }) = rx.recv().await else {
+                panic!("expected child question");
+            };
+            answer.send(None).unwrap();
+            let (reply_stream, _) = request(&listener, "POST /question/que_child/reject").await;
+            reply(reply_stream, "200 OK", "true").await;
+            emit(
+                &mut stream,
+                json!({"type":"session.idle","properties":{"sessionID":"ses_1"}}),
+            )
+            .await;
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(turn, serve) })
+                .await
+                .expect("native questions timed out");
+        result.unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_headless_opencode_turn_rejects_questions_without_notifying_a_frontend() {
+        let (http, listener) = test_server().await;
+        let (sse, mut stream) = open_events(&http, &listener).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut events = TurnEvents::new("ses_1", sse, &tx);
+        let mut questions = QuestionQueue::new(true, false);
+        let turn = consume_events(&http, &mut events, None, &mut questions);
+        let serve = async {
+            emit(&mut stream, question_frame("que_skip", "ses_1")).await;
+            let (reply_stream, _) = request(&listener, "POST /question/que_skip/reject").await;
+            reply(reply_stream, "200 OK", "true").await;
+            emit(
+                &mut stream,
+                json!({"type":"session.idle","properties":{"sessionID":"ses_1"}}),
+            )
+            .await;
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(turn, serve) })
+                .await
+                .expect("headless question was not rejected");
+        result.unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn a_live_permission_uses_the_current_reply_endpoint() {
         let (http, listener) = test_server().await;
@@ -601,7 +824,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (answers, permission_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut events = TurnEvents::new("ses_1", sse, &tx);
-        let turn = consume_events(&http, &mut events, Some(permission_rx));
+        let mut questions = QuestionQueue::new(false, false);
+        let turn = consume_events(&http, &mut events, Some(permission_rx), &mut questions);
         let serve = async {
             for (id, session) in [("per_other", "ses_other"), ("per_1", "ses_1")] {
                 emit(
@@ -832,11 +1056,38 @@ mod tests {
     }
 
     #[test]
+    fn a_model_pick_variant_is_split_from_the_model_id() {
+        let picks = vec![(
+            "model".to_string(),
+            "anthropic/claude-sonnet-5#high".to_string(),
+        )];
+        let (model, variant) = model_and_variant_from_picks(&picks);
+        assert_eq!(
+            model,
+            Some(api::ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-5".into(),
+            })
+        );
+        assert_eq!(variant.as_deref(), Some("high"));
+        assert_eq!(
+            model_from_picks(&picks),
+            model,
+            "compaction still reads the model without the variant"
+        );
+        assert_eq!(
+            model_and_variant_from_picks(&[("model".into(), "plain".into())]),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn images_ride_as_file_parts_behind_the_text() {
         let parts = prompt_parts("look at this", &[vec![1, 2, 3]]);
         let body = serde_json::to_value(PromptBody {
             parts,
             model: None,
+            variant: None,
             agent: None,
         })
         .expect("serialize");

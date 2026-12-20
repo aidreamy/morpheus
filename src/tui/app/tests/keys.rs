@@ -1,6 +1,74 @@
 use super::{App, HOME_LOCK, isolate_home, mod_key};
 use crossterm::event::{KeyCode, KeyModifiers};
 
+#[tokio::test]
+async fn native_question_escape_rejects_without_interrupting_the_turn() {
+    use morpheus::{harness::HarnessEvent, session::external::native_question_rejection};
+    use morpheus_tools::question::types::QuestionItem;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.active_loop_session_id = app.state.current_session_id.clone();
+    app.state.status = crate::types::SessionStatus::Working;
+    let (answer_tx, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    app.answer_tx = answer_tx;
+    let mut initial = QuestionItem::single_choice("Continue?", &["Yes", "No"]);
+    initial.id = "native-1".into();
+    app.event_tx
+        .send(HarnessEvent::NativeQuestionRequest {
+            questions: vec![initial],
+            allow_custom: vec![false],
+        })
+        .unwrap();
+    app.poll_events();
+    assert!(app.question_dialog.visible);
+
+    app.process_key_event(mod_key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        answers.try_recv().unwrap().unwrap_err(),
+        native_question_rejection("native-1")
+    );
+    assert!(!app.question_dialog.visible);
+    assert!(!app.stop_signal.load(std::sync::atomic::Ordering::Relaxed));
+
+    app.event_tx
+        .send(HarnessEvent::NativeQuestionRequest {
+            questions: vec![QuestionItem::text("Resolved by OpenCode")],
+            allow_custom: vec![true],
+        })
+        .unwrap();
+    app.poll_events();
+    assert!(app.question_dialog.visible);
+    app.event_tx
+        .send(HarnessEvent::NativeQuestionClosed)
+        .unwrap();
+    app.poll_events();
+    assert!(!app.question_dialog.visible);
+    assert!(matches!(
+        answers.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    app.active_loop_session_id = Some("another-chat".into());
+    let mut background = QuestionItem::text("Background question");
+    background.id = "native-3".into();
+    app.event_tx
+        .send(HarnessEvent::NativeQuestionRequest {
+            questions: vec![background],
+            allow_custom: vec![true],
+        })
+        .unwrap();
+    app.poll_events();
+    assert_eq!(
+        answers.try_recv().unwrap().unwrap_err(),
+        native_question_rejection("native-3")
+    );
+    assert!(!app.question_dialog.visible);
+}
+
 /// Tab (ToggleMode) persists the cycled-to mode as the user's preference:
 /// a NEW App instance starts in that mode instead of the Build default.
 /// A legacy config without a mode selection keeps starting in Build.

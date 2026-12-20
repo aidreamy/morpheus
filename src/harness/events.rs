@@ -284,6 +284,13 @@ pub enum HarnessEvent {
     QuestionRequest {
         questions: Vec<QuestionItem>,
     },
+    /// A native provider question with its per-question custom-answer policy.
+    NativeQuestionRequest {
+        questions: Vec<QuestionItem>,
+        allow_custom: Vec<bool>,
+    },
+    /// The provider closed an outstanding native question.
+    NativeQuestionClosed,
     /// The harness needs user permission before dispatching a tool.
     /// The TUI should show the permission dialog and send the response
     /// back via the permission channel.

@@ -513,8 +513,11 @@ impl SessionStore {
 
     fn branch_metadata(&self, session: &Session) -> BranchMetadata {
         let (provider, model) = effective_model_selection(session);
-        let cwd = std::env::current_dir()
-            .ok()
+        let cwd = session
+            .execution
+            .native_workspace()
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
             .and_then(|path| std::fs::canonicalize(path).ok())
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -1047,6 +1050,7 @@ impl SessionStore {
                 .into_values()
                 .filter(|branch| {
                     !branch.deleted
+                        && !super::native_history::is_native_session(&branch.session)
                         && (!branch.session.messages.is_empty()
                             || branch.session.execution != Default::default())
                 })
@@ -1099,8 +1103,36 @@ impl SessionStore {
         Self::load_history_path(path)
             .into_iter()
             .flat_map(|(_, projection)| projection.branches.into_values())
-            .filter(|branch| !branch.deleted)
+            .filter(|branch| {
+                !branch.deleted && !super::native_history::is_native_session(&branch.session)
+            })
             .map(|branch| summarize_branch(&branch))
+    }
+
+    pub(super) fn native_projection_id(
+        &self,
+        harness: &super::execution::PrimaryHarness,
+        workspace: &Path,
+        provider_id: &str,
+    ) -> Option<String> {
+        std::fs::read_dir(&self.sessions_dir)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .filter_map(|path| Self::load_history_path(&path))
+            .flat_map(|(_, projection)| projection.branches.into_values())
+            .find_map(|branch| {
+                let execution = &branch.session.execution;
+                (!branch.deleted
+                    && super::native_history::is_native_session(&branch.session)
+                    && &execution.primary_harness == harness
+                    && execution.primary_binding(workspace) == Some(provider_id))
+                .then(|| branch.session.id.clone())
+            })
     }
 
     /// Load a full logical session by replaying its immutable history.
@@ -1276,11 +1308,15 @@ impl SessionStore {
     /// every candidate failed to lock (I/O trouble - no session is created
     /// unlocked, by construction).
     pub fn claim_fresh_session_id(&self) -> Option<(String, u64)> {
+        self.claim_fresh_session_id_with_prefix("")
+    }
+
+    pub(super) fn claim_fresh_session_id_with_prefix(&self, prefix: &str) -> Option<(String, u64)> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        self.claim_fresh_session_id_at(now_ms)
+        self.claim_fresh_session_id_with_prefix_at(prefix, now_ms)
     }
 
     /// Testable core of [`Self::claim_fresh_session_id`]: the seed
@@ -1288,12 +1324,21 @@ impl SessionStore {
     /// retry loop walks (the wall clock would tick between the test's
     /// pre-claimed ids and the claim's own `now`, making exhaustion
     /// untestable).
+    #[cfg(test)]
     fn claim_fresh_session_id_at(&self, now_ms: u64) -> Option<(String, u64)> {
+        self.claim_fresh_session_id_with_prefix_at("", now_ms)
+    }
+
+    fn claim_fresh_session_id_with_prefix_at(
+        &self,
+        prefix: &str,
+        now_ms: u64,
+    ) -> Option<(String, u64)> {
         for attempt in 0..=5 {
             let id = if attempt == 0 {
-                format!("{now_ms}")
+                format!("{prefix}{now_ms}")
             } else {
-                format!("{now_ms}-{attempt}")
+                format!("{prefix}{now_ms}-{attempt}")
             };
             // Never adopt an id that already has a history file: appending
             // to a foreign file would interleave two sessions' events.

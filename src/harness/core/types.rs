@@ -54,6 +54,8 @@ pub enum ManualCompactionOutcome {
     Compacted,
     /// Nothing to fold: the timeline holds at most a lone previous summary.
     NothingToCompact,
+    /// The caller stopped the manual pass.
+    Cancelled,
     /// The summarizer call failed (the automatic path already toasted).
     Failed,
 }

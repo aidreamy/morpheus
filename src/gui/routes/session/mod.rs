@@ -78,6 +78,9 @@ fn resolve_attention(
 pub(crate) struct TitleChanged;
 impl EventEmitter<TitleChanged> for Chat {}
 
+pub(crate) struct NativeBindingChanged(pub morpheus::session::native_history::Source);
+impl EventEmitter<NativeBindingChanged> for Chat {}
+
 pub(crate) struct AttentionChanged;
 impl EventEmitter<AttentionChanged> for Chat {}
 
@@ -173,6 +176,7 @@ pub(crate) struct Chat {
     next_approval: u64,
     pane_attention: HashMap<gpui::EntityId, Attention>,
     permission_focus: FocusHandle,
+    native_question_return_focus: Option<FocusHandle>,
     notice: Option<String>,
     #[cfg(feature = "speak")]
     speech: speech::Speech,
@@ -240,22 +244,22 @@ impl Chat {
             prompt
                 .with_skills(skills_config, skills_cwd)
                 .with_turn_status(move |agent, cx| {
-                status_owner
-                    .read_with(cx, |chat, cx| {
-                        let theme = theme::current(cx);
-                        match agent {
-                            Some(id) => chat
-                                .agents
-                                .panes
-                                .iter()
-                                .find(|pane| pane.id() == id)?
-                                .prompt_status(theme, cx),
-                            None => chat.prompt_status(theme),
-                        }
-                    })
-                    .ok()
-                    .flatten()
-            })
+                    status_owner
+                        .read_with(cx, |chat, cx| {
+                            let theme = theme::current(cx);
+                            match agent {
+                                Some(id) => chat
+                                    .agents
+                                    .panes
+                                    .iter()
+                                    .find(|pane| pane.id() == id)?
+                                    .prompt_status(theme, cx),
+                                None => chat.prompt_status(theme),
+                            }
+                        })
+                        .ok()
+                        .flatten()
+                })
         });
         let prompt_submission = cx.subscribe(&prompt, |chat, _, Submitted(text, delivery), cx| {
             if let Some(id) = chat.focused_chat_agent(cx).map(|pane| pane.id()) {
@@ -342,6 +346,7 @@ impl Chat {
             next_approval: 0,
             pane_attention: HashMap::new(),
             permission_focus: cx.focus_handle().tab_stop(true),
+            native_question_return_focus: None,
             notice: None,
             #[cfg(feature = "speak")]
             speech: speech::Speech::default(),
@@ -583,14 +588,31 @@ impl Chat {
         Ok(())
     }
 
+    pub(crate) fn native_history_binding(
+        &self,
+        source: morpheus::session::native_history::Source,
+        workspace: &std::path::Path,
+    ) -> Option<&str> {
+        (morpheus::session::native_history::Source::for_session_id(self.session_id())
+            == Some(source)
+            && self.primary_harness() == &source.harness())
+            .then(|| self.session.execution.primary_binding(workspace))
+            .flatten()
+    }
+
+    pub(crate) fn can_switch_primary_harness(&self) -> Result<(), &'static str> {
+        if self.is_busy() || !self.queue.is_empty() {
+            return Err("Finish the turn and queued prompts before changing harness.");
+        }
+        Ok(())
+    }
+
     pub(crate) fn select_primary_harness(
         &mut self,
         harness: morpheus::session::execution::PrimaryHarness,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        if self.is_busy() || !self.queue.is_empty() {
-            return Err("Finish the turn and queued prompts before changing harness.");
-        }
+        self.can_switch_primary_harness()?;
         if self.session.execution.primary_harness != harness {
             if !self.claim_session(cx) {
                 return Err("Could not open the session.");
@@ -902,9 +924,15 @@ impl Chat {
         shared: &AgentConfig,
         cx: &mut Context<Self>,
     ) {
-        let mut next = self.session.main_agent_worktree.as_ref().map_or_else(
+        let workspace = self
+            .session
+            .main_agent_worktree
+            .as_ref()
+            .map(|worktree| worktree.path.as_path())
+            .or(self.session.execution.native_workspace());
+        let mut next = workspace.map_or_else(
             || shared.clone(),
-            |worktree| AgentConfig::from_setup(setup, &worktree.path.to_string_lossy()),
+            |workspace| AgentConfig::from_setup(setup, &workspace.to_string_lossy()),
         );
         // A pane's own `/cwd` override survives a settings reload: the
         // workspace is recorded, then the override is re-applied on top.
@@ -1234,6 +1262,13 @@ impl Chat {
         if self.is_busy() {
             return Err("The pane is working - run /cwd between messages.".to_string());
         }
+        if let Some(workspace) = self.session.execution.native_workspace()
+            && cwd
+                .as_deref()
+                .is_some_and(|path| !morpheus::git::worktree::same_path(path, workspace))
+        {
+            return Err("This native session belongs to its original workspace.".into());
+        }
         self.cwd_override = cwd;
         self.refresh_pane_cwd();
         cx.notify();
@@ -1370,6 +1405,14 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .native_question_return_focus
+            .take()
+            .is_some_and(|focus| focus.contains_focused(window, cx))
+            && self.attention().is_none()
+        {
+            self.focus_prompt(window, cx);
+        }
         let theme = *theme::current(cx);
         let attached = self.shared_prompt.is_some();
         let compact = self.is_agent_pane && !attached && !self.prompt.read(cx).agent_expanded();

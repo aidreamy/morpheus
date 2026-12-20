@@ -530,6 +530,11 @@ pub enum DialogType {
     Alert {
         message: String,
     },
+    /// Native provider diff for one message, shown in a scrollable box.
+    DiffView {
+        text: String,
+        scroll: usize,
+    },
     Confirm {
         message: String,
     },
@@ -802,8 +807,11 @@ pub enum DialogType {
         /// Truncated text of the clicked message shown as context.
         preview: String,
         /// Whether the clicked message is a user message (assistant messages
-        /// keep Copy-only).
+        /// keep Copy-only unless a native diff is available).
         is_user_message: bool,
+        /// Whether the message belongs to a native provider session whose diff
+        /// can be fetched.
+        has_diff: bool,
         /// The `/agents` PANE dispatch context: `(pane, timeline_index,
         /// user_ordinal)` when the dialog was opened from a pane input
         /// click. `None` = the chat's own path (message_id keys the
@@ -1093,16 +1101,23 @@ impl std::fmt::Debug for DialogType {
                 .field("cursor_pos", cursor_pos)
                 .field("selection", selection)
                 .finish(),
+            Self::DiffView { text, scroll } => f
+                .debug_struct("DiffView")
+                .field("text_len", &text.len())
+                .field("scroll", scroll)
+                .finish(),
             Self::MessageActions {
                 message_id,
                 preview,
                 is_user_message,
+                has_diff,
                 pane_action,
             } => f
                 .debug_struct("MessageActions")
                 .field("message_id", message_id)
                 .field("preview", preview)
                 .field("is_user_message", is_user_message)
+                .field("has_diff", has_diff)
                 .field("pane_action", pane_action)
                 .finish(),
             Self::UndoList {
@@ -1146,7 +1161,7 @@ impl std::fmt::Debug for DialogType {
 /// caller needs this marker to route the answer without guessing from the
 /// message text. Every other Confirm construction keeps the default
 /// [`ConfirmAction::Generic`] behavior.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConfirmAction {
     /// The classic destructive-action confirm (quit/delete/forget).
     #[default]
@@ -1154,6 +1169,8 @@ pub enum ConfirmAction {
     /// First-run telemetry consent: persist the answer to `setup.json` and
     /// apply it to the live facade instead of quitting or deleting anything.
     TelemetryConsent,
+    /// Restore a native provider snapshot; the message id is the local target.
+    NativeSnapshotRestore { message_id: String },
 }
 
 #[derive(Debug, Clone)]
@@ -1271,6 +1288,7 @@ impl DialogState {
                 // Click anywhere on alert → dismiss
                 DialogAction::Dismissed
             }
+            DialogType::DiffView { .. } => DialogAction::Dismissed,
             DialogType::Confirm { message } => {
                 let dialog_w = confirm_dialog_w(message, area.width);
                 let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
@@ -1427,15 +1445,19 @@ impl DialogState {
                 DialogAction::Consumed
             }
             DialogType::MessageActions {
-                is_user_message, ..
+                is_user_message,
+                has_diff,
+                ..
             } => {
                 // Same compact geometry as the ReasoningList (3 items for a
-                // user message, 1 item for assistant messages).
+                // user message, 1 item for assistant messages, plus one for
+                // the native diff when available).
                 let max_w = 64u16.min(area.width.saturating_sub(4));
                 let dialog_w = max_w.max(28).min(area.width.saturating_sub(2));
                 let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
 
-                let max_visible = if *is_user_message { 3usize } else { 1usize };
+                let max_visible = (if *is_user_message { 3usize } else { 1usize })
+                    + 2 * usize::from(*has_diff);
                 let dialog_h = (max_visible + 5) as u16;
                 let dialog_y = area
                     .y
@@ -2147,6 +2169,43 @@ impl DialogState {
                     dialog_w.saturating_sub(2),
                     ok_style,
                 );
+            }
+            DialogType::DiffView { text, scroll } => {
+                let lines: Vec<&str> = text.lines().collect();
+                let max_w = 100u16.min(area.width.saturating_sub(4));
+                let dialog_w = max_w.max(28).min(area.width.saturating_sub(2));
+                let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
+                let visible = (area.height.saturating_sub(6) as usize).clamp(5, 30);
+                let dialog_h = (visible + 4) as u16;
+                let dialog_y = area.y + area.height.saturating_sub(dialog_h) / 2;
+                let dialog_area = Rect::new(dialog_x, dialog_y, dialog_w, dialog_h);
+
+                let mut bg = BoxRenderable::new();
+                bg.set_background_color(Some(theme.background_element.into()));
+                bg.set_border_color(Some(theme.border_active.into()));
+                bg.render_self(buf, dialog_area);
+
+                draw_text_line_compact(
+                    buf,
+                    "Message diff",
+                    dialog_x + 2,
+                    dialog_y + 1,
+                    dialog_w.saturating_sub(4),
+                    Style::default()
+                        .fg(rgba_color(theme.text))
+                        .add_modifier(Modifier::BOLD),
+                );
+                let start = (*scroll).min(lines.len().saturating_sub(visible));
+                for (row, line) in lines.iter().skip(start).take(visible).enumerate() {
+                    draw_text_line_compact(
+                        buf,
+                        line,
+                        dialog_x + 2,
+                        dialog_y + 3 + row as u16,
+                        dialog_w.saturating_sub(4),
+                        Style::default().fg(rgba_color(theme.text)),
+                    );
+                }
             }
             DialogType::Confirm { message } => {
                 // Box dimensions: border OUTER edge. Minimum is the classic
@@ -3220,19 +3279,16 @@ impl DialogState {
                 message_id: _,
                 preview,
                 is_user_message,
+                has_diff,
                 pane_action: _,
             } => {
-                let selection = if *is_user_message {
-                    instance.selected.min(2)
-                } else {
-                    // Only "Copy" is offered: the selection stays on row 0.
-                    0
-                };
+                let items = (if *is_user_message { 3usize } else { 1usize })
+                    + 2 * usize::from(*has_diff);
+                let selection = instance.selected.min(items.saturating_sub(1));
                 let max_w = 64u16.min(area.width.saturating_sub(4));
                 let dialog_w = max_w.max(28).min(area.width.saturating_sub(2));
                 let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
 
-                let items = if *is_user_message { 3usize } else { 1usize };
                 let dialog_h = (items + 5) as u16;
                 let dialog_y = area
                     .y
@@ -3295,7 +3351,7 @@ impl DialogState {
                 let list_pad = 1;
                 let list_x = dialog_x + list_pad;
                 let list_w = dialog_w.saturating_sub(list_pad * 2);
-                let options = if *is_user_message {
+                let mut options = if *is_user_message {
                     vec![
                         ("Revert", "Restore prompt, drop later messages"),
                         ("Copy", "Copy message text to clipboard"),
@@ -3304,6 +3360,13 @@ impl DialogState {
                 } else {
                     vec![("Copy", "Copy message text to clipboard")]
                 };
+                if *has_diff {
+                    options.push(("View diff", "Show the provider file changes"));
+                    options.push((
+                        "Restore snapshot",
+                        "Restore files to before this message (asks first)",
+                    ));
+                }
 
                 for (idx, (name, desc)) in options.iter().enumerate() {
                     let y = list_top + idx as u16;

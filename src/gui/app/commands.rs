@@ -108,17 +108,6 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let chat = self.chats[self.active].clone();
-        if pane.is_none()
-            && matches!(command, Command::Compact)
-            && *chat.read(cx).primary_harness()
-                != morpheus::session::execution::PrimaryHarness::Morpheus
-        {
-            self.toast_active(
-                Toast::new("This command requires the Morpheus harness. Use the external harness's own controls for its compaction and model.", ToastVariant::Warning).title("Primary harness"),
-                cx,
-            );
-            return;
-        }
         if let Some(message) = unavailable(command) {
             chat.update(cx, |chat, cx| {
                 chat.toast(
@@ -275,7 +264,7 @@ impl Desktop {
                 };
                 self.show_dialog(window, cx, |cx| CommandDialog::themes(current, cx));
             }
-            (Command::New, _) => self.open_chat(window, cx),
+            (Command::New, _) => self.open_chat_for_current_harness(window, cx),
             (Command::Compact | Command::Export, _) => {
                 if let Some(chat) = self.morpheus_target(pane, cx) {
                     chat.update(cx, |chat, cx| {
@@ -345,9 +334,14 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let chat = &self.chats[self.active];
-        if chat.entity_id() == action.0 && chat.read(cx).has_checkpoint(&action.1) {
+        if chat.entity_id() != action.0 {
+            return;
+        }
+        let can_modify = chat.read(cx).has_checkpoint(&action.1);
+        let can_diff = can_modify || chat.read(cx).can_show_native_diff(&action.1);
+        if can_diff {
             self.show_dialog(window, cx, |cx| {
-                CommandDialog::history_actions(action.1.clone(), cx)
+                CommandDialog::history_actions(action.1.clone(), can_modify, can_diff, cx)
             });
         }
     }
@@ -775,10 +769,8 @@ impl Desktop {
                 }
             }
             Confirmed::PrimaryHarness(harness) => {
-                if let Err(error) = chat.update(cx, |chat, cx| {
-                    chat.select_primary_harness(harness.clone(), cx)
-                }) {
-                    view.update(cx, |view, cx| view.feedback(error, cx));
+                if let Err(error) = self.switch_history_harness(harness, window, cx) {
+                    view.update(cx, |view, cx| view.feedback(&error, cx));
                     return;
                 }
             }
@@ -821,7 +813,7 @@ impl Desktop {
                     return;
                 }
             }
-            Confirmed::CopyMessage(message) => match chat.read(cx).sent_message_text(message) {
+            Confirmed::CopyMessage(message) => match chat.read(cx).message_text(message) {
                 Some(text) if !text.is_empty() => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
@@ -831,6 +823,104 @@ impl Desktop {
                     cx,
                 ),
             },
+            Confirmed::ViewDiff(message) => {
+                let Some(session) = chat.read(cx).native_diff_session(message) else {
+                    return;
+                };
+                let message = message.clone();
+                let task = morpheus::assembly::agent_runtime().spawn(async move {
+                    morpheus::session::native_history::message_diff(&session, &message).await
+                });
+                cx.spawn_in(window, async move |desktop, cx| {
+                    let result = task.await;
+                    let _ = cx.update(|window, cx| {
+                        let _ = desktop.update(cx, |desktop, cx| match result {
+                            Ok(Ok(diffs)) => {
+                                let text = format_diffs(&diffs);
+                                if text.is_empty() {
+                                    desktop.toast_active(
+                                        Toast::new(
+                                            "No file changes for this message.",
+                                            ToastVariant::Info,
+                                        )
+                                        .title("Message diff"),
+                                        cx,
+                                    );
+                                } else {
+                                    desktop.show_dialog(window, cx, |cx| {
+                                        CommandDialog::diff(text, cx)
+                                    });
+                                }
+                            }
+                            Ok(Err(error)) => desktop.toast_active(
+                                Toast::new(error, ToastVariant::Warning).title("Message diff"),
+                                cx,
+                            ),
+                            Err(_) => desktop.toast_active(
+                                Toast::new(
+                                    "Could not load the message diff.",
+                                    ToastVariant::Warning,
+                                )
+                                .title("Message diff"),
+                                cx,
+                            ),
+                        });
+                    });
+                })
+                .detach();
+                return;
+            }
+            Confirmed::AskRestoreSnapshot(message) => {
+                let message = message.clone();
+                self.show_dialog(window, cx, |cx| {
+                    CommandDialog::restore_snapshot(message, cx)
+                });
+                return;
+            }
+            Confirmed::RestoreSnapshot(message) => {
+                let Some(session) = chat.read(cx).native_diff_session(message) else {
+                    return;
+                };
+                let message = message.clone();
+                let chat = chat.clone();
+                let task = morpheus::assembly::agent_runtime().spawn(async move {
+                    morpheus::session::native_history::restore_snapshot(&session, &message).await
+                });
+                cx.spawn_in(window, async move |desktop, cx| {
+                    let result = task.await;
+                    let _ = cx.update(|_window, cx| {
+                        let _ = desktop.update(cx, |desktop, cx| match result {
+                            Ok(Ok(messages)) => {
+                                let _ = chat.update(cx, |chat, cx| {
+                                    chat.apply_native_restore(messages, cx);
+                                });
+                                desktop.toast_active(
+                                    Toast::new(
+                                        "Provider snapshot restored.",
+                                        ToastVariant::Info,
+                                    )
+                                    .title("Restore snapshot"),
+                                    cx,
+                                );
+                            }
+                            Ok(Err(error)) => desktop.toast_active(
+                                Toast::new(error, ToastVariant::Warning).title("Restore snapshot"),
+                                cx,
+                            ),
+                            Err(_) => desktop.toast_active(
+                                Toast::new(
+                                    "Could not restore the provider snapshot.",
+                                    ToastVariant::Warning,
+                                )
+                                .title("Restore snapshot"),
+                                cx,
+                            ),
+                        });
+                    });
+                })
+                .detach();
+                return;
+            }
             Confirmed::RestoreVersion(version) => {
                 if let Err(error) = chat.update(cx, |chat, cx| chat.restore_version(version, cx)) {
                     view.update(cx, |view, cx| view.feedback(error, cx));
@@ -928,4 +1018,23 @@ impl Desktop {
         cx.notify();
         true
     }
+}
+
+fn format_diffs(diffs: &[morpheus_agents::opencode::api::FileDiff]) -> String {
+    let mut out = String::new();
+    for diff in diffs {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let status = diff.status.as_deref().unwrap_or("modified");
+        out.push_str(&format!(
+            "{} ({status})  +{} -{}\n",
+            diff.file, diff.additions, diff.deletions
+        ));
+        if !diff.patch.trim().is_empty() {
+            out.push_str(diff.patch.trim_end());
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string()
 }

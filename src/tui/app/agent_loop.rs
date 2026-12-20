@@ -12,7 +12,7 @@ use crate::routes::session::queue_choice::QueueTarget;
 use crate::types::SessionStatus;
 use morpheus::harness::HarnessEvent;
 use morpheus::session::{
-    execution::PrimaryHarness,
+    execution::{PrimaryHarness, PrimaryRewind},
     external::{ExternalPrimary, ExternalPrompt},
 };
 
@@ -97,6 +97,42 @@ impl App {
             .is_some()
         {
             return;
+        }
+        use morpheus::session::native_history::Source;
+        if let Some(source) = Source::from_harness(&harness) {
+            if self
+                .state
+                .current_session_id
+                .as_deref()
+                .and_then(Source::for_session_id)
+                == Some(source)
+            {
+                self.show_native_history(Some(source));
+            } else {
+                self.start_native_history_draft(source);
+            }
+            self.left_panel = crate::left_panel::Mode::History;
+            self.sidebar.open = true;
+            return;
+        }
+        if self
+            .state
+            .current_session_id
+            .as_deref()
+            .and_then(Source::for_session_id)
+            .is_some()
+        {
+            self.return_to_local_history(&harness);
+            if harness == PrimaryHarness::Morpheus
+                || self
+                    .state
+                    .current_session_id
+                    .as_deref()
+                    .and_then(Source::for_session_id)
+                    .is_some()
+            {
+                return;
+            }
         }
         if let Err(error) = self.ensure_harness_session() {
             self.primary_harness_notice(&error);
@@ -213,8 +249,13 @@ impl App {
                     .map(ManagerEndpoint::registration)
                     .transpose()
                     .map_err(|error| error.to_string())?;
-                let live =
-                    ExternalPrimary::open(&harness, resume, workspace.clone(), registration)?;
+                let live = ExternalPrimary::open(
+                    &harness,
+                    resume,
+                    workspace.clone(),
+                    registration,
+                    session.execution.native_workspace().is_some(),
+                )?;
                 Ok::<_, String>(PrimaryExternalConnection {
                     session_id: session_id.clone(),
                     harness: harness.clone(),
@@ -240,10 +281,7 @@ impl App {
         let Some(session) = self.state.current_session_mut() else {
             return;
         };
-        // A reverted/forked/rolled-back external chat opens fresh provider
-        // context. The next turn tries the provider's native fork first and
-        // carries the kept transcript summary only when that is unavailable.
-        let rewind = session.execution.take_primary_rewind(&harness);
+        let rewind = session.execution.primary_rewind_for_turn(&harness);
         let mut parts = vec![Part::Text(TextPart {
             text: input.clone(),
             synthetic: false,
@@ -264,8 +302,8 @@ impl App {
             model: None,
         });
         self.external_primary_turn_start = Some(session.messages.len());
-        if rewind.is_some() {
-            // The handoff rode this turn: persist its one-shot consumption.
+        if matches!(rewind, Some(PrimaryRewind::Summary { .. })) {
+            // Persist the one-shot summary consumption.
             self.session_store.save_session(session);
         }
         self.session_view.scroll_to_bottom();
@@ -280,6 +318,8 @@ impl App {
         ));
         let (perm_tx, approvals) = mpsc::unbounded_channel();
         self.perm_tx = perm_tx;
+        let (answer_tx, answers) = mpsc::unbounded_channel();
+        self.answer_tx = answer_tx;
         self.active_loop_session_id = Some(session_id.clone());
         self.deleted_loop_session_id = None;
         self.state.pin_session(&session_id);
@@ -296,6 +336,7 @@ impl App {
                         rewind,
                     },
                     approvals,
+                    answers,
                     stop,
                     events.clone(),
                 )

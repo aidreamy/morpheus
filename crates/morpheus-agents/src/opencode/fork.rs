@@ -1,10 +1,12 @@
-//! Fork a provider session only when the server advertises a compatible
-//! endpoint and the copied history can be verified.
+//! Fork a provider session at the selected message using the native API.
+
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::api::MessageInfo;
+use super::Backend;
+use super::api::{MessageInfo, Session, is_session_id};
 use super::http::Http;
 
 // Forking rewrites message and part IDs. Retain the wire representation of
@@ -13,26 +15,6 @@ use super::http::Http;
 struct ForkMessage {
     info: MessageInfo,
     parts: Vec<Value>,
-}
-
-async fn advertised_fork(http: &Http) -> Option<&'static str> {
-    let document = http.get::<Value>("/doc").await.ok()?;
-    let paths = document.get("paths")?.as_object()?;
-    let (_, operation) = paths.iter().find(|(path, _)| {
-        path.strip_prefix("/session/{")
-            .and_then(|tail| tail.strip_suffix("}/fork"))
-            .is_some_and(|parameter| !parameter.is_empty() && !parameter.contains('/'))
-    })?;
-    let schema = operation.pointer("/post/requestBody/content/application~1json/schema")?;
-    let schema = if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        document.pointer(reference.strip_prefix('#')?)?
-    } else {
-        schema
-    };
-    let properties = schema.get("properties")?;
-    ["messageID", "before"]
-        .into_iter()
-        .find(|key| properties.get(*key).is_some())
 }
 
 fn prompt_matches(message: &ForkMessage, expected: &str) -> bool {
@@ -49,11 +31,16 @@ fn prompt_matches(message: &ForkMessage, expected: &str) -> bool {
 fn retained_prefix<'a>(
     messages: &'a [ForkMessage],
     prompts: &[String],
+    backend: Backend,
 ) -> Option<&'a [ForkMessage]> {
-    let mut users = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| message.info.role == "user");
+    let mut users = messages.iter().enumerate().filter(|(_, message)| {
+        message.info.role == "user"
+            && (backend != Backend::OpenCode
+                || !message
+                    .parts
+                    .iter()
+                    .any(|part| part["type"] == "compaction"))
+    });
     let mut end = 0;
     for prompt in prompts {
         let (index, message) = users.next()?;
@@ -88,59 +75,73 @@ async fn history(http: &Http, session: &str) -> Result<Vec<ForkMessage>, String>
     Ok(messages)
 }
 
-fn same_history(source: &[ForkMessage], child: &[ForkMessage]) -> bool {
-    source.len() == child.len()
-        && source.iter().zip(child).all(|(source, child)| {
-            source.info.role == child.info.role && source.parts == child.parts
-        })
-}
-
-fn is_session_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+fn same_history(source: &[ForkMessage], child: &[ForkMessage], backend: Backend) -> bool {
+    if source.len() != child.len() {
+        return false;
+    }
+    let ids: HashMap<_, _> = source
+        .iter()
+        .zip(child)
+        .map(|(source, child)| (source.info.id.as_str(), child.info.id.as_str()))
+        .collect();
+    source.iter().zip(child).all(|(source, child)| {
+        source.info.role == child.info.role
+            && source.parts.len() == child.parts.len()
+            && source
+                .parts
+                .iter()
+                .zip(&child.parts)
+                .all(|(source, child)| {
+                    if backend == Backend::OpenCode
+                        && source["type"] == "compaction"
+                        && let Some(tail) = source["tail_start_id"].as_str()
+                    {
+                        // OpenCode rewrites this message reference when it copies
+                        // a summary. Compare the expected reference in the fork.
+                        let Some(id) = ids.get(tail) else {
+                            return false;
+                        };
+                        let mut expected = source.clone();
+                        expected["tail_start_id"] = Value::String((*id).to_owned());
+                        return &expected == child;
+                    }
+                    source == child
+                })
+    })
 }
 
 /// Return the new session only after reading back the provider's retained
-/// prefix. The caller can start fresh with its summary if any step fails.
+/// prefix. Errors are reported to the caller.
 pub(super) async fn fork_session(
     http: &Http,
+    backend: Backend,
     parent: &str,
     kept_prompts: &[String],
 ) -> Result<String, String> {
     if !is_session_id(parent) {
         return Err("the source provider session id is invalid".into());
     }
-    let field = advertised_fork(http)
-        .await
-        .ok_or_else(|| "the server does not advertise a compatible fork endpoint".to_string())?;
     let messages = history(http, parent).await?;
-    let kept = retained_prefix(&messages, kept_prompts)
+    let kept = retained_prefix(&messages, kept_prompts, backend)
         .ok_or_else(|| "the kept prompts do not match the provider transcript".to_string())?;
     let body = match messages.get(kept.len()) {
         Some(next) if next.info.id.is_empty() => {
             return Err("the provider transcript has no message id for the fork point".into());
         }
-        Some(next) => serde_json::json!({ field: next.info.id }),
+        Some(next) => serde_json::json!({ "messageID": next.info.id }),
         None => serde_json::json!({}),
     };
-    let response = http
-        .post::<_, Value>(&format!("/session/{parent}/fork"), &body)
-        .await?;
-    let new_id = response
-        .get("id")
-        .or_else(|| response.get("sessionID"))
-        .or_else(|| response.pointer("/data/id"))
-        .and_then(Value::as_str)
-        .filter(|id| *id != parent && is_session_id(id))
-        .ok_or_else(|| "the server fork reply did not identify a new session".to_string())?;
-    let child = history(http, new_id).await?;
-    if !same_history(kept, &child) {
+    let fork: Session = http.post(&format!("/session/{parent}/fork"), &body).await?;
+    let new_id = fork.id;
+    if new_id == parent || !is_session_id(&new_id) {
+        return Err("the server fork reply did not identify a new session".into());
+    }
+    let child = history(http, &new_id).await?;
+    if !same_history(kept, &child, backend) {
         // An unverified ID may belong to an existing provider session.
         return Err("the provider fork's retained history could not be verified".into());
     }
-    Ok(new_id.to_owned())
+    Ok(new_id)
 }
 
 #[cfg(test)]
@@ -157,7 +158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requires_advertisement_and_verifies_the_cut() {
+    async fn calls_the_native_endpoint_and_verifies_the_cut() {
         let cases = [
             (None, false),
             (Some(json!([message("user", "msg_3", "first")])), true),
@@ -173,26 +174,28 @@ mod tests {
         for (copied, accepted) in cases {
             let first = message("user", "msg_1", "first");
             let reply = message("assistant", "msg_2", "reply");
-            let advertised = copied.is_some();
-            let requests = if let Some(copied) = copied {
-                vec![
+            let mut requests = vec![(
+                "GET /session/ses_parent/message",
+                "200 OK",
+                json!([first, reply]),
+            )];
+            if let Some(copied) = copied {
+                requests.extend([
                     (
-                        "GET /doc",
-                        json!({
-                            "paths": {"/session/{sessionID}/fork": {
-                                "post": {"requestBody": {"content": {"application/json": {
-                                    "schema": {"properties": {"messageID": {"type": "string"}}}
-                                }}}}
-                            }}
-                        }),
+                        "POST /session/ses_parent/fork",
+                        "200 OK",
+                        json!({"id": "ses_child"}),
                     ),
-                    ("GET /session/ses_parent/message", json!([first, reply])),
-                    ("POST /session/ses_parent/fork", json!({"id": "ses_child"})),
-                    ("GET /session/ses_child/message", copied),
-                ]
+                    ("GET /session/ses_child/message", "200 OK", copied),
+                ]);
             } else {
-                vec![("GET /doc", json!({"paths": {}}))]
-            };
+                requests.push((
+                    "POST /session/ses_parent/fork",
+                    "500 Internal Server Error",
+                    json!({"message": "fork failed"}),
+                ));
+            }
+            let server_failed = requests.len() == 2;
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
@@ -202,7 +205,7 @@ mod tests {
                 None,
             );
             let server = tokio::spawn(async move {
-                for (line, response) in requests {
+                for (line, status, response) in requests {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut request = tokio::io::BufReader::new(&mut stream);
                     use tokio::io::AsyncBufReadExt as _;
@@ -230,25 +233,60 @@ mod tests {
                     }
                     let body = response.to_string();
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     stream.write_all(response.as_bytes()).await.unwrap();
                 }
             });
-            let result = fork_session(&http, "ses_parent", &["first".into()]).await;
+            let result =
+                fork_session(&http, Backend::OpenCode, "ses_parent", &["first".into()]).await;
             if accepted {
                 assert_eq!(result.unwrap(), "ses_child");
             } else {
-                let error = if advertised {
-                    "the provider fork's retained history could not be verified"
+                let error = result.unwrap_err();
+                if server_failed {
+                    assert!(error.contains("500"), "{error}");
                 } else {
-                    "the server does not advertise a compatible fork endpoint"
-                };
-                assert_eq!(result.unwrap_err(), error);
+                    assert_eq!(
+                        error,
+                        "the provider fork's retained history could not be verified"
+                    );
+                }
             }
             server.await.unwrap();
         }
+    }
+
+    #[test]
+    fn native_fork_aligns_user_prompts_after_manual_compaction() {
+        let messages: Vec<ForkMessage> = serde_json::from_value(json!([
+            message("user", "msg_1", "first"),
+            message("assistant", "msg_2", "reply"),
+            {"info":{"role":"user","id":"msg_3"},"parts":[{"type":"compaction","auto":false,"tail_start_id":"msg_1"}]},
+            message("assistant", "msg_4", "summary"),
+            message("user", "msg_5", "second"),
+            message("assistant", "msg_6", "reply")
+        ]))
+        .unwrap();
+        let kept = retained_prefix(
+            &messages,
+            &["first".into(), "second".into()],
+            Backend::OpenCode,
+        )
+        .unwrap();
+        assert_eq!(kept.last().unwrap().info.id, "msg_5");
+        let copied = json!([
+            {"info":{"role":"user","id":"msg_11"},"parts":kept[0].parts},
+            {"info":{"role":"assistant","id":"msg_12"},"parts":kept[1].parts},
+            {"info":{"role":"user","id":"msg_13"},"parts":[{"type":"compaction","auto":false,"tail_start_id":"msg_11"}]},
+            {"info":{"role":"assistant","id":"msg_14"},"parts":kept[3].parts},
+            {"info":{"role":"user","id":"msg_15"},"parts":kept[4].parts},
+        ]);
+        let mut child: Vec<ForkMessage> = serde_json::from_value(copied).unwrap();
+        assert!(same_history(kept, &child, Backend::OpenCode));
+        child[2].parts[0]["tail_start_id"] = json!("msg_12");
+        assert!(!same_history(kept, &child, Backend::OpenCode));
     }
 
     #[test]
@@ -259,11 +297,22 @@ mod tests {
             message("user", "msg_3", "second")
         ]))
         .unwrap();
-        assert!(retained_prefix(&messages, &["first".into(), "second".into()]).is_none());
+        assert!(
+            retained_prefix(
+                &messages,
+                &["first".into(), "second".into()],
+                Backend::OpenCode
+            )
+            .is_none()
+        );
         assert_eq!(
-            retained_prefix(&messages, &["different".into(), "second".into()])
-                .unwrap()
-                .len(),
+            retained_prefix(
+                &messages,
+                &["different".into(), "second".into()],
+                Backend::OpenCode
+            )
+            .unwrap()
+            .len(),
             3
         );
     }

@@ -835,18 +835,9 @@ impl HistoryProjection {
                 branch.session.provider = metadata.provider.clone();
                 branch.session.model = metadata.model.clone();
                 branch.session.reasoning = metadata.reasoning.clone();
-                let fork = workspace.as_deref().and_then(|workspace| {
-                    super::rewind::native_fork_for(&branch.session, workspace)
-                });
+                let rewind = super::rewind::fork_rewind(&branch.session, workspace.as_deref());
                 branch.session.execution.reset_for_fork();
-                if branch.session.execution.primary_harness
-                    != super::execution::PrimaryHarness::Morpheus
-                {
-                    let summary = super::rewind::conversation_summary(&branch.session.messages);
-                    branch.session.execution.set_primary_rewind_with(Some(
-                        super::execution::PrimaryRewind { summary, fork },
-                    ));
-                }
+                branch.session.execution.set_primary_rewind_with(rewind);
                 branch.session.agents_panes = None;
                 branch.session.agents_mode_open = false;
                 branch.session.agents_hidden.clear();

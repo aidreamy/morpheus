@@ -1038,6 +1038,9 @@ impl App {
             });
             return false;
         }
+        self.show_native_history(morpheus::session::native_history::Source::for_session_id(
+            session_id,
+        ));
         self.state.right_panel = crate::routes::session::right_panel::types::RightPanelState::new();
         self.state.mode = self
             .state
@@ -1186,6 +1189,19 @@ impl App {
     /// the `/new` slash command and the first-message bootstrap.
     /// Selecting the session flips the app into Session mode.
     pub(crate) fn start_new_session(&mut self) {
+        if let Some(source) = self
+            .state
+            .current_session_id
+            .as_deref()
+            .and_then(morpheus::session::native_history::Source::for_session_id)
+        {
+            self.start_native_history_draft(source);
+        } else {
+            self.start_new_local_session();
+        }
+    }
+
+    pub(super) fn start_new_local_session(&mut self) {
         // Entry funnel: claim the id (unique + exclusively locked for this
         // process) BEFORE the session becomes selectable. A created-but-
         // unlocked session let a second morpheus process adopt it via the
@@ -1211,6 +1227,7 @@ impl App {
         self.fail_whole_outgoing_pane_set();
         self.state.add_empty_session(id.clone(), title, now_ms);
         self.state.current_session_id = Some(id);
+        self.show_native_history(None);
         // A fresh session has no answer to speak; the previous session's
         // player must not keep running into the new screen.
         self.speech.clear_targets();
@@ -1872,8 +1889,11 @@ impl App {
         use crate::ui::toast::{ToastOptions, ToastVariant};
 
         let cwd = super::agents_dispatch::main_agent_effective_cwd(self);
-        let resolved =
-            morpheus::skill_command::resolve_prompt(&self.setup.skills, &cwd.to_string_lossy(), name);
+        let resolved = morpheus::skill_command::resolve_prompt(
+            &self.setup.skills,
+            &cwd.to_string_lossy(),
+            name,
+        );
         self.slash_menu.visible = false;
         self.prompt_view.clear_all();
         match resolved {
@@ -1958,7 +1978,16 @@ impl App {
     /// while a loop runs its context manager is untouchable, so both cases
     /// refuse.
     pub(super) fn start_manual_compaction(&mut self) {
-        if self.external_primary_focused() {
+        let external_primary = self.external_primary_focused();
+        let native = external_primary
+            .then(|| {
+                morpheus::session::external::OpenCodeCompaction::for_session(
+                    self.state.current_session()?,
+                    &self.state.main_agent_cwd(),
+                )
+            })
+            .flatten();
+        if external_primary && native.is_none() {
             self.primary_harness_notice(
                 "Use the external harness's own controls to compact its context.",
             );
@@ -1993,6 +2022,28 @@ impl App {
             });
             return;
         };
+        if let Some(native) = native {
+            self.begin_manual_compaction(&id);
+            let stop =
+                morpheus::harness::core::wait_for_stop_signal(Some(self.stop_signal.clone()));
+            let event_tx = self.event_tx.clone();
+            self.tokio_handle.spawn(async move {
+                use morpheus::harness::ManualCompactionOutcome;
+                let outcome = match native.run(stop).await {
+                    Ok(outcome) => outcome,
+                    Err(message) => {
+                        let _ = event_tx.send(HarnessEvent::Error {
+                            message,
+                            context: None,
+                            checkup_verdict: None,
+                        });
+                        ManualCompactionOutcome::Failed
+                    }
+                };
+                let _ = event_tx.send(HarnessEvent::CompactOnDemand { outcome });
+            });
+            return;
+        }
         let Some(ctx_state) = self.session_store.load_context(&id) else {
             self.toast_state.show(ToastOptions {
                 title: Some("Compact".into()),
@@ -2015,24 +2066,9 @@ impl App {
         // file, so it keeps the startup cwd rather than following the
         // worktree binding (a summarizer has no business in a checkout).
         let cwd = self.state.working_directory.clone();
-        // Clear the shared stop flag BEFORE handing it to the compaction
-        // task: the flag belongs to the PREVIOUS interaction (ESC/Interrupt),
-        // and every summarizer entry races it before connecting - a flag
-        // still set from an earlier turn aborts the manual pass at its
-        // pre-connect select, retrying /compact changes nothing, and the
-        // mechanism only comes back after an app reboot. Same contract the
-        // agent-loop start path already honours (`store(false)` in
-        // `start_agent_loop`).
-        self.stop_signal.store(false, Ordering::Relaxed);
+        self.begin_manual_compaction(&id);
         let stop_signal = self.stop_signal.clone();
         let event_tx = self.event_tx.clone();
-        self.manual_compaction_active = true;
-        // The task outlives a session switch: remember the initiating
-        // session so a failure is written back there, never into whichever
-        // chat is viewed when the event lands. Pin it so it stays cached and
-        // keeps its open-lock for the whole compaction.
-        self.manual_compaction_session_id = Some(id.clone());
-        self.state.pin_session(&id);
         self.tokio_handle.spawn(async move {
             use morpheus::harness::ManualCompactionOutcome;
             let outcome = match build_manual_compaction_harness(
@@ -2062,6 +2098,14 @@ impl App {
             };
             let _ = event_tx.send(HarnessEvent::CompactOnDemand { outcome });
         });
+    }
+
+    fn begin_manual_compaction(&mut self, session_id: &str) {
+        self.stop_signal.store(false, Ordering::Relaxed);
+        self.manual_compaction_active = true;
+        // A completion belongs to the initiating chat even after a switch.
+        self.manual_compaction_session_id = Some(session_id.to_owned());
+        self.state.pin_session(session_id);
     }
 }
 

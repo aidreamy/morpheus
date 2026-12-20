@@ -1,7 +1,17 @@
-use std::{collections::HashMap, ffi::OsString, fs, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
 use gpui::{Div, FontWeight, SharedString, div, prelude::*, px, uniform_list};
-use morpheus::session::store::{SessionStore, SessionSummary, format_session_timestamp};
+use morpheus::session::{
+    native_history::{self, Entry, Source},
+    store::{SessionStore, SessionSummary, format_session_timestamp},
+};
 
 use super::{control, empty, tooltip};
 use crate::{app::Desktop, theme::Theme};
@@ -9,8 +19,17 @@ use crate::{app::Desktop, theme::Theme};
 #[derive(Default)]
 pub(crate) struct History {
     pub(crate) snapshot: Option<Arc<Snapshot>>,
+    pub(crate) source: Option<Source>,
+    pub(crate) native: Option<NativeHistory>,
     pub(crate) pending: bool,
     pub(crate) notice: Option<String>,
+}
+
+pub(crate) struct NativeHistory {
+    pub(crate) source: Source,
+    pub(crate) workspace: PathBuf,
+    pub(crate) rows: Option<Result<Arc<[Entry]>, String>>,
+    pub(crate) diagnostics: Option<String>,
 }
 
 pub(crate) struct Snapshot {
@@ -58,6 +77,7 @@ impl Snapshot {
             .map(|(name, stamp)| {
                 let file = cached(&name, stamp).cloned().unwrap_or_else(|| {
                     let rows = SessionStore::summarize_history_file(&directory.join(&name))
+                        .filter(|row| Source::for_session_id(&row.session_id).is_none())
                         .map(Arc::new)
                         .collect();
                     Arc::new(HistoryFile { stamp, rows })
@@ -82,6 +102,9 @@ impl History {
         opened: Vec<String>,
         cx: &mut Context<Desktop>,
     ) -> Div {
+        if let Some(source) = self.source {
+            return self.render_native(source, theme, current, opened, cx);
+        }
         let mut body = div().flex().flex_col().flex_1().min_h_0();
         let Some(snapshot) = &self.snapshot else {
             return body.child(empty(theme, "Loading sessions…"));
@@ -106,15 +129,7 @@ impl History {
                 range
                     .map(|index| {
                         let row = &snapshot.rows[index];
-                        let title: SharedString = if row.title.trim().is_empty() {
-                            "Untitled session".into()
-                        } else {
-                            row.title
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .into()
-                        };
+                        let title = session_title(&row.title);
                         let selected = row.session_id == current;
                         let open = opened.contains(&row.session_id);
                         let session = row.session_id.clone();
@@ -246,11 +261,142 @@ impl History {
                 }),
         )
     }
+
+    fn render_native(
+        &self,
+        source: Source,
+        theme: Theme,
+        current: &str,
+        opened: Vec<String>,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
+        let body = div().flex().flex_col().flex_1().min_h_0();
+        let Some(history) = self
+            .native
+            .as_ref()
+            .filter(|history| history.source == source)
+        else {
+            return body.child(empty(theme, "Loading sessions…"));
+        };
+        let diagnostics = || {
+            history
+                .diagnostics
+                .as_deref()
+                .map(|text| empty(theme, text.to_owned()))
+        };
+        let rows = match &history.rows {
+            None => return body.child(empty(theme, "Loading sessions…")),
+            Some(Err(error)) => return body.child(empty(theme, error.clone())),
+            Some(Ok(rows)) if rows.is_empty() => {
+                return body
+                    .child(empty(theme, "No sessions in this workspace."))
+                    .children(diagnostics());
+            }
+            Some(Ok(rows)) => rows.clone(),
+        };
+
+        let count = rows.len();
+        let desktop = cx.weak_entity();
+        let current = current.to_owned();
+        body.child(
+            uniform_list("native-session-history", count, move |range, _, _| {
+                range
+                    .map(|index| {
+                        let entry = &rows[index];
+                        let id = native_history::local_id(source, entry);
+                        let selected = entry.id == current;
+                        let open = opened.contains(&entry.id);
+                        let date = format_session_timestamp(entry.updated_at);
+                        let entry = entry.clone();
+                        let desktop = desktop.clone();
+                        div()
+                            .id(SharedString::from(id))
+                            .h(px(51.))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .child(
+                                div()
+                                    .id("open-native-session")
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .rounded(px(7.))
+                                    .px(px(7.))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .when(selected, |row| row.bg(theme.selected))
+                                    .hover(move |style| style.bg(theme.hover))
+                                    .focus(move |style| style.bg(theme.focus))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(session_title(&entry.title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.))
+                                            .text_color(theme.muted)
+                                            .child(if open {
+                                                format!("Open · {date}")
+                                            } else {
+                                                date
+                                            }),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let _ = desktop.update(cx, |desktop, cx| {
+                                            desktop.open_native_history_session(
+                                                source,
+                                                entry.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .flex_1()
+            .min_h_0(),
+        )
+        .children(diagnostics())
+        .children(
+            self.notice
+                .as_deref()
+                .map(|notice| empty(theme, notice.to_owned())),
+        )
+    }
+}
+
+fn session_title(title: &str) -> SharedString {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        "Untitled session".into()
+    } else {
+        title.into()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_history_excludes_native_projections() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = r#"{"title":"History","title_generated":true,"created_at":0,"cwd":"."}"#;
+        for id in ["1000", "native-opencode-1001", "native-kilo-1002"] {
+            fs::write(directory.path().join(format!("session-{id}.jsonl")), data).unwrap();
+        }
+        let snapshot = Snapshot::load(directory.path(), None).unwrap();
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].session_id, "1000");
+    }
 
     #[test]
     fn refresh_reuses_unchanged_summaries_and_removes_deleted_files() {

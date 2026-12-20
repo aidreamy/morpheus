@@ -24,6 +24,9 @@ pub(crate) enum Confirmed {
     ToolCall(ToolCallMode),
     RevertMessage(String),
     CopyMessage(String),
+    ViewDiff(String),
+    AskRestoreSnapshot(String),
+    RestoreSnapshot(String),
     RestoreVersion(String),
     ForkMessage(String),
     ConfidenceTarget(ConfidenceTarget),
@@ -54,6 +57,7 @@ impl Choice {
 
 enum Body {
     Shortcuts,
+    Diff(String),
     Rename(Entity<Prompt>),
     Choices {
         items: Vec<Choice>,
@@ -67,6 +71,10 @@ enum Body {
     },
     DeleteFile {
         path: PathBuf,
+        detail: String,
+    },
+    RestoreSnapshot {
+        message: String,
         detail: String,
     },
 }
@@ -104,6 +112,19 @@ impl CommandDialog {
 
     pub(crate) fn shortcuts(cx: &mut Context<Self>) -> Self {
         Self::new("Keyboard shortcuts", Body::Shortcuts, cx)
+    }
+
+    pub(crate) fn diff(text: String, cx: &mut Context<Self>) -> Self {
+        Self::new("Message diff", Body::Diff(text), cx)
+    }
+
+    pub(crate) fn restore_snapshot(message: String, cx: &mut Context<Self>) -> Self {
+        let detail = "Restore the provider snapshot before this message? File changes made after it will be reverted.";
+        Self::new(
+            "Restore snapshot",
+            Body::RestoreSnapshot { message, detail: detail.into() },
+            cx,
+        )
     }
 
     pub(crate) fn is_shortcuts(&self) -> bool {
@@ -182,22 +203,44 @@ impl CommandDialog {
         )
     }
 
-    pub(crate) fn history_actions(message: String, cx: &mut Context<Self>) -> Self {
-        let mut items = vec![Choice {
-            label: "Revert".into(),
-            detail: Some("Restore prompt, drop later messages"),
-            value: Confirmed::RevertMessage(message.clone()),
-        }];
+    pub(crate) fn history_actions(
+        message: String,
+        can_modify: bool,
+        can_diff: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut items = Vec::new();
+        if can_modify {
+            items.push(Choice {
+                label: "Revert".into(),
+                detail: Some("Restore prompt, drop later messages"),
+                value: Confirmed::RevertMessage(message.clone()),
+            });
+        }
         items.push(Choice {
             label: "Copy".into(),
             detail: Some("Copy message text to clipboard"),
             value: Confirmed::CopyMessage(message.clone()),
         });
-        items.push(Choice {
-            label: "Fork".into(),
-            detail: Some("Branch a new session from here"),
-            value: Confirmed::ForkMessage(message),
-        });
+        if can_modify {
+            items.push(Choice {
+                label: "Fork".into(),
+                detail: Some("Branch a new session from here"),
+                value: Confirmed::ForkMessage(message.clone()),
+            });
+        }
+        if can_diff {
+            items.push(Choice {
+                label: "View diff".into(),
+                detail: Some("Show the provider file changes"),
+                value: Confirmed::ViewDiff(message.clone()),
+            });
+            items.push(Choice {
+                label: "Restore snapshot".into(),
+                detail: Some("Restore files to before this message"),
+                value: Confirmed::AskRestoreSnapshot(message),
+            });
+        }
         Self::choices("Message Actions", items, None, cx)
     }
 
@@ -637,7 +680,22 @@ impl Render for CommandDialog {
                 }))
                 .into_any_element(),
             Body::Rename(field) => field.clone().into_any_element(),
-            Body::DeleteSessions { detail, .. } | Body::DeleteFile { detail, .. } => {
+            Body::Diff(text) => scrollable
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .children(text.lines().map(|line| {
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(1.))
+                        .text_size(px(12.))
+                        .child(line.to_string())
+                }))
+                .into_any_element(),
+            Body::DeleteSessions { detail, .. }
+            | Body::DeleteFile { detail, .. }
+            | Body::RestoreSnapshot { detail, .. } => {
                 hint(&theme, detail.clone()).into_any_element()
             }
             Body::Choices {
@@ -733,7 +791,7 @@ impl Render for CommandDialog {
                 button(
                     &theme,
                     "dismiss-dialog",
-                    if matches!(self.body, Body::Worktrees(_) | Body::Shortcuts) {
+                    if matches!(self.body, Body::Worktrees(_) | Body::Shortcuts | Body::Diff(_)) {
                         "Close"
                     } else {
                         "Cancel"
@@ -777,6 +835,16 @@ impl Render for CommandDialog {
                             .bg(theme.selected)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(Confirmed::DeleteFile(path.clone()));
+                            })),
+                    )
+                }
+                Body::RestoreSnapshot { message, .. } => {
+                    let message = message.clone();
+                    Some(
+                        button(&theme, "confirm-restore-snapshot", "Restore")
+                            .bg(theme.selected)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(Confirmed::RestoreSnapshot(message.clone()));
                             })),
                     )
                 }
@@ -847,7 +915,9 @@ impl Render for CommandDialog {
                     }
                     if matches!(
                         dialog.body,
-                        Body::DeleteSessions { .. } | Body::DeleteFile { .. }
+                        Body::DeleteSessions { .. }
+                            | Body::DeleteFile { .. }
+                            | Body::RestoreSnapshot { .. }
                     ) {
                         crate::routes::handle_tab(event, window, cx);
                         return;

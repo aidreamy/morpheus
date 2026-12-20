@@ -110,10 +110,16 @@ pub enum Signal {
     Error(String),
     /// A tool call awaits a permission decision.
     Permission(PermissionNotice),
+    Question(super::question::Notice),
+    InvalidQuestion,
+    QuestionResolved(String),
     /// The assistant message reported its token accounting.
     Usage(UsageInfo),
     /// The provider is being retried after a transient failure.
-    Retry { attempt: u64, message: String },
+    Retry {
+        attempt: u64,
+        message: String,
+    },
     /// The session's title was set or changed.
     Title(String),
 }
@@ -248,6 +254,26 @@ impl Mapper {
                     legacy: kind == "permission.updated",
                 };
                 (Vec::new(), vec![Signal::Permission(notice)])
+            }
+            "question.asked" | "question.replied" | "question.rejected" => {
+                let owner = frame_session(&properties);
+                if !api::is_session_id(owner) || !self.session_allowed(owner, session) {
+                    return (Vec::new(), Vec::new());
+                }
+                let signal = if kind == "question.asked" {
+                    Some(match super::question::Notice::from_frame(&properties) {
+                        Some(notice) => Signal::Question(notice),
+                        None => Signal::InvalidQuestion,
+                    })
+                } else {
+                    properties
+                        .get("requestID")
+                        .or_else(|| properties.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| api::is_session_id(id))
+                        .map(|id| Signal::QuestionResolved(id.to_owned()))
+                };
+                (Vec::new(), signal.into_iter().collect())
             }
             "session.created" | "session.updated" => {
                 let Some(info) = decode::<api::Session>(&properties, "info") else {

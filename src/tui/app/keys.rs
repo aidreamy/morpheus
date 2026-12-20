@@ -328,6 +328,9 @@ impl App {
                 // its Esc folds the block back into the list - the stop
                 // belongs to a LATER Esc, once focus is out of the block.
                 && self.state.right_panel.panel_focus.is_none()
+                // A native question's Esc rejects only that request; the
+                // provider turn keeps running.
+                && !(self.question_dialog.visible && self.question_dialog.is_native())
             {
                 self.stop_signal.store(true, Ordering::Relaxed);
             }
@@ -653,21 +656,10 @@ impl App {
             if self.question_dialog.visible && matches!(self.mode(), AppMode::Session) {
                 let consumed = self.question_dialog.handle_key_event(key);
                 if consumed {
-                    // Check if user submitted answers (Enter on confirm tab)
                     if self.question_dialog.submitted {
-                        let answers = self.question_dialog.build_answers();
-                        let _ = self.answer_tx.send(Ok(answers));
-                        self.question_dialog.visible = false;
-                        self.question_dialog.submitted = false;
-                        // Re-focus prompt when question is answered (like OpenCode)
-                        self.prompt_view.focus();
+                        self.submit_question_dialog();
                     } else if !self.question_dialog.visible {
-                        // Dialog was dismissed via Esc (like OpenCode) - stop agent loop + send rejection
-                        self.stop_signal.store(true, Ordering::Relaxed);
-                        let _ = self
-                            .answer_tx
-                            .send(Err("User dismissed the question dialog".into()));
-                        self.prompt_view.focus();
+                        self.dismiss_question_dialog(true);
                     }
                     return Ok(false);
                 }
@@ -729,6 +721,47 @@ impl App {
                 let handled = self.handle_text_input_dialog_key(key.code);
                 if handled {
                     return Ok(false);
+                }
+            }
+
+            // Native message diff: scroll with arrows, j/k or PageUp/PageDown.
+            if let Some(d) = self.dialog.current()
+                && matches!(d.dialog_type, DialogType::DiffView { .. })
+            {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some(d) = self.dialog.current_mut()
+                            && let DialogType::DiffView { scroll, .. } = &mut d.dialog_type
+                        {
+                            *scroll = scroll.saturating_sub(1);
+                        }
+                        return Ok(false);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(d) = self.dialog.current_mut()
+                            && let DialogType::DiffView { scroll, .. } = &mut d.dialog_type
+                        {
+                            *scroll = scroll.saturating_add(1);
+                        }
+                        return Ok(false);
+                    }
+                    KeyCode::PageUp => {
+                        if let Some(d) = self.dialog.current_mut()
+                            && let DialogType::DiffView { scroll, .. } = &mut d.dialog_type
+                        {
+                            *scroll = scroll.saturating_sub(10);
+                        }
+                        return Ok(false);
+                    }
+                    KeyCode::PageDown => {
+                        if let Some(d) = self.dialog.current_mut()
+                            && let DialogType::DiffView { scroll, .. } = &mut d.dialog_type
+                        {
+                            *scroll = scroll.saturating_add(10);
+                        }
+                        return Ok(false);
+                    }
+                    _ => {}
                 }
             }
 
@@ -833,6 +866,52 @@ impl App {
                 && self.sidebar.open
                 && self.terminal_size().width >= MIN_WIDTH_FOR_LEFT_PANEL
             {
+                let history_active = matches!(self.left_panel, Mode::History)
+                    && !self.dialog.visible()
+                    && !self.slash_menu.visible
+                    && !self.question_dialog.visible
+                    && !self.permission_dialog.visible
+                    && !self.queue_choice_dialog.visible
+                    && !self.free_gateway_dialog.visible;
+                if history_active {
+                    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && self.cycle_history_source(key.code == KeyCode::Tab)
+                    {
+                        return Ok(false);
+                    }
+                    if self.native_history.source.is_some() {
+                        let count = self.native_history.rows.len();
+                        match key.code {
+                            KeyCode::Up => self.native_history.view.select_prev(count),
+                            KeyCode::Down => self.native_history.view.select_next(count),
+                            KeyCode::Home => self.native_history.view.select_first(count),
+                            KeyCode::End => self.native_history.view.select_last(count),
+                            KeyCode::Enter => {
+                                if let Some(id) = self
+                                    .native_history
+                                    .rows
+                                    .get(self.native_history.view.selection.selected_index)
+                                    .map(|row| row.session_id.clone())
+                                {
+                                    self.open_native_history_row(&id);
+                                }
+                            }
+                            KeyCode::Backspace => return Ok(false),
+                            _ => {}
+                        }
+                        if matches!(
+                            key.code,
+                            KeyCode::Up
+                                | KeyCode::Down
+                                | KeyCode::Home
+                                | KeyCode::End
+                                | KeyCode::Enter
+                        ) {
+                            return Ok(false);
+                        }
+                    }
+                }
                 // File explorer (Ctrl+F): the panel owns the keys while it
                 // is the active left-panel view - but never while a modal
                 // dialog is open (Enter on a file must not launch the
@@ -876,6 +955,8 @@ impl App {
                     // normal dispatch below.
                 }
                 match key.code {
+                    _ if self.native_history.source.is_some()
+                        && matches!(self.left_panel, Mode::History) => {}
                     KeyCode::Up => {
                         if self.state.status == crate::types::SessionStatus::Idle {
                             self.sidebar.select_prev(self.state.session_summaries.len());
@@ -1610,6 +1691,12 @@ impl App {
                     if let Some(dialog) = self.dialog.current()
                         && matches!(dialog.dialog_type, DialogType::Confirm { .. })
                     {
+                        if let ConfirmAction::NativeSnapshotRestore { message_id } =
+                            dialog.confirm_action.clone()
+                        {
+                            self.resolve_native_snapshot_confirm(&message_id, dialog.selected == 0);
+                            return Ok(false);
+                        }
                         // First-run consent: keep this legacy Confirm path
                         // from routing "Yes" into the quit/delete fallback.
                         if dialog.confirm_action == ConfirmAction::TelemetryConsent {
@@ -1832,11 +1919,7 @@ impl App {
                         self.prompt_view.focus();
                         return Ok(false);
                     } else if self.question_dialog.visible {
-                        self.question_dialog.visible = false;
-                        let _ = self
-                            .answer_tx
-                            .send(Err("User dismissed the question dialog".into()));
-                        self.prompt_view.focus();
+                        self.dismiss_question_dialog(false);
                         return Ok(false);
                     } else if self.free_gateway_dialog.visible {
                         // Esc yields the box in EVERY phase - offer AND
@@ -1900,11 +1983,7 @@ impl App {
                         self.prompt_view.focus();
                         return Ok(false);
                     } else if self.question_dialog.visible {
-                        self.question_dialog.visible = false;
-                        let _ = self
-                            .answer_tx
-                            .send(Err("User dismissed the question dialog".into()));
-                        self.prompt_view.focus();
+                        self.dismiss_question_dialog(false);
                         return Ok(false);
                     } else if self.free_gateway_dialog.visible {
                         // Esc yields the box in EVERY phase - offer AND

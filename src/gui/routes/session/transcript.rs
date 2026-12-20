@@ -33,11 +33,16 @@ impl Render for View {
                 let theme = *crate::theme::current(cx_app);
                 let history_actions =
                     !chat.is_agent_pane && chat.session_store.is_some() && !chat.is_busy();
+                let native_history = morpheus::session::native_history::Source::from_harness(
+                    &chat.session.execution.primary_harness,
+                )
+                .is_some();
                 let transcript = chat.transcript.borrow_mut().render(
                     theme,
                     &chat.session.messages,
                     self.0.clone(),
                     history_actions,
+                    native_history,
                 );
                 transcript
                     .size_full()
@@ -173,6 +178,7 @@ impl Transcript {
         messages: &[Message],
         chat: WeakEntity<Chat>,
         history_actions: bool,
+        native_history: bool,
     ) -> Stateful<Div> {
         self.sync(messages);
         if history_actions != self.history_actions {
@@ -199,6 +205,7 @@ impl Transcript {
                     &chat,
                     &mut cache.borrow_mut(),
                     history_actions,
+                    native_history,
                     waiting,
                     streaming,
                 );
@@ -462,6 +469,7 @@ fn message(
     chat: &gpui::WeakEntity<super::Chat>,
     cache: &mut tool_render::Cache,
     history_actions: bool,
+    native_history: bool,
     waiting: Option<(&ToolPart, &'static str)>,
     streaming: bool,
 ) -> Stateful<Div> {
@@ -599,7 +607,7 @@ fn message(
         )));
     }
     body.when(
-        history_actions && message.role == MessageRole::User,
+        history_actions && (message.role == MessageRole::User || native_history),
         |entry| {
             let message = message.id.clone();
             let chat = chat.entity_id();

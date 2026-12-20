@@ -4,8 +4,8 @@ pub(crate) mod file_explorer;
 pub(crate) mod sessions;
 
 use gpui::{
-    AnyView, App, Div, ElementId, FocusHandle, FontWeight, Pixels, SharedString, Stateful, Task,
-    Window, div, prelude::*, px,
+    AnyView, App, Div, ElementId, FocusHandle, FontWeight, Modifiers, Pixels, SharedString,
+    Stateful, Task, Window, div, prelude::*, px,
 };
 
 use crate::{
@@ -79,6 +79,10 @@ impl LeftPanel {
         opened: Vec<String>,
         cx: &mut Context<Desktop>,
     ) -> Div {
+        let history_source = (self.mode == Mode::History)
+            .then_some(self.history.source)
+            .flatten();
+        let is_history = self.mode == Mode::History;
         let body = match self.mode {
             Mode::History => self.history.render(theme, chat_id, opened, cx),
             Mode::Explorer => self.explorer.render(theme, width, cwd, cx),
@@ -93,7 +97,19 @@ impl LeftPanel {
             .min_h_0()
             .pr(px(5.))
             .bg(theme.panel)
-            .on_key_down(crate::routes::handle_tab)
+            .on_key_down(
+                cx.listener(move |desktop, event: &gpui::KeyDownEvent, window, cx| {
+                    if is_history
+                        && event.keystroke.key == "tab"
+                        && event.keystroke.modifiers == Modifiers::none()
+                        && desktop.cycle_history_source(cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        crate::routes::handle_tab(event, window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|desktop, _: &Cancel, window, cx| {
                 desktop.focus_chat(window, cx);
             }))
@@ -140,7 +156,21 @@ impl LeftPanel {
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(13.))
-                            .child(self.mode.title()),
+                            .child(if let Some(source) = history_source {
+                                let agent = source.agent();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(crate::component::agent_logo::display(
+                                        &theme,
+                                        agent,
+                                        px(15.),
+                                    ))
+                                    .child(morpheus_agents::palette::display_name(agent))
+                            } else {
+                                div().child(self.mode.title())
+                            }),
                     )
                     .child(
                         control(theme, "refresh-left-panel", "↻")

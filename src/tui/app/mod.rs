@@ -59,6 +59,7 @@ mod keys;
 /// `RightPanelState` fed exclusively through this module's hooks).
 mod main_mirror;
 mod mouse;
+mod native_history;
 mod paste_burst;
 mod prompt_correction;
 mod providers;
@@ -224,6 +225,7 @@ pub struct App {
     pub wallpaper: Option<crate::wallpaper::Wallpaper>,
     pub prompt_view: PromptView,
     pub sidebar: SessionsView,
+    native_history: native_history::NativeHistory,
     /// Ctrl+F file explorer shown in the left panel while `left_panel` is
     /// [`Mode::Explorer`]. Built lazily on first open so a user who
     /// never touches Ctrl+F pays no directory-read cost.
@@ -942,6 +944,7 @@ impl App {
             show_rag: false,
             prompt_view: PromptView::new(),
             sidebar: SessionsView::new(),
+            native_history: native_history::NativeHistory::default(),
             file_explorer: None,
             explorer_menu: None,
             explorer_statuses: StatusIndex::default(),
@@ -1721,6 +1724,7 @@ impl App {
     /// not a toggle - it just points the panel at the session list.
     fn show_session_history(&mut self) {
         self.left_panel = Mode::History;
+        self.refresh_native_history();
         self.sidebar.open = true;
         self.explorer_menu = None;
     }

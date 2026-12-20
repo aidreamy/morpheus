@@ -1,5 +1,4 @@
 use std::io;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -1292,7 +1291,15 @@ impl App {
                         && x < LEFT_PANEL_WIDTH
                         && self.state.status == crate::types::SessionStatus::Idle
                     {
-                        self.sidebar.select_prev(self.state.session_summaries.len());
+                        if self.native_history.source.is_some()
+                            && matches!(self.left_panel, Mode::History)
+                        {
+                            self.native_history
+                                .view
+                                .select_prev(self.native_history.rows.len());
+                        } else {
+                            self.sidebar.select_prev(self.state.session_summaries.len());
+                        }
                     } else if self.sidebar_focused
                         && matches!(self.left_panel, Mode::Explorer)
                         && self.sidebar.open
@@ -1392,7 +1399,15 @@ impl App {
                         && x < LEFT_PANEL_WIDTH
                         && self.state.status == crate::types::SessionStatus::Idle
                     {
-                        self.sidebar.select_next(self.state.session_summaries.len());
+                        if self.native_history.source.is_some()
+                            && matches!(self.left_panel, Mode::History)
+                        {
+                            self.native_history
+                                .view
+                                .select_next(self.native_history.rows.len());
+                        } else {
+                            self.sidebar.select_next(self.state.session_summaries.len());
+                        }
                     } else if self.sidebar_focused
                         && matches!(self.left_panel, Mode::Explorer)
                         && self.sidebar.open
@@ -1696,6 +1711,17 @@ impl App {
             let area = self.terminal_size();
             match self.dialog.handle_mouse(&mouse, area, &self.theme) {
                 DialogAction::Confirmed if self.is_confirm_dialog_visible() => {
+                    if let Some((message_id, allowed)) =
+                        self.dialog.current().and_then(|d| match &d.confirm_action {
+                            ConfirmAction::NativeSnapshotRestore { message_id } => {
+                                Some((message_id.clone(), d.selected == 0))
+                            }
+                            _ => None,
+                        })
+                    {
+                        self.resolve_native_snapshot_confirm(&message_id, allowed);
+                        return Ok(true);
+                    }
                     if let Some(d) = self.dialog.current() {
                         if d.confirm_action == ConfirmAction::TelemetryConsent {
                             let allowed = d.selected == 0;
@@ -1841,12 +1867,18 @@ impl App {
                             DialogType::MessageActions {
                                 message_id,
                                 is_user_message,
+                                has_diff,
                                 pane_action,
                                 ..
                             } => {
-                                let max_options = usize::from(*is_user_message) * 2 + 1;
+                                let max_options = (usize::from(*is_user_message) * 2 + 1)
+                                    + 2 * usize::from(*has_diff);
                                 let selected = d.selected.min(max_options - 1);
-                                let action = App::message_action_index(selected, *is_user_message);
+                                let action = App::message_action_index(
+                                    selected,
+                                    *is_user_message,
+                                    *has_diff,
+                                );
                                 // Copy EVERYTHING out of the immutable
                                 // `d` borrow before popping the dialog.
                                 let message_id = message_id.clone();
@@ -1976,18 +2008,9 @@ impl App {
             if !self.mouse_drag_active && self.drag_selection.is_none() {
                 let consumed = self.question_dialog.handle_mouse(&mouse, question_area);
                 if consumed && self.question_dialog.submitted {
-                    let answers = self.question_dialog.build_answers();
-                    let _ = self.answer_tx.send(Ok(answers));
-                    self.question_dialog.visible = false;
-                    self.question_dialog.submitted = false;
-                    self.prompt_view.focus();
+                    self.submit_question_dialog();
                 } else if consumed && !self.question_dialog.visible {
-                    // Dismissed via footer esc click - mirror the Esc-key path.
-                    self.stop_signal.store(true, Ordering::Relaxed);
-                    let _ = self
-                        .answer_tx
-                        .send(Err("User dismissed the question dialog".into()));
-                    self.prompt_view.focus();
+                    self.dismiss_question_dialog(true);
                 }
                 return Ok(true);
             }
@@ -2141,10 +2164,14 @@ impl App {
                         .map(super::message_prompt_text)
                         .unwrap_or_default();
                     let preview = super::dialog_preview_text(&preview);
+                    let has_diff = session.is_some_and(
+                        morpheus::session::native_history::is_native_session,
+                    );
                     self.dialog.replace(DialogType::MessageActions {
                         message_id,
                         preview,
                         is_user_message,
+                        has_diff,
                         // The chat's own path: the action keys by message_id.
                         pane_action: None,
                     });
@@ -2523,6 +2550,14 @@ impl App {
     fn follow_left_panel_hover(&mut self, mouse: &MouseEvent) {
         let sidebar_area = Rect::new(0, 0, LEFT_PANEL_WIDTH, self.terminal_height());
         match self.left_panel {
+            Mode::History if self.native_history.source.is_some() => {
+                self.native_history.view.follow_hover(
+                    mouse,
+                    sidebar_area,
+                    &self.native_history.rows,
+                    &self.state.status,
+                );
+            }
             Mode::History => {
                 let _ = self.sidebar.follow_hover(
                     mouse,
@@ -2609,6 +2644,19 @@ impl App {
                 .unwrap_or(crate::left_panel::file_explorer::ExplorerAction::None);
             if let crate::left_panel::file_explorer::ExplorerAction::OpenFile(path) = action {
                 self.open_file_in_editor(&path);
+            }
+            return true;
+        }
+        if self.native_history.source.is_some() {
+            if button == MouseButton::Left
+                && let SessionsAction::SwitchTo(id) = self.native_history.view.handle_mouse(
+                    &mouse,
+                    sidebar_area,
+                    &self.native_history.rows,
+                    &self.state.status,
+                )
+            {
+                self.open_native_history_row(&id);
             }
             return true;
         }

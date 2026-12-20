@@ -12,7 +12,7 @@ use morpheus::harness::{
 };
 use morpheus::session::reply::{ReplyAttempt, ReplyEffect};
 use morpheus::session::{
-    execution::PrimaryHarness,
+    execution::{PrimaryHarness, PrimaryRewind},
     external::{ExternalPrimary, ExternalPrompt},
 };
 use morpheus::setup::settings::{POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, enabled_hooks};
@@ -166,15 +166,7 @@ impl Chat {
     fn prepare_external(
         &mut self,
         mode: Mode,
-    ) -> Result<
-        (
-            ExternalPrimary,
-            PrimaryHarness,
-            std::path::PathBuf,
-            Option<morpheus::session::execution::PrimaryRewind>,
-        ),
-        String,
-    > {
+    ) -> Result<(ExternalPrimary, PrimaryHarness, std::path::PathBuf), String> {
         use morpheus::harness::agent_coworkers::PRIMARY_MANAGER_ID;
         use morpheus::mcp_server::ManagerEndpoint;
 
@@ -194,7 +186,7 @@ impl Chat {
                 .is_none_or(morpheus::mcp_server::ManagerEndpoint::is_active)
             && connection.live.is_alive()
         {
-            return Ok((connection.live.clone(), harness, workspace, None));
+            return Ok((connection.live.clone(), harness, workspace));
         }
         self.external_primary = None;
         let manager = managing
@@ -226,22 +218,20 @@ impl Chat {
             .execution
             .primary_binding(&workspace)
             .map(str::to_owned);
-        let live = ExternalPrimary::open(&harness, resume, workspace.clone(), registration)?;
+        let live = ExternalPrimary::open(
+            &harness,
+            resume,
+            workspace.clone(),
+            registration,
+            self.session.execution.native_workspace().is_some(),
+        )?;
         self.external_primary = Some(PrimaryExternalConnection {
             harness: harness.clone(),
             workspace: workspace.clone(),
             manager,
             live: live.clone(),
         });
-        // A reverted/forked/rolled-back chat binds no provider session; carry
-        // the kept transcript summary on the fresh session's first prompt.
-        let rewind = self.session.execution.take_primary_rewind(&harness);
-        if rewind.is_some()
-            && let Some(store) = &self.session_store
-        {
-            store.save_session_async(&self.session);
-        }
-        Ok((live, harness, workspace, rewind))
+        Ok((live, harness, workspace))
     }
 
     pub(super) fn run_turn(&mut self, mut input: TurnInput, cx: &mut Context<Self>) {
@@ -286,8 +276,17 @@ impl Chat {
         let external_picks = external
             .as_ref()
             .and_then(|prepared| prepared.as_ref().ok())
-            .map(|(_, _, workspace, _)| self.session.execution.primary_config_picks(workspace))
+            .map(|(_, _, workspace)| self.session.execution.primary_config_picks(workspace))
             .unwrap_or_default();
+        let rewind = external
+            .as_ref()
+            .and_then(|prepared| prepared.as_ref().ok())
+            .and_then(|(_, harness, _)| self.session.execution.primary_rewind_for_turn(harness));
+        if matches!(rewind, Some(PrimaryRewind::Summary { .. }))
+            && let Some(store) = &self.session_store
+        {
+            store.save_session_async(&self.session);
+        }
         let dispatching_report = matches!(input, TurnInput::GitHub(_));
         let has_report =
             dispatching_report || context.as_deref().is_some_and(issues::has_report_context);
@@ -329,7 +328,7 @@ impl Chat {
         let worker = async move {
             if let Some(external) = external {
                 match external {
-                    Ok((connection, harness, workspace, rewind)) => {
+                    Ok((connection, harness, workspace)) => {
                         let TurnInput::Composer { text, images, .. } = input else {
                             return;
                         };
@@ -343,6 +342,7 @@ impl Chat {
                                     rewind,
                                 },
                                 perm_rx,
+                                answer_rx,
                                 stop,
                                 event_tx.clone(),
                             )
@@ -543,7 +543,13 @@ impl Chat {
         if let Some(turn) = &mut self.turn {
             turn.stopping = true;
             turn.approval = None;
-            turn.question = None;
+            if let Some(rejection) = turn
+                .question
+                .take()
+                .and_then(|form| form.native_rejection())
+            {
+                let _ = turn.answer.send(Err(rejection));
+            }
             turn.request_stop();
             if had_attention {
                 cx.emit(AttentionChanged);
@@ -643,6 +649,27 @@ impl Chat {
                         questions,
                         cx,
                     ));
+                    cx.emit(AttentionChanged);
+                }
+            }
+            HarnessEvent::NativeQuestionRequest {
+                questions,
+                allow_custom,
+            } => {
+                if !turn.stopping {
+                    self.next_approval += 1;
+                    turn.question = Some(super::question::Form::native(
+                        self.next_approval,
+                        questions,
+                        &allow_custom,
+                        cx,
+                    ));
+                    cx.emit(AttentionChanged);
+                }
+            }
+            HarnessEvent::NativeQuestionClosed => {
+                if turn.question.as_ref().is_some_and(|form| form.native) {
+                    self.native_question_return_focus = turn.question.take().map(|form| form.focus);
                     cx.emit(AttentionChanged);
                 }
             }
@@ -778,9 +805,16 @@ impl Chat {
                     }
                 }
                 if let Some(binding) = binding {
+                    let source_changed = (self.session.execution.primary_binding(&workspace)
+                        != Some(binding.as_str()))
+                    .then(|| morpheus::session::native_history::Source::from_harness(&harness))
+                    .flatten();
                     self.session
                         .execution
                         .bind_external(harness, workspace, binding);
+                    if let Some(source) = source_changed {
+                        cx.emit(super::NativeBindingChanged(source));
+                    }
                 }
                 if let Some(coworker) = coworker {
                     use morpheus::harness::agent_coworkers::{

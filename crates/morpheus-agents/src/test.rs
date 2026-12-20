@@ -2913,6 +2913,13 @@ async fn capture_real_opencode_stream_multi_tool() {
                     "id": o.id, "name": o.name, "kind": o.kind,
                 })).collect::<Vec<_>>(),
             }),
+            SubagentEvent::NativeQuestion { questions, .. } => serde_json::json!({
+                "kind": "NativeQuestion",
+                "questions": questions.iter().map(|q| serde_json::json!({
+                    "header": q.header, "question": q.question,
+                    "options": q.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            }),
             // No catch-all: a new SubagentEvent variant must be added here
             // explicitly so captures never silently drop it.
         };
@@ -3082,6 +3089,13 @@ async fn capture_real_opencode_stream() {
                 "raw_input": raw_input,
                 "options": options.iter().map(|o| serde_json::json!({
                     "id": o.id, "name": o.name, "kind": o.kind,
+                })).collect::<Vec<_>>(),
+            }),
+            SubagentEvent::NativeQuestion { questions, .. } => serde_json::json!({
+                "kind": "NativeQuestion",
+                "questions": questions.iter().map(|q| serde_json::json!({
+                    "header": q.header, "question": q.question,
+                    "options": q.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             }),
             // No catch-all: a new SubagentEvent variant must be added here

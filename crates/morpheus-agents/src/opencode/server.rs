@@ -137,6 +137,10 @@ impl Server {
         &self.cwd
     }
 
+    pub(super) fn backend(&self) -> super::Backend {
+        self.backend
+    }
+
     /// The HTTP client bound to this server.
     #[must_use]
     pub fn http(&self) -> &Http {

@@ -283,6 +283,57 @@ pub struct AgentPermissionOption {
     pub kind: String,
 }
 
+/// A question as presented by the native OpenCode server.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct NativeQuestion {
+    pub question: String,
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<NativeQuestionOption>,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default = "native_question_custom")]
+    pub custom: bool,
+}
+
+fn native_question_custom() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct NativeQuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+type NativeQuestionSender = tokio::sync::mpsc::UnboundedSender<Option<Vec<Vec<String>>>>;
+
+/// Reply channel for a live question. Send `None` to dismiss it.
+#[derive(Clone, Debug)]
+pub struct NativeQuestionAnswer(pub(crate) NativeQuestionSender);
+
+impl NativeQuestionAnswer {
+    #[must_use]
+    pub fn into_inner(self) -> NativeQuestionSender {
+        self.0
+    }
+}
+
+impl std::ops::Deref for NativeQuestionAnswer {
+    type Target = NativeQuestionSender;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for NativeQuestionAnswer {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
 /// A typed event produced by a running sub-agent session.
 ///
 /// Everything the ACP `session/update` stream offers that the TUI can act
@@ -423,6 +474,12 @@ pub enum SubagentEvent {
         /// kind string)` - the client shows them as the box's rows and the
         /// user's pick sends `option id` back.
         options: Vec<AgentPermissionOption>,
+    },
+    /// A live native OpenCode question, with a turn-local reply channel.
+    #[serde(skip)]
+    NativeQuestion {
+        questions: Vec<NativeQuestion>,
+        answer: NativeQuestionAnswer,
     },
     /// The session's MODES were (re)published - the current mode plus the
     /// full list of modes the agent can operate in. Pane chrome like

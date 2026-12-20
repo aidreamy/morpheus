@@ -1,18 +1,20 @@
 //! Adapt external agent sessions to the primary chat's turn and permission stream.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use aiface::connector::ImageBlock;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use morpheus_agents::acp::{self, LivePrompt, McpServer, SessionHandle, TurnOutcome};
-use morpheus_agents::events::{AgentCommand, AgentConfigOption, PlanEntryStatus};
+use morpheus_agents::events::{AgentCommand, AgentConfigOption, NativeQuestion, PlanEntryStatus};
 use morpheus_agents::events::{
     AgentPermissionOption, PanePermissionAnswer, SubagentEvent, ToolCallStatus, ToolOutputBlock,
 };
 use morpheus_agents::{opencode, palette};
 use morpheus_tools::plan::types::{TodoItem, TodoList, TodoStatus};
+use morpheus_tools::question::types::{AnswerItem, QuestionItem, QuestionOption, QuestionType};
 use tokio::sync::mpsc;
 
 use crate::harness::{HarnessEvent, Mode, PermissionAction, agent_mode::map_mode_to_agent};
@@ -53,11 +55,64 @@ pub fn harness_catalog() -> Vec<(PrimaryHarness, String)> {
     catalog
 }
 
+/// A manual compaction scoped to the primary OpenCode session's workspace.
+pub struct OpenCodeCompaction {
+    workspace: PathBuf,
+    session_id: Option<String>,
+    picks: Vec<(String, String)>,
+}
+
+impl OpenCodeCompaction {
+    /// Resolve a native OpenCode binding without starting a provider session.
+    /// Other transports return `None`.
+    pub fn for_session(session: &crate::types::Session, workspace: &Path) -> Option<Self> {
+        let PrimaryHarness::External {
+            agent,
+            transport: AgentTransport::Native,
+        } = &session.execution.primary_harness
+        else {
+            return None;
+        };
+        if !agent.eq_ignore_ascii_case("opencode") {
+            return None;
+        }
+        Some(Self {
+            workspace: workspace.to_path_buf(),
+            session_id: session
+                .execution
+                .primary_binding(workspace)
+                .map(str::to_owned),
+            picks: session.execution.primary_config_picks(workspace),
+        })
+    }
+
+    pub async fn run(
+        self,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<crate::harness::ManualCompactionOutcome, String> {
+        use crate::harness::ManualCompactionOutcome;
+        let Some(session_id) = self.session_id else {
+            return Ok(ManualCompactionOutcome::NothingToCompact);
+        };
+        let outcome =
+            opencode::compact_session(&self.workspace, &session_id, &self.picks, cancel).await?;
+        Ok(match outcome {
+            opencode::CompactionOutcome::Compacted => ManualCompactionOutcome::Compacted,
+            opencode::CompactionOutcome::NothingToCompact => {
+                ManualCompactionOutcome::NothingToCompact
+            }
+            opencode::CompactionOutcome::Cancelled => ManualCompactionOutcome::Cancelled,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct ExternalPrimary {
     handle: SessionHandle,
     metadata: Arc<Mutex<Arc<ExternalMetadata>>>,
     expected_session: Arc<Mutex<Option<String>>>,
+    require_bound_session: bool,
+    interactive_questions: bool,
 }
 
 #[derive(Clone, Default)]
@@ -98,6 +153,7 @@ impl ExternalPrimary {
         resume: Option<String>,
         cwd: PathBuf,
         manager: Option<McpServer>,
+        require_bound_session: bool,
     ) -> Result<Self, String> {
         let PrimaryHarness::External { agent, transport } = harness else {
             return Err("Choose an external harness first.".into());
@@ -117,30 +173,25 @@ impl ExternalPrimary {
             handle,
             metadata: Arc::default(),
             expected_session: Arc::new(Mutex::new(resume)),
+            require_bound_session,
+            interactive_questions: *transport == AgentTransport::Native
+                && agent.eq_ignore_ascii_case("opencode"),
         })
     }
 
-    async fn apply_fork(&self, fork: &NativeFork) -> Option<String> {
+    async fn apply_fork(&self, fork: &NativeFork) -> Result<(), String> {
         if !self.handle.matches_cwd(&fork.workspace) {
-            return None;
+            return Err("The provider workspace differs from the source workspace.".into());
         }
-        match self
+        let session_id = self
             .handle
             .fork_from(&fork.parent_session_id, &fork.kept_prompts)
-            .await
-        {
-            Ok(session_id) => {
-                *self
-                    .expected_session
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(session_id.clone());
-                Some(session_id)
-            }
-            Err(error) => {
-                log::debug!("native fork unavailable, using summary fallback: {error}");
-                None
-            }
-        }
+            .await?;
+        *self
+            .expected_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(session_id);
+        Ok(())
     }
 
     pub fn is_alive(&self) -> bool {
@@ -162,6 +213,7 @@ impl ExternalPrimary {
         &self,
         prompt: ExternalPrompt,
         mut approvals: mpsc::UnboundedReceiver<PermissionAction>,
+        mut answers: mpsc::UnboundedReceiver<Result<Vec<AnswerItem>, String>>,
         stop: Arc<AtomicBool>,
         events: mpsc::UnboundedSender<HarnessEvent>,
     ) -> TurnOutcome {
@@ -187,15 +239,18 @@ impl ExternalPrimary {
                 };
             }
         };
-        let mut forked_session = None;
-        if let Some(rewind) = rewind {
-            if let Some(fork) = rewind.fork {
-                forked_session = self.apply_fork(&fork).await;
+        let require_existing_session = match rewind {
+            Some(PrimaryRewind::Fork { fork }) => match self.apply_fork(&fork).await {
+                Ok(()) => true,
+                Err(error) => return fork_failed(&error),
+            },
+            Some(PrimaryRewind::ForkUnavailable { fork_error }) => return fork_failed(&fork_error),
+            Some(PrimaryRewind::Summary { summary }) => {
+                text.insert_str(0, &super::rewind::rewind_prompt_block(&summary));
+                false
             }
-            if forked_session.is_none() {
-                text.insert_str(0, &super::rewind::rewind_prompt_block(&rewind.summary));
-            }
-        }
+            None => false,
+        };
         let (chunks, mut updates) = mpsc::unbounded_channel();
         let (permission, permission_rx) = mpsc::unbounded_channel();
         let expected_session = self
@@ -203,12 +258,16 @@ impl ExternalPrimary {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        let require_existing_session =
+            require_existing_session || (self.require_bound_session && expected_session.is_some());
         let turn = self.handle.run_turn_selecting_mode(
             LivePrompt {
                 text,
                 images,
                 picks,
                 expected_session,
+                require_existing_session,
+                interactive_questions: self.interactive_questions,
             },
             move |modes| map_mode_to_agent(mode, modes),
             (mode != Mode::Yolo).then_some(permission_rx),
@@ -217,10 +276,32 @@ impl ExternalPrimary {
         );
         tokio::pin!(turn);
         let mut external_turn = ExternalTurn::default();
+        let mut question = None::<NativeQuestionExchange>;
+        let mut question_revision = 0;
         let _ = events.send(HarnessEvent::BeginAssistant);
-        let mut outcome = loop {
+        let outcome = loop {
             tokio::select! {
                 update = updates.recv() => match update {
+                    Some(SubagentEvent::NativeQuestion { questions, answer }) => {
+                        if question.as_ref().is_some_and(|question| question.answer.is_closed()) {
+                            question = None;
+                            let _ = events.send(HarnessEvent::NativeQuestionClosed);
+                        }
+                        question_revision += 1;
+                        if self.interactive_questions && question.is_none()
+                            && let Some((items, allow_custom)) = native_question_form(questions, question_revision)
+                        {
+                            let ids = items.iter().map(|item| item.id.clone()).collect();
+                            if events.send(HarnessEvent::NativeQuestionRequest {
+                                questions: items,
+                                allow_custom,
+                            }).is_ok() {
+                                question = Some(NativeQuestionExchange { ids, answer: answer.into_inner() });
+                            }
+                        } else {
+                            let _ = answer.send(None);
+                        }
+                    }
                     Some(update) => {
                         if let Some(update) = external_turn.translate(update, &events) {
                             self.update_metadata(update);
@@ -232,15 +313,32 @@ impl ExternalPrimary {
                     let options = external_turn.pending_permission.take().unwrap_or_default();
                     let _ = permission.send(permission_answer(answer, &options));
                 }
+                () = async {
+                    if let Some(question) = &question {
+                        question.answer.closed().await;
+                    }
+                }, if question.is_some() => {
+                    question = None;
+                    let _ = events.send(HarnessEvent::NativeQuestionClosed);
+                }
+                values = answers.recv(), if question.is_some() => {
+                    if question.as_ref().is_some_and(|question| question.accepts(&values))
+                        && let Some(question) = question.take()
+                    {
+                        question.submit(values);
+                    }
+                }
                 result = &mut turn => break result,
             }
         };
-        if outcome.session_id.is_none() {
-            outcome.session_id = forked_session;
+        if question.take().is_some() {
+            let _ = events.send(HarnessEvent::NativeQuestionClosed);
         }
         while let Ok(update) = updates.try_recv() {
-            if !matches!(update, SubagentEvent::PermissionRequest { .. })
-                && let Some(update) = external_turn.translate(update, &events)
+            if !matches!(
+                update,
+                SubagentEvent::PermissionRequest { .. } | SubagentEvent::NativeQuestion { .. }
+            ) && let Some(update) = external_turn.translate(update, &events)
             {
                 self.update_metadata(update);
             }
@@ -520,6 +618,106 @@ fn tool_output(content: ToolOutputBlock, raw_output: Option<serde_json::Value>) 
     }
 }
 
+/// Give a native rejection the same correlation as a successful answer.
+/// This prevents Escape on an already-closed question from declining the next one.
+pub fn native_question_rejection(id: &str) -> String {
+    format!("Declined question {id}")
+}
+
+struct NativeQuestionExchange {
+    ids: Vec<String>,
+    answer: mpsc::UnboundedSender<Option<Vec<Vec<String>>>>,
+}
+
+impl NativeQuestionExchange {
+    fn accepts(&self, response: &Option<Result<Vec<AnswerItem>, String>>) -> bool {
+        match response {
+            Some(Ok(items)) => items.iter().any(|item| self.ids.contains(&item.id)),
+            Some(Err(rejection)) => self
+                .ids
+                .first()
+                .is_some_and(|id| native_question_rejection(id) == *rejection),
+            None => true,
+        }
+    }
+
+    fn submit(self, response: Option<Result<Vec<AnswerItem>, String>>) {
+        let values = response.and_then(Result::ok).and_then(|items| {
+            self.ids
+                .iter()
+                .map(|id| {
+                    let item = items.iter().find(|item| &item.id == id)?;
+                    let mut values = item.selected.clone().unwrap_or_default();
+                    values.extend(
+                        item.answer
+                            .as_ref()
+                            .filter(|value| !value.trim().is_empty())
+                            .cloned(),
+                    );
+                    Some(values)
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        let _ = self.answer.send(values);
+    }
+}
+
+fn native_question_form(
+    questions: Vec<NativeQuestion>,
+    revision: usize,
+) -> Option<(Vec<QuestionItem>, Vec<bool>)> {
+    if questions.is_empty()
+        || questions
+            .iter()
+            .any(|question| !question.custom && question.options.is_empty())
+    {
+        return None;
+    }
+    let (items, custom) = questions
+        .into_iter()
+        .enumerate()
+        .map(|(index, question)| {
+            let question_type = if question.options.is_empty() {
+                QuestionType::Text
+            } else if question.multiple {
+                QuestionType::MultiChoice
+            } else {
+                QuestionType::SingleChoice
+            };
+            let options = question
+                .options
+                .into_iter()
+                .map(|option| QuestionOption {
+                    label: option.label,
+                    description: (!option.description.is_empty()).then_some(option.description),
+                })
+                .collect::<Vec<_>>();
+            (
+                QuestionItem {
+                    id: format!("native-question-{revision}-{index}"),
+                    question: question.question,
+                    header: (!question.header.is_empty()).then_some(question.header),
+                    options: (!options.is_empty()).then_some(options),
+                    question_type,
+                    multi_select: question.multiple,
+                    ..QuestionItem::default()
+                },
+                question.custom,
+            )
+        })
+        .unzip();
+    Some((items, custom))
+}
+
+fn fork_failed(error: &str) -> TurnOutcome {
+    TurnOutcome {
+        output: format!("Could not fork the provider session: {error}"),
+        stop_reason: "error".into(),
+        session_id: None,
+        failed: true,
+    }
+}
+
 fn permission_answer(
     answer: Option<PermissionAction>,
     options: &[AgentPermissionOption],
@@ -547,6 +745,59 @@ fn permission_answer(
 mod tests {
     use super::*;
     use morpheus_agents::events::{AgentPermissionOption, ToolKind};
+
+    #[test]
+    fn native_questions_keep_server_order_and_custom_answer_policy() {
+        use morpheus_agents::events::NativeQuestionOption;
+
+        let (items, custom) = native_question_form(
+            vec![
+                NativeQuestion {
+                    question: "First?".into(),
+                    header: "First".into(),
+                    options: vec![NativeQuestionOption {
+                        label: "Yes".into(),
+                        description: String::new(),
+                    }],
+                    multiple: false,
+                    custom: false,
+                },
+                NativeQuestion {
+                    question: "Second?".into(),
+                    header: "Second".into(),
+                    options: Vec::new(),
+                    multiple: false,
+                    custom: true,
+                },
+            ],
+            3,
+        )
+        .unwrap();
+        assert_eq!(custom, [false, true]);
+        assert_eq!(items[0].question_type, QuestionType::SingleChoice);
+        assert_eq!(items[1].question_type, QuestionType::Text);
+        let (answer, mut response) = mpsc::unbounded_channel();
+        NativeQuestionExchange {
+            ids: items.into_iter().map(|item| item.id).collect(),
+            answer,
+        }
+        .submit(Some(Ok(vec![
+            AnswerItem {
+                id: "native-question-3-1".into(),
+                answer: Some("Text".into()),
+                selected: None,
+            },
+            AnswerItem {
+                id: "native-question-3-0".into(),
+                answer: None,
+                selected: Some(vec!["Yes".into()]),
+            },
+        ])));
+        assert_eq!(
+            response.try_recv().unwrap(),
+            Some(vec![vec!["Yes".to_owned()], vec!["Text".to_owned()]])
+        );
+    }
 
     fn tool_call(id: &str, status: ToolCallStatus) -> SubagentEvent {
         SubagentEvent::ToolCall {

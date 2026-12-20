@@ -259,14 +259,14 @@ impl LineEdit {
 #[derive(Debug, Clone)]
 struct QuestionState {
     /// For choice questions: which option index is selected (None = nothing selected).
-    /// For SingleChoice the virtual custom row lives at index
+    /// The virtual custom row lives at index
     /// `options.len()` (see [`QuestionDialog::custom_index`]).
     single_selection: Option<usize>,
     /// For `MultiChoice`: which option indices are checked
     multi_selection: Vec<usize>,
     /// For Text: the answer being typed.
     text: LineEdit,
-    /// For SingleChoice custom row: the typed custom answer.
+    /// For the custom choice row: the typed answer.
     custom: LineEdit,
     /// Whether this question has been "answered" (user pressed Enter on it)
     answered: bool,
@@ -296,6 +296,7 @@ pub struct QuestionDialog {
     pub submitted: bool,
     /// The current questions being asked.
     questions: Vec<QuestionItem>,
+    native_custom: Option<Vec<bool>>,
     /// Per-question state (parallel to `questions`).
     state: Vec<QuestionState>,
     /// Which tab (question index) is active. If >= `questions.len()`, we're on the confirm screen.
@@ -371,6 +372,7 @@ impl QuestionDialog {
             visible: false,
             submitted: false,
             questions: Vec::new(),
+            native_custom: None,
             state: Vec::new(),
             current_tab: 0,
             selected_row: 0,
@@ -383,7 +385,26 @@ impl QuestionDialog {
 
     /// Reset the dialog with new questions from the harness.
     pub fn show_questions(&mut self, questions: Vec<QuestionItem>) {
+        self.reset(questions, None);
+    }
+
+    pub fn show_native_questions(&mut self, questions: Vec<QuestionItem>, allow_custom: Vec<bool>) {
+        self.reset(questions, Some(allow_custom));
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.native_custom.is_some()
+    }
+
+    pub fn native_question_id(&self) -> Option<&str> {
+        self.is_native()
+            .then(|| self.questions.first().map(|question| question.id.as_str()))
+            .flatten()
+    }
+
+    fn reset(&mut self, questions: Vec<QuestionItem>, native_custom: Option<Vec<bool>>) {
         self.questions = questions;
+        self.native_custom = native_custom;
         self.state = (0..self.questions.len())
             .map(|_| QuestionState::new())
             .collect();
@@ -568,23 +589,36 @@ impl QuestionDialog {
         edit.cursor = s;
     }
 
-    /// Virtual custom-row index for a `SingleChoice` question: one past the
-    /// last model-provided option. `None` for every other question type.
+    /// Virtual custom-row index, one past the last provided option.
     fn custom_index(&self, tab: usize) -> Option<usize> {
         let q = self.questions.get(tab)?;
-        if q.question_type != QuestionType::SingleChoice {
-            return None;
-        }
-        Some(q.options.as_ref().map_or(0, std::vec::Vec::len))
+        let allowed = match (&self.native_custom, q.question_type) {
+            (_, QuestionType::Text) => false,
+            (Some(flags), _) => flags.get(tab).copied().unwrap_or(false),
+            (None, kind) => kind == QuestionType::SingleChoice,
+        };
+        allowed.then(|| q.options.as_ref().map_or(0, Vec::len))
     }
 
-    /// Whether the custom-answer input field should be drawn for `tab`.
-    /// Always true for `SingleChoice`: the box starts pre-expanded with the
-    /// field visible so users see the personalization affordance upfront -
-    /// nobody must navigate first to discover it, and focusing the custom
-    /// row never shifts the layout afterwards.
-    fn should_show_custom_input(&self, tab: usize) -> bool {
-        self.custom_index(tab).is_some()
+    fn multi_answers<'a>(
+        &self,
+        q: &'a QuestionItem,
+        s: &'a QuestionState,
+        tab: usize,
+    ) -> Vec<&'a str> {
+        let custom = self.custom_index(tab);
+        s.multi_selection
+            .iter()
+            .filter_map(|&index| {
+                if Some(index) == custom {
+                    return (!s.custom.is_empty()).then(|| s.custom.value());
+                }
+                q.options
+                    .as_ref()?
+                    .get(index)
+                    .map(|option| option.label.as_str())
+            })
+            .collect()
     }
 
     /// Display text for a `SingleChoice` option, with the `(Recommended)`
@@ -625,8 +659,9 @@ impl QuestionDialog {
                 let (answer, selected) = match q.question_type {
                     QuestionType::Text => (Some(s.text.value().to_owned()), None),
                     QuestionType::SingleChoice => {
-                        let custom = q.options.as_ref().map_or(0, Vec::len);
-                        if s.single_selection == Some(custom) {
+                        if s.single_selection.is_some()
+                            && s.single_selection == self.custom_index(idx)
+                        {
                             // Custom row committed: the free-text answer travels
                             // as the selection so the model sees what the user
                             // actually typed. Empty custom text counts as
@@ -644,20 +679,12 @@ impl QuestionDialog {
                         }
                     }
                     QuestionType::MultiChoice => {
-                        let sel: Option<Vec<String>> = s
-                            .multi_selection
-                            .iter()
-                            .filter_map(|&i| q.options.as_ref()?.get(i).map(|op| op.label.clone()))
-                            .collect::<Vec<_>>()
-                            .into();
-                        (
-                            None,
-                            if sel.as_ref().is_none_or(std::vec::Vec::is_empty) {
-                                None
-                            } else {
-                                sel
-                            },
-                        )
+                        let selected: Vec<_> = self
+                            .multi_answers(q, s, idx)
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect();
+                        (None, (!selected.is_empty()).then_some(selected))
                     }
                 };
                 AnswerItem {
@@ -667,6 +694,31 @@ impl QuestionDialog {
                 }
             })
             .collect()
+    }
+
+    fn confirm_answers(&mut self) {
+        if self.is_native()
+            && let Some(index) =
+                self.questions
+                    .iter()
+                    .zip(self.build_answers())
+                    .position(|(question, answer)| {
+                        question.required
+                            && answer
+                                .answer
+                                .as_ref()
+                                .is_none_or(|text| text.trim().is_empty())
+                            && answer.selected.as_ref().is_none_or(|values| {
+                                values.iter().all(|value| value.trim().is_empty())
+                            })
+                    })
+        {
+            self.current_tab = index;
+            self.selected_row = 0;
+            self.text_scroll = 0;
+            return;
+        }
+        self.submitted = true;
     }
 
     /// The total number of tabs: one per question + the confirm screen.
@@ -690,10 +742,10 @@ impl QuestionDialog {
         };
         match q.question_type {
             QuestionType::Text => 1, // just the text input field
-            // SingleChoice always appends the virtual custom row so the user
-            // can personalize even when the model did not offer that option.
-            QuestionType::SingleChoice => q.options.as_ref().map_or(1, |o| o.len() + 1),
-            QuestionType::MultiChoice => q.options.as_ref().map_or(0, std::vec::Vec::len),
+            QuestionType::SingleChoice | QuestionType::MultiChoice => {
+                q.options.as_ref().map_or(0, Vec::len)
+                    + usize::from(self.custom_index(tab).is_some())
+            }
         }
     }
 
@@ -824,16 +876,9 @@ impl QuestionDialog {
         self.cursor.note_activity();
     }
 
-    /// Whether the custom-answer input for the current tab is focused: a
-    /// `SingleChoice` tab with the virtual custom row highlighted.
+    /// Whether the current choice tab has its virtual custom row highlighted.
     fn is_custom_focused(&self) -> bool {
         if self.is_confirm() {
-            return false;
-        }
-        let Some(q) = self.questions.get(self.current_tab) else {
-            return false;
-        };
-        if q.question_type != QuestionType::SingleChoice {
             return false;
         }
         self.custom_index(self.current_tab) == Some(self.selected_row)
@@ -996,7 +1041,7 @@ impl QuestionDialog {
 
     /// Paste text into the current Text question's answer at the cursor
     /// (bracketed paste from the terminal, like the chat prompt). Also serves
-    /// the SingleChoice custom-answer input when its virtual row is focused.
+    /// the custom-answer input when its virtual row is focused.
     pub fn handle_paste(&mut self, text: &str) {
         if !self.visible {
             return;
@@ -1265,9 +1310,19 @@ impl QuestionDialog {
                 }
                 KeyCode::Enter => {
                     if let Some(custom) = self.custom_index(self.current_tab)
+                        && let Some(q) = self.questions.get(self.current_tab)
                         && let Some(s) = self.state.get_mut(self.current_tab)
                     {
-                        s.single_selection = Some(custom);
+                        match q.question_type {
+                            QuestionType::SingleChoice => s.single_selection = Some(custom),
+                            QuestionType::MultiChoice => {
+                                s.multi_selection.retain(|index| *index != custom);
+                                if !s.custom.is_empty() {
+                                    s.multi_selection.push(custom);
+                                }
+                            }
+                            QuestionType::Text => {}
+                        }
                         s.answered = true;
                     }
                     if tab_count > 1 {
@@ -1313,7 +1368,7 @@ impl QuestionDialog {
             // Confirm tab
             match code {
                 KeyCode::Enter => {
-                    self.submitted = true;
+                    self.confirm_answers();
                     return true;
                 }
                 KeyCode::Esc => {
@@ -1530,7 +1585,7 @@ impl QuestionDialog {
         if is_confirm {
             // Confirm tab: clicking anywhere on the confirm tab can submit
             if y_click > area.y && y_click < footer_y {
-                self.submitted = true;
+                self.confirm_answers();
                 return true;
             }
         } else {
@@ -1597,6 +1652,10 @@ impl QuestionDialog {
                         OptFlatRow::Label { row, .. } | OptFlatRow::Gap { row } => {
                             let row = *row;
                             self.selected_row = row;
+                            if custom_idx == Some(row) {
+                                self.cursor.note_activity();
+                                return true;
+                            }
                             match q.question_type {
                                 QuestionType::Text => {
                                     // Click the input field: place the cursor at the
@@ -1610,13 +1669,6 @@ impl QuestionDialog {
                                     return true;
                                 }
                                 QuestionType::SingleChoice => {
-                                    let is_custom = custom_idx == Some(row);
-                                    if is_custom {
-                                        // Focus the custom input; don't advance -
-                                        // the user still has to type + Enter.
-                                        self.cursor.note_activity();
-                                        return true;
-                                    }
                                     if let Some(s) = self.state.get_mut(tab) {
                                         s.single_selection = Some(row);
                                         s.answered = true;
@@ -2075,19 +2127,14 @@ impl QuestionDialog {
             // keeps `option_row_count`/hit-testing consistent with the other
             // question types.
             QuestionType::Text => vec![vec![String::new()]],
-            QuestionType::MultiChoice => Self::option_labels(q)
-                .into_iter()
-                .map(|o| Self::wrap_text(o, opt_w))
-                .collect(),
-            QuestionType::SingleChoice => {
-                let mut out: Vec<Vec<String>> = Vec::new();
-                for opt in Self::option_labels(q) {
-                    out.push(Self::wrap_text(&Self::display_option(q, opt), opt_w));
+            QuestionType::SingleChoice | QuestionType::MultiChoice => {
+                let mut out: Vec<Vec<String>> = Self::option_labels(q)
+                    .into_iter()
+                    .map(|option| Self::wrap_text(&Self::display_option(q, option), opt_w))
+                    .collect();
+                if self.custom_index(tab).is_some() {
+                    out.push(Vec::new());
                 }
-                // The custom row keeps its virtual selectable index
-                // (`options.len()`) but draws no label line - the input (with
-                // its placeholder) IS the row.
-                out.push(Vec::new());
                 out
             }
         }
@@ -2119,8 +2166,7 @@ impl QuestionDialog {
                     text: line.clone(),
                 });
             }
-            let is_custom_input =
-                self.custom_index(tab) == Some(row) && self.should_show_custom_input(tab);
+            let is_custom_input = self.custom_index(tab) == Some(row);
             if is_custom_input {
                 // The custom draft wraps: one flat row per display line of
                 // the typed text (the placeholder is itself one line), so
@@ -2777,9 +2823,9 @@ impl QuestionDialog {
         let (prefix, prefix_style) = if line == 0 {
             let custom = self.custom_index(self.current_tab);
             let is_committed = custom.is_some_and(|c| {
-                self.state
-                    .get(self.current_tab)
-                    .is_some_and(|s| s.single_selection == Some(c))
+                self.state.get(self.current_tab).is_some_and(|s| {
+                    s.single_selection == Some(c) || s.multi_selection.contains(&c)
+                })
             });
             let is_focused = self.is_custom_focused();
             if is_committed || is_focused {
@@ -2914,8 +2960,7 @@ impl QuestionDialog {
                 }
             }
             QuestionType::SingleChoice => {
-                let custom = q.options.as_ref().map_or(0, Vec::len);
-                if s.single_selection == Some(custom) {
+                if s.single_selection.is_some() && s.single_selection == self.custom_index(index) {
                     if s.custom.is_empty() {
                         // Committed with no text: not answerable as-is; the
                         // review screen styles it as unanswered.
@@ -2937,11 +2982,7 @@ impl QuestionDialog {
                 }
             }
             QuestionType::MultiChoice => {
-                let selected: Vec<&str> = s
-                    .multi_selection
-                    .iter()
-                    .filter_map(|&i| q.options.as_ref()?.get(i).map(|op| op.label.as_str()))
-                    .collect();
+                let selected = self.multi_answers(q, s, index);
                 if selected.is_empty() {
                     "(none selected)".into()
                 } else {
@@ -3297,6 +3338,52 @@ mod tests {
             recommended: recommended.map(str::to_string),
             ..QuestionItem::default()
         }
+    }
+
+    #[test]
+    fn native_confirmation_returns_to_an_unanswered_required_question() {
+        let mut dialog = QuestionDialog::new();
+        dialog.show_native_questions(
+            vec![QuestionItem::single_choice("Choose", &["A", "B"])],
+            vec![false],
+        );
+        dialog.handle_key(KeyCode::Tab);
+        assert!(dialog.is_confirm());
+        dialog.handle_key(KeyCode::Enter);
+        assert!(!dialog.submitted);
+        assert_eq!(dialog.current_tab, 0);
+    }
+
+    #[test]
+    fn native_questions_respect_custom_choice_policy_and_multiselect() {
+        let mut dialog = QuestionDialog::new();
+        let mut single = QuestionItem::single_choice("Choose one", &["A", "B"]);
+        single.id = "single".into();
+        let mut multi = QuestionItem::multi_choice("Choose many", &["A", "B"]);
+        multi.id = "multi".into();
+        dialog.show_native_questions(vec![single, multi], vec![false, true]);
+
+        assert_eq!(dialog.row_count(0), 2);
+        assert_eq!(dialog.custom_index(0), None);
+        dialog.handle_key(KeyCode::Enter);
+        assert_eq!(dialog.current_tab, 1);
+        assert_eq!(dialog.custom_index(1), Some(2));
+        dialog.handle_key(KeyCode::Enter);
+        dialog.handle_key(KeyCode::Down);
+        dialog.handle_key(KeyCode::Down);
+        for ch in "Custom option".chars() {
+            dialog.handle_key(KeyCode::Char(ch));
+        }
+        dialog.handle_key(KeyCode::Enter);
+
+        assert_eq!(
+            dialog.build_answers()[0].selected.as_deref(),
+            Some(&["A".to_owned()][..])
+        );
+        assert_eq!(
+            dialog.build_answers()[1].selected.as_deref(),
+            Some(&["A".to_owned(), "Custom option".to_owned()][..])
+        );
     }
 
     #[test]

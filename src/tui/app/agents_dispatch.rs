@@ -1341,13 +1341,11 @@ impl App {
             && (!self.slash_menu.skill_mode || !self.slash_menu.visible)
         {
             let cwd = main_agent_effective_cwd(self);
-            let skills = morpheus::skill_command::entries(
-                &self.setup.skills,
-                &cwd.to_string_lossy(),
-            )
-            .into_iter()
-            .map(crate::ui::slash_menu::SlashCommand::from)
-            .collect();
+            let skills =
+                morpheus::skill_command::entries(&self.setup.skills, &cwd.to_string_lossy())
+                    .into_iter()
+                    .map(crate::ui::slash_menu::SlashCommand::from)
+                    .collect();
             self.slash_menu.set_skills(skills);
         }
         self.slash_menu.update(&input);
@@ -2293,8 +2291,8 @@ impl App {
             // (the protocol has no way to truncate it) and leaves the kept
             // prefix here: this turn opens a FRESH session, so the block is
             // its only memory.
-            let rewind_block = rewind
-                .map(|summary| morpheus::session::rewind::rewind_prompt_block(&summary));
+            let rewind_block =
+                rewind.map(|summary| morpheus::session::rewind::rewind_prompt_block(&summary));
             // Both blocks can be pending on the same turn (a revert right
             // after a worktree move, before the first turn), and each says
             // something the other does not: WHERE the pane works, and WHAT
@@ -3229,6 +3227,9 @@ impl App {
                 )),
                 morpheus::harness::ManualCompactionOutcome::NothingToCompact => {
                     Err(format!("Pane '{pane}' has nothing to compact yet."))
+                }
+                morpheus::harness::ManualCompactionOutcome::Cancelled => {
+                    Err(format!("The compaction of pane '{pane}' was stopped."))
                 }
                 morpheus::harness::ManualCompactionOutcome::Failed => Err(match builder_error {
                     Some(reason) => format!(

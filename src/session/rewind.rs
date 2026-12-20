@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::types::{Message, MessageRole, Part, Session};
 
-use super::execution::{AgentTransport, NativeFork, PrimaryHarness};
+use super::execution::{AgentTransport, NativeFork, PrimaryHarness, PrimaryRewind};
 
 const MAX_ENTRIES: usize = 12;
 const MAX_LINE: usize = 200;
@@ -59,17 +59,35 @@ fn conversation_line(message: &Message) -> Option<String> {
     Some(line)
 }
 
-/// Prepare a native fork only when every retained prompt can be matched
-/// against the provider's transcript.
-pub(super) fn native_fork_for(parent: &Session, workspace: &Path) -> Option<NativeFork> {
-    let PrimaryHarness::External {
-        transport: AgentTransport::Native,
-        ..
-    } = &parent.execution.primary_harness
-    else {
-        return None;
-    };
-    let parent_session_id = parent.execution.primary_binding(workspace)?;
+/// Choose the fork path from the parent's transport before clearing its binding.
+pub(super) fn fork_rewind(parent: &Session, workspace: Option<&Path>) -> Option<PrimaryRewind> {
+    match &parent.execution.primary_harness {
+        PrimaryHarness::Morpheus => None,
+        PrimaryHarness::External {
+            transport: AgentTransport::Acp,
+            ..
+        } => {
+            let summary = conversation_summary(&parent.messages);
+            (!summary.is_empty()).then_some(PrimaryRewind::Summary { summary })
+        }
+        PrimaryHarness::External {
+            transport: AgentTransport::Native,
+            ..
+        } => Some(match native_fork_for(parent, workspace) {
+            Ok(fork) => PrimaryRewind::Fork { fork },
+            Err(error) => PrimaryRewind::ForkUnavailable {
+                fork_error: error.into(),
+            },
+        }),
+    }
+}
+
+fn native_fork_for(parent: &Session, workspace: Option<&Path>) -> Result<NativeFork, &'static str> {
+    let workspace = workspace.ok_or("The source provider workspace is unavailable.")?;
+    let parent_session_id = parent
+        .execution
+        .primary_binding(workspace)
+        .ok_or("The source conversation has no provider session in this workspace.")?;
     let kept_prompts = parent
         .messages
         .iter()
@@ -86,8 +104,10 @@ pub(super) fn native_fork_for(parent: &Session, workspace: &Path) -> Option<Nati
             let text = text.join(" ");
             (!text.trim().is_empty()).then_some(text)
         })
-        .collect::<Option<Vec<_>>>()?;
-    (!kept_prompts.is_empty()).then(|| NativeFork {
+        .collect::<Option<Vec<_>>>()
+        .filter(|prompts| !prompts.is_empty())
+        .ok_or("The selected history contains a prompt that cannot be matched to the provider transcript.")?;
+    Ok(NativeFork {
         parent_session_id: parent_session_id.to_owned(),
         workspace: workspace.to_path_buf(),
         kept_prompts,

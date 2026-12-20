@@ -1107,6 +1107,50 @@ async fn slash_menu_scrolls_so_the_selection_stays_visible() {
     );
 }
 
+#[tokio::test]
+async fn native_harness_switch_keeps_the_local_session_and_lists_separate() {
+    use morpheus::session::{execution::PrimaryHarness, native_history::Source};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut app = App::new(workspace.path().display().to_string());
+    app.start_new_session();
+    let local_id = app.state.current_session_id.clone().unwrap();
+
+    // Supply the view scope so this UI test does not start a provider process.
+    app.show_native_history(None);
+    let source = Source::OpenCode;
+    app.native_history.source = Some(source);
+    app.select_primary_harness(source.harness());
+    let native_id = app.state.current_session_id.clone().unwrap();
+    assert_ne!(native_id, local_id);
+    assert_eq!(Source::for_session_id(&native_id), Some(source));
+    assert!(app.sidebar.open);
+    assert_eq!(app.native_history.source, Some(source));
+    assert!(
+        app.state
+            .session_summaries
+            .iter()
+            .all(|row| row.session_id != native_id)
+    );
+
+    app.select_primary_harness(PrimaryHarness::Morpheus);
+    assert_eq!(
+        app.state.current_session_id.as_deref(),
+        Some(local_id.as_str())
+    );
+    assert_eq!(app.native_history.source, None);
+    assert_eq!(
+        app.state
+            .current_session()
+            .unwrap()
+            .execution
+            .primary_harness,
+        PrimaryHarness::Morpheus
+    );
+}
+
 /// `/compact` while the agent loop is working must be refused with a toast:
 /// the running loop owns the context manager, and the re-entry guard stays
 /// cleared (no task spawned).
@@ -1161,6 +1205,35 @@ async fn slash_compact_refuses_without_a_session_context() {
         message.contains("No active session") || message.contains("Nothing to compact yet"),
         "the refusal surfaces as a toast naming the guard that fired: {message:?}"
     );
+}
+
+#[tokio::test]
+async fn slash_compact_routes_only_native_opencode_to_provider_compaction() {
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    for (agent, transport) in [
+        ("opencode", AgentTransport::Acp),
+        ("kilo", AgentTransport::Native),
+        ("opencode", AgentTransport::Native),
+    ] {
+        app.state
+            .current_session_mut()
+            .unwrap()
+            .execution
+            .primary_harness = PrimaryHarness::External {
+            agent: agent.into(),
+            transport,
+        };
+        app.run_slash_command(&slash_cmd("compact"));
+        assert_eq!(
+            app.manual_compaction_active,
+            agent == "opencode" && transport == AgentTransport::Native
+        );
+    }
 }
 
 /// Regression for the "silent summarization death" wedge: an earlier

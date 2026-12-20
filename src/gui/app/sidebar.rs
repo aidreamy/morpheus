@@ -3,7 +3,11 @@ use std::{path::PathBuf, sync::Arc};
 use gpui::{Context, Pixels, Task, Window, prelude::*};
 use morpheus::{
     project::{explorer_status::GitWatcher, file_tree::read_tree},
-    session::store::SessionStore,
+    session::{
+        execution::PrimaryHarness,
+        native_history::{self, Entry, Source},
+        store::SessionStore,
+    },
     usage::UsagePeriod,
 };
 
@@ -67,12 +71,92 @@ impl Desktop {
         if self.sidebar.refresh.is_some() && !force {
             return;
         }
+        if self.sidebar.mode == Mode::History
+            && let Some(source) = self.sidebar.history.source
+        {
+            let workspace = PathBuf::from(self.chats[self.active].read(cx).cwd());
+            if force
+                || !self.sidebar.history.native.as_ref().is_some_and(|history| {
+                    history.source == source && history.workspace == workspace
+                })
+            {
+                self.sidebar.refresh = Some(self.refresh_native_history(source, workspace, cx));
+            }
+            return;
+        }
         let task = match self.sidebar.mode {
             Mode::History => self.refresh_history(force, cx),
             Mode::Explorer => self.refresh_explorer(cx),
             Mode::Dashboard => self.refresh_usage(force, cx),
         };
         self.sidebar.refresh = Some(task);
+    }
+
+    pub(crate) fn cycle_history_source(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.sidebar.mode != Mode::History || !self.sidebar.visible {
+            return false;
+        }
+        let mut sources = vec![None];
+        for source in [Source::OpenCode, Source::Kilo] {
+            if morpheus_agents::opencode::is_native(source.agent())
+                || self.sidebar.history.source == Some(source)
+            {
+                sources.push(Some(source));
+            }
+        }
+        if sources.len() == 1 {
+            return false;
+        }
+        let selected = sources
+            .iter()
+            .position(|source| *source == self.sidebar.history.source)
+            .unwrap_or(0);
+        self.sidebar.history.source = sources[(selected + 1) % sources.len()];
+        self.sidebar.history.notice = None;
+        self.refresh_sidebar(true, cx);
+        cx.notify();
+        true
+    }
+
+    fn refresh_native_history(
+        &mut self,
+        source: Source,
+        workspace: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        self.sidebar.history.native = Some(sessions::NativeHistory {
+            source,
+            workspace: workspace.clone(),
+            rows: None,
+            diagnostics: None,
+        });
+        let listing_workspace = workspace.clone();
+        let worker = morpheus::assembly::agent_runtime()
+            .spawn(async move { native_history::list(source, listing_workspace).await });
+        cx.notify();
+        cx.spawn(async move |desktop, cx| {
+            let rows = worker
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = desktop.update(cx, |desktop, cx| {
+                if desktop.sidebar.history.source == Some(source)
+                    && let Some(history) = desktop.sidebar.history.native.as_mut()
+                    && history.source == source
+                    && history.workspace == workspace
+                {
+                    history.rows = Some(match rows {
+                        Ok(catalog) => {
+                            history.diagnostics = catalog.diagnostics;
+                            Ok(Arc::from(catalog.entries))
+                        }
+                        Err(error) => Err(error),
+                    });
+                    desktop.sidebar.refresh = None;
+                    cx.notify();
+                }
+            });
+        })
     }
 
     fn refresh_history(&self, force: bool, cx: &mut Context<Self>) -> Task<()> {
@@ -212,6 +296,157 @@ impl Desktop {
                     }
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Changing the harness for a native history opens a separate chat.
+    /// Switching the sidebar source itself leaves the current composer focused.
+    pub(super) fn switch_history_harness(
+        &mut self,
+        harness: &PrimaryHarness,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let chat = self.chats[self.active].read(cx);
+        chat.can_switch_primary_harness().map_err(str::to_owned)?;
+        let current = Source::for_session_id(chat.session_id());
+        let target = Source::from_harness(harness);
+        if current.is_none() && target.is_none() {
+            self.sidebar.history.source = None;
+            self.chats[self.active]
+                .update(cx, |chat, cx| {
+                    chat.select_primary_harness(harness.clone(), cx)
+                })
+                .map_err(str::to_owned)?;
+            self.refresh_sidebar(true, cx);
+            return Ok(());
+        }
+        let workspace = PathBuf::from(chat.cwd());
+        if let Some(source) = target {
+            if current != target {
+                if let Some(index) = self.chats.iter().rposition(|chat| {
+                    let chat = chat.read(cx);
+                    Source::for_session_id(chat.session_id()) == Some(source)
+                        && std::path::Path::new(chat.cwd()) == workspace
+                }) {
+                    self.activate(index, window, cx);
+                } else {
+                    self.open_native_draft(source, &workspace, window, cx)?;
+                }
+            }
+            self.close_dialog(window, cx);
+            if self.sidebar.history.source != Some(source) {
+                self.sidebar.history.source = Some(source);
+                self.sidebar.history.native = None;
+                self.sidebar.refresh = None;
+            }
+            self.sidebar.history.notice = None;
+            self.show_sidebar(Mode::History, window, cx);
+            self.refresh_sidebar(false, cx);
+            cx.notify();
+            return Ok(());
+        }
+        if let Some(index) = self.chats.iter().rposition(|chat| {
+            let chat = chat.read(cx);
+            Source::for_session_id(chat.session_id()).is_none() && chat.primary_harness() == harness
+        }) {
+            self.activate(index, window, cx);
+        } else {
+            self.open_chat(window, cx);
+            self.chats[self.active]
+                .update(cx, |chat, cx| {
+                    chat.select_primary_harness(harness.clone(), cx)
+                })
+                .map_err(str::to_owned)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_native_draft(
+        &mut self,
+        source: Source,
+        workspace: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let store = SessionStore::new();
+        let session = native_history::draft(&store, source, workspace)?;
+        let config = self.config.clone();
+        let chat = cx.new(|cx| Chat::resume(config, store, session, None, cx));
+        self.add_chat(chat, cx);
+        self.activate(self.chats.len() - 1, window, cx);
+        Ok(())
+    }
+
+    pub(crate) fn open_native_history_session(
+        &mut self,
+        source: Source,
+        entry: Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opening_chat = self.chats[self.active].read(cx);
+        let opening_workspace = PathBuf::from(opening_chat.cwd());
+        if !self.sidebar.history.native.as_ref().is_some_and(|history| {
+            history.source == source && history.workspace == opening_workspace
+        }) {
+            self.refresh_sidebar(true, cx);
+            return;
+        }
+        if let Some(index) = self.chats.iter().position(|chat| {
+            chat.read(cx)
+                .native_history_binding(source, &entry.workspace)
+                == Some(entry.id.as_str())
+        }) {
+            self.activate(index, window, cx);
+            return;
+        }
+        if self.sidebar.history.pending {
+            return;
+        }
+        let opening_from = self.chats[self.active].entity_id();
+        self.sidebar.history.pending = true;
+        self.sidebar.history.notice = Some("Opening session…".into());
+        cx.notify();
+        let worker = morpheus::assembly::agent_runtime().spawn(async move {
+            let store = SessionStore::new();
+            let session = native_history::open(&store, source, entry).await?;
+            Ok::<_, String>((store, session))
+        });
+        cx.spawn_in(window, async move |desktop, cx| {
+            let result = worker
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = cx.update(|window, cx| {
+                let _ = desktop.update(cx, |desktop, cx| {
+                    desktop.sidebar.history.pending = false;
+                    desktop.sidebar.history.notice = None;
+                    if desktop.chats[desktop.active].entity_id() == opening_from
+                        && std::path::Path::new(desktop.chats[desktop.active].read(cx).cwd())
+                            == opening_workspace
+                        && desktop.sidebar.visible
+                        && desktop.sidebar.mode == Mode::History
+                        && desktop.sidebar.history.source == Some(source)
+                    {
+                        match result {
+                            Ok((store, session)) => {
+                                let config = desktop.config.clone();
+                                let chat =
+                                    cx.new(|cx| Chat::resume(config, store, session, None, cx));
+                                desktop.add_chat(chat, cx);
+                                desktop.activate(desktop.chats.len() - 1, window, cx);
+                            }
+                            Err(error) => desktop.toast_active(
+                                Toast::new(error, ToastVariant::Warning).title("Open session"),
+                                cx,
+                            ),
+                        }
+                    }
+                    cx.notify();
+                });
+            });
         })
         .detach();
     }

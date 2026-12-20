@@ -118,8 +118,13 @@ impl App {
         let (selected, action) = self
             .dialog
             .current()
-            .map(|d| (d.selected, d.confirm_action))
+            .map(|d| (d.selected, d.confirm_action.clone()))
             .unwrap_or((1, ConfirmAction::Generic));
+        if let ConfirmAction::NativeSnapshotRestore { message_id } = &action {
+            let message_id = message_id.clone();
+            self.resolve_native_snapshot_confirm(&message_id, selected == 0);
+            return;
+        }
         if action == ConfirmAction::TelemetryConsent {
             self.resolve_telemetry_consent(selected == 0);
             return;

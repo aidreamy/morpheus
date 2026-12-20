@@ -313,7 +313,49 @@ impl App {
         }
     }
 
+    fn close_native_question(&mut self) {
+        if self.question_dialog.visible && self.question_dialog.is_native() {
+            self.question_dialog.visible = false;
+            self.question_dialog.submitted = false;
+            if self.active_loop_session_id.is_some()
+                && self.active_loop_session_id == self.state.current_session_id
+            {
+                self.prompt_view.focus();
+            }
+        }
+    }
+
+    pub(super) fn submit_question_dialog(&mut self) {
+        let _ = self
+            .answer_tx
+            .send(Ok(self.question_dialog.build_answers()));
+        self.question_dialog.visible = false;
+        self.question_dialog.submitted = false;
+        self.prompt_view.focus();
+    }
+
+    pub(super) fn dismiss_question_dialog(&mut self, stop_local: bool) {
+        let rejection = if self.question_dialog.is_native() {
+            self.question_dialog
+                .native_question_id()
+                .map(morpheus::session::external::native_question_rejection)
+        } else {
+            if stop_local {
+                self.stop_signal
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some("User dismissed the question dialog".into())
+        };
+        self.question_dialog.visible = false;
+        self.question_dialog.submitted = false;
+        if let Some(rejection) = rejection {
+            let _ = self.answer_tx.send(Err(rejection));
+        }
+        self.prompt_view.focus();
+    }
+
     pub(super) fn poll_events(&mut self) {
+        self.poll_native_history();
         use crate::types::{
             Message, MessageRole, Part, SessionStatus, TextPart, ToolPart, ToolStatus,
         };
@@ -1552,6 +1594,7 @@ impl App {
                     if self.active_loop_session_id.as_deref() != Some(session_id.as_str()) {
                         continue;
                     }
+                    self.close_native_question();
                     // `None` means the start marker was lost (for example a
                     // second terminal event after a queued turn). The turn is
                     // still over: never leave the status Working, or the
@@ -1643,6 +1686,7 @@ impl App {
                     }
                     self.permission_dialog.visible = false;
                     self.state.status = SessionStatus::Idle;
+                    self.refresh_native_history();
                     // The external turn ended, so no pane report wait survives
                     // it (same contract as the Morpheus Done handler).
                     self.awaiting_pane_reports = false;
@@ -2114,6 +2158,9 @@ impl App {
                             "Nothing to compact yet.".into(),
                             ToastVariant::Info,
                         ),
+                        Outcome::Cancelled => {
+                            ("Compact", "Compaction stopped.".into(), ToastVariant::Info)
+                        }
                         Outcome::Failed => (
                             "Compact failed",
                             "The summarization call did not complete.".into(),
@@ -2403,6 +2450,26 @@ impl App {
                         *dialog_models = models_with_auto;
                         *dialog_current = auto_current;
                         *dialog_loading = false;
+                    }
+                }
+
+                HarnessEvent::NativeQuestionClosed => self.close_native_question(),
+
+                HarnessEvent::NativeQuestionRequest {
+                    questions,
+                    allow_custom,
+                } => {
+                    if self.active_loop_session_id.is_some()
+                        && self.active_loop_session_id == self.state.current_session_id
+                    {
+                        self.question_dialog
+                            .show_native_questions(questions, allow_custom);
+                        self.prompt_view.blur();
+                        notification::notify_question(self.terminal_focused);
+                    } else if let Some(question) = questions.first() {
+                        let rejection =
+                            morpheus::session::external::native_question_rejection(&question.id);
+                        let _ = self.answer_tx.send(Err(rejection));
                     }
                 }
 

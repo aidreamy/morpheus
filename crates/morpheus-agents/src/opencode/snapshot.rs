@@ -236,6 +236,17 @@ async fn model_option(
                 value: format!("{provider_id}/{model_id}"),
                 name: format!("{provider_name} / {model_name}"),
             });
+            let mut variants: Vec<&String> = model.variants.keys().collect();
+            variants.sort();
+            for variant in variants {
+                if variant.is_empty() || variant.contains('#') {
+                    continue;
+                }
+                values.push(AgentConfigValue {
+                    value: format!("{provider_id}/{model_id}#{variant}"),
+                    name: format!("{provider_name} / {model_name} · {variant}"),
+                });
+            }
         }
     }
     if values.is_empty() {

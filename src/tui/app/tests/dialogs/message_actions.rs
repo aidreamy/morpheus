@@ -100,6 +100,7 @@ async fn message_actions_keyboard_cycles_three_options() {
         message_id: "u2".into(), // A user message
         preview: "second".into(),
         is_user_message: true,
+        has_diff: false,
         pane_action: None,
     });
     assert!(app.handle_message_actions_dialog_key(KeyCode::Down));
@@ -187,7 +188,7 @@ async fn message_actions_fork_branches_new_session_up_to_message() {
 
 #[tokio::test]
 async fn external_primary_fork_replays_without_parent_bindings() {
-    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness, PrimaryRewind};
 
     let _guard = HOME_LOCK.lock();
     isolate_home();
@@ -219,23 +220,11 @@ async fn external_primary_fork_replays_without_parent_bindings() {
     assert!(!fork.execution.is_pane_manager("parent-manager"));
     assert!(fork.agents_panes.is_none());
     let mut fork = app.session_store.load_session(&fork.id).unwrap();
-    let rewind = fork
-        .execution
-        .take_primary_rewind(&harness)
-        .expect("the forked external provider starts from the prefix summary");
-    assert!(
-        rewind.summary.contains("user: hello world"),
-        "{}",
-        rewind.summary
-    );
-    assert!(
-        rewind.summary.contains("user: second"),
-        "{}",
-        rewind.summary
-    );
-    let native = rewind
-        .fork
-        .expect("a native OpenCode fork is attempted before the summary fallback");
+    let Some(PrimaryRewind::Fork { fork: native }) =
+        fork.execution.primary_rewind_for_turn(&harness)
+    else {
+        panic!("the branch must use the native fork");
+    };
     assert_eq!(native.parent_session_id, "parent-context");
     assert_eq!(native.kept_prompts, ["hello world", "second"]);
     let parent = app.session_store.load_session("t").unwrap();
@@ -250,8 +239,40 @@ async fn external_primary_fork_replays_without_parent_bindings() {
 }
 
 #[tokio::test]
+async fn external_primary_fork_over_acp_uses_the_summary_for_every_agent() {
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness, PrimaryRewind};
+
+    let _guard = HOME_LOCK.lock();
+    for agent in ["opencode", "kilo", "codex"] {
+        isolate_home();
+        let mut app = app_with_user_message();
+        let workspace = app.state.main_agent_cwd();
+        let harness = PrimaryHarness::External {
+            agent: agent.into(),
+            transport: AgentTransport::Acp,
+        };
+        let parent = app.state.current_session_mut().unwrap();
+        parent.execution.primary_harness = harness.clone();
+        parent
+            .execution
+            .bind_external(harness.clone(), workspace, "parent-context".into());
+
+        app.run_message_action(2, "u2");
+
+        let fork = app.state.current_session_mut().unwrap();
+        let Some(PrimaryRewind::Summary { summary }) =
+            fork.execution.primary_rewind_for_turn(&harness)
+        else {
+            panic!("{agent} over ACP must use the summary handoff");
+        };
+        assert!(summary.contains("user: second"), "{summary}");
+        app.session_store.save_session(fork);
+    }
+}
+
+#[tokio::test]
 async fn external_primary_revert_truncates_and_resets_provider_context() {
-    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness, PrimaryRewind};
 
     let _guard = HOME_LOCK.lock();
     isolate_home();
@@ -277,22 +298,14 @@ async fn external_primary_revert_truncates_and_resets_provider_context() {
     assert_eq!(app.prompt_view.input, "second");
     assert_eq!(session.execution.primary_binding(&workspace), None);
     let mut session = session.clone();
-    let rewind = session
-        .execution
-        .take_primary_rewind(&harness)
-        .expect("the kept prefix primes the fresh provider session");
-    assert!(
-        rewind.summary.contains("user: hello world"),
-        "{}",
-        rewind.summary
-    );
-    assert!(
-        rewind.summary.contains("reply: reply"),
-        "{}",
-        rewind.summary
-    );
-    assert!(!rewind.summary.contains("second"), "{}", rewind.summary);
-    assert!(rewind.fork.is_none(), "revert uses the summary fallback");
+    let Some(PrimaryRewind::Summary { summary }) =
+        session.execution.primary_rewind_for_turn(&harness)
+    else {
+        panic!("revert must prime the new session with a summary");
+    };
+    assert!(summary.contains("user: hello world"), "{summary}");
+    assert!(summary.contains("reply: reply"), "{summary}");
+    assert!(!summary.contains("second"), "{summary}");
 }
 
 #[tokio::test]
@@ -316,6 +329,7 @@ async fn message_actions_dialog_renders_title_and_options() {
         message_id: "u2".into(), // A user message
         preview: "second".into(),
         is_user_message: true,
+        has_diff: false,
         pane_action: None,
     });
     let theme = app.theme.clone();
@@ -348,6 +362,7 @@ async fn message_actions_older_user_message_shows_all_options() {
         message_id: "u1".into(), // Not the last user message
         preview: "hello world".into(),
         is_user_message: true,
+        has_diff: false,
         pane_action: None,
     });
     let theme = app.theme.clone();
@@ -413,6 +428,7 @@ async fn message_actions_single_user_message_shows_all_options() {
         message_id: "u1".into(), // A user message
         preview: "only message".into(),
         is_user_message: true,
+        has_diff: false,
         pane_action: None,
     });
     let theme = app.theme.clone();
@@ -441,22 +457,22 @@ async fn message_actions_single_user_message_shows_all_options() {
 fn message_action_index_maps_correctly() {
     use super::super::App;
     assert_eq!(
-        App::message_action_index(0, true),
+        App::message_action_index(0, true, false),
         0,
         "user message: 0=Revert"
     );
     assert_eq!(
-        App::message_action_index(1, true),
+        App::message_action_index(1, true, false),
         1,
         "user message: 1=Copy"
     );
     assert_eq!(
-        App::message_action_index(2, true),
+        App::message_action_index(2, true, false),
         2,
         "user message: 2=Fork"
     );
     assert_eq!(
-        App::message_action_index(0, false),
+        App::message_action_index(0, false, false),
         1,
         "assistant message: visual 0 maps to Copy (1)"
     );
@@ -471,6 +487,7 @@ async fn message_actions_older_user_message_keyboard_cycles_three_options() {
         message_id: "u1".into(),
         preview: "hello world".into(),
         is_user_message: true,
+        has_diff: false,
         pane_action: None,
     });
     // Down cycles through all 3 options (Revert/Copy/Fork).

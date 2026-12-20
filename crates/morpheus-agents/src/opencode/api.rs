@@ -26,6 +26,11 @@ pub struct Health {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Session {
     #[serde(default)]
+    pub time: SessionTime,
+    /// A staged revert that OpenCode would finalize before compacting.
+    #[serde(default)]
+    pub revert: Option<serde_json::Value>,
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub title: String,
@@ -41,6 +46,16 @@ pub struct Session {
     /// The session's model, when the server records one.
     #[serde(default)]
     pub model: Option<SessionModel>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionTime {
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub updated: u64,
+    #[serde(default)]
+    pub archived: Option<u64>,
 }
 
 /// The model a session runs with.
@@ -66,6 +81,8 @@ pub struct MessageWithParts {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MessageInfo {
     #[serde(default)]
+    pub time: SessionTime,
+    #[serde(default)]
     pub id: String,
     #[serde(default, rename = "sessionID")]
     pub session_id: String,
@@ -79,6 +96,21 @@ pub struct MessageInfo {
     pub model_id: String,
     #[serde(default, rename = "providerID")]
     pub provider_id: String,
+}
+
+/// One file change reported by `GET /session/:id/diff`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileDiff {
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub patch: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 /// Token accounting the server reports on an assistant message.
@@ -206,6 +238,10 @@ impl Part {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FilePart {
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub mime: String,
     #[serde(default, rename = "sessionID")]
     pub session_id: String,
     #[serde(default, rename = "messageID")]
@@ -432,6 +468,9 @@ pub struct Model {
     /// The model's declared limits (context window), when published.
     #[serde(default)]
     pub limit: Option<ModelLimit>,
+    /// Model variants (reasoning efforts and similar) the server publishes.
+    #[serde(default)]
+    pub variants: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -456,6 +495,8 @@ pub struct PromptBody<'a> {
     pub parts: Vec<PromptPart<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<&'a str>,
 }
@@ -482,10 +523,12 @@ pub(super) struct CommandBody<'a> {
     pub agent: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<&'a str>,
 }
 
 /// A model addressed the way the server wants it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ModelRef {
     #[serde(rename = "providerID")]
     pub provider: String,
@@ -508,6 +551,13 @@ impl ModelRef {
             model: model.to_string(),
         })
     }
+}
+
+pub(super) fn is_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
 /// The permission answer values the server accepts

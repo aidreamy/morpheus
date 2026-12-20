@@ -471,6 +471,50 @@ impl App {
                         &data,
                         &self.theme,
                     );
+                } else if let Some(source) = self.native_history.source {
+                    let rect = Rect::new(area.x, area.y, sidebar_w, area.height);
+                    let active = self.active_native_history_row();
+                    self.native_history.view.render_native(
+                        buf,
+                        rect,
+                        &self.native_history.rows,
+                        &self.theme,
+                        display_name(source.agent()),
+                        active.as_deref(),
+                    );
+                    if let Some(diagnostics) = &self.native_history.diagnostics
+                        && rect.height >= crate::left_panel::layout::SessionListLayout::HEADER_ROWS
+                    {
+                        let y = crate::left_panel::layout::SessionListLayout::content_start_y(rect)
+                            .saturating_sub(1);
+                        crate::util::draw::draw_text_line(
+                            buf,
+                            diagnostics,
+                            rect.x + 2,
+                            y,
+                            rect.width.saturating_sub(3),
+                            ratatui::style::Style::default()
+                                .fg(crate::theme::rgba_color(self.theme.text_muted)),
+                        );
+                    }
+                    if let Some(notice) = &self.native_history.notice {
+                        let y = if self.native_history.rows.is_empty() {
+                            crate::left_panel::layout::SessionListLayout::content_start_y(rect)
+                        } else {
+                            crate::left_panel::layout::SessionListLayout::footer_row(rect)
+                        };
+                        if y < rect.bottom() {
+                            crate::util::draw::draw_text_line(
+                                buf,
+                                notice,
+                                rect.x + 2,
+                                y,
+                                rect.width.saturating_sub(4),
+                                ratatui::style::Style::default()
+                                    .fg(crate::theme::rgba_color(self.theme.text_muted)),
+                            );
+                        }
+                    }
                 } else {
                     self.sidebar.render(
                         buf,

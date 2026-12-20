@@ -10,7 +10,7 @@ use morpheus::{
     },
     session::store::{SessionStore, is_valid_session},
     setup::Setup,
-    types::{AgentPaneRef, Part, Session, ToolStatus, now_ms},
+    types::{AgentPaneRef, Message, Part, Session, ToolStatus, now_ms},
 };
 
 use super::Chat;
@@ -87,6 +87,13 @@ impl Chat {
         self.context = context.map(Arc::new);
         #[cfg(feature = "speak")]
         self.restore_audio();
+        if let Some(workspace) = self.session.execution.native_workspace() {
+            self.workspace_cwd = workspace.to_path_buf();
+            self.config = Arc::new(AgentConfig::from_setup(
+                &Setup::load(),
+                &workspace.to_string_lossy(),
+            ));
+        }
         if let Some(worktree) = &self.session.main_agent_worktree {
             self.config = Arc::new(AgentConfig::from_setup(
                 &Setup::load(),
@@ -290,6 +297,48 @@ impl Chat {
         })
     }
 
+    /// Text of any message, used by Copy for native assistant messages.
+    pub(crate) fn message_text(&self, message: &str) -> Option<String> {
+        let entry = &self.session.messages[self.message_index(message)?];
+        Some(
+            entry
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Text(part) if !part.synthetic => Some(part.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// Whether the message can fetch a native provider diff.
+    pub(crate) fn can_show_native_diff(&self, message: &str) -> bool {
+        morpheus::session::native_history::Source::from_harness(
+            &self.session.execution.primary_harness,
+        )
+        .is_some()
+            && !self.is_busy()
+            && self.message_index(message).is_some()
+    }
+
+    /// Clone the session when the message belongs to a native chat.
+    pub(crate) fn native_diff_session(&self, message: &str) -> Option<Session> {
+        self.can_show_native_diff(message)
+            .then(|| self.session.clone())
+    }
+
+    /// Replace the transcript with the provider history after a snapshot restore.
+    pub(crate) fn apply_native_restore(&mut self, messages: Vec<Message>, cx: &mut Context<Self>) {
+        self.session.messages = messages;
+        self.reset_transcript();
+        if let Some(store) = &self.session_store {
+            store.save_session_async(&self.session);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn revert_message(
         &mut self,
         message: &str,
@@ -406,8 +455,13 @@ impl Chat {
         let store = self.session_store.as_ref().ok_or("No open session.")?;
         let workspace = std::path::PathBuf::from(&self.config.cwd);
         let branch_store = SessionStore::new();
-        let (id, created_at) = branch_store
-            .claim_fresh_session_id()
+        let (id, created_at) =
+            match morpheus::session::native_history::Source::for_session_id(&self.session.id) {
+                Some(source) => {
+                    morpheus::session::native_history::claim_draft_id(&branch_store, source)
+                }
+                None => branch_store.claim_fresh_session_id(),
+            }
             .ok_or("Could not allocate a session for the fork.")?;
         let mut branch = self.session.clone();
         branch.title = format!("{} (fork)", branch.title);

@@ -150,8 +150,30 @@ impl Http {
         .await
     }
 
-    /// The command endpoint holds its response open until the turn finishes.
-    pub async fn post_command<B: Serialize>(&self, path: &str, body: &B) -> Result<(), String> {
+    /// A question may already have been resolved by another OpenCode client.
+    pub(super) async fn post_question_ack(
+        &self,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        let mut request = self
+            .request(reqwest::Method::POST, path)
+            .timeout(REQUEST_TIMEOUT);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| format!("POST {path}: {error}"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Self::check_status(response, "POST", path).await.map(drop)
+    }
+
+    /// Model-backed endpoints hold their response open until the operation finishes.
+    pub async fn post_operation<B: Serialize>(&self, path: &str, body: &B) -> Result<(), String> {
         Self::post_request(path, self.request(reqwest::Method::POST, path).json(body)).await
     }
 

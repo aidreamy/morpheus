@@ -66,8 +66,12 @@ pub(crate) async fn inventory(
     server.ensure_ready().await?;
     Ok(snapshot::inventory(server.http(), model).await)
 }
+mod compaction;
 mod fork;
+mod question;
 mod turn;
+
+pub use compaction::{CompactionOutcome, compact_session};
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -231,8 +235,10 @@ pub async fn call(
     let backend = Backend::from_agent(agent).expect("is_native validated the agent");
     let cwd = prepare_session_cwd(&cwd, CwdStrictness::Strict);
     let server = server::Server::start(&cwd, backend)?;
+    let (model, variant) = turn::model_and_variant_from_picks(picks);
     let outcome = async {
-        let Some(session) = turn::prepare_session(&server, resume.as_deref(), &stop_signal).await?
+        let Some(session) =
+            turn::prepare_session(&server, resume.as_deref(), false, &stop_signal).await?
         else {
             return Ok(turn::cancelled(resume.as_deref(), String::new()));
         };
@@ -241,9 +247,11 @@ pub async fn call(
             &session,
             input,
             &[],
-            turn::model_from_picks(picks),
+            model,
+            variant.as_deref(),
             mode,
             permission_rx,
+            false,
             &stop_signal,
             &chunk_tx,
         )

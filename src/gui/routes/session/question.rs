@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use gpui::{Context, Entity, Window, div, prelude::*, px};
+use gpui::{Context, Entity, FocusHandle, Window, div, prelude::*, px};
 use morpheus_tools::question::types::{AnswerItem, QuestionItem};
 
 use super::{AttentionChanged, Chat};
@@ -12,7 +12,10 @@ use crate::{component::prompt::Prompt, theme::Theme, ui::button, util::selectabl
 pub(super) struct Form {
     pub(super) id: u64,
     questions: Vec<QuestionItem>,
-    fields: Vec<Entity<Prompt>>,
+    fields: Vec<Option<Entity<Prompt>>>,
+    pub(super) focus: FocusHandle,
+    first_choice_focus: Option<(usize, FocusHandle)>,
+    pub(super) native: bool,
     selected: Vec<Vec<usize>>,
     feedback: bool,
     focus_pending: Cell<bool>,
@@ -20,26 +23,50 @@ pub(super) struct Form {
 
 impl Form {
     pub(super) fn new(id: u64, questions: Vec<QuestionItem>, cx: &mut Context<Chat>) -> Self {
-        let fields: Vec<Entity<Prompt>> = questions
+        Self::with_custom_options(id, questions, None, cx)
+    }
+
+    pub(super) fn native(
+        id: u64,
+        questions: Vec<QuestionItem>,
+        allow_custom: &[bool],
+        cx: &mut Context<Chat>,
+    ) -> Self {
+        Self::with_custom_options(id, questions, Some(allow_custom), cx)
+    }
+
+    fn with_custom_options(
+        id: u64,
+        questions: Vec<QuestionItem>,
+        allow_custom: Option<&[bool]>,
+        cx: &mut Context<Chat>,
+    ) -> Self {
+        let fields: Vec<_> = questions
             .iter()
-            .map(|question| {
-                cx.new(|cx| {
-                    let placeholder = if question
-                        .options
-                        .as_ref()
-                        .is_some_and(|options| !options.is_empty())
-                    {
-                        "Other response (optional)"
-                    } else {
-                        "Your answer"
-                    };
-                    let mut field = Prompt::multiline_field(placeholder, cx);
-                    field.set_tab_focus(true);
-                    field
-                })
+            .enumerate()
+            .map(|(index, question)| {
+                allow_custom
+                    .is_none_or(|allowed| allowed.get(index) == Some(&true))
+                    .then(|| {
+                        cx.new(|cx| {
+                            let placeholder = if question
+                                .options
+                                .as_ref()
+                                .is_some_and(|options| !options.is_empty())
+                            {
+                                "Other response (optional)"
+                            } else {
+                                "Your answer"
+                            };
+                            let mut field = Prompt::multiline_field(placeholder, cx);
+                            field.set_tab_focus(true);
+                            field
+                        })
+                    })
             })
             .collect();
         for (index, field) in fields.iter().enumerate() {
+            let Some(field) = field else { continue };
             let previous = Rc::new(RefCell::new(String::new()));
             cx.observe(field, move |chat, field, cx| {
                 let value = field.read(cx).value().to_owned();
@@ -59,11 +86,23 @@ impl Form {
             })
             .detach();
         }
+        let first_choice_focus = questions
+            .iter()
+            .position(|question| {
+                question
+                    .options
+                    .as_ref()
+                    .is_some_and(|options| !options.is_empty())
+            })
+            .map(|index| (index, cx.focus_handle().tab_stop(true)));
         let selected = vec![Vec::new(); questions.len()];
         Self {
             id,
             questions,
             fields,
+            focus: cx.focus_handle(),
+            first_choice_focus,
+            native: allow_custom.is_some(),
             selected,
             feedback: false,
             focus_pending: Cell::new(true),
@@ -74,13 +113,31 @@ impl Form {
         self.focus_pending.set(false);
         self.fields
             .first()
+            .and_then(Option::as_ref)
             .map(|field| field.read(cx).focus_handle(cx))
+            .or_else(|| {
+                self.first_choice_focus
+                    .as_ref()
+                    .map(|(_, focus)| focus.clone())
+            })
+            .or_else(|| {
+                self.fields
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|field| field.read(cx).focus_handle(cx))
+            })
     }
 
     pub(super) fn has_focus(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
-        self.fields
-            .iter()
-            .any(|field| field.read(cx).focus_handle(cx).is_focused(window))
+        self.focus.contains_focused(window, cx)
+    }
+
+    pub(super) fn native_rejection(&self) -> Option<String> {
+        self.native
+            .then(|| self.questions.first())
+            .flatten()
+            .map(|question| morpheus::session::external::native_question_rejection(&question.id))
     }
 
     pub(super) fn focus_first(&self, window: &mut Window, cx: &mut gpui::App) {
@@ -93,7 +150,10 @@ impl Form {
         self.questions
             .iter()
             .enumerate()
-            .map(|(i, q)| build_answer(q, &self.selected[i], self.fields[i].read(cx).value()))
+            .map(|(i, q)| {
+                let custom = self.fields[i].as_ref().map(|field| field.read(cx).value());
+                build_answer(q, &self.selected[i], custom.unwrap_or_default())
+            })
             .collect()
     }
 }
@@ -162,7 +222,9 @@ impl Chat {
             return;
         };
         let result = if cancel {
-            Err("User cancelled the questions.".into())
+            Err(form
+                .native_rejection()
+                .unwrap_or_else(|| "User cancelled the questions.".into()))
         } else if let Some(answers) = form.answers(cx) {
             Ok(answers)
         } else {
@@ -170,10 +232,11 @@ impl Chat {
             cx.notify();
             return;
         };
+        let stop_local_turn = cancel && !form.native;
         let answer = turn.answer.clone();
         turn.question = None;
         cx.emit(AttentionChanged);
-        if cancel {
+        if stop_local_turn {
             self.stop(cx);
         }
         let _ = answer.send(result);
@@ -194,6 +257,7 @@ pub(super) fn render(
     let id = form.id;
     div()
         .id("question-form")
+        .track_focus(&form.focus)
         .w_full()
         .min_h_0()
         .max_h(px(360.))
@@ -270,6 +334,13 @@ pub(super) fn render(
                             }
                         ),
                     )
+                    .when_some(
+                        form.first_choice_focus
+                            .as_ref()
+                            .filter(|(question, _)| *question == i && n == 0)
+                            .map(|(_, focus)| focus.clone()),
+                        |row, focus| row.track_focus(&focus),
+                    )
                     .when(selected, |row| row.bg(theme.selected))
                     .on_click(
                         cx.listener(move |chat, _, _, cx| {
@@ -283,28 +354,35 @@ pub(super) fn render(
                             .map(|text| div().text_color(theme.muted).child(text.clone())),
                     )
                 }))
-                .children((!options.is_empty() && !question.multi_select).then(|| {
-                    let custom = form.selected[i].contains(&options.len());
-                    let other = options.len();
-                    button(
-                        theme,
-                        ("question-custom", i),
-                        format!("{} Other", if custom { "●" } else { "○" }),
-                    )
-                    .when(custom, |row| row.bg(theme.selected))
-                    .on_click(cx.listener(move |chat, _, window, cx| {
-                        chat.choose_question_option(id, i, other, cx);
-                        if let Some(form) = chat
-                            .turn
-                            .as_ref()
-                            .and_then(|turn| turn.question.as_ref())
-                            .filter(|form| form.id == id)
-                        {
-                            form.fields[i].read(cx).focus_handle(cx).focus(window, cx);
-                        }
-                    }))
-                }))
-                .child(form.fields[i].clone())
+                .children(
+                    (form.fields[i].is_some() && !options.is_empty() && !question.multi_select)
+                        .then(|| {
+                            let custom = form.selected[i].contains(&options.len());
+                            let other = options.len();
+                            button(
+                                theme,
+                                ("question-custom", i),
+                                format!("{} Other", if custom { "●" } else { "○" }),
+                            )
+                            .when(custom, |row| row.bg(theme.selected))
+                            .on_click(cx.listener(
+                                move |chat, _, window, cx| {
+                                    chat.choose_question_option(id, i, other, cx);
+                                    if let Some(form) = chat
+                                        .turn
+                                        .as_ref()
+                                        .and_then(|turn| turn.question.as_ref())
+                                        .filter(|form| form.id == id)
+                                    {
+                                        if let Some(field) = &form.fields[i] {
+                                            field.read(cx).focus_handle(cx).focus(window, cx);
+                                        }
+                                    }
+                                },
+                            ))
+                        }),
+                )
+                .children(form.fields[i].clone())
         }))
         .children(form.feedback.then(|| {
             div()

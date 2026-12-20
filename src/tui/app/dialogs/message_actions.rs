@@ -19,20 +19,21 @@ impl App {
             return false;
         }
 
-        let (message_id, is_user_message, pane_action) = match self.dialog.current() {
+        let (message_id, is_user_message, has_diff, pane_action) = match self.dialog.current() {
             Some(d) => match &d.dialog_type {
                 DialogType::MessageActions {
                     message_id,
                     is_user_message,
+                    has_diff,
                     pane_action,
                     ..
-                } => (message_id.clone(), *is_user_message, *pane_action),
+                } => (message_id.clone(), *is_user_message, *has_diff, *pane_action),
                 _ => return false,
             },
             None => return false,
         };
 
-        let max_options = if is_user_message { 3 } else { 1 };
+        let max_options = (if is_user_message { 3 } else { 1 }) + 2 * usize::from(has_diff);
 
         match key {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -57,7 +58,7 @@ impl App {
                     .current()
                     .map_or(0, |d| d.selected.min(max_options - 1));
                 self.dialog.pop();
-                let action = Self::message_action_index(selected, is_user_message);
+                let action = Self::message_action_index(selected, is_user_message, has_diff);
                 match pane_action {
                     Some((pane, timeline_index, user_ordinal)) => {
                         self.run_pane_message_action(action, pane, user_ordinal, timeline_index);
@@ -78,19 +79,42 @@ impl App {
     ///
     /// - If `is_user_message`: selection 0=Revert, 1=Copy, 2=Fork
     /// - Otherwise: only Copy is shown (visual index 0) → action index 1
-    pub(in crate::app) fn message_action_index(selected: usize, is_user_message: bool) -> usize {
-        if is_user_message {
-            debug_assert!(selected < 3, "selected must be 0..2 for a user message");
-            selected
+    pub(in crate::app) fn message_action_index(
+        selected: usize,
+        is_user_message: bool,
+        has_diff: bool,
+    ) -> usize {
+        let mut actions = if is_user_message {
+            vec![0, 1, 2]
         } else {
-            1 // Copy
+            vec![1]
+        };
+        if has_diff {
+            actions.extend([3, 4]);
         }
+        actions.get(selected).copied().unwrap_or(1)
     }
 
     /// Execute the picked Message Actions entry: 0 = Revert, 1 = Copy,
     /// 2 = Fork (same order as the opencode dialog).
     pub(in crate::app) fn run_message_action(&mut self, action: usize, message_id: &str) {
         use crate::ui::toast::{ToastOptions, ToastVariant};
+        if action == 3 {
+            self.request_native_diff(message_id);
+            return;
+        }
+        if action == 4 {
+            self.dialog.show_confirm(
+                "Restore the provider snapshot before this message?\nFile changes made after it will be reverted.",
+                crate::ui::dialogs::ConfirmAction::NativeSnapshotRestore {
+                    message_id: message_id.to_string(),
+                },
+            );
+            if let Some(dialog) = self.dialog.current_mut() {
+                dialog.selected = 1;
+            }
+            return;
+        }
         let working = self.state.status == SessionStatus::Working;
         let session = self.state.current_session();
         let msg_idx = session.and_then(|s| s.messages.iter().position(|m| m.id == message_id));
@@ -213,8 +237,15 @@ impl App {
                 // same-millisecond collision could append fork events into
                 // a foreign history. The claim also takes the open-lock,
                 // keeping the fork all-or-nothing.
-                let Some((claimed_id, created_at)) = self.session_store.claim_fresh_session_id()
-                else {
+                use morpheus::session::native_history::{self, Source};
+                let source = native_history::is_native_session(session)
+                    .then(|| Source::from_harness(&session.execution.primary_harness))
+                    .flatten();
+                let claimed = match source {
+                    Some(source) => native_history::claim_draft_id(&self.session_store, source),
+                    None => self.session_store.claim_fresh_session_id(),
+                };
+                let Some((claimed_id, created_at)) = claimed else {
                     self.toast_state.show(crate::ui::toast::ToastOptions {
                         title: Some("Fork".into()),
                         message: "Could not create the branch: the id claim failed.".into(),
@@ -704,6 +735,7 @@ impl App {
                 message_id: String::new(),
                 preview,
                 is_user_message: is_user,
+                        has_diff: false,
                 pane_action: Some((pane, hit.timeline_index, hit.user_ordinal)),
             });
     }

@@ -76,16 +76,20 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns the server or capability error; the caller falls back to the
-    /// summary handoff.
+    /// Returns the server error or a transcript verification error.
     pub async fn fork_from(
         &self,
         parent_session_id: &str,
         kept_prompts: &[String],
     ) -> Result<String, String> {
         self.server.ensure_ready().await?;
-        let forked =
-            super::fork::fork_session(self.server.http(), parent_session_id, kept_prompts).await?;
+        let forked = super::fork::fork_session(
+            self.server.http(),
+            self.server.backend(),
+            parent_session_id,
+            kept_prompts,
+        )
+        .await?;
         *self
             .session_id
             .lock()
@@ -193,13 +197,19 @@ impl Session {
                 return crate::acp::failed_outcome(error);
             },
         }
-        let model = turn::model_from_picks(&prompt.picks);
-        let session =
-            match turn::prepare_session(&self.server, resume.as_deref(), &stop_signal).await {
-                Ok(Some(session)) => session,
-                Ok(None) => return turn::cancelled(resume.as_deref(), String::new()),
-                Err(error) => return crate::acp::failed_outcome(error),
-            };
+        let (model, variant) = turn::model_and_variant_from_picks(&prompt.picks);
+        let session = match turn::prepare_session(
+            &self.server,
+            resume.as_deref(),
+            prompt.require_existing_session,
+            &stop_signal,
+        )
+        .await
+        {
+            Ok(Some(session)) => session,
+            Ok(None) => return turn::cancelled(resume.as_deref(), String::new()),
+            Err(error) => return crate::acp::failed_outcome(error),
+        };
         *self
             .session_id
             .lock()
@@ -216,8 +226,10 @@ impl Session {
                 &prompt.text,
                 &prompt.images,
                 model,
+                variant.as_deref(),
                 mode,
                 permission_rx,
+                prompt.interactive_questions,
                 &stop_signal,
                 &chunk_tx,
             ),

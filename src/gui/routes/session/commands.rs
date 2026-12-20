@@ -8,7 +8,7 @@ use morpheus::{
     assembly::{agent_runtime, build_manual_compaction_harness},
     github::issues,
     harness::ManualCompactionOutcome,
-    session::export::write_transcript,
+    session::{execution::PrimaryHarness, export::write_transcript, external::OpenCodeCompaction},
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -40,7 +40,27 @@ impl Chat {
             );
             return;
         }
-        let Some(context) = self.context.clone() else {
+        let native = (!self.is_agent_pane)
+            .then(|| {
+                OpenCodeCompaction::for_session(&self.session, &PathBuf::from(&self.config.cwd))
+            })
+            .flatten();
+        if native.is_none()
+            && !self.is_agent_pane
+            && *self.primary_harness() != PrimaryHarness::Morpheus
+        {
+            self.toast(
+                Toast::new(
+                    "Use the external harness's own controls to compact its context.",
+                    ToastVariant::Warning,
+                )
+                .title("Compact"),
+                cx,
+            );
+            return;
+        }
+        let context = self.context.clone();
+        if native.is_none() && context.is_none() {
             self.toast(
                 Toast::new("Nothing to compact yet.", ToastVariant::Warning)
                     .title("Compact")
@@ -48,8 +68,7 @@ impl Chat {
                 cx,
             );
             return;
-        };
-        let has_report = issues::has_report_context(&context);
+        }
         let config = self.config.clone();
         let cache_key = self.session.id.clone();
         let cancel = Arc::new(Notify::new());
@@ -67,6 +86,12 @@ impl Chat {
 
         let worker = agent_runtime().spawn(async move {
             let _session_lease = session_lease;
+            if let Some(native) = native {
+                let outcome = native.run(cancel.notified()).await?;
+                return Ok(Some((outcome, None)));
+            }
+            let context = context.ok_or("Nothing to compact yet.")?;
+            let has_report = issues::has_report_context(&context);
             let summary = if has_report {
                 Vec::new()
             } else if config.summarization_models.is_empty() && config.model.as_deref() == Some("auto") {
@@ -94,7 +119,7 @@ impl Chat {
                     usage::append(&record);
                 }
             }
-            Ok::<_, String>(outcome.map(|outcome| (outcome, harness.context_manager.save_state())))
+            Ok::<_, String>(outcome.map(|outcome| (outcome, Some(harness.context_manager.save_state()))))
         });
         cx.spawn(async move |chat, cx| {
             let result = worker.await;
@@ -106,7 +131,9 @@ impl Chat {
                 });
                 let toast = match result {
                     Ok(Ok(Some((ManualCompactionOutcome::Compacted, state)))) => {
-                        chat.persist(Some(state));
+                        if let Some(state) = state {
+                            chat.persist(Some(state));
+                        }
                         Toast::new("Session context summarized.", ToastVariant::Success)
                             .title("Compacted")
                             .duration(std::time::Duration::from_secs(4))
@@ -116,9 +143,11 @@ impl Chat {
                             .title("Compact")
                             .duration(std::time::Duration::from_secs(4))
                     }
-                    Ok(Ok(None)) => Toast::new("Compaction stopped.", ToastVariant::Info)
-                        .title("Compact")
-                        .duration(std::time::Duration::from_secs(4)),
+                    Ok(Ok(None | Some((ManualCompactionOutcome::Cancelled, _)))) => {
+                        Toast::new("Compaction stopped.", ToastVariant::Info)
+                            .title("Compact")
+                            .duration(std::time::Duration::from_secs(4))
+                    }
                     Ok(Err(error)) => Toast::new(
                         format!("Could not compact context: {error}"),
                         ToastVariant::Error,

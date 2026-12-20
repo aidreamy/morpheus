@@ -1409,6 +1409,10 @@ pub struct LivePrompt {
     pub picks: Vec<(String, String)>,
     /// A retained context the caller expects to resume before sending input.
     pub expected_session: Option<String>,
+    /// Require the confirmed native fork to exist before sending input.
+    pub require_existing_session: bool,
+    /// Present native OpenCode questions in this turn's frontend.
+    pub interactive_questions: bool,
 }
 
 impl TurnMode {
@@ -1670,14 +1674,11 @@ impl SessionHandle {
 
     /// Fork a provider session after the kept prompts and switch this handle to the new
     /// session. Only transports that can verify the exact fork point support
-    /// this. The ACP SDK in use has no fork cut point, so it returns an error and
-    /// the caller uses its summary fallback.
+    /// this. The caller selects the summary handoff for ACP.
     ///
     /// # Errors
     ///
-    /// Returns a readable reason when the provider does not advertise the
-    /// operation, the transcript does not align, or the forked session cannot
-    /// be confirmed.
+    /// Returns the transport, transcript, or provider error.
     pub async fn fork_from(
         &self,
         parent_session_id: &str,
@@ -1740,6 +1741,8 @@ impl SessionHandle {
                 images,
                 picks: picks.to_vec(),
                 expected_session: None,
+                require_existing_session: false,
+                interactive_questions: false,
             },
             TurnMode::Fixed(mode.map(str::to_string)),
             permission_rx,
@@ -2376,7 +2379,7 @@ async fn run_host_session<T>(
                     chunk_tx,
                     reply,
                 } = request;
-                let LivePrompt { text: input, images, picks, expected_session } = prompt;
+                let LivePrompt { text: input, images, picks, expected_session, .. } = prompt;
                 if let Some(outcome) = replaced_context(expected_session.as_deref(), &session_id.0) {
                     let _ = reply.send(outcome);
                     continue;

@@ -55,17 +55,47 @@ impl Render for Desktop {
         } else {
             let sidebar = self.sidebar.visible.then(|| {
                 let chat = self.chats[self.active].read(cx);
-                let id = chat.session_id().to_owned();
                 let cwd = chat.cwd().to_owned();
+                let (id, opened) = if self.sidebar.mode == crate::left_panel::Mode::History
+                    && let Some(source) = self.sidebar.history.source
+                {
+                    let workspace = self
+                        .sidebar
+                        .history
+                        .native
+                        .as_ref()
+                        .filter(|history| history.source == source)
+                        .and_then(|history| history.rows.as_ref()?.as_ref().ok()?.first())
+                        .map(|entry| entry.workspace.as_path())
+                        .unwrap_or_else(|| std::path::Path::new(&cwd));
+                    (
+                        chat.native_history_binding(source, workspace)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        self.chats
+                            .iter()
+                            .filter_map(|chat| {
+                                chat.read(cx)
+                                    .native_history_binding(source, workspace)
+                                    .map(str::to_owned)
+                            })
+                            .collect(),
+                    )
+                } else {
+                    (
+                        chat.session_id().to_owned(),
+                        self.chats
+                            .iter()
+                            .map(|chat| chat.read(cx).session_id().to_owned())
+                            .collect(),
+                    )
+                };
                 self.sidebar.render(
                     theme,
                     Side::Left.clamp_width(self.sidebar.width, window),
                     &id,
                     &cwd,
-                    self.chats
-                        .iter()
-                        .map(|chat| chat.read(cx).session_id().to_owned())
-                        .collect(),
+                    opened,
                     cx,
                 )
             });
@@ -217,9 +247,9 @@ impl Render for Desktop {
                     .child(working_context)
                     .child(strip)
                     .child(
-                        tabs::new_button(&theme).on_click(
-                            cx.listener(|this, _, window, cx| this.open_chat(window, cx)),
-                        ),
+                        tabs::new_button(&theme).on_click(cx.listener(|this, _, window, cx| {
+                            this.open_chat_for_current_harness(window, cx)
+                        })),
                     )
                     .child(navigation),
             )

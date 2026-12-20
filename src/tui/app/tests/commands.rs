@@ -2432,8 +2432,8 @@ async fn stale_epoch_agents_pane_done_is_dropped() {
         assert!(
             !pane.activity.timeline.iter().any(|e| matches!(
                 e,
-                crate::routes::session::right_panel::types::SubagentTimelineEntry::Message {
-                    text
+                crate::routes::session::right_panel::types::SubagentTimelineEntry::Report {
+                    text, ..
                 } if text.contains("stale report")
             )),
             "the stale report must not land in the new pane's transcript"
@@ -2480,8 +2480,8 @@ async fn stale_epoch_agents_pane_done_is_dropped() {
             .iter()
             .any(|e| matches!(
                 e,
-                crate::routes::session::right_panel::types::SubagentTimelineEntry::Message {
-                    text
+                crate::routes::session::right_panel::types::SubagentTimelineEntry::Report {
+                    text, ..
                 } if text.contains("live report")
             )),
         "the live report lands in the pane's transcript"

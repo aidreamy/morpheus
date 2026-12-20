@@ -194,7 +194,13 @@ impl ChatSession {
                 vec![self.agent_turn(&agent, index, total, &body, images).await],
                 humanize,
             ),
-            Route::Fanout { body } => ReplyBatch::new(self.fanout(&body, images).await, humanize),
+            Route::Fanout { body } => {
+                let targets = selection::entries(self.control.lock().await.roster());
+                ReplyBatch::new(self.fanout(targets, &body, images).await, humanize)
+            }
+            Route::AgentFanout { targets, body } => {
+                ReplyBatch::new(self.fanout(targets, &body, images).await, humanize)
+            }
             // Routing hints are control-plane answers, like commands.
             Route::Hint(text) => ReplyBatch::plain(vec![text]),
         }
@@ -391,9 +397,12 @@ impl ChatSession {
     }
 
     /// One concurrent turn per selected instance; replies in completion order.
-    async fn fanout(&mut self, input: &str, images: Vec<Vec<u8>>) -> Vec<String> {
-        let roster = self.control.lock().await.roster().to_vec();
-        let targets = selection::entries(&roster);
+    async fn fanout(
+        &mut self,
+        targets: Vec<selection::RosterEntry>,
+        input: &str,
+        images: Vec<Vec<u8>>,
+    ) -> Vec<String> {
         if targets.is_empty() {
             return vec![
                 "No external agents are selected. Send `/agent <name>` first.".to_string(),
@@ -409,7 +418,7 @@ impl ChatSession {
         // Open the sessions first (sequential, cheap) so the turns can then
         // run concurrently without borrowing `self`.
         let mut prepared = Vec::new();
-        for entry in &targets {
+        for entry in targets {
             let key = selection::instance_key(&entry.agent, entry.index);
             let cwd = self
                 .control
@@ -417,12 +426,12 @@ impl ChatSession {
                 .await
                 .pane_cwd_or(&key, &self.config.agent.cwd);
             if let Err(error) = self.ensure_session(&entry.agent, &key, &cwd).await {
-                prepared.push(Err((entry.clone(), error)));
+                prepared.push(Err((entry, error)));
                 continue;
             }
             let session = self.acp.get(&key).expect("the session was just ensured");
             prepared.push(Ok((
-                entry.clone(),
+                entry,
                 key,
                 session.handle(),
                 session.modes.clone(),
@@ -492,10 +501,10 @@ impl ChatSession {
                 ));
                 continue;
             }
-            if let Some(id) = result.session_id {
-                if let Err(error) = self.control.lock().await.record_session(&key, id).await {
-                    log::warn!("morpheus whatsapp: could not persist the ACP session id: {error}");
-                }
+            if let Some(id) = result.session_id
+                && let Err(error) = self.control.lock().await.record_session(&key, id).await
+            {
+                log::warn!("morpheus whatsapp: could not persist the ACP session id: {error}");
             }
             let mut body = result.output;
             if let Some(note) = reply::denial_note(&result.denied_tools) {

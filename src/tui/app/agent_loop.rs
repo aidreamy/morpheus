@@ -13,8 +13,28 @@ use crate::types::SessionStatus;
 use morpheus::harness::HarnessEvent;
 use morpheus::session::{
     execution::{PrimaryHarness, PrimaryRewind},
-    external::{ExternalPrimary, ExternalPrompt},
+    external::{ExternalMetadata, ExternalPrimary, ExternalPrompt},
 };
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PrimarySnapshotKey {
+    pub(super) session_id: String,
+    pub(super) harness: PrimaryHarness,
+    pub(super) workspace: std::path::PathBuf,
+}
+
+#[derive(Clone)]
+pub(super) struct PrimaryExternalSnapshot {
+    pub(super) key: PrimarySnapshotKey,
+    pub(super) metadata: Arc<ExternalMetadata>,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingPrimarySlash {
+    pub(super) key: PrimarySnapshotKey,
+    pub(super) command: crate::ui::slash_menu::SlashCommand,
+    pub(super) input: String,
+}
 
 pub(super) struct PrimaryExternalConnection {
     session_id: String,
@@ -151,11 +171,15 @@ impl App {
         session.execution.primary_harness = harness;
         session.execution.primary_mode = Some(mode);
         self.external_primary = None;
+        self.external_primary_snapshot = None;
+        self.external_primary_snapshot_loading = None;
+        self.external_primary_pending_slash = None;
         self.session_store.save_session(session);
         let id = session.id.clone();
         self.state.mode = mode;
         self.state.ensure_session_summary(&id);
         self.sync_agents_pane_registry();
+        super::agents_dispatch::sync_slash_source(self);
     }
 
     pub(in crate::app) fn primary_harness_notice(&mut self, message: &str) {
@@ -165,6 +189,14 @@ impl App {
             variant: crate::ui::toast::ToastVariant::Warning,
             duration_ms: 4000,
         });
+    }
+
+    pub(super) fn external_primary_agent(&self) -> Option<&str> {
+        let session = self.state.current_session()?;
+        match &session.execution.primary_harness {
+            PrimaryHarness::External { agent, .. } => Some(agent),
+            PrimaryHarness::Morpheus => None,
+        }
     }
 
     pub(in crate::app) fn external_primary_focused(&self) -> bool {
@@ -177,16 +209,117 @@ impl App {
             })
     }
 
+    pub(in crate::app) fn external_primary_snapshot_key(&self) -> Option<PrimarySnapshotKey> {
+        if self.state.mode == morpheus::harness::Mode::Command {
+            return None;
+        }
+        let session = self.state.current_session()?;
+        if !matches!(
+            session.execution.primary_harness,
+            PrimaryHarness::External { .. }
+        ) {
+            return None;
+        }
+        Some(PrimarySnapshotKey {
+            session_id: session.id.clone(),
+            harness: session.execution.primary_harness.clone(),
+            workspace: self.state.main_agent_cwd(),
+        })
+    }
+
     pub(super) fn external_primary_metadata(
         &self,
     ) -> Option<Arc<morpheus::session::external::ExternalMetadata>> {
-        let session = self.state.current_session()?;
-        let live = self.external_primary.as_ref()?;
-        (self.state.mode != morpheus::harness::Mode::Command
-            && session.id == live.session_id
-            && session.execution.primary_harness == live.harness
-            && self.state.main_agent_cwd() == live.workspace)
-            .then(|| live.live.metadata())
+        let key = self.external_primary_snapshot_key()?;
+        let live = self.external_primary.as_ref().filter(|live| {
+            live.session_id == key.session_id
+                && live.harness == key.harness
+                && live.workspace == key.workspace
+        });
+        let snapshot = self
+            .external_primary_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.key == key);
+        if let Some(live) = live {
+            let metadata = live.live.metadata();
+            if let Some(snapshot) = snapshot {
+                return Some(metadata.with_snapshot(&snapshot.metadata));
+            }
+            return Some(metadata);
+        }
+        snapshot.map(|snapshot| snapshot.metadata.clone())
+    }
+
+    pub(in crate::app) fn ensure_external_primary_snapshot(&mut self) {
+        if !self.external_primary_focused() {
+            return;
+        }
+        let Some(key) = self.external_primary_snapshot_key() else {
+            return;
+        };
+        if self
+            .external_primary_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.key == key)
+            || self.external_primary_snapshot_loading.as_ref() == Some(&key)
+        {
+            return;
+        }
+        if self.external_primary.as_ref().is_some_and(|live| {
+            live.session_id == key.session_id
+                && live.harness == key.harness
+                && live.workspace == key.workspace
+                && live.live.is_alive()
+        }) {
+            return;
+        }
+        let Some((agent, transport, resume)) = self.state.current_session().and_then(|session| {
+            let PrimaryHarness::External { agent, transport } = &session.execution.primary_harness
+            else {
+                return None;
+            };
+            Some((
+                agent.clone(),
+                *transport,
+                session
+                    .execution
+                    .primary_binding(&key.workspace)
+                    .map(str::to_owned),
+            ))
+        }) else {
+            return;
+        };
+        self.external_primary_snapshot_loading = Some(key.clone());
+        let cwd = key.workspace.clone();
+        let event_tx = self.event_tx.clone();
+        let event_key = key;
+        self.tokio_handle.spawn(async move {
+            let result = match transport {
+                morpheus::session::execution::AgentTransport::Native => {
+                    morpheus_agents::opencode::snapshot(&agent, resume, cwd).await
+                }
+                morpheus::session::execution::AgentTransport::Acp => {
+                    morpheus_agents::acp::session_snapshot_acp(&agent, resume, cwd).await
+                }
+            };
+            let (commands, options) = match result {
+                Ok(snapshot) => (snapshot.commands, snapshot.config_options),
+                Err(err) => {
+                    let _ = event_tx.send(HarnessEvent::Toast {
+                        message: format!("Command list for {agent} unavailable: {err}"),
+                        variant: morpheus::harness::events::ToastVariant::Info,
+                    });
+                    (Vec::new(), Vec::new())
+                }
+            };
+            let _ = event_tx.send(HarnessEvent::ExternalPrimarySnapshot {
+                session_id: event_key.session_id,
+                harness: event_key.harness,
+                workspace: event_key.workspace,
+                commands,
+                options,
+            });
+        });
     }
 
     fn start_external_primary_turn(&mut self, input: String) {

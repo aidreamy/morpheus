@@ -177,12 +177,7 @@ pub fn lookup(name: &str) -> Option<&'static CommandSpec> {
 /// Detect and parse a slash command. `None` means "ordinary message".
 #[must_use]
 pub fn parse(text: &str) -> Option<IncomingCommand> {
-    let rest = text.trim_start().strip_prefix('/')?;
-
-    // The name ends at the first whitespace; the tail is the argument text.
-    let mut parts = rest.splitn(2, char::is_whitespace);
-    let raw_name = parts.next().unwrap_or_default();
-    let args = parts.next().unwrap_or_default().trim();
+    let (raw_name, args) = slash_parts(text)?;
 
     // `/skill` and `/skills` show the skills card; `/skill:<name>` runs one
     // skill. The trailing colon is what selects a named skill (a bare
@@ -213,22 +208,26 @@ pub fn parse(text: &str) -> Option<IncomingCommand> {
         });
     }
 
-    // A bare name only. This is what rejects paths: `/usr/bin` has a `/`
-    // inside the name and is never considered a command.
-    if raw_name.is_empty()
-        || !raw_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        return None;
-    }
-
-    let name = raw_name.to_ascii_lowercase();
-    lookup(&name)?;
+    lookup(&lower)?;
     Some(IncomingCommand {
-        name,
+        name: lower,
         args: args.to_string(),
     })
+}
+
+/// Split a command using the same name syntax as the external inventory.
+#[must_use]
+pub fn split_slash(text: &str) -> Option<(String, String)> {
+    let (name, args) = slash_parts(text)?;
+    morpheus_agents::inventory::identifier(name)
+        .then(|| (name.to_ascii_lowercase(), args.to_string()))
+}
+
+fn slash_parts(text: &str) -> Option<(&str, &str)> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let name = parts.next().filter(|name| !name.is_empty())?;
+    Some((name, parts.next().unwrap_or_default().trim()))
 }
 
 impl IncomingCommand {

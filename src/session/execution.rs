@@ -89,7 +89,8 @@ struct ExternalRewind {
 struct ExternalBinding {
     harness: PrimaryHarness,
     workspace: PathBuf,
-    session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     picks: BTreeMap<String, String>,
 }
@@ -256,7 +257,8 @@ impl SessionExecution {
 
     pub fn primary_binding(&self, workspace: &Path) -> Option<&str> {
         self.selected_binding(workspace)
-            .map(|binding| binding.session_id.as_str())
+            .and_then(|binding| binding.session_id.as_deref())
+            .filter(|session_id| !session_id.is_empty())
     }
 
     /// Forget the external provider session bound for the selected harness at
@@ -326,12 +328,24 @@ impl SessionExecution {
         option: String,
         value: String,
     ) -> bool {
-        let Some(binding) = self.external_bindings.iter_mut().find(|binding| {
-            binding.harness == self.primary_harness && binding.workspace == workspace
-        }) else {
+        let harness = self.primary_harness.clone();
+        if !matches!(harness, PrimaryHarness::External { .. }) {
             return false;
-        };
-        binding.picks.insert(option, value);
+        }
+        if let Some(binding) = self
+            .external_bindings
+            .iter_mut()
+            .find(|binding| binding.harness == harness && binding.workspace == workspace)
+        {
+            binding.picks.insert(option, value);
+            return true;
+        }
+        self.external_bindings.push(ExternalBinding {
+            harness,
+            workspace: workspace.to_path_buf(),
+            session_id: None,
+            picks: BTreeMap::from([(option, value)]),
+        });
         true
     }
 
@@ -357,12 +371,12 @@ impl SessionExecution {
             .iter_mut()
             .find(|binding| binding.harness == harness && binding.workspace == workspace)
         {
-            binding.session_id = session_id;
+            binding.session_id = Some(session_id);
         } else {
             self.external_bindings.push(ExternalBinding {
                 harness,
                 workspace,
-                session_id,
+                session_id: Some(session_id),
                 picks: BTreeMap::new(),
             });
         }
@@ -585,6 +599,33 @@ mod tests {
         state.primary_harness = acp;
         state.reset_for_fork();
         assert_eq!(state.primary_binding(workspace), None);
+    }
+
+    #[test]
+    fn primary_config_picks_before_the_first_turn_survive_binding() {
+        let acp = PrimaryHarness::External {
+            agent: "opencode".into(),
+            transport: AgentTransport::Acp,
+        };
+        let mut state = SessionExecution {
+            primary_harness: acp.clone(),
+            ..Default::default()
+        };
+        let workspace = Path::new("/workspace");
+        assert!(state.select_primary_config(workspace, "model".into(), "example".into()));
+        let serialized = serde_json::to_string(&state).unwrap();
+        let mut state: SessionExecution = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(state.primary_binding(workspace), None);
+        assert_eq!(
+            state.primary_config_picks(workspace),
+            vec![("model".into(), "example".into())]
+        );
+        state.bind_external(acp, workspace.into(), "acp-1".into());
+        assert_eq!(state.primary_binding(workspace), Some("acp-1"));
+        assert_eq!(
+            state.primary_config_picks(workspace),
+            vec![("model".into(), "example".into())]
+        );
     }
 
     #[test]

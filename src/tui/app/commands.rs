@@ -1,4 +1,5 @@
 use morpheus::harness::HarnessEvent;
+use morpheus::session::external::OpenCodeCompaction;
 use morpheus_tui::core::lib::rgba::RGBA;
 use std::sync::atomic::Ordering;
 
@@ -1632,32 +1633,64 @@ impl App {
             self.slash_menu_refresh();
             return;
         }
-        if morpheus::commands::Command::from_name(&cmd.name.to_ascii_lowercase()).is_none()
-            && self.external_primary_focused()
-            && let Some(metadata) = self.external_primary_metadata()
-            && let Some(command) = metadata
-                .commands
-                .iter()
-                .find(|command| command.name == cmd.name)
+        use crate::routes::session::agent_command_map::{ExternalAction, resolve_external};
+        use morpheus::commands::Command;
+
+        let builtin = Command::from_name(&cmd.name.to_ascii_lowercase());
+        let native_compact = builtin == Some(Command::Compact)
+            && self.state.current_session().is_some_and(|session| {
+                OpenCodeCompaction::supports(&session.execution.primary_harness)
+            });
+        if self.external_primary_focused()
+            && matches!(builtin, None | Some(Command::Models | Command::Compact))
+            && !native_compact
         {
-            let args = crate::ui::slash_menu::SlashMenu::typed_arg_tail(
-                &self.prompt_view.input,
-                &cmd.name,
-            );
-            let text = args.map_or_else(
-                || format!("/{}", cmd.name),
-                |args| format!("/{} {args}", cmd.name),
-            );
-            self.slash_menu.visible = false;
-            self.prompt_view.clear_all();
-            if command.input_hint.is_some() && !text.contains(' ') {
-                self.prompt_view.set_draft(format!("{text} "));
-            } else if self.state.status == crate::types::SessionStatus::Working {
-                self.prompt_view.set_draft(text);
+            if let Some(metadata) = self.external_primary_metadata() {
+                match resolve_external(&cmd.name, &metadata.options, &metadata.commands) {
+                    Some(ExternalAction::Config(target)) => {
+                        self.open_primary_config_dialog(target);
+                        self.slash_menu.visible = false;
+                        self.prompt_view.clear_all();
+                        return;
+                    }
+                    Some(ExternalAction::Command(command)) => {
+                        let name = &command.name;
+                        let args = crate::ui::slash_menu::SlashMenu::typed_arg_tail(
+                            &self.prompt_view.input,
+                            &cmd.name,
+                        );
+                        let needs_args = command.input_hint.is_some() && args.is_none();
+                        let text = args
+                            .map_or_else(|| format!("/{name}"), |args| format!("/{name} {args}"));
+                        self.slash_menu.visible = false;
+                        self.prompt_view.clear_all();
+                        if needs_args {
+                            self.prompt_view.set_draft(format!("{text} "));
+                        } else if self.state.status == crate::types::SessionStatus::Working {
+                            self.prompt_view.set_draft(text);
+                        } else {
+                            self.submit_prompt_message(text);
+                        }
+                        return;
+                    }
+                    None => {}
+                }
             } else {
-                self.submit_prompt_message(text);
+                self.ensure_external_primary_snapshot();
+                if let Some(key) = self.external_primary_snapshot_key() {
+                    self.external_primary_pending_slash =
+                        Some(super::agent_loop::PendingPrimarySlash {
+                            key,
+                            command: cmd.clone(),
+                            input: self.prompt_view.input.clone(),
+                        });
+                    self.slash_menu.set_agent_commands(Vec::new());
+                    self.slash_menu.visible = true;
+                    self.slash_menu.set_loading(true);
+                    self.prompt_view.clear_all();
+                    return;
+                }
             }
-            return;
         }
         if cmd.name == "harness" {
             use crate::ui::toast::{ToastOptions, ToastVariant};
@@ -1981,7 +2014,7 @@ impl App {
         let external_primary = self.external_primary_focused();
         let native = external_primary
             .then(|| {
-                morpheus::session::external::OpenCodeCompaction::for_session(
+                OpenCodeCompaction::for_session(
                     self.state.current_session()?,
                     &self.state.main_agent_cwd(),
                 )

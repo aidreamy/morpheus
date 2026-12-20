@@ -7,7 +7,7 @@ use gpui::{
 };
 use morpheus::{ModelEntry, models::matches_filter};
 
-use crate::theme::Theme;
+use crate::{component::spinner::spinner, theme::Theme};
 
 const ROW_HEIGHT: Pixels = px(44.);
 
@@ -137,9 +137,8 @@ impl ModelPicker {
         let selected = self.selected;
         let pressed = self.pressed.clone();
         let current = self.current.clone();
-        let status = if self.loading {
-            "Loading models…"
-        } else if choices.is_empty() {
+        let loading = self.loading;
+        let status = if choices.is_empty() {
             "No models match this search."
         } else if self.models.len() == 1 {
             "No provider models are available."
@@ -270,9 +269,12 @@ impl ModelPicker {
                     .flex_shrink_0()
                     .pt(px(8.))
                     .px(px(3.))
-                    .text_size(px(11.))
-                    .text_color(theme.muted)
-                    .child(status),
+                    .when(loading, |row| {
+                        row.flex().items_center().child(spinner(theme.muted, 14.))
+                    })
+                    .when(!loading, |row| {
+                        row.text_size(px(11.)).text_color(theme.muted).child(status)
+                    }),
             )
     }
 }

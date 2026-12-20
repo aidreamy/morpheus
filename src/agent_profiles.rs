@@ -196,8 +196,10 @@ impl AgentObservation {
                 self.commands = Some(
                     commands
                         .iter()
-                        .filter(|cmd| inventory::identifier(&cmd.name))
-                        .map(|cmd| cmd.name.clone())
+                        .filter_map(|cmd| {
+                            let name = cmd.name.trim().trim_start_matches('/').to_owned();
+                            inventory::identifier(&name).then_some(name)
+                        })
                         .take(32)
                         .collect(),
                 )

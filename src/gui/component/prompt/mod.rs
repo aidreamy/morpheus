@@ -31,7 +31,7 @@ use models::Draft;
 
 use crate::{
     component::agent_logo,
-    keymap::RunCommand,
+    keymap::{OpenAgentConfig, RunCommand},
     theme,
     ui::{
         model_picker::ModelPicker,
@@ -278,6 +278,7 @@ impl Prompt {
     }
 
     pub(crate) fn set_primary_harness(&mut self, external: bool, mode: Option<Mode>) -> Mode {
+        self.menu.cancel_pending();
         self.external_primary = external;
         self.set_initial_mode(mode.unwrap_or(self.preview_mode));
         self.preview_mode
@@ -369,6 +370,7 @@ impl Prompt {
 
     pub(crate) fn set_target(&mut self, target: Option<AgentTarget>, cx: &mut Context<Self>) {
         self.close_models();
+        self.menu.cancel_pending();
         self.menu.set_target(
             target.is_some(),
             target.as_ref().is_some_and(|agent| agent.external),
@@ -377,14 +379,25 @@ impl Prompt {
         cx.notify();
     }
 
-    pub(crate) fn set_native_commands(
+    pub(crate) fn set_native_context(
         &mut self,
         commands: Vec<morpheus_agents::events::AgentCommand>,
-        models: bool,
+        options: Vec<morpheus_agents::events::AgentConfigOption>,
+        agent: String,
+        loading: bool,
         cx: &mut Context<Self>,
     ) {
-        self.menu.set_native(commands, models);
+        self.menu
+            .set_native_context(commands, options, agent, loading);
         cx.notify();
+    }
+
+    pub(crate) fn cancel_pending_catalog(&mut self) {
+        self.menu.cancel_pending();
+    }
+
+    pub(crate) fn set_native_compaction(&mut self, supported: bool) {
+        self.menu.set_native_compaction(supported);
     }
 
     pub(crate) fn set_target_busy(
@@ -592,6 +605,7 @@ impl Prompt {
             );
             morpheus::setup::Setup::load().set_mode_selection(self.preview_mode);
         }
+        self.menu.cancel_pending();
         cx.emit(ModeChanged);
         cx.notify();
     }
@@ -648,11 +662,15 @@ impl Prompt {
             return;
         }
 
-        if (self.mode() != Mode::Command || self.menu.is_forced())
-            && let Some((command, args)) = self.menu.submit(&self.text)
-        {
-            self.pick_entry(command, args.to_owned(), window, cx);
-            return;
+        if self.mode() != Mode::Command || self.menu.is_forced() {
+            if self.menu.waits_for_catalog(&self.text) {
+                self.submit_after_catalog(window, cx);
+                return;
+            }
+            if let Some((command, args)) = self.menu.submit(&self.text) {
+                self.pick_entry(command, args.to_owned(), window, cx);
+                return;
+            }
         }
         if (self.busy() && !self.queueable())
             || (self.text.trim().is_empty() && !self.has_composer_images())
@@ -670,6 +688,35 @@ impl Prompt {
         cx.notify();
     }
 
+    fn submit_after_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ready) = self.menu.wait_for_catalog(&self.text) else {
+            return;
+        };
+        let draft = self.text.clone();
+        let target = self.target();
+        let mode = self.mode();
+        cx.spawn_in(window, async move |view, cx| {
+            if ready.await.is_err() {
+                return;
+            }
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |prompt, cx| {
+                    if prompt.text == draft
+                        && prompt.target() == target
+                        && prompt.mode() == mode
+                        && prompt.marked.is_none()
+                        && prompt.focus.is_focused(window)
+                        && let Some((command, args)) = prompt.menu.deferred_submission(&draft)
+                    {
+                        prompt.pick_entry(command, args.to_owned(), window, cx);
+                    }
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn pick_entry(
         &mut self,
         entry: Entry,
@@ -679,11 +726,20 @@ impl Prompt {
     ) {
         match entry {
             Entry::Builtin(command) => self.pick(command, args, window, cx),
+            Entry::Config(group) => {
+                if self.menu.consumes_draft() {
+                    self.clear_field(cx);
+                }
+                self.menu.dismiss(&self.text);
+                window.dispatch_action(Box::new(OpenAgentConfig(group.target, cx.entity_id())), cx);
+                cx.notify();
+            }
             Entry::Native(command) if !self.busy() => {
+                let name = command.name;
                 let text = if args.is_empty() {
-                    format!("/{}", command.name)
+                    format!("/{name}")
                 } else {
-                    format!("/{} {args}", command.name)
+                    format!("/{name} {args}")
                 };
                 if args.is_empty() && command.input_hint.is_some() {
                     self.set_text(format!("{text} "), cx);
@@ -857,7 +913,10 @@ impl Prompt {
         let searching = self.model_draft.is_some();
         let focused = !searching && self.focus.is_focused(window);
         let can_send = !searching
-            && (!self.busy() || self.queueable() || self.menu.submit(&self.text).is_some())
+            && (!self.busy()
+                || self.queueable()
+                || self.menu.waits_for_catalog(&self.text)
+                || self.menu.submit(&self.text).is_some())
             && (!self.text.trim().is_empty() || self.has_composer_images());
         // Apply italics to the resolved family so the system font fallback retains the style.
         let font = window.text_style().font();

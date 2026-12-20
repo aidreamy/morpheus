@@ -81,11 +81,46 @@ pub(super) fn sync_slash_source(app: &mut App) {
             app.slash_menu.set_loading(loading);
         }
         None => {
+            if app.prompt_view.input.trim_start().starts_with('/') {
+                app.ensure_external_primary_snapshot();
+            }
+            let snapshot_pending = app.external_primary_focused()
+                && app.external_primary_metadata().is_none()
+                && app.external_primary_snapshot_key().is_some_and(|key| {
+                    app.external_primary_snapshot_loading.as_ref() == Some(&key)
+                });
+            if snapshot_pending {
+                if !app.slash_menu.loading || !app.slash_menu.commands.is_empty() {
+                    app.slash_menu.set_agent_commands(Vec::new());
+                    app.slash_menu.set_loading(true);
+                }
+                return;
+            }
             let mut commands = crate::ui::slash_menu::SlashMenu::morpheus_commands();
             if let Some(metadata) = app.external_primary_metadata() {
-                commands.extend(metadata.commands.iter().map(|command| {
+                let agent = app.external_primary_agent().unwrap_or_default();
+                let local_names: Vec<String> = commands
+                    .iter()
+                    .map(|command| command.name.clone())
+                    .collect();
+                let synthesized =
+                    crate::routes::session::agent_command_map::synthesized_group_commands(
+                        &metadata.options,
+                    );
+                commands.extend(synthesized.into_iter().filter(|entry| {
+                    !local_names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&entry.name))
+                }));
+                let extras = crate::routes::session::agent_command_map::external_extras(
+                    &metadata.commands,
+                    agent,
+                    &metadata.options,
+                    &local_names,
+                );
+                commands.extend(extras.into_iter().map(|command| {
                     crate::ui::slash_menu::SlashCommand {
-                        name: command.name.clone(),
+                        name: command.name,
                         desc: crate::routes::session::agent_command_map::menu_description(
                             &command.description,
                         ),
@@ -199,14 +234,23 @@ pub(super) fn route_agent_slash_command(
     if pane.agent == MORPHEUS_LABEL {
         return false;
     }
-    if let Some(target) =
-        crate::routes::session::agent_command_map::resolve(&cmd.name).and_then(|group| group.target)
-    {
-        app.open_agent_config_dialog(target);
-        return true;
-    }
-    // Direct passthrough: the command goes to the pane as its prompt.
-    app.dispatch_to_agents_split(format!("/{}", cmd.name), Vec::new());
+    use crate::routes::session::agent_command_map::{ExternalAction, resolve_external};
+
+    let name = match resolve_external(
+        &cmd.name,
+        pane.config_options.as_deref().unwrap_or_default(),
+        pane.commands.as_deref().unwrap_or_default(),
+    ) {
+        Some(ExternalAction::Config(target)) => {
+            app.open_agent_config_dialog(target);
+            return true;
+        }
+        Some(ExternalAction::Command(command)) => &command.name,
+        None => &cmd.name,
+    };
+    let tail = crate::ui::slash_menu::SlashMenu::typed_arg_tail(&app.prompt_view.input, &cmd.name);
+    let text = tail.map_or_else(|| format!("/{name}"), |args| format!("/{name} {args}"));
+    app.dispatch_to_agents_split(text, Vec::new());
     true
 }
 
@@ -1349,6 +1393,13 @@ impl App {
             self.slash_menu.set_skills(skills);
         }
         self.slash_menu.update(&input);
+        if !self.slash_menu.visible
+            && let Some(name) = self.typed_slash_name()
+            && (self.slash_menu.loading || self.typed_external_slash().is_some())
+        {
+            let query = format!("/{name}");
+            self.slash_menu.update(&query);
+        }
     }
 
     /// The current session's durable input history (main-agent prompts,

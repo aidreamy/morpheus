@@ -32,7 +32,7 @@ pub(crate) enum Confirmed {
     ConfidenceTarget(ConfidenceTarget),
     ConfidenceLevel(ConfidenceTarget, Option<Confidence>),
     Model(Option<gpui::EntityId>, ModelEntry, Option<String>),
-    ExternalModel(Option<gpui::EntityId>, String, String),
+    ExternalOption(Option<gpui::EntityId>, String, String),
     PrimaryHarness(morpheus::session::execution::PrimaryHarness),
     ScopeWorker(gpui::EntityId),
     ScopeApply,
@@ -80,7 +80,7 @@ enum Body {
 }
 
 pub(crate) struct CommandDialog {
-    title: &'static str,
+    title: String,
     focus: FocusHandle,
     scroll: ScrollHandle,
     body: Body,
@@ -97,9 +97,9 @@ pub(crate) struct CommandDialog {
 impl EventEmitter<Confirmed> for CommandDialog {}
 
 impl CommandDialog {
-    fn new(title: &'static str, body: Body, cx: &mut Context<Self>) -> Self {
+    fn new(title: impl Into<String>, body: Body, cx: &mut Context<Self>) -> Self {
         Self {
-            title,
+            title: title.into(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             body,
@@ -301,13 +301,12 @@ impl CommandDialog {
 
     pub(crate) fn restore_focus(&self) -> bool {
         self.is_shortcuts()
+            || self.title.starts_with("Agent ")
             || matches!(
-                self.title,
-                "Agent confidence"
-                    | "Confidence"
+                self.title.as_str(),
+                "Confidence"
                     | "Reasoning effort"
                     | "Worktrees"
-                    | "Agent model"
                     | "Primary harness"
                     | "Manager scope"
             )
@@ -316,6 +315,25 @@ impl CommandDialog {
     pub(crate) fn external_models(
         pane: Option<gpui::EntityId>,
         option: morpheus_agents::events::AgentConfigOption,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::option_dialog("Agent model", pane, option, true, cx)
+    }
+
+    pub(crate) fn external_option(
+        title: impl Into<String>,
+        pane: Option<gpui::EntityId>,
+        option: morpheus_agents::events::AgentConfigOption,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::option_dialog(title, pane, option, false, cx)
+    }
+
+    fn option_dialog(
+        title: impl Into<String>,
+        pane: Option<gpui::EntityId>,
+        option: morpheus_agents::events::AgentConfigOption,
+        model: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let current = option
@@ -332,10 +350,11 @@ impl CommandDialog {
                     item.name
                 },
                 detail: None,
-                value: Confirmed::ExternalModel(pane, option.id.clone(), item.value),
+                value: Confirmed::ExternalOption(pane, option.id.clone(), item.value),
             })
             .collect();
-        Self::choices("Agent model", items, current, cx).with_search("Search models", cx)
+        Self::choices(title, items, current, cx)
+            .with_search(if model { "Search models" } else { "Search" }, cx)
     }
 
     pub(crate) fn reasoning(
@@ -361,7 +380,7 @@ impl CommandDialog {
     }
 
     fn choices(
-        title: &'static str,
+        title: impl Into<String>,
         items: Vec<Choice>,
         current: Option<usize>,
         cx: &mut Context<Self>,
@@ -965,7 +984,7 @@ impl Render for CommandDialog {
                 div()
                     .text_size(px(if is_picker { 18. } else { 16. }))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.title),
+                    .child(self.title.clone()),
             )
             .children(self.search.clone())
             .child(body)

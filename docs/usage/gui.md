@@ -305,8 +305,9 @@ arguments are handled before a chat message is submitted. Unsupported
 terminal-only commands (`/background`, `/wallpaper`, `/spinner`, `/bell`) show
 a toast saying they control the terminal interface. `/compact` works with
 Morpheus and native OpenCode. For native OpenCode, the server summarizes the
-bound session between turns. Other external harnesses use their own
-compaction controls.
+bound session between turns. For other external primary harnesses, Morpheus
+forwards `/compact` when the harness publishes it and shows a warning when
+compaction must be started from the harness's own controls.
 
 Desktop routes include `/providers`, `/router`, `/settings`, `/tools`,
 `/toolcall`, `/issues`, `/themes`, `/models`, `/harness`, `/manager`,
@@ -315,6 +316,14 @@ Desktop routes include `/providers`, `/router`, `/settings`, `/tools`,
 effort open in overlays that keep the chat draft and mark the active choice.
 Git worktrees can be listed, attached and left from a desktop chat, and the
 worktree directory applies to later turns in the same tab.
+
+With an external primary harness or external agent pane, the slash menu merges
+Morpheus commands with the commands published by the agent. Commands without a
+local equivalent keep the agent's exact spelling. `/models` opens the agent's
+model config box when model choices are advertised, and equivalent spellings
+such as `/model` or `/llm` map to the same box. Other published commands are
+dispatched verbatim with their arguments; permission toggles are hidden and
+local Morpheus commands keep their local behavior.
 
 ## Primary harness and Managers
 

@@ -7,13 +7,14 @@ use gpui::{
 };
 use morpheus::{
     ModelEntry, agent_profiles::ConfidenceCommand, assembly::config::AgentConfig,
-    commands::Command, config, setup::Setup, tools_config::save_tool_call_mode,
+    commands::Command, config, coordinator::turn::ConfigTarget,
+    session::external::OpenCodeCompaction, setup::Setup, tools_config::save_tool_call_mode,
 };
 
 use super::{Desktop, navigation::Page};
 use crate::{
     component::toast::{Toast, ToastVariant},
-    keymap::{ChooseModel, MessageHistory, RunCommand},
+    keymap::{ChooseModel, MessageHistory, OpenAgentConfig, RunCommand},
     routes::{
         Saved,
         issues::{Issues, Navigate},
@@ -97,6 +98,86 @@ impl Desktop {
     ) {
         let pane = self.chats[self.active].read(cx).command_pane(command.2, cx);
         self.run_command_for(command.0, &command.1, pane, window, cx);
+    }
+
+    pub(super) fn open_prompt_config(
+        &mut self,
+        action: &OpenAgentConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = self.chats[self.active].clone();
+        let pane = chat.read(cx).command_pane(action.1, cx);
+        self.open_agent_config(action.0, pane, window, cx);
+    }
+
+    fn open_agent_config(
+        &mut self,
+        target: ConfigTarget,
+        pane: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = self.chats[self.active].clone();
+        let option = match pane {
+            Some(pane) => chat.read(cx).external_config_option(pane, target, cx),
+            None => chat.read(cx).primary_config_option(target),
+        };
+        let Some(option) = option else {
+            self.toast_active(
+                Toast::new(
+                    "The agent has not advertised choices for this control.",
+                    ToastVariant::Warning,
+                )
+                .title("Agent settings"),
+                cx,
+            );
+            return;
+        };
+        self.show_dialog(window, cx, |cx| {
+            if target == ConfigTarget::ByCategory("model") {
+                CommandDialog::external_models(pane, option, cx)
+            } else {
+                CommandDialog::external_option(format!("Agent {}", option.name), pane, option, cx)
+            }
+        });
+    }
+
+    fn submit_external_command(
+        &mut self,
+        chat: &Entity<Chat>,
+        pane: Option<EntityId>,
+        name: &str,
+        args: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let context = if let Some(pane_id) = pane {
+            chat.read(cx).external_pane_context(pane_id, cx)
+        } else if *chat.read(cx).primary_harness()
+            != morpheus::session::execution::PrimaryHarness::Morpheus
+        {
+            chat.read(cx)
+                .primary_metadata()
+                .map(|metadata| (metadata.options.clone(), metadata.commands.clone()))
+        } else {
+            None
+        };
+        let Some((options, commands)) = context else {
+            return false;
+        };
+        let Some(morpheus::coordinator::agent_commands::ExternalAction::Command(command)) =
+            morpheus::coordinator::agent_commands::resolve_external(name, &options, &commands)
+        else {
+            return false;
+        };
+        let published = &command.name;
+        let text = if args.is_empty() {
+            format!("/{published}")
+        } else {
+            format!("/{published} {args}")
+        };
+        chat.update(cx, |chat, cx| chat.submit_external_command(pane, text, cx));
+        true
     }
 
     fn run_command_for(
@@ -193,7 +274,7 @@ impl Desktop {
                             cx,
                         );
                     }
-                } else {
+                } else if !self.submit_external_command(&chat, None, "models", args, cx) {
                     self.toast_active(Toast::new(
                         "The external harness has not advertised model choices. Use its own controls if it does not offer them here.",
                         ToastVariant::Warning,
@@ -209,21 +290,26 @@ impl Desktop {
                     self.show_dialog(window, cx, |cx| {
                         CommandDialog::external_models(Some(pane), option, cx)
                     });
+                } else if pane.is_some() {
+                    self.submit_external_command(&chat, pane, "models", "", cx);
                 }
             }
             (Command::Models, args) => {
                 if let Some(chat) = self.morpheus_target(pane, cx) {
                     self.select_model(&chat, args, cx);
-                } else if let Some(pane) = pane
-                    && let Some(option) = chat.read(cx).external_model_option(pane, cx)
-                    && let Err(message) = chat.update(cx, |chat, cx| {
-                        chat.select_external_model(pane, &option.id, args, cx)
-                    })
-                {
-                    self.toast_active(
-                        Toast::new(message, ToastVariant::Warning).title("Agent model"),
-                        cx,
-                    );
+                } else if let Some(pane) = pane {
+                    if let Some(option) = chat.read(cx).external_model_option(pane, cx) {
+                        if let Err(message) = chat.update(cx, |chat, cx| {
+                            chat.select_external_model(pane, &option.id, args, cx)
+                        }) {
+                            self.toast_active(
+                                Toast::new(message, ToastVariant::Warning).title("Agent model"),
+                                cx,
+                            );
+                        }
+                    } else {
+                        self.submit_external_command(&chat, Some(pane), "models", args, cx);
+                    }
                 }
             }
             (Command::Worktree, args) => self.run_worktree(args, pane, window, cx),
@@ -265,15 +351,20 @@ impl Desktop {
                 self.show_dialog(window, cx, |cx| CommandDialog::themes(current, cx));
             }
             (Command::New, _) => self.open_chat_for_current_harness(window, cx),
-            (Command::Compact | Command::Export, _) => {
+            (Command::Compact, args) => {
+                if (pane.is_some()
+                    || !OpenCodeCompaction::supports(chat.read(cx).primary_harness()))
+                    && self.submit_external_command(&chat, pane, "compact", args, cx)
+                {
+                    return;
+                }
                 if let Some(chat) = self.morpheus_target(pane, cx) {
-                    chat.update(cx, |chat, cx| {
-                        if command == Command::Compact {
-                            chat.compact(cx)
-                        } else {
-                            chat.export(cx)
-                        }
-                    });
+                    chat.update(cx, |chat, cx| chat.compact(cx));
+                }
+            }
+            (Command::Export, _) => {
+                if let Some(chat) = self.morpheus_target(pane, cx) {
+                    chat.update(cx, |chat, cx| chat.export(cx));
                 }
             }
             (Command::Undo, _) => self.open_undo(window, cx),
@@ -759,10 +850,10 @@ impl Desktop {
                     chat.update(cx, |chat, cx| chat.apply_model(model, effort.clone(), cx));
                 }
             }
-            Confirmed::ExternalModel(pane, option, value) => {
+            Confirmed::ExternalOption(pane, option, value) => {
                 if let Err(error) = chat.update(cx, |chat, cx| match pane {
-                    Some(pane) => chat.select_external_model(*pane, option, value, cx),
-                    None => chat.select_primary_model(option, value, cx),
+                    Some(pane) => chat.select_external_config(*pane, option, value, cx),
+                    None => chat.select_primary_config(option, value, cx),
                 }) {
                     view.update(cx, |view, cx| view.feedback(&error, cx));
                     return;

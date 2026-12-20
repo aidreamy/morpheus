@@ -1,87 +1,15 @@
-//! Client-side mapping between an agent's OWN slash-command names and the
-//! morpheus-standardized UI they open.
-//!
-//! A harness publishes its commands through ACP
-//! (`available_commands_update`) with ITS OWN spellings - `/models` on one,
-//! `/model` on another, `/llm` on a third - and the slash menu shows those
-//! names verbatim. What gets standardized is what happens AFTER the user
-//! picks one: equivalent commands across harnesses open the SAME kind of
-//! morpheus box (the model list, the provider list …),
-//! filled with that agent's own ACP config options.
-//!
-//! Three buckets, resolved by [`resolve`]:
-//!
-//! 1. **Config-box groups** ([`CommandGroup::target`]) - the command opens
-//!    the standardized select box bound to one of the session's ACP config
-//!    options (matched by id or by category, since harnesses predate
-//!    categories: the model option may be `model` or only carry the
-//!    `Model` category).
-//! 2. **Blocked** ([`is_blocked`]) - commands that make no sense inside
-//!    `/agents` (yolo / bypass / permission modes: the split already runs
-//!    auto-approve, so exposing the toggle would only fight the harness)
-//!    are filtered OUT of the menu entirely.
-//! 3. **Direct** - everything else falls through to the group-less base:
-//!    the command is sent to the pane AS the prompt (`/name args…`) and the
-//!    harness interprets it. No per-agent maintenance: an unmapped command
-//!    still appears and still works.
+//! TUI slash menu entries for external agent configuration.
 
+pub use morpheus::coordinator::agent_commands::{
+    COMMAND_GROUPS, ExternalAction, external_extras, menu_description, option_for_group,
+    resolve_external,
+};
 // The matching vocabulary lives in the coordinator (the layer that decides
 // which model a turn runs with); re-exported here so the menu maps and the
 // turn's pick resolution share ONE rule.
 pub use morpheus::coordinator::turn::{ConfigTarget, match_option};
 
-/// One mapped command group: every harness spelling that means the same
-/// thing, plus the standardized box it opens.
-#[derive(Debug, Clone, Copy)]
-pub struct CommandGroup {
-    /// Stable group id (logs/tests).
-    pub id: &'static str,
-    /// Human one-liner for the synthesized menu entry (see
-    /// [`synthesized_group_commands`]).
-    pub desc: &'static str,
-    /// Equivalent command spellings across harnesses, normalized
-    /// (lowercase, `-`/space folded to `_`, no leading slash).
-    pub names: &'static [&'static str],
-    /// The config option the standardized box binds to. `None` for
-    /// direct-passthrough groups (none yet - every mapped group has a box).
-    pub target: Option<ConfigTarget>,
-}
-
-/// The mapped groups. A group is found by normalizing the agent's command
-/// name and looking it up in every group's `names`.
-pub const COMMAND_GROUPS: &[CommandGroup] = &[
-    CommandGroup {
-        id: "models",
-        desc: "Switch the agent's model",
-        names: &["models", "model", "llm"],
-        target: Some(ConfigTarget::ByCategory("model")),
-    },
-    CommandGroup {
-        id: "provider",
-        desc: "Switch the agent's provider",
-        names: &["provider", "providers"],
-        target: Some(ConfigTarget::ById("provider")),
-    },
-    CommandGroup {
-        id: "mode",
-        desc: "Switch the session mode",
-        names: &["mode", "modes"],
-        target: Some(ConfigTarget::ByCategory("mode")),
-    },
-];
-
-pub use morpheus::coordinator::agent_commands::{is_blocked, menu_description, normalize};
 pub use morpheus::harness::agent_mode::map_mode_to_agent;
-
-/// The group a command name belongs to, `None` for the group-less base
-/// (direct passthrough to the pane).
-#[must_use]
-pub fn resolve(name: &str) -> Option<&'static CommandGroup> {
-    let normalized = normalize(name);
-    COMMAND_GROUPS
-        .iter()
-        .find(|group| group.names.contains(&normalized.as_str()))
-}
 
 /// The menu entries SYNTHESIZED from the session's own ACP config options.
 ///
@@ -110,11 +38,7 @@ pub fn synthesized_group_commands(
     COMMAND_GROUPS
         .iter()
         .filter_map(|group| {
-            let target = group.target?;
-            let option = match_option(options, target)?;
-            if option.values.is_empty() {
-                return None;
-            }
+            option_for_group(group, options)?;
             Some(crate::ui::slash_menu::SlashCommand {
                 name: group.id.to_string(),
                 desc: group.desc.to_string(),
@@ -125,6 +49,8 @@ pub fn synthesized_group_commands(
 
 #[cfg(test)]
 mod tests {
+    use morpheus::coordinator::agent_commands::{is_blocked, resolve};
+
     use super::*;
 
     #[test]
@@ -132,10 +58,7 @@ mod tests {
         for name in ["models", "model", "/models", "Model", "llm"] {
             let group = resolve(name).expect("models group");
             assert_eq!(group.id, "models");
-            assert!(matches!(
-                group.target,
-                Some(ConfigTarget::ByCategory("model"))
-            ));
+            assert!(matches!(group.target, ConfigTarget::ByCategory("model")));
         }
         assert_eq!(resolve("provider").unwrap().id, "provider");
         assert_eq!(resolve("PROVIDERS").unwrap().id, "provider");
@@ -376,7 +299,7 @@ mod tests {
         for entry in synthesized_group_commands(&kilo) {
             let group = resolve(&entry.name).expect("synthesized name resolves");
             assert_eq!(group.id, entry.name);
-            assert!(group.target.is_some());
+            assert!(option_for_group(group, &kilo).is_some());
         }
     }
 }

@@ -271,6 +271,11 @@ pub enum Route {
     },
     /// One turn per selected instance.
     Fanout { body: String },
+    /// One turn per instance that advertised the command.
+    AgentFanout {
+        targets: Vec<RosterEntry>,
+        body: String,
+    },
     /// Answer the user with this text; start no turn.
     Hint(String),
     /// Keep the whole message as ordinary text for the main agent (unknown

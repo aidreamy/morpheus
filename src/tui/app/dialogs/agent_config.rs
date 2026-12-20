@@ -33,15 +33,34 @@ pub(in crate::app) struct ManagerScopeEdit {
 
 impl App {
     pub(in crate::app) fn open_primary_model_picker(&mut self) {
-        let Some(option) = self
-            .external_primary_metadata()
-            .and_then(|metadata| metadata.model_option())
-        else {
-            self.primary_harness_notice("The external harness has not advertised model choices. Use its own controls if it does not offer them here.");
+        self.open_primary_config_dialog(ConfigTarget::ByCategory("model"));
+    }
+
+    pub(in crate::app) fn open_primary_config_dialog(&mut self, target: ConfigTarget) {
+        let Some(metadata) = self.external_primary_metadata() else {
+            self.primary_harness_notice("The external harness has not advertised its choices yet.");
+            return;
+        };
+        let option =
+            crate::routes::session::agent_command_map::match_option(&metadata.options, target)
+                .filter(|option| !option.values.is_empty())
+                .cloned();
+        let Some(option) = option else {
+            let message = if matches!(target, ConfigTarget::ByCategory("model")) {
+                "The external harness has not advertised model choices. Use its own controls if it does not offer them here."
+            } else {
+                "The external harness has not advertised choices for this control. Use its own controls if it does not offer them here."
+            };
+            self.primary_harness_notice(message);
             return;
         };
         if self.state.status == crate::types::SessionStatus::Working {
-            self.primary_harness_notice("Finish the turn before changing the external model.");
+            let message = if matches!(target, ConfigTarget::ByCategory("model")) {
+                "Finish the turn before changing the external model."
+            } else {
+                "Finish the turn before changing external settings."
+            };
+            self.primary_harness_notice(message);
             return;
         }
         let workspace = self.state.main_agent_cwd();
@@ -56,7 +75,7 @@ impl App {
                     .find(|(id, _)| id == &option.id)
                     .map(|(_, value)| value)
             })
-            .unwrap_or(option.current);
+            .unwrap_or_else(|| option.current.clone());
         let mut filter = FilterState::new();
         filter.selected = option
             .values
@@ -65,20 +84,25 @@ impl App {
             .unwrap_or_default();
         let options = option
             .values
-            .into_iter()
+            .iter()
             .map(|item| {
                 let label = if item.name.is_empty() {
                     item.value.clone()
                 } else {
-                    item.name
+                    item.name.clone()
                 };
-                (item.value, label)
+                (item.value.clone(), label)
             })
             .collect();
+        let title = if matches!(target, ConfigTarget::ByCategory("model")) {
+            "Primary harness model".to_string()
+        } else {
+            format!("Primary harness {}", option.name)
+        };
         self.primary_config_edit = Some(option.id);
         self.primary_harness_choices = None;
         self.dialog.replace(DialogType::AgentConfigList {
-            title: "Primary harness model".into(),
+            title,
             options,
             current,
             search: true,
@@ -512,15 +536,22 @@ impl App {
             let Some(value) = selection else {
                 return;
             };
-            if self.state.status == crate::types::SessionStatus::Working
-                || !self
-                    .external_primary_metadata()
-                    .and_then(|metadata| metadata.model_option())
-                    .is_some_and(|option| {
-                        option.id == id && option.values.iter().any(|item| item.value == value)
-                    })
-            {
-                self.primary_harness_notice("The external model choices changed. Reopen /models.");
+            let metadata = self.external_primary_metadata();
+            let is_model = metadata.as_ref().is_some_and(|metadata| {
+                morpheus::coordinator::turn::model_option_id(&metadata.options) == Some(id.as_str())
+            });
+            let valid = metadata.as_ref().is_some_and(|metadata| {
+                metadata.options.iter().any(|option| {
+                    option.id == id && option.values.iter().any(|item| item.value == value)
+                })
+            });
+            if self.state.status == crate::types::SessionStatus::Working || !valid {
+                let message = if is_model {
+                    "The external model choices changed. Reopen /models."
+                } else {
+                    "The external harness choices changed. Reopen the command."
+                };
+                self.primary_harness_notice(message);
                 return;
             }
             let workspace = self.state.main_agent_cwd();

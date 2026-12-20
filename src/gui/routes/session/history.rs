@@ -109,6 +109,7 @@ impl Chat {
             }
             config.reasoning.clone_from(&self.session.reasoning);
         }
+        self.refresh_native_commands(cx);
     }
 
     pub(super) fn restore_pane(&mut self, reference: &AgentPaneRef, cx: &mut Context<Self>) {

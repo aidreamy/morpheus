@@ -84,6 +84,16 @@ kept as ordinary text.
 will start a new one (`new session`). `/agent model <name>` reports the same
 pick without changing it.
 
+Selected external agents can also publish their own slash commands. `/help`
+lists the commands advertised by each selected agent (permission toggles are
+hidden). An unaddressed slash command that matches a local command runs
+locally; otherwise it is routed to the selected agent that advertises it (or an
+equivalent mapped spelling such as `/models` -> `/model`). When several
+instances advertise the same spelling, each of those instances receives the
+command. If the spellings differ, address one explicitly. Addressed commands are
+also mapped, so `@claude /models fast` reaches the agent as `/model fast` when
+that is the spelling it advertised.
+
 `/cwd` is the pane-style directory move for this surface: an external agent
 starts in the chat's workspace, and `/cwd claude /some/project` points it at
 any existing directory. The main agent never moves - `/cwd morpheus` is

@@ -171,6 +171,8 @@ pub(crate) struct Chat {
     cwd_override: Option<std::path::PathBuf>,
     turn: Option<Turn>,
     external_primary: Option<agent_loop::PrimaryExternalConnection>,
+    external_primary_snapshot: Option<agent_loop::PrimaryExternalSnapshot>,
+    external_primary_snapshot_loading: Option<agent_loop::PrimarySnapshotKey>,
     queue: queue::Queue,
     compaction: Option<Compaction>,
     next_approval: u64,
@@ -341,6 +343,8 @@ impl Chat {
             is_agent_pane,
             turn: None,
             external_primary: None,
+            external_primary_snapshot: None,
+            external_primary_snapshot_loading: None,
             queue: queue::Queue::default(),
             compaction: None,
             next_approval: 0,
@@ -544,10 +548,16 @@ impl Chat {
         }
     }
 
-    pub(crate) fn primary_model_option(
+    pub(crate) fn primary_config_option(
         &self,
+        target: morpheus::coordinator::turn::ConfigTarget,
     ) -> Option<morpheus_agents::events::AgentConfigOption> {
-        let mut option = self.primary_metadata()?.model_option()?;
+        let mut option =
+            morpheus::coordinator::turn::match_option(&self.primary_metadata()?.options, target)?
+                .clone();
+        if option.values.is_empty() {
+            return None;
+        }
         if let Some((_, current)) = self
             .session
             .execution
@@ -560,28 +570,65 @@ impl Chat {
         Some(option)
     }
 
+    pub(crate) fn primary_model_option(
+        &self,
+    ) -> Option<morpheus_agents::events::AgentConfigOption> {
+        self.primary_config_option(morpheus::coordinator::turn::ConfigTarget::ByCategory(
+            "model",
+        ))
+    }
+
     pub(crate) fn select_primary_model(
         &mut self,
         id: &str,
         value: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.select_primary_config(id, value, cx)
+    }
+
+    pub(crate) fn select_primary_config(
+        &mut self,
+        id: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let metadata = self.primary_metadata();
+        let is_model = metadata.as_ref().is_some_and(|metadata| {
+            morpheus::coordinator::turn::model_option_id(&metadata.options) == Some(id)
+        });
         if self.is_busy() {
-            return Err("Finish the turn before changing the external model.".into());
+            let message = if is_model {
+                "Finish the turn before changing the external model."
+            } else {
+                "Finish the turn before changing external settings."
+            };
+            return Err(message.into());
         }
-        if !self.primary_model_option().is_some_and(|option| {
-            option.id == id && option.values.iter().any(|item| item.value == value)
-        }) {
-            return Err("The external model choices changed. Reopen /models.".into());
+        let valid = metadata.is_some_and(|metadata| {
+            metadata.options.iter().any(|option| {
+                option.id == id && option.values.iter().any(|item| item.value == value)
+            })
+        });
+        if !valid {
+            let message = if is_model {
+                "The external model choices changed. Reopen /models."
+            } else {
+                "The external harness choices changed. Reopen the command."
+            };
+            return Err(message.into());
         }
         if !self.session.execution.select_primary_config(
             std::path::Path::new(&self.config.cwd),
             id.to_owned(),
             value.to_owned(),
         ) {
-            return Err(
-                "The external session is unavailable. Start a turn and reopen /models.".into(),
-            );
+            return Err(if is_model {
+                "The external session is unavailable. Start a turn and reopen /models."
+            } else {
+                "The external session is unavailable. Start a turn and reopen the command."
+            }
+            .into());
         }
         self.persist(None);
         cx.notify();
@@ -942,6 +989,7 @@ impl Chat {
         }
         let next = next;
         let config = &self.config;
+        let workspace_changed = config.cwd != next.cwd;
         self.config = Arc::new(AgentConfig {
             provider: config.provider.clone(),
             model: config.model.clone(),
@@ -952,9 +1000,15 @@ impl Chat {
         let skills_config = self.config.skills_config.clone();
         let skills_cwd = self.config.cwd.clone();
         self.prompt.update(cx, |prompt, cx| {
+            if workspace_changed {
+                prompt.cancel_pending_catalog();
+            }
             prompt.refresh_skills(skills_config, skills_cwd, cx);
         });
         self.agents.update_workspace(&Arc::new(shared.clone()), cx);
+        if workspace_changed {
+            self.refresh_native_commands(cx);
+        }
         self.sync_coworkers(cx);
     }
 

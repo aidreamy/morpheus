@@ -2978,6 +2978,25 @@ pub async fn session_snapshot(
     if super::opencode::is_native(agent) {
         return super::opencode::snapshot(agent, session_id, cwd).await;
     }
+    session_snapshot_acp(agent, session_id, cwd).await
+}
+
+/// The ACP-only half of [`session_snapshot`]: probe the ACP server even for
+/// an agent that also has a native transport. The primary harness picks the
+/// transport explicitly, so an OpenCode ACP selection must not be routed to
+/// the native snapshot path.
+///
+/// # Errors
+///
+/// Returns an error when the agent is unsupported or the ACP handshake
+/// fails outright (the process cannot even be launched). A resume failure
+/// is NOT an error - the fallback session/new still probes.
+#[allow(clippy::unwrap_used)]
+pub async fn session_snapshot_acp(
+    agent: &str,
+    session_id: Option<String>,
+    cwd: PathBuf,
+) -> Result<SessionSnapshot, String> {
     validate_agent(agent)?;
     let entry = find_agent(agent).ok_or_else(|| format!("unknown agent '{agent}'"))?;
     // The harnesses validate `cwd` as an ABSOLUTE path to an EXISTING

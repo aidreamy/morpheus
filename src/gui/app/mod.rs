@@ -175,11 +175,12 @@ impl Desktop {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "speak")]
         if self.active != index
             && let Some(chat) = self.chats.get(self.active)
         {
+            #[cfg(feature = "speak")]
             chat.update(cx, Chat::leave_speech);
+            chat.update(cx, Chat::leave_voice);
         }
         self.active = index;
         self.chat_navigation[index].return_to_chat();

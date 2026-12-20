@@ -17,6 +17,7 @@ mod tool_render;
 mod transcript;
 mod turn_activity;
 mod usage;
+mod voice;
 
 use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
 
@@ -37,7 +38,9 @@ use morpheus::{
 
 use crate::{
     component::mini_explorer::{ExplorerEvent, MiniExplorer},
-    component::prompt::{CorrectRequested, Delivery, ModeChanged, Prompt, Submitted},
+    component::prompt::{
+        CorrectRequested, Delivery, ModeChanged, Prompt, Submitted, VoiceToggleRequested,
+    },
     component::toast::{Toast, ToastVariant},
     keymap::{
         Cancel, CycleSubagentQueue, ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom,
@@ -132,6 +135,7 @@ pub(crate) struct Chat {
     _prompt_submission: Subscription,
     _prompt_mode: Subscription,
     _prompt_correction: Subscription,
+    _prompt_voice: Subscription,
     /// The in-flight one-shot correction of the composer's draft, if any.
     /// Held here so it means "running", and so dropping the chat drops it.
     prompt_correction: Option<gpui::Task<()>>,
@@ -174,6 +178,7 @@ pub(crate) struct Chat {
     notice: Option<String>,
     #[cfg(feature = "speak")]
     speech: speech::Speech,
+    voice: voice::Voice,
 }
 
 impl Chat {
@@ -281,6 +286,9 @@ impl Chat {
         let prompt_correction = cx.subscribe(&prompt, |chat, _, _: &CorrectRequested, cx| {
             chat.correct_prompt(cx);
         });
+        let prompt_voice = cx.subscribe(&prompt, |chat, _, _: &VoiceToggleRequested, cx| {
+            chat.toggle_voice(cx);
+        });
         let coworkers = morpheus::harness::agent_coworkers::CoworkerRegistry::default();
         let coworker_watch = (!is_agent_pane).then(|| Self::watch_coworkers(coworkers.clone(), cx));
         Self {
@@ -288,6 +296,7 @@ impl Chat {
             _prompt_submission: prompt_submission,
             _prompt_mode: prompt_mode,
             _prompt_correction: prompt_correction,
+            _prompt_voice: prompt_voice,
             prompt_correction: None,
             shared_prompt: None,
             cwd_explorer: None,
@@ -322,6 +331,7 @@ impl Chat {
             notice: None,
             #[cfg(feature = "speak")]
             speech: speech::Speech::default(),
+            voice: voice::Voice::default(),
         }
     }
 
@@ -1353,11 +1363,20 @@ impl Render for Chat {
         };
         let prompt =
             if compact {
+                let mode = self.prompt.read(cx).mode();
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .child(div().min_w_0().flex_1().child(self.prompt.clone()))
+                    .when(cfg!(feature = "listen"), |row| {
+                        row.child(crate::component::prompt::voice_button::render(
+                            &theme,
+                            self.voice.is_active(),
+                            theme::mode_label(mode, &theme),
+                            cx.listener(|this, _, _, cx| this.toggle_voice(cx)),
+                        ))
+                    })
                     .when(self.turn.is_none() || self.can_queue(), |row| {
                         let label = if self.can_queue() {
                             "Next turn"

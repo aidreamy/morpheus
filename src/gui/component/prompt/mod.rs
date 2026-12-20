@@ -4,6 +4,7 @@ mod layout;
 mod mode_preview;
 mod models;
 mod send_button;
+pub(crate) mod voice_button;
 
 use std::{
     cell::RefCell,
@@ -38,6 +39,9 @@ use crate::{
         slash_menu::{Command, Entry, Menu},
     },
 };
+
+/// Whether live voice input is compiled in.
+const VOICE_AVAILABLE: bool = cfg!(feature = "listen");
 
 const TAB_HEIGHT: Pixels = px(28.);
 const TAB_LIFT: Pixels = px(4.);
@@ -105,6 +109,8 @@ pub(crate) struct Prompt {
     /// so a path typed into those stays text.
     allow_images: bool,
     tab_lift: TabLift,
+    /// Mirrors the chat's live voice session so the button shows its state.
+    voice_active: bool,
 }
 
 pub(crate) struct AgentTarget {
@@ -136,10 +142,13 @@ pub(crate) struct ModeChanged;
 /// The chat owns the model route, so the request leaves the composer as an
 /// event instead of being run here.
 pub(crate) struct CorrectRequested;
+/// The composer's microphone button asked the chat to toggle voice input.
+pub(crate) struct VoiceToggleRequested;
 
 impl EventEmitter<Submitted> for Prompt {}
 impl EventEmitter<ModeChanged> for Prompt {}
 impl EventEmitter<CorrectRequested> for Prompt {}
+impl EventEmitter<VoiceToggleRequested> for Prompt {}
 
 impl Prompt {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
@@ -174,7 +183,39 @@ impl Prompt {
             images: Vec::new(),
             allow_images: false,
             tab_lift: TabLift::default(),
+            voice_active: false,
         }
+    }
+
+    pub(crate) fn set_voice_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.voice_active != active {
+            self.voice_active = active;
+            cx.notify();
+        }
+    }
+
+    /// Byte offset of the caret in the draft.
+    #[must_use]
+    pub(crate) fn caret_pos(&self) -> usize {
+        self.caret
+    }
+
+    /// Replace a byte range in the draft for a live voice transcript.
+    ///
+    /// Ignored while the model search owns the field or a masked input is
+    /// active, so a late transcript cannot corrupt those drafts.
+    pub(crate) fn voice_replace(&mut self, start: usize, end: usize, text: &str) -> bool {
+        if self.model_draft.is_some()
+            || self.masked()
+            || start > end
+            || end > self.text.len()
+            || !self.text.is_char_boundary(start)
+            || !self.text.is_char_boundary(end)
+        {
+            return false;
+        }
+        self.replace(start..end, text);
+        true
     }
 
     pub(crate) fn with_model_label(
@@ -830,6 +871,17 @@ impl Prompt {
                                 }),
                             ),
                         )
+                    })
+                    .when(!searching && VOICE_AVAILABLE, |actions| {
+                        actions.child(voice_button::render(
+                            &theme,
+                            self.voice_active,
+                            theme::mode_label(self.mode(), &theme),
+                            cx.listener(|prompt, _, window, cx| {
+                                prompt.focus(window, cx);
+                                cx.emit(VoiceToggleRequested);
+                            }),
+                        ))
                     })
                     .when(can_send, |actions| {
                         if self.busy() && self.queueable() {

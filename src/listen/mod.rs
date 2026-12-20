@@ -19,7 +19,9 @@
 //! model shared by every app instance. Capture stays with the app; the app
 //! sends mono samples to the daemon and gets a transcript back. Use
 //! [`crate::daemon::stt::SttClient`] for that path, or [`Listen`] directly for
-//! in-process use.
+//! in-process use. [`VoiceSession`] is the app-facing consumer: it captures
+//! audio, detects utterance endpoints and streams transcripts from the daemon,
+//! while [`VoiceDraft`] places them into an editable prompt.
 //!
 //! # Model
 //!
@@ -67,6 +69,7 @@ mod backend;
 mod capture;
 mod config;
 mod engine;
+mod live;
 mod quality;
 mod speech;
 
@@ -77,3 +80,4 @@ pub use speech::{VAD_MODEL_ENV, VAD_MODEL_FILE};
 pub use capture::{Recorder, Recording};
 pub use config::{ListenConfig, ListenError};
 pub use engine::{Listen, Transcript};
+pub use live::{DraftEdit, LEVEL_BARS, VoiceDraft, VoiceEvent, VoiceSession};

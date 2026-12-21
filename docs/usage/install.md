@@ -40,7 +40,7 @@ to `PATH` when that directory is not on it yet. The defaults are
 | --- | --- | --- |
 | `slim` (default) | The agent and its tools. No local RAG and no Home screen; `morpheus` starts straight in a session. | Linux x64/arm64, macOS x64/arm64, Windows x64 |
 | `slim-embed` | `slim` plus local retrieval (RAG) through fastembed. | Linux x64, Windows x64 |
-| `slim-speak` | The complete voice build: local speech through Kokoro, with the `speak-phonemize` frontend so languages without a bundled lexicon - Brazilian Portuguese included - work. | Linux x64, macOS x64/arm64 |
+| `slim-speak` | Local text-to-speech through Kokoro, with `speak-phonemize` for languages such as Brazilian Portuguese that lack a bundled lexicon. | Linux x64, macOS x64/arm64 |
 
 Select a variant with `MORPHEUS_VARIANT` before running the installer:
 
@@ -82,11 +82,11 @@ both in the same directory. On Linux, playback needs one of `paplay`,
 `pw-play`, `aplay`, `play` or `ffplay`; macOS uses the built-in `afplay`;
 Windows uses PowerShell `SoundPlayer`.
 
-The speech model is not bundled. Download a Kokoro bundle from the
+Open `/download` and install a text-to-speech bundle. You can also get a
+Kokoro bundle from the
 [sherpa-onnx model releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models)
-and extract it under `~/.cache/morpheus/models/`, or point
-`MORPHEUS_KOKORO_MODEL_DIR` at the extracted directory. Use v1.1 for the default
-voices and v1.0 for the Brazilian Portuguese voice.
+and point `MORPHEUS_KOKORO_MODEL_DIR` at the extracted directory. Use v1.1
+for the default voices and v1.0 for the Brazilian Portuguese voice.
 
 Voice is configured in `/settings` → Voice (auto-generate, speaker, speech
 pace), or in `setup.json` → `voice`. `/voice` toggles automatic generation of
@@ -97,6 +97,17 @@ The published Windows archives do not include the `slim-speak` variant, so
 voice output is not installed on Windows. The voice controls, the speech
 daemon and the local RPC daemons support Windows when you build from source
 with the `speak` feature.
+
+## Speech features in source builds
+
+Enable `speak` for text-to-speech and `listen` for dictation. Build the
+matching daemons beside `morpheus` or `morpheus-gui` using the same Cargo
+profile as the app. Include `speak-phonemize` when the app uses it.
+
+```sh
+cargo build --features speak --bin morpheus-ttsd
+cargo build --features listen --bin morpheus-sttd
+```
 
 ## Updating
 

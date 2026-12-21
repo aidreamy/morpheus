@@ -45,8 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the selected harness and resumes its provider context when available.
   Command mode runs local Bash through Morpheus. A fork opens a separate
   provider context.
-  [Terminal usage](docs/usage/tui.md#primary-harness-and-managers) ·
-  [Desktop usage](docs/usage/gui.md#primary-harness-and-managers)
+  [Harnesses and Managers](docs/usage/harnesses.md)
 
 - `/manager add` and `/manager edit` assign workers to the focused pane from
   a searchable picker. Scoped Managers can request work from one another
@@ -59,14 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   access under Settings → Integrations. The route refreshes in the background
   and keeps monthly history and collection coverage in a local SQLite database.
   Review suggested `AGENTS.md` rules and draft tests, validation checklists or
-  follow-up questions from the findings. [Issues dashboard](docs/usage/tui.md#issues-dashboard)
+  follow-up questions from the findings. [Issues dashboard](docs/usage/issues-dashboard.md)
 
 - Settings → Integrations routes GitHub reports to a new background session,
   a new visible session tab in the GUI, or a fresh agent pane in either interface.
   Choose a harness and mode for new work. Reports always create new work and
   never reuse an existing chat, pane, or session. Review shows the destination
   and supports Yolo.
-  [Sending a report to the agent](docs/usage/tui.md#sending-a-report-to-the-agent)
+  [Sending a report to the agent](docs/usage/issues.md#send-your-first-report)
 
 - Configure recurring practices in `.morpheus/practice-catalog.toml`. Rule
   preview text is optional.
@@ -81,7 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Debug builds accept `--mock-issues` to open the interactive dashboard with
   offline fixtures for the charts, findings and history. Rule previews can be
-  applied to a temporary `AGENTS.md`. [Development mock](docs/usage/tui.md#development-mock)
+  applied to a temporary `AGENTS.md`. [Development mock](docs/usage/issues-dashboard.md#development-mock)
 
 - `/agents` panes now keep ONE git worktree per agent instead of a new one per
   task. `agents_worktree assign` reuses what already exists - the pane's own

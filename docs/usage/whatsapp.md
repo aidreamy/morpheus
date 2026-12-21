@@ -67,7 +67,7 @@ command, so a path such as `/usr/bin` stays normal text.
 | `/stop` | Stop the turns running in this chat. |
 | `/cwd [<agent>\|all [<path>\|reset]]` | Move one selected external agent (or every selected one) to another working directory; bare `/cwd` lists them and `reset` returns one to the workspace. |
 
-Modes mean the same as in the TUI (see [Terminal UI](tui.md#modes)). There is no
+Modes mean the same as in the TUI (see [Modes](harnesses.md#modes)). There is no
 approval dialog on WhatsApp, so in `build` and `ask` mode a tool that needs
 permission is denied. Use `/mode yolo` to let those tools run.
 

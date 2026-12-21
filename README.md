@@ -44,7 +44,7 @@ Morpheus is not meant to replace established coding agents. It is designed to wo
 > disabled for public repositories and repositories that accept reports from
 > untrusted contributors. See the
 > [known spam limitation](./docs/usage/issue-practices.md#known-spam-limitation)
-> and the [Issues documentation](./docs/usage/tui.md#issues-dashboard).
+> and the [step-by-step Issues guide](./docs/usage/issues.md).
 
 ## Installation
 

@@ -339,17 +339,18 @@ synthesis reloads it.
 
 ## `github`
 
-`github` stores the Issues dashboard settings described above. Configure it in
-`/settings` → Integrations.
+`github` stores the settings for the Issues dashboard and report delegation.
+Configure it in `/settings` → **Integrations**. See the
+[Issues walkthrough](issues.md) for the steps across the three screens.
 
 | Field | Default | What it controls |
 |---|---:|
 | `repository` | `""` | `owner/repository` for `/issues`; empty uses the chat checkout's GitHub origin. |
-| `approval_mode` | `"always_ask"` | `"always_ask"` requires confirmation for every report; `"ask_unless_allowlisted"` skips confirmation when every source identity is approved. |
+| `approval_mode` | `"always_ask"` | `"always_ask"` requires confirmation for every report; `"ask_unless_allowlisted"` can skip confirmation after a clean assessment when every source identity is approved. |
 | `allowlist` | `[]` | Approved GitHub identities (`app:ID`, `user:ID`, `bot:ID`). |
 | `delegation.destination` | `"background_session"` | `"background_session"` (writes output to a log file under `issues/logs/` in the data directory), `"visible_session"` (new tab in the desktop app), `"new_pane"` (fresh agent pane in the current session), or `"background_agent"` (direct external ACP/native agent run in the background with a log file). Older `"current_session"` loads as `"visible_session"`; `"available_pane"` loads as `"new_pane"`. |
 | `delegation.harness` | `null` | Morpheus, the default for new sessions and agent panes. Direct background external agents require an installed external harness. |
-| `delegation.harness_auto` | `false` | Use the first installed harness from `delegation.fallback_harness` instead of `delegation.harness`. Select **Auto (Router → Fallback Issues)** in Issues harness. |
+| `delegation.harness_auto` | `false` | Use the first compatible installed harness from `delegation.fallback_harness` instead of `delegation.harness`. Select **Auto (Router → Fallback Issues)** in Issues harness. |
 | `delegation.fallback_harness` | `[]` | Ordered harnesses for Issues **Auto**. Edit in `/router` → **Fallback Issues**. |
 | `delegation.mode` | `"build"` | Mode for a new session, pane or background agent. Choose `"ask"`, `"build"`, or `"yolo"` as supported by the harness. |
 
@@ -398,8 +399,8 @@ and returns to the list. **Esc** or a click outside discards the input.
 Use the trash icon or **Delete** on a selected row to remove an ID immediately.
 Turning the switch back on hides the list and preserves the saved IDs.
 
-See [Sending a report to the agent](tui.md#sending-a-report-to-the-agent) for
-the confirmation flow. These approval settings govern delegation to the agent.
+See [Understand approval](issues.md#understand-approval) for the
+confirmation flow. These approval settings govern delegation to the agent.
 For the collection limits of the **Recurring practices** card, see the
 [known spam limitation](issue-practices.md#known-spam-limitation).
 

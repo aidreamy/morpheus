@@ -1,5 +1,6 @@
 use std::io;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -10,7 +11,8 @@ use super::App;
 use crate::component::any_spinner::AnySpinner as AgentSpinner;
 use crate::routes::session::queue_choice::QueueTarget;
 use crate::types::SessionStatus;
-use morpheus::harness::HarnessEvent;
+use morpheus::github::issues::VerifiedReport;
+use morpheus::harness::{HarnessEvent, Mode, core::wait_for_stop_signal};
 use morpheus::session::{
     execution::{PrimaryHarness, PrimaryRewind},
     external::{ExternalMetadata, ExternalPrimary, ExternalPrompt},
@@ -41,6 +43,7 @@ pub(super) struct PrimaryExternalConnection {
     harness: PrimaryHarness,
     workspace: std::path::PathBuf,
     manager: Option<morpheus::mcp_server::ManagerEndpoint>,
+    background: bool,
     live: ExternalPrimary,
 }
 
@@ -84,6 +87,10 @@ pub(super) use morpheus::assembly::AGENT_RUNTIME;
 pub(super) use morpheus::github::issues::guard_harness as github_report_harness;
 
 impl App {
+    pub(super) fn primary_turn_slot_idle(&self) -> bool {
+        self.state.status != SessionStatus::Working && !self.manual_compaction_active
+    }
+
     pub(in crate::app) fn ensure_harness_session(&mut self) -> Result<(), String> {
         if self.state.current_session().is_none() {
             let (id, created_at) = self
@@ -320,27 +327,64 @@ impl App {
         });
     }
 
-    fn start_external_primary_turn(&mut self, input: String) {
-        use morpheus::harness::{
-            Mode,
-            agent_coworkers::{CoworkerRegistry, PRIMARY_MANAGER_ID},
-        };
+    pub(super) fn is_background_issue(&self) -> bool {
+        self.background_issue_turn
+    }
+
+    pub(super) fn primary_turn_is_offscreen(&self) -> bool {
+        self.active_loop_session_id
+            .as_ref()
+            .is_some_and(|owner| self.state.current_session_id.as_ref() != Some(owner))
+    }
+
+    pub(super) fn session_navigation_status(&self) -> SessionStatus {
+        if self.is_background_issue() {
+            SessionStatus::Idle
+        } else {
+            self.state.status.clone()
+        }
+    }
+
+    pub(super) fn keep_external_background_turn(&self) -> bool {
+        self.state.status == SessionStatus::Working
+            && self
+                .external_primary
+                .as_ref()
+                .is_some_and(|connection| connection.background)
+    }
+
+    pub(super) fn release_external_background_turn(&mut self) {
+        if self.external_primary.as_ref().is_some_and(|connection| {
+            connection.background
+                && self.state.current_session_id.as_deref() != Some(&connection.session_id)
+        }) {
+            self.external_primary = None;
+        }
+    }
+
+    fn start_external_primary_turn(
+        &mut self,
+        input: String,
+        report: Option<VerifiedReport>,
+        owner: &str,
+        workspace: PathBuf,
+        mode: Mode,
+    ) -> Result<(), String> {
+        use morpheus::harness::agent_coworkers::{CoworkerRegistry, PRIMARY_MANAGER_ID};
         use morpheus::mcp_server::ManagerEndpoint;
         use morpheus::types::{Message, MessageRole, Part, TextPart};
 
-        let Some(session) = self.state.current_session() else {
-            return;
-        };
-        let mode = self.state.mode;
+        let session = self
+            .state
+            .session_cache
+            .get(owner)
+            .ok_or("The session was closed.")?;
         if mode == Mode::Ask {
-            self.primary_harness_notice(
-                "Select Build, Yolo, or Manager to use the external harness.",
-            );
-            return;
+            return Err("Select Build, Yolo, or Manager to use the external harness.".into());
         }
         let session_id = session.id.clone();
         let harness = session.execution.primary_harness.clone();
-        let workspace = self.state.main_agent_cwd();
+        let background = self.state.current_session_id.as_deref() != Some(owner);
         let picks = session.execution.primary_config_picks(&workspace);
         let managing = mode == Mode::Manager;
         if self.external_primary.as_ref().is_none_or(|connection| {
@@ -392,29 +436,40 @@ impl App {
                     harness: harness.clone(),
                     workspace: workspace.clone(),
                     manager,
+                    background,
                     live,
                 })
             })();
             match opened {
                 Ok(connection) => self.external_primary = Some(connection),
                 Err(error) => {
-                    self.primary_harness_notice(&error);
-                    self.pending_user_images.clear();
-                    return;
+                    if report.is_none() {
+                        self.pending_user_images.clear();
+                    }
+                    return Err(error);
                 }
             }
         }
-        let Some(connection) = &self.external_primary else {
-            return;
+        let live = self
+            .external_primary
+            .as_ref()
+            .ok_or("The external harness is unavailable.")?
+            .live
+            .clone();
+        let images = if report.is_some() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.pending_user_images)
         };
-        let live = connection.live.clone();
-        let images = std::mem::take(&mut self.pending_user_images);
-        let Some(session) = self.state.current_session_mut() else {
-            return;
-        };
+        let session = self
+            .state
+            .session_cache
+            .get_mut(owner)
+            .ok_or("The session was closed.")?;
+        let display = input.clone();
         let rewind = session.execution.primary_rewind_for_turn(&harness);
         let mut parts = vec![Part::Text(TextPart {
-            text: input.clone(),
+            text: display.clone(),
             synthetic: false,
         })];
         parts.extend(images.iter().map(|image| {
@@ -437,8 +492,13 @@ impl App {
             // Persist the one-shot summary consumption.
             self.session_store.save_session(session);
         }
-        self.session_view.scroll_to_bottom();
-        self.mirror_main_input(&input);
+        if background {
+            self.session_store.save_session_async(session);
+            self.state.ensure_session_summary(owner);
+        } else {
+            self.session_view.scroll_to_bottom();
+            self.mirror_main_input(&display);
+        }
         self.stop_signal.store(false, Ordering::Relaxed);
         self.state.status = SessionStatus::Working;
         self.agent_activity = crate::types::AgentActivity::Working;
@@ -457,10 +517,30 @@ impl App {
         let stop = self.stop_signal.clone();
         let events = self.event_tx.clone();
         self.tokio_handle.spawn(async move {
+            let text = if let Some(report) = report {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_stop_signal(Some(stop.clone())) => {
+                        let _ = events.send(HarnessEvent::ExternalPrimaryDone {
+                            session_id,
+                            harness,
+                            workspace,
+                            binding: None,
+                            output: String::new(),
+                            stop_reason: "cancelled".into(),
+                            model: live.metadata().model.clone(),
+                        });
+                        return;
+                    }
+                    () = std::future::ready(()) => report.external_input(mode),
+                }
+            } else {
+                input
+            };
             let outcome = live
                 .run(
                     ExternalPrompt {
-                        text: input,
+                        text,
                         images,
                         picks,
                         mode,
@@ -482,6 +562,7 @@ impl App {
                 model: live.metadata().model.clone(),
             });
         });
+        Ok(())
     }
 
     /// True while the loop must not consume the next queued message: either
@@ -532,20 +613,21 @@ impl App {
     /// Resume the pending queue chain: promote leftover "next request"
     /// messages and start a fresh loop with the head of "next agent loop".
     /// Returns true when a loop was started.
-    fn resume_pending_chain(&mut self, id: &str) -> bool {
+    pub(super) fn resume_pending_chain(&mut self, id: &str) -> bool {
         self.promote_next_request_to_next_loop(id);
-        let next = self
+        if let Some(queue) = self.state.pending_queues.get_mut(id) {
+            queue.resume_when_idle = false;
+        }
+        if let Some(next) = self
             .state
             .pending_queues
             .get_mut(id)
-            .and_then(|q| q.next_loop.pop_front());
-        match next {
-            Some(msg) => {
-                self.start_agent_loop(msg);
-                true
-            }
-            None => false,
+            .and_then(|q| q.next_loop.pop_front())
+        {
+            self.start_agent_loop(next);
+            return true;
         }
+        false
     }
 
     /// Mirror the TUI-side HARD holds (open Queue Actions box, grace window)
@@ -595,32 +677,20 @@ impl App {
         // message but was held; run it now that the hold expired. The
         // promotion of leftover "next request" messages happens here too -
         // never while a Queue Actions box holds indexes into the deque.
-        if self.queue_actions_deferred_start
-            && self.state.status == SessionStatus::Idle
-            && !self.manual_compaction_active
-        {
+        let resume_queue = self
+            .state
+            .current_pending_queues()
+            .is_some_and(|queue| queue.resume_when_idle);
+        if resume_queue && self.primary_turn_slot_idle() {
             // The user is editing the head of the NEXT queue: the chain may
             // not start until the edited message is back in its slot (the
             // submit clears the hold and this branch fires).
             if self.edit_hold_queue.is_some() {
                 return;
             }
-            let current = self.state.current_session_id.clone();
-            if self
-                .active_loop_session_id
-                .as_ref()
-                .is_some_and(|owner| current.as_ref() != Some(owner))
-            {
-                // The user switched sessions - keep the flag armed so the
-                // owning session's auto-start still fires when it (or any
-                // session without a live owner) is back in front.
-                return;
+            if let Some(id) = self.state.current_session_id.clone() {
+                self.resume_pending_chain(&id);
             }
-            self.queue_actions_deferred_start = false;
-            let Some(id) = current else {
-                return;
-            };
-            self.resume_pending_chain(&id);
             return;
         }
 
@@ -659,28 +729,77 @@ impl App {
         msg: String,
         context: Option<morpheus::harness::ContextManagerState>,
     ) {
-        self.start_turn(msg, context, None);
+        if let Err(error) = self.start_turn(msg, context, None, None) {
+            self.primary_harness_notice(&error);
+        }
     }
 
     pub(super) fn start_github_report_turn(
         &mut self,
-        report: crate::routes::issues::ReportHandoff,
-    ) {
-        self.start_turn(report.title(), None, Some(report));
+        report: VerifiedReport,
+        mode: Mode,
+        cwd: PathBuf,
+        harness: PrimaryHarness,
+    ) -> Result<(), String> {
+        if self.state.status == SessionStatus::Working || self.manual_compaction_active {
+            return Err("A primary session turn is active.".into());
+        }
+        let title = report.title.clone();
+        let (id, created) = self
+            .session_store
+            .claim_fresh_session_id()
+            .ok_or("Could not create the background session.")?;
+        if let Err(error) = morpheus::github::issues::start_background_log(
+            &id,
+            &format!(
+                "Issues background turn: {title}\nSession: {id}\nMode: {mode:?}\nHarness: {}\nCheckout: {}",
+                morpheus::github::issues::routing::harness_label(&harness),
+                cwd.display()
+            ),
+        ) {
+            self.session_store.release_session_lock(&id);
+            return Err(format!(
+                "Could not create the background session log: {error}"
+            ));
+        }
+        let worktree = self
+            .state
+            .current_session()
+            .and_then(|session| session.main_agent_worktree.clone());
+        self.state
+            .add_empty_session(id.clone(), title.clone(), created);
+        let session = self
+            .state
+            .session_cache
+            .get_mut(&id)
+            .expect("fresh session is cached");
+        session.execution.primary_harness = harness;
+        session.execution.primary_mode = Some(mode);
+        session.execution.issue_origin = true;
+        session.main_agent_worktree = worktree;
+        session.title_generated = true;
+        session.provider = Some(self.llm_config.provider.clone());
+        session.model.clone_from(&self.llm_config.model);
+        session.reasoning.clone_from(&self.llm_config.reasoning);
+        let result = self.start_turn(title, None, Some((report, mode)), Some((id.clone(), cwd)));
+        if result.is_ok() {
+            self.background_issue_turn = true;
+        } else {
+            self.state.remove_session(&id);
+            self.session_store.release_session_lock(&id);
+        }
+        result
     }
 
     fn start_turn(
         &mut self,
         msg: String,
         context: Option<morpheus::harness::ContextManagerState>,
-        report: Option<crate::routes::issues::ReportHandoff>,
-    ) {
+        report: Option<(VerifiedReport, Mode)>,
+        background: Option<(String, PathBuf)>,
+    ) -> Result<(), String> {
         use morpheus::github::issues;
-        use morpheus::harness::Mode;
 
-        if report.is_some() && !matches!(self.state.mode, Mode::Ask | Mode::Build) {
-            return;
-        }
         // A manual `/compact` owns the session's context stream. Starting a
         // main turn (or a command turn) alongside it would interleave two
         // `ContextSnapshot`/`Error` producers the app cannot tell apart, so a
@@ -690,7 +809,7 @@ impl App {
         // wakes keep their reports parked, and the gateway keeps its message
         // until the compaction ends.
         if self.manual_compaction_active {
-            return;
+            return Ok(());
         }
         // The pending-todos wake budget: the wake flags its OWN start so the
         // state survives it; ANY other start (a user prompt, a queued
@@ -716,17 +835,30 @@ impl App {
         // Command mode: the TUI is a plain terminal. The input is dispatched
         // straight to the bash tool - the agent loop (and with it the LLM)
         // never runs, so there is no connector to build either.
-        if self.state.mode == morpheus::harness::Mode::Command {
+        let (report, mode) = match report {
+            Some((report, mode)) => (Some(report), mode),
+            None => (None, self.state.mode),
+        };
+        if mode == Mode::Command {
+            if report.is_some() {
+                return Err("Choose an agent mode to send this report.".into());
+            }
             self.start_command_execution(msg);
-            return;
+            return Ok(());
         }
-        if report.is_none()
-            && self.state.current_session().is_some_and(|session| {
+        let cwd = background
+            .as_ref()
+            .map_or_else(|| self.state.main_agent_cwd(), |(_, cwd)| cwd.clone());
+        let owner = background
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .or_else(|| self.state.current_session_id.clone());
+        if let Some(id) = &owner
+            && self.state.session_cache.peek(id).is_some_and(|session| {
                 session.execution.primary_harness != PrimaryHarness::Morpheus
             })
         {
-            self.start_external_primary_turn(msg);
-            return;
+            return self.start_external_primary_turn(msg, report, id, cwd, mode);
         }
 
         // Free gateway recommendation gate: a keyless send that would hit
@@ -741,17 +873,16 @@ impl App {
         {
             self.pending_gateway_message = Some(msg);
             self.show_gateway_offer(offers);
-            return;
+            return Ok(());
         }
 
-        if self.state.current_session_id.is_none() {
+        if owner.is_none() {
             // Entry funnel: the fresh session must be locked at creation,
             // not left claimable by another morpheus process (see
             // `claim_fresh_session_id` - the switch guard only refuses
             // EXISTING claims, and a brand-new id has none).
             let Some((id, now_ms)) = self.session_store.claim_fresh_session_id() else {
-                log::error!("could not claim a fresh session id: agent turn aborted");
-                return;
+                return Err("Could not claim a fresh session.".into());
             };
             let title: String = msg.chars().take(40).collect();
             self.state.add_empty_session(id.clone(), title, now_ms);
@@ -777,7 +908,11 @@ impl App {
         // Display transcript: the submitted prompt as a user message - a
         // pending-todos WAKE turn is system-injected and stays OFF the
         // transcript entirely (model-only steering; nothing to show).
-        if !is_todo_wake && let Some(session) = self.state.current_session_mut() {
+        let owner = owner.or_else(|| self.state.current_session_id.clone());
+        if !is_todo_wake
+            && let Some(id) = &owner
+            && let Some(session) = self.state.session_cache.get_mut(id)
+        {
             if self.telemetry.enabled() {
                 self.session_telemetry.record_message();
             }
@@ -794,7 +929,12 @@ impl App {
             });
 
             // Scroll to bottom when user sends a message (matches OpenCode's `toBottom()` on submit)
-            self.session_view.scroll_to_bottom();
+            if background.is_some() {
+                self.session_store.save_session_async(session);
+                self.state.ensure_session_summary(id);
+            } else {
+                self.session_view.scroll_to_bottom();
+            }
         }
 
         // MAIN-AGENT MIRROR: echo the submitted prompt as the mirror's turn
@@ -809,7 +949,7 @@ impl App {
                 self.state.right_panel.set_main_mirror_input_echo(None);
                 self.state.right_panel.scroll_to_bottom();
             }
-        } else {
+        } else if background.is_none() {
             self.mirror_main_input(&msg);
         }
 
@@ -874,22 +1014,19 @@ impl App {
             .collect();
         let stop_signal = self.stop_signal.clone();
         let dispatching_report = report.is_some();
-        let user_images = std::mem::take(&mut self.pending_user_images);
-        // The main agent's EFFECTIVE cwd: its `/worktree` binding when
-        // pinned, the startup cwd otherwise. The harness assembly and the
-        // sandbox root both derive from this, so pinning the main agent
-        // really does move its turns into the checkout.
-        let cwd = super::agents_dispatch::main_agent_effective_cwd(self)
-            .to_string_lossy()
-            .into_owned();
-        let mode = self.state.mode;
+        let user_images = if dispatching_report {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.pending_user_images)
+        };
+        let cwd = cwd.to_string_lossy().into_owned();
 
         // Session-level prompt-cache settings: the user's TTL/retention
         // choices (Settings screen) and the session id as the OpenAI
         // cache-affinity key - a routing hint, never user data.
         let anthropic_ttl_1h = self.setup.anthropic_cache_ttl_1h();
         let openai_cache_retention = self.setup.openai_cache_retention().map(String::from);
-        let cache_key = self.state.current_session_id.clone();
+        let cache_key = owner.clone();
 
         // Create a fresh answer channel for this agent loop invocation
         let (answer_tx, answer_rx) = mpsc::unbounded_channel();
@@ -909,7 +1046,7 @@ impl App {
         // never leftovers from the previous loop.
         self.queued_input = morpheus::harness::queued_input::QueuedInput::default();
         let queued_input = self.queued_input.clone();
-        self.active_loop_session_id = self.state.current_session_id.clone();
+        self.active_loop_session_id = owner.clone();
         // A fresh loop clears the deleted-owner tombstone (late events of the
         // old loop were already dropped) and pins its owner in the session
         // cache for the whole turn: LRU eviction must never make the loop's
@@ -974,22 +1111,40 @@ impl App {
         // that is missing/corrupt) means the loop starts with an empty
         // context.
         let ctx_state = context.or_else(|| {
-            self.state
-                .current_session_id
+            owner
                 .as_ref()
                 .and_then(|id| self.session_store.load_context(id))
         });
         let has_report =
             dispatching_report || ctx_state.as_ref().is_some_and(issues::has_report_context);
 
+        let registry = if background.is_some() {
+            morpheus::harness::agent_coworkers::CoworkerRegistry::default()
+        } else {
+            morpheus::harness::agent_coworkers::CoworkerRegistry::current()
+        };
         std::thread::spawn(move || {
             use std::panic::AssertUnwindSafe;
 
             let rt = morpheus::assembly::agent_runtime();
 
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                rt.block_on(async {
+                rt.block_on(registry.run(async {
                     use morpheus::assembly::{HarnessAssembly, assemble, run_assembled_loop};
+                    let input = if let Some(report) = report {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_stop_signal(Some(stop_signal.clone())) => {
+                                let _ = event_tx.send(HarnessEvent::Stopped {
+                                    context: ctx_state.unwrap_or_default(),
+                                });
+                                return;
+                            }
+                            () = std::future::ready(()) => report.evidence,
+                        }
+                    } else {
+                        msg
+                    };
 
                     // ONE assembly (morpheus::assembly): the connector,
                     // cache headers, MCP, RAG, effective-context budget and
@@ -1051,45 +1206,6 @@ impl App {
                     if has_report {
                         harness = issues::guard_harness(harness, dispatching_report);
                     }
-                    let input = if let Some(report) = report {
-                        let stopped = || {
-                            if stop_signal.load(Ordering::Relaxed) {
-                                let _ = event_tx.send(HarnessEvent::Stopped {
-                                    context: harness.context_manager.save_state(),
-                                });
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if stopped() {
-                            return;
-                        }
-                        let verified = tokio::select! {
-                            biased;
-                            () = morpheus::harness::core::wait_for_stop_signal(Some(stop_signal.clone())) => {
-                                stopped();
-                                return;
-                            }
-                            verified = report.model_input() => verified,
-                        };
-                        if stopped() {
-                            return;
-                        }
-                        match verified {
-                            Ok(input) => input,
-                            Err(message) => {
-                                let _ = event_tx.send(HarnessEvent::Error {
-                                    message,
-                                    context: None,
-                                    checkup_verdict: None,
-                                });
-                                return;
-                            }
-                        }
-                    } else {
-                        msg
-                    };
 
                     run_assembled_loop(
                         &mut harness,
@@ -1101,7 +1217,7 @@ impl App {
                         Some(queued_input.clone()),
                     )
                     .await;
-                });
+                }));
             }));
 
             if let Err(panic) = result {
@@ -1119,6 +1235,7 @@ impl App {
                 });
             }
         });
+        Ok(())
     }
 
     /// Command-mode executor: the TUI as a plain terminal. Dispatches the
@@ -1232,55 +1349,47 @@ impl App {
         // Reset the shared queued-input queue: a finished loop drained
         // everything it injected; anything left must not leak into the next.
         self.queued_input = morpheus::harness::queued_input::QueuedInput::default();
+        // Unacknowledged requests are still in the owner's queue.
+        self.next_request_in_flight = false;
+        if self.deleted_loop_session_id.is_some() {
+            return false;
+        }
+        if let Some(owner) = self.active_loop_session_id.as_deref()
+            && self.state.current_session_id.as_deref() != Some(owner)
+        {
+            // Its UI queue is serviced when the user returns to that chat.
+            if let Some(queue) = self.state.pending_queues.get_mut(owner) {
+                queue.resume_when_idle = start_next && !queue.is_empty();
+            }
+            return false;
+        }
         let Some(id) = self.state.current_session_id.clone() else {
             return false;
         };
-        if self.active_loop_session_id.is_some()
-            && self.active_loop_session_id.as_deref() != Some(id.as_str())
-        {
-            // The user switched sessions while the loop ran - leave the queues
-            // untouched for the session that owns them (and do NOT touch the
-            // viewed session's deferred-start flag).
-            return false;
-        }
-        // Any in-flight message was never confirmed injected: its deque
-        // entry is still the head, so it simply takes part in whatever
-        // happens to the queue below.
-        self.next_request_in_flight = false;
         if start_next && self.queue_actions_hold_active() {
             // The user is operating on queued messages: neither the
             // promotion nor the auto-start may touch the queues (stored
             // indexes must stay valid until the action runs). The pump
             // performs both once the hold expires.
-            let pending = self
-                .state
-                .pending_queues
-                .get(&id)
-                .is_some_and(|q| q.queued_count() > 0);
-            self.queue_actions_deferred_start = pending;
-            return pending;
+            if let Some(queue) = self.state.pending_queues.get_mut(&id) {
+                queue.resume_when_idle = !queue.is_empty();
+                return queue.resume_when_idle;
+            }
+            return false;
         }
-        self.queue_actions_deferred_start = false;
         // Promotion also remaps an open Queue Actions box / edit hint, so
         // stored indexes stay valid on both paths.
-        self.promote_next_request_to_next_loop(&id);
-        let next = if start_next {
-            self.state
-                .pending_queues
-                .get_mut(&id)
-                .and_then(|q| q.next_loop.pop_front())
-        } else {
-            // Error path: park the queues - no auto-start.
-            None
-        };
         // Row indexes shifted after the promotion - drop the highlight.
         self.hovered_queue_row = None;
-        match next {
-            Some(msg) => {
-                self.start_agent_loop(msg);
-                true
+        if start_next {
+            self.resume_pending_chain(&id)
+        } else {
+            // Error path: park the queues - no auto-start.
+            self.promote_next_request_to_next_loop(&id);
+            if let Some(queues) = self.state.pending_queues.get_mut(&id) {
+                queues.resume_when_idle = false;
             }
-            None => false,
+            false
         }
     }
 

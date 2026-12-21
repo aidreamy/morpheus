@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use morpheus::github::{
     GitHubReport, ProvenanceRole, ReportAssessment, ReviewReason,
     dashboard::{CLARIFICATION_LABELS, Inbox, Metric, Panel, RowAction},
-    issues::{InboxEntry, report_text},
+    issues::{InboxEntry, SETTINGS_GUIDE, report_text},
 };
 use ratatui::{
     buffer::Buffer,
@@ -40,6 +40,8 @@ impl IssuesView {
             focus: self.focus,
             source_links: self.source_links_enabled(),
             can_send_report: self.can_send_report(),
+            destination: &self.destination,
+            review_destination: self.review_destination.as_deref(),
             hits: Vec::new(),
         };
         painter.header(header, theme, self.job.as_ref(), self.overlay.is_some());
@@ -49,6 +51,22 @@ impl IssuesView {
             return;
         }
         let area = Rect::new(area.x + 1, area.y, area.width - 2, area.height);
+        let guide = wrap_words(SETTINGS_GUIDE, usize::from(area.width.saturating_sub(4)));
+        // Lay out the dashboard at its usual size, then reveal the section below it.
+        self.configuration_scroll_limit = guide.len() as u16 + 4;
+        self.configuration_scroll = self
+            .configuration_scroll
+            .min(self.configuration_scroll_limit);
+        let scroll = self.configuration_scroll;
+        let shift = scroll.min(area.height);
+        let dashboard_pointer = painter.pointer;
+        painter.pointer = painter.pointer.map(|point| {
+            if area.contains(point) {
+                Position::new(point.x, point.y.saturating_add(shift))
+            } else {
+                point
+            }
+        });
         let columns = if area.width >= 2 * MIN_SECTION_WIDTH + COLUMN_GAP {
             2
         } else {
@@ -170,6 +188,71 @@ impl IssuesView {
                 painter.text(label, &label_text, painter.caption());
             }
         }
+        painter.pointer = dashboard_pointer;
+        if scroll > 0 {
+            let translate = |rect: Rect| {
+                let visible = rect.intersection(Rect::new(
+                    area.x,
+                    area.y + shift,
+                    area.width,
+                    area.height - shift,
+                ));
+                Rect::new(
+                    visible.x,
+                    visible.y.saturating_sub(shift),
+                    visible.width,
+                    visible.height,
+                )
+            };
+            painter.hits.retain_mut(|(rect, _)| {
+                if rect.y >= area.y {
+                    *rect = translate(*rect);
+                }
+                !rect.is_empty()
+            });
+            self.panel_rects.retain_mut(|(rect, _, _)| {
+                *rect = translate(*rect);
+                !rect.is_empty()
+            });
+            let top = area.bottom() - shift;
+            let background = route_palette.surface;
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    if y < top {
+                        painter.buf[(x, y)] = painter.buf[(x, y + shift)].clone();
+                    } else {
+                        let cell = &mut painter.buf[(x, y)];
+                        cell.reset();
+                        cell.set_bg(background);
+                    }
+                }
+            }
+            let section_line = |index: u16| {
+                let y = i32::from(area.bottom()) + i32::from(index) - i32::from(scroll);
+                if (i32::from(area.y)..i32::from(area.bottom())).contains(&y) {
+                    Rect::new(area.x + 2, y as u16, area.width - 4, 1)
+                } else {
+                    Rect::ZERO
+                }
+            };
+            painter.text(
+                section_line(1),
+                "Configure issue delegation",
+                ink(route_palette.text).add_modifier(Modifier::BOLD),
+            );
+            for (index, text) in guide.iter().enumerate() {
+                painter.text(section_line(2 + index as u16), text, painter.caption());
+            }
+            let label = "Open Issues settings";
+            let mut link = section_line(self.configuration_scroll_limit - 1);
+            link.width = link.width.min(label.len() as u16);
+            painter.action(
+                link,
+                label,
+                Action::OpenIssueSettings,
+                ink(route_palette.text).add_modifier(Modifier::UNDERLINED),
+            );
+        }
         if let Some(overlay) = &self.overlay {
             painter.hits.clear();
             if let Some(data) = &self.loaded {
@@ -187,6 +270,19 @@ impl IssuesView {
                     overlay.scroll = overlay.scroll.min(limit);
                 }
             }
+        }
+        if self.overlay.is_none() && area.bottom() < painter.buf.area.bottom() {
+            let hint = if scroll == 0 {
+                "PgDn · Configuration below"
+            } else {
+                "PgUp · Dashboard"
+            };
+            let width = (hint.width() as u16).min(area.width);
+            painter.text(
+                Rect::new(area.right() - width, area.bottom(), width, 1),
+                hint,
+                painter.caption(),
+            );
         }
         self.hits = painter.hits;
         if self.editor.is_none()
@@ -216,6 +312,8 @@ struct Painter<'a> {
     focus: Option<Action>,
     source_links: bool,
     can_send_report: bool,
+    destination: &'a str,
+    review_destination: Option<&'a str>,
     hits: Vec<(Rect, Action)>,
 }
 
@@ -282,10 +380,10 @@ impl Painter<'_> {
         if area.width < width + 9 {
             return;
         }
-        if let Some(spinner) = job.and_then(|job| job.spinner.as_ref()) {
+        if let Some(job) = job {
             let indicator = Rect::new(area.right() - 2, area.y, 1, area.height);
             let mut utf8 = [0; 4];
-            let glyph = spinner.current_char().encode_utf8(&mut utf8);
+            let glyph = job.spinner.current_char().encode_utf8(&mut utf8);
             draw_route_header_link(self.buf, indicator, glyph, theme, false);
             return;
         }
@@ -1019,6 +1117,14 @@ impl Painter<'_> {
             }
             (DetailPage::Report, _) => {
                 if let Some(report) = report {
+                    if self.can_send_report {
+                        add_lines(
+                            &mut rows,
+                            &format!("Destination · {}", self.destination),
+                            width,
+                            muted,
+                        );
+                    }
                     self.report_lines(&mut rows, report, width, draft);
                     if self.source_links {
                         buttons.push(("GitHub", Action::OpenReportSource));
@@ -1126,7 +1232,7 @@ impl Painter<'_> {
                     if self.can_send_report {
                         add_lines(
                             &mut rows,
-                            "The session model checks this report. Sending saves it in the session history.",
+                            &format!("Destination · {}", self.destination),
                             width,
                             muted,
                         );
@@ -1144,6 +1250,18 @@ impl Painter<'_> {
                     width,
                     text,
                 ),
+                ReviewPage::Sending(job) => add_lines(
+                    &mut rows,
+                    &format!(
+                        "{} Verifying report for delivery",
+                        job.spinner.current_char()
+                    ),
+                    width,
+                    text,
+                ),
+                ReviewPage::DeliveryFailed(error) => {
+                    add_lines(&mut rows, error, width, text);
+                }
                 ReviewPage::Failed(problem) => {
                     add_lines(&mut rows, problem.title, width, text);
                     add_lines(&mut rows, problem.next_step, width, muted);
@@ -1182,6 +1300,14 @@ impl Painter<'_> {
                         }
                     };
                     add_lines(&mut rows, status, width, ink(self.palette.metrics[0]));
+                    if let Some(destination) = self.review_destination {
+                        add_lines(
+                            &mut rows,
+                            &format!("Destination · {destination}"),
+                            width,
+                            muted,
+                        );
+                    }
                     let repository = checked.report.repository();
                     add_lines(
                         &mut rows,

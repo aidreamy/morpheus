@@ -3,10 +3,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
 use morpheus::ModelEntry;
+use morpheus::github::issues::routing::{harness_label, issue_fallback_candidates};
 use morpheus_tui::core::types::MouseEvent;
 
 use crate::component::search_bar::SearchBar;
-use crate::fallback::{FallbackEntry, PromptCorrectorFallback};
+use crate::fallback::{FallbackEntry, PrimaryHarness, PromptCorrectorFallback};
 use crate::theme::{Theme, rgba_color};
 use crate::util::draw::draw_text_line;
 use crate::util::list_selection::ListSelection;
@@ -24,6 +25,7 @@ const ACP_LIST_TOP_OFFSET: u16 = 2;
 const PROMPT_CORRECTOR_CHOOSER_TOP_OFFSET: u16 = 4;
 const TAB_AUTO_TITLE: &str = " Fallback Auto ";
 const TAB_PROMPT_TITLE: &str = " Fallback Prompt Corrector ";
+const TAB_ISSUES_TITLE: &str = " Fallback Issues ";
 /// The router shares the header row with the app's "← esc" hint, which
 /// occupies the five columns after the left padding. Tab titles start two
 /// columns past it, and the row fill skips the hint's cells entirely so the
@@ -164,6 +166,19 @@ fn prompt_fallback_row_text(
     }
 }
 
+fn issue_harness_row_text(marker: &str, harness: &PrimaryHarness, detected: bool) -> String {
+    let label = harness_label(harness);
+    if detected {
+        format!("{marker}{label}")
+    } else {
+        format!("{marker}{label} (not detected)")
+    }
+}
+
+fn issue_fallback_row_text(marker: &str, position: usize, harness: &PrimaryHarness) -> String {
+    format!("{marker}{}.  {}", position + 1, harness_label(harness))
+}
+
 /// Resolve a click inside a scrolled list to the absolute entry index.
 /// `None` when the click is above the rows or past the rendered rows
 /// (empty space under a short list) - such clicks mean "focus the box"
@@ -192,6 +207,8 @@ pub enum RouterTab {
     Auto,
     /// Prompt-correction fallback chain.
     PromptCorrector,
+    /// Harness fallback chain for Issues delegation.
+    IssueFallback,
 }
 
 impl RouterTab {
@@ -199,18 +216,24 @@ impl RouterTab {
         match self {
             RouterTab::Auto => TAB_AUTO_TITLE,
             RouterTab::PromptCorrector => TAB_PROMPT_TITLE,
+            RouterTab::IssueFallback => TAB_ISSUES_TITLE,
         }
     }
 
     const fn next(self) -> Self {
         match self {
             RouterTab::Auto => RouterTab::PromptCorrector,
-            RouterTab::PromptCorrector => RouterTab::Auto,
+            RouterTab::PromptCorrector => RouterTab::IssueFallback,
+            RouterTab::IssueFallback => RouterTab::Auto,
         }
     }
 
     const fn prev(self) -> Self {
-        self.next()
+        match self {
+            RouterTab::Auto => RouterTab::IssueFallback,
+            RouterTab::PromptCorrector => RouterTab::Auto,
+            RouterTab::IssueFallback => RouterTab::PromptCorrector,
+        }
     }
 }
 
@@ -221,6 +244,16 @@ pub enum FocusTarget {
     PromptCorrectorModels,
     PromptCorrectorAcp,
     PromptCorrectorFallbacks,
+    IssueHarnesses,
+    IssueFallbacks,
+}
+
+/// Router interaction that needs the owning App to persist the Issues fallback chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IssueFallbackAction {
+    Changed,
+    Selected,
+    Consumed,
 }
 
 /// Router interaction that needs the owning [`App`](crate::app::App) to
@@ -246,6 +279,8 @@ struct RouterLayout {
     /// Model chooser: below the ACP chooser on the left column.
     prompt_models: Rect,
     prompt_fallbacks: Rect,
+    issue_choices: Rect,
+    issue_fallbacks: Rect,
 }
 
 pub struct RouterView {
@@ -254,11 +289,17 @@ pub struct RouterView {
     pub fallbacks: Vec<FallbackEntry>,
     /// REST-model and ACP candidates in exactly the order the user chose.
     pub prompt_corrector_fallbacks: Vec<PromptCorrectorFallback>,
-    /// Which of the two tab sections is currently displayed.
+    /// Issues harness fallback chain in the order the user chose.
+    pub issue_fallbacks: Vec<PrimaryHarness>,
+    /// Which tab section is currently displayed.
     pub active_tab: RouterTab,
     pub focus: FocusTarget,
     selected_fallback: usize,
     fallback_scroll_offset: usize,
+    pub issue_selection: ListSelection,
+    pub issue_search_bar: SearchBar,
+    selected_issue_fallback: usize,
+    issue_fallback_scroll_offset: usize,
     /// The correction route's model-chooser selection, independent of the
     /// automatic router above.
     pub prompt_model_selection: ListSelection,
@@ -280,10 +321,15 @@ impl RouterView {
             search_bar: SearchBar::new(),
             fallbacks: Vec::new(),
             prompt_corrector_fallbacks: Vec::new(),
+            issue_fallbacks: Vec::new(),
             active_tab: RouterTab::Auto,
             focus: FocusTarget::Models,
             selected_fallback: 0,
             fallback_scroll_offset: 0,
+            issue_selection: ListSelection::new(),
+            issue_search_bar: SearchBar::new(),
+            selected_issue_fallback: 0,
+            issue_fallback_scroll_offset: 0,
             prompt_model_selection: ListSelection::new(),
             prompt_model_search_bar: SearchBar::new(),
             selected_acp_agent: 0,
@@ -330,6 +376,120 @@ impl RouterView {
     pub fn set_prompt_corrector_fallbacks(&mut self, fallbacks: Vec<PromptCorrectorFallback>) {
         self.prompt_corrector_fallbacks = fallbacks;
         self.clamp_prompt_corrector_fallback_selection();
+    }
+
+    pub fn set_issue_fallbacks(&mut self, fallbacks: Vec<PrimaryHarness>) {
+        self.issue_fallbacks = fallbacks;
+        self.selected_issue_fallback = self
+            .selected_issue_fallback
+            .min(self.issue_fallbacks.len().saturating_sub(1));
+        self.issue_fallback_scroll_offset = 0;
+    }
+
+    fn filtered_issue_harnesses(&self) -> Vec<(PrimaryHarness, bool)> {
+        let lower = self.issue_search_bar.as_str().to_lowercase();
+        issue_fallback_candidates()
+            .into_iter()
+            .filter(|(harness, _)| {
+                lower.is_empty() || harness_label(harness).to_lowercase().contains(&lower)
+            })
+            .collect()
+    }
+
+    pub fn select_next_issue_harness(&mut self) {
+        let total = self.filtered_issue_harnesses().len();
+        self.issue_selection.select_next(total);
+    }
+
+    pub fn select_prev_issue_harness(&mut self) {
+        let total = self.filtered_issue_harnesses().len();
+        self.issue_selection.select_prev(total);
+    }
+
+    pub fn push_issue_filter_char(&mut self, ch: char) {
+        self.issue_search_bar.push_char(ch);
+        self.issue_selection
+            .clamp(self.filtered_issue_harnesses().len());
+    }
+
+    pub fn pop_issue_filter_char(&mut self) {
+        self.issue_search_bar.pop_char();
+        self.issue_selection
+            .clamp(self.filtered_issue_harnesses().len());
+    }
+
+    pub fn add_selected_issue_to_fallback(&mut self) -> bool {
+        let Some((harness, _)) = self
+            .filtered_issue_harnesses()
+            .get(self.issue_selection.selected_index)
+            .cloned()
+        else {
+            return false;
+        };
+        let raw: usize = self.num_buffer.parse().unwrap_or(0);
+        self.num_buffer.clear();
+        let pos = if raw > 0 {
+            (raw - 1).min(self.issue_fallbacks.len())
+        } else {
+            self.issue_fallbacks.len()
+        };
+        let existing = self
+            .issue_fallbacks
+            .iter()
+            .position(|entry| entry == &harness);
+        if existing == Some(pos) {
+            self.selected_issue_fallback = pos;
+            return false;
+        }
+        if let Some(existing) = existing {
+            self.issue_fallbacks.remove(existing);
+        }
+        let pos = if existing.is_some_and(|existing| existing < pos) {
+            pos.saturating_sub(1)
+        } else {
+            pos
+        }
+        .min(self.issue_fallbacks.len());
+        self.issue_fallbacks.insert(pos, harness);
+        self.selected_issue_fallback = pos;
+        if self.selected_issue_fallback >= self.issue_fallback_scroll_offset + VISIBLE_COUNT {
+            self.issue_fallback_scroll_offset = self
+                .selected_issue_fallback
+                .saturating_sub(VISIBLE_COUNT - 1);
+        } else if self.selected_issue_fallback < self.issue_fallback_scroll_offset {
+            self.issue_fallback_scroll_offset = self.selected_issue_fallback;
+        }
+        true
+    }
+
+    pub fn select_next_issue_fallback(&mut self) {
+        if !self.issue_fallbacks.is_empty() {
+            self.selected_issue_fallback = (self.selected_issue_fallback + 1)
+                .min(self.issue_fallbacks.len() - 1);
+            if self.selected_issue_fallback >= self.issue_fallback_scroll_offset + VISIBLE_COUNT {
+                self.issue_fallback_scroll_offset = self
+                    .selected_issue_fallback
+                    .saturating_sub(VISIBLE_COUNT - 1);
+            }
+        }
+    }
+
+    pub fn select_prev_issue_fallback(&mut self) {
+        self.selected_issue_fallback = self.selected_issue_fallback.saturating_sub(1);
+        if self.selected_issue_fallback < self.issue_fallback_scroll_offset {
+            self.issue_fallback_scroll_offset = self.selected_issue_fallback;
+        }
+    }
+
+    pub fn remove_selected_issue_fallback(&mut self) -> bool {
+        if self.selected_issue_fallback >= self.issue_fallbacks.len() {
+            return false;
+        }
+        self.issue_fallbacks.remove(self.selected_issue_fallback);
+        self.selected_issue_fallback = self
+            .selected_issue_fallback
+            .min(self.issue_fallbacks.len().saturating_sub(1));
+        true
     }
 
     /// Append a model to the correction chain, or remove it when it is
@@ -405,6 +565,7 @@ impl RouterView {
         self.focus = match tab {
             RouterTab::Auto => FocusTarget::Models,
             RouterTab::PromptCorrector => FocusTarget::PromptCorrectorAcp,
+            RouterTab::IssueFallback => FocusTarget::IssueHarnesses,
         };
     }
 
@@ -434,7 +595,9 @@ impl RouterView {
             FocusTarget::Fallbacks => FocusTarget::PromptCorrectorAcp,
             FocusTarget::PromptCorrectorAcp => FocusTarget::PromptCorrectorModels,
             FocusTarget::PromptCorrectorModels => FocusTarget::PromptCorrectorFallbacks,
-            FocusTarget::PromptCorrectorFallbacks => FocusTarget::Models,
+            FocusTarget::PromptCorrectorFallbacks => FocusTarget::IssueHarnesses,
+            FocusTarget::IssueHarnesses => FocusTarget::IssueFallbacks,
+            FocusTarget::IssueFallbacks => FocusTarget::Models,
         };
     }
 
@@ -722,6 +885,14 @@ impl RouterView {
         } else {
             (Rect::ZERO, Rect::ZERO)
         };
+        let (issue_choices, issue_fallbacks) = if self.active_tab == RouterTab::IssueFallback {
+            (
+                Rect::new(body.x, body.y, half_w, body.height),
+                Rect::new(body.x + half_w, body.y, body.width - half_w, body.height),
+            )
+        } else {
+            (Rect::ZERO, Rect::ZERO)
+        };
         RouterLayout {
             tab_bar,
             automatic_models: left,
@@ -731,6 +902,8 @@ impl RouterView {
                 Rect::ZERO
             },
             prompt_choices,
+            issue_choices,
+            issue_fallbacks,
             prompt_acp: Rect::new(
                 prompt_choices.x,
                 prompt_choices.y,
@@ -879,10 +1052,84 @@ impl RouterView {
         Some(PromptCorrectorAction::Consumed)
     }
 
+    /// Handle clicks on the Issues fallback tab: choose agents on the left,
+    /// select chain entries on the right, and switch tabs through the bar.
+    pub fn handle_issue_fallback_mouse(
+        &mut self,
+        mouse: &MouseEvent,
+        area: Rect,
+    ) -> Option<IssueFallbackAction> {
+        let layout = self.compute_layout(area);
+        if mouse.x < area.x
+            || mouse.x >= area.right()
+            || mouse.y < area.y
+            || mouse.y >= area.bottom()
+        {
+            return None;
+        }
+        if self.active_tab != RouterTab::IssueFallback {
+            return None;
+        }
+        if mouse.y >= layout.tab_bar.y && mouse.y < layout.tab_bar.bottom() {
+            if let Some(tab) = self.tab_at(&layout, mouse.x) {
+                self.set_active_tab(tab);
+            }
+            return Some(IssueFallbackAction::Consumed);
+        }
+
+        let left = layout.issue_choices;
+        let right = layout.issue_fallbacks;
+        let text_pad = SIDE_PADDING / 2;
+        let work_h = left.height;
+        if mouse.x >= left.x && mouse.x < left.right() {
+            self.focus = FocusTarget::IssueHarnesses;
+            let filtered = self.filtered_issue_harnesses();
+            let visible = (work_h.saturating_sub(MODEL_LIST_TOP_OFFSET + 1) as usize)
+                .min(filtered.len());
+            if let Some(idx) = clicked_row_index(
+                mouse.y,
+                left.y + MODEL_LIST_TOP_OFFSET,
+                visible,
+                filtered.len(),
+                self.issue_selection.scroll_offset,
+            ) {
+                let (harness, detected) = &filtered[idx];
+                let text = issue_harness_row_text("  ", harness, *detected);
+                if click_lands_on_text(mouse.x, left.x + text_pad, &text) {
+                    self.issue_selection.selected_index = idx;
+                    if self.add_selected_issue_to_fallback() {
+                        return Some(IssueFallbackAction::Changed);
+                    }
+                }
+            }
+            return Some(IssueFallbackAction::Consumed);
+        }
+        if mouse.x >= right.x && mouse.x < right.right() {
+            self.focus = FocusTarget::IssueFallbacks;
+            let visible = (work_h.saturating_sub(FALLBACK_LIST_TOP_OFFSET + 1) as usize)
+                .min(self.issue_fallbacks.len());
+            if let Some(idx) = clicked_row_index(
+                mouse.y,
+                right.y + FALLBACK_LIST_TOP_OFFSET,
+                visible,
+                self.issue_fallbacks.len(),
+                self.issue_fallback_scroll_offset,
+            ) {
+                let text = issue_fallback_row_text("  ", idx, &self.issue_fallbacks[idx]);
+                if click_lands_on_text(mouse.x, right.x + text_pad, &text) {
+                    self.selected_issue_fallback = idx;
+                    return Some(IssueFallbackAction::Selected);
+                }
+            }
+            return Some(IssueFallbackAction::Consumed);
+        }
+        Some(IssueFallbackAction::Consumed)
+    }
+
     /// Which tab title sits under the given x coordinate, if any.
     fn tab_at(&self, layout: &RouterLayout, x: u16) -> Option<RouterTab> {
         let mut cursor = layout.tab_bar.x + TAB_BAR_LEFT_PAD;
-        for tab in [RouterTab::Auto, RouterTab::PromptCorrector] {
+        for tab in [RouterTab::Auto, RouterTab::PromptCorrector, RouterTab::IssueFallback] {
             let width = tab.title().chars().count() as u16;
             if x >= cursor && x < cursor + width {
                 return Some(tab);
@@ -984,7 +1231,7 @@ impl RouterView {
             Style::default().bg(bg_full),
         );
         let mut x = layout.tab_bar.x + TAB_BAR_LEFT_PAD;
-        for tab in [RouterTab::Auto, RouterTab::PromptCorrector] {
+        for tab in [RouterTab::Auto, RouterTab::PromptCorrector, RouterTab::IssueFallback] {
             let active = tab == self.active_tab;
             section_title(
                 buf,
@@ -1227,6 +1474,147 @@ impl RouterView {
         paint_block_hover(buf, fallback_area, self.hover_cell, panel_bg);
     }
 
+    fn render_issue_fallback(
+        &mut self,
+        buf: &mut Buffer,
+        layout: &RouterLayout,
+        theme: &Theme,
+    ) {
+        if layout.issue_choices.is_empty() {
+            return;
+        }
+        let fg = rgba_color(theme.text);
+        let muted = rgba_color(theme.text_muted);
+        let primary = rgba_color(theme.primary);
+        let panel_bg = rgba_color(theme.background_panel);
+        let text_pad = SIDE_PADDING / 2;
+
+        self.render_tab_bar(buf, layout, theme);
+
+        let left_area = layout.issue_choices;
+        let title_style = Style::default().fg(muted);
+        draw_text_line(
+            buf,
+            "Available Harnesses",
+            left_area.x + text_pad,
+            left_area.y,
+            left_area.width.saturating_sub(SIDE_PADDING),
+            title_style,
+        );
+        let filter_x = left_area.x + text_pad;
+        let filter_w = left_area.width.saturating_sub(SIDE_PADDING);
+        self.issue_search_bar
+            .render(buf, filter_x, left_area.y + 2, filter_w, theme);
+
+        let list_top = left_area.y + MODEL_LIST_TOP_OFFSET;
+        let list_x = left_area.x + text_pad;
+        let list_w = left_area.width.saturating_sub(SIDE_PADDING);
+        let filtered = self.filtered_issue_harnesses();
+        let candidates_focused = self.focus == FocusTarget::IssueHarnesses;
+        if filtered.is_empty() {
+            let msg = if self.issue_search_bar.is_empty() {
+                "No harnesses available"
+            } else {
+                "No matching harnesses"
+            };
+            draw_text_line(
+                buf,
+                msg,
+                list_x,
+                list_top,
+                list_w,
+                Style::default().fg(muted),
+            );
+        } else {
+            let max_visible = left_area
+                .height
+                .saturating_sub(MODEL_LIST_TOP_OFFSET + 1) as usize;
+            self.issue_selection.set_visible_count(max_visible.max(1));
+            let scroll = self.issue_selection.scroll_offset;
+            for i in 0..max_visible.min(filtered.len()) {
+                let idx = scroll + i;
+                if idx >= filtered.len() {
+                    break;
+                }
+                let y = list_top + i as u16;
+                if y >= left_area.bottom() {
+                    break;
+                }
+                let (harness, detected) = &filtered[idx];
+                let selected = candidates_focused && idx == self.issue_selection.selected_index;
+                let style = if selected {
+                    Style::default().fg(primary)
+                } else {
+                    Style::default().fg(fg)
+                };
+                let text = issue_harness_row_text(row_marker(selected), harness, *detected);
+                draw_text_line(buf, &text, list_x, y, list_w, style);
+            }
+        }
+        paint_block_hover(
+            buf,
+            left_area,
+            self.hover_cell,
+            rgba_color(theme.background),
+        );
+
+        let right_area = layout.issue_fallbacks;
+        if right_area.is_empty() {
+            return;
+        }
+        fill_rect(
+            buf,
+            right_area.x,
+            right_area.y,
+            right_area.width,
+            right_area.height,
+            Style::default().bg(panel_bg),
+        );
+        section_title(
+            buf,
+            right_area.x + 1,
+            right_area.y,
+            " Fallback Chain ",
+            primary,
+            rgba_color(theme.background),
+        );
+        let fallback_list_top = right_area.y + FALLBACK_LIST_TOP_OFFSET;
+        let fb_list_x = right_area.x + text_pad;
+        let fb_list_w = right_area.width.saturating_sub(SIDE_PADDING);
+        if self.issue_fallbacks.is_empty() {
+            draw_text_line(
+                buf,
+                "Select an agent on the left to add",
+                fb_list_x,
+                fallback_list_top,
+                fb_list_w,
+                Style::default().fg(muted).bg(panel_bg),
+            );
+        } else {
+            let max_visible = right_area
+                .height
+                .saturating_sub(FALLBACK_LIST_TOP_OFFSET + 1) as usize;
+            let scroll = self.issue_fallback_scroll_offset;
+            for (i, harness) in self.issue_fallbacks.iter().enumerate().skip(scroll).take(max_visible)
+            {
+                let y = fallback_list_top + (i - scroll) as u16;
+                if y >= right_area.bottom() {
+                    break;
+                }
+                let selected = self.focus == FocusTarget::IssueFallbacks
+                    && i == self.selected_issue_fallback;
+                let style = if selected {
+                    Style::default().fg(primary)
+                } else {
+                    Style::default().fg(fg)
+                };
+                let text = issue_fallback_row_text(row_marker(selected), i, harness);
+                draw_text_line(buf, &text, fb_list_x, y, fb_list_w, style);
+            }
+        }
+        paint_block_hover(buf, right_area, self.hover_cell, panel_bg);
+    }
+
     /// Render the active tab. `&mut self` because rendering feeds the
     /// viewport height back into the list selections (`set_visible_count`),
     /// exactly as `ListSelection` documents.
@@ -1262,6 +1650,11 @@ impl RouterView {
         if self.active_tab == RouterTab::PromptCorrector {
             // Only the correction section and the tab bar are visible.
             self.render_prompt_corrector(buf, &layout, theme, models);
+            self.render_router_footer(buf, area, &layout, theme);
+            return;
+        }
+        if self.active_tab == RouterTab::IssueFallback {
+            self.render_issue_fallback(buf, &layout, theme);
             self.render_router_footer(buf, area, &layout, theme);
             return;
         }
@@ -1422,7 +1815,8 @@ impl RouterView {
             + layout
                 .automatic_models
                 .height
-                .max(layout.prompt_choices.height);
+                .max(layout.prompt_choices.height)
+                .max(layout.issue_choices.height);
         for y in footer_top..area.bottom() {
             for cx in area.x..area.right() {
                 if let Some(cell) = buf.cell_mut((cx, y)) {
@@ -1434,7 +1828,12 @@ impl RouterView {
         let footer_y = area.bottom().saturating_sub(FOOTER_MARGIN) + 2;
 
         let mut footer = String::from("Enter to add · type number before Enter to position");
-        if self.has_num_buffer() && self.focus == FocusTarget::Models {
+        if self.has_num_buffer()
+            && matches!(
+                self.focus,
+                FocusTarget::Models | FocusTarget::IssueHarnesses
+            )
+        {
             footer = format!(
                 "Position: {} · Enter to confirm · Esc to cancel",
                 self.num_buffer
@@ -1685,10 +2084,19 @@ mod tests {
                 .max(layout.prompt_choices.height)
         );
 
-        // Both tab titles always render in the bar.
+        // All tab titles always render in the bar.
         let rendered = render_view(&mut view, area, &[]);
         assert!(rendered.contains("Fallback Auto"));
         assert!(rendered.contains("Fallback Prompt Corrector"));
+        assert!(rendered.contains("Fallback Issues"));
+
+        view.set_active_tab(RouterTab::IssueFallback);
+        let layout = view.compute_layout(area);
+        assert!(!layout.issue_choices.is_empty());
+        assert!(layout.automatic_models.is_empty());
+        let rendered = render_view(&mut view, area, &[]);
+        assert!(rendered.contains("Available Harnesses"));
+        assert!(rendered.contains("Fallback Chain"));
     }
 
     #[test]
@@ -1715,8 +2123,13 @@ mod tests {
         assert_eq!(view.active_tab, RouterTab::PromptCorrector);
         assert!(matches!(view.focus, FocusTarget::PromptCorrectorAcp));
         view.select_next_tab();
+        assert_eq!(view.active_tab, RouterTab::IssueFallback);
+        assert!(matches!(view.focus, FocusTarget::IssueHarnesses));
+        view.select_next_tab();
         assert_eq!(view.active_tab, RouterTab::Auto);
         assert!(matches!(view.focus, FocusTarget::Models));
+        view.select_prev_tab();
+        assert_eq!(view.active_tab, RouterTab::IssueFallback);
         view.select_prev_tab();
         assert_eq!(view.active_tab, RouterTab::PromptCorrector);
 
@@ -1954,6 +2367,42 @@ mod tests {
                 agent: "codex".into(),
             }]
         );
+    }
+
+    #[test]
+    fn issue_fallback_tab_adds_and_removes_harnesses() {
+        let mut view = RouterView::new();
+        view.set_active_tab(RouterTab::IssueFallback);
+        view.issue_fallbacks.clear();
+
+        assert!(view.add_selected_issue_to_fallback());
+        assert_eq!(view.issue_fallbacks, vec![PrimaryHarness::Morpheus]);
+
+        // The same harness is not duplicated; selecting it again repositions it.
+        assert!(view.add_selected_issue_to_fallback());
+        assert_eq!(view.issue_fallbacks.len(), 1);
+
+        view.focus = FocusTarget::IssueFallbacks;
+        assert!(view.remove_selected_issue_fallback());
+        assert!(view.issue_fallbacks.is_empty());
+        assert!(!view.remove_selected_issue_fallback());
+    }
+
+    #[test]
+    fn issue_fallback_tab_click_adds_the_first_candidate() {
+        let mut view = RouterView::new();
+        view.set_active_tab(RouterTab::IssueFallback);
+        view.issue_fallbacks.clear();
+        let area = Rect::new(0, 0, 100, 40);
+        let layout = view.compute_layout(area);
+        let x = layout.issue_choices.x + SIDE_PADDING / 2 + 2;
+        let y = layout.issue_choices.y + MODEL_LIST_TOP_OFFSET;
+        assert!(matches!(
+            view.handle_issue_fallback_mouse(&click(x, y), area),
+            Some(IssueFallbackAction::Changed)
+        ));
+        assert_eq!(view.issue_fallbacks, vec![PrimaryHarness::Morpheus]);
+        assert!(matches!(view.focus, FocusTarget::IssueHarnesses));
     }
 
     /// Regression: scrolling the correction route's model list must slide

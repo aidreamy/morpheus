@@ -924,6 +924,9 @@ impl Chat {
             .is_none()
             .then(|| self.primary_metadata().and_then(|metadata| metadata.usage))
             .flatten();
+        let issue_origin = agent.map_or(self.issue_origin, |_| {
+            pane.is_some_and(|pane| pane.issue_origin(cx))
+        });
         let tab = cx.entity_id();
         let drop_hover = theme.focus.opacity(0.12);
         let focus = slot.focus.clone();
@@ -1005,6 +1008,7 @@ impl Chat {
                         name,
                         cx,
                     ))
+                    .when(issue_origin, |row| row.child(super::issue_flag(theme)))
                     .children(managing.then(|| div().text_color(theme.muted).child("Manager")))
                     .children(usage.map(|(tokens, limit)| {
                         div()

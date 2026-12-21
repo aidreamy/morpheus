@@ -1,8 +1,8 @@
 //! Read-only capture and security assessment of reports published on GitHub.
 //!
 //! [`GitHubClient`] supplies the provenance from the API. [`GitHubObserver`]
-//! classifies the captured content independently of the approval policy. Only
-//! a ready assessment produces the messages for a downstream agent.
+//! classifies content when Issues can send automatically. Explicit operator
+//! approval also authorizes delivery through the manual review flow.
 //!
 //! # Design
 //!
@@ -25,8 +25,8 @@
 //! The observer uses the existing `aiface` native tool path with one fresh turn
 //! and no harness tools. A typed verdict gives the application a decision it
 //! can validate without interpreting free-form prose. Explicit injection blocks
-//! delivery. Suspicious content and observer failures require human review in
-//! both approval modes. A clean verdict is a classification result. The agent
+//! delivery under the allowlist policy. Suspicious content and observer failures
+//! require human review. The agent
 //! receives the reviewed text and source metadata as untrusted data alongside
 //! a separate guard that ties actions and disclosure to the operator's authority.
 //! [Anthropic classifier evaluations](https://www.anthropic.com/research/prompt-injection-defenses)
@@ -184,7 +184,7 @@ pub struct ProvenanceHop {
     pub actor: Option<GitHubActor>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportKind {
     Issue,

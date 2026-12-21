@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Issues delegation adds an **External agent in background** destination that
+  runs an external ACP agent or native server directly and writes its output
+  to a log file. The terminal `/router` adds a **Fallback Issues** tab with an
+  ordered harness chain, and **Issues harness** adds **Auto (Router → Fallback
+  Issues)** to use the first compatible installed harness from that chain.
+
 - Native OpenCode chats show the provider history in the left panel, answer
   provider questions with the Morpheus dialog, show a message's file diff,
   list model variants in the model picker, and restore a provider snapshot.
@@ -55,11 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Review suggested `AGENTS.md` rules and draft tests, validation checklists or
   follow-up questions from the findings. [Issues dashboard](docs/usage/tui.md#issues-dashboard)
 
-- GitHub report handoff in the TUI adds an approval switch under Settings →
-  Integrations. Turning it off displays the allowlist in Settings with
-  individual removal controls and an add-entry dialog. Send a selected
-  source to the current agent after an independent prompt injection check.
-  The verified GitHub account satisfies its own approval checks automatically.
+- Settings → Integrations routes GitHub reports to a new background session,
+  a new visible session tab in the GUI, or a fresh agent pane in either interface.
+  Choose a harness and mode for new work. Reports always create new work and
+  never reuse an existing chat, pane, or session. Review shows the destination
+  and supports Yolo.
   [Sending a report to the agent](docs/usage/tui.md#sending-a-report-to-the-agent)
 
 - Configure recurring practices in `.morpheus/practice-catalog.toml`. Rule

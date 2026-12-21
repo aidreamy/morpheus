@@ -1354,6 +1354,12 @@ impl App {
                             FocusTarget::PromptCorrectorFallbacks => {
                                 self.router_view.select_prev_prompt_corrector_fallback();
                             }
+                            FocusTarget::IssueHarnesses => {
+                                self.router_view.select_prev_issue_harness();
+                            }
+                            FocusTarget::IssueFallbacks => {
+                                self.router_view.select_prev_issue_fallback();
+                            }
                         }
                     } else if matches!(self.mode(), AppMode::AddProvider) {
                         self.add_provider_view.select_prev();
@@ -1459,6 +1465,12 @@ impl App {
                             }
                             FocusTarget::PromptCorrectorFallbacks => {
                                 self.router_view.select_next_prompt_corrector_fallback();
+                            }
+                            FocusTarget::IssueHarnesses => {
+                                self.router_view.select_next_issue_harness();
+                            }
+                            FocusTarget::IssueFallbacks => {
+                                self.router_view.select_next_issue_fallback();
                             }
                         }
                     } else if matches!(self.mode(), AppMode::AddProvider) {
@@ -1926,7 +1938,8 @@ impl App {
                                 return Ok(true);
                             }
                             DialogType::QueueActions { queue, index, .. } => {
-                                let action = d.selected.min(2);
+                                let options = crate::ui::dialogs::queue_action_options();
+                                let action = options[d.selected.min(options.len() - 1)].0;
                                 let (queue, index) = (*queue, *index);
                                 self.dialog.pop();
                                 self.run_queue_action(action, queue, index);
@@ -1968,6 +1981,7 @@ impl App {
                         self.confidence_edit = None;
                         self.manager_scope_edit = None;
                         self.primary_harness_choices = None;
+                        self.issues_setting_choices = None;
                         self.dialog.pop();
                         return Ok(true);
                     }
@@ -2176,9 +2190,8 @@ impl App {
                         .map(super::message_prompt_text)
                         .unwrap_or_default();
                     let preview = super::dialog_preview_text(&preview);
-                    let has_diff = session.is_some_and(
-                        morpheus::session::native_history::is_native_session,
-                    );
+                    let has_diff =
+                        session.is_some_and(morpheus::session::native_history::is_native_session);
                     self.dialog.replace(DialogType::MessageActions {
                         message_id,
                         preview,
@@ -2230,6 +2243,31 @@ impl App {
                         });
                     }
                     crate::routes::router::PromptCorrectorAction::Consumed => {}
+                }
+                return Ok(true);
+            }
+            if event_type == MouseEventType::Up
+                && button == MouseButton::Left
+                && let Some(action) = self
+                    .router_view
+                    .handle_issue_fallback_mouse(&mouse, router_area)
+            {
+                match action {
+                    crate::routes::router::IssueFallbackAction::Changed => {
+                        fallback::save_issue_fallbacks(
+                            &mut self.setup,
+                            &self.router_view.issue_fallbacks,
+                        );
+                    }
+                    crate::routes::router::IssueFallbackAction::Selected => {
+                        self.toast_state.show(ToastOptions {
+                            title: Some("Backspace to remove".into()),
+                            message: "Select an item and press Backspace".into(),
+                            variant: ToastVariant::Info,
+                            duration_ms: 3000,
+                        });
+                    }
+                    crate::routes::router::IssueFallbackAction::Consumed => {}
                 }
                 return Ok(true);
             }
@@ -2309,6 +2347,9 @@ impl App {
                     }
                     Some(crate::routes::settings::SettingsAction::OpenGitHubAccount) => {
                         self.open_github_account();
+                    }
+                    Some(crate::routes::settings::SettingsAction::OpenIssuesSetting(setting)) => {
+                        self.open_issues_setting(setting);
                     }
                     Some(crate::routes::settings::SettingsAction::ToggleGitHubApproval) => {
                         self.toggle_github_approval();
@@ -2571,11 +2612,12 @@ impl App {
                 );
             }
             Mode::History => {
+                let status = self.session_navigation_status();
                 let _ = self.sidebar.follow_hover(
                     mouse,
                     sidebar_area,
                     &self.state.session_summaries,
-                    &self.state.status,
+                    &status,
                 );
             }
             Mode::Explorer => {
@@ -2672,14 +2714,15 @@ impl App {
             }
             return true;
         }
+        let status = self.session_navigation_status();
         match self.sidebar.handle_mouse(
             &mouse,
             sidebar_area,
             &self.state.session_summaries,
-            &self.state.status,
+            &status,
         ) {
             SessionsAction::SwitchTo(session_id) => {
-                if self.state.status != crate::types::SessionStatus::Idle {
+                if status != crate::types::SessionStatus::Idle {
                     use crate::ui::toast::{ToastOptions, ToastVariant};
                     self.toast_state.show(ToastOptions {
                         title: Some("Switch session".into()),

@@ -220,6 +220,27 @@ impl Category {
                             "Require approval for every GitHub report. Turn off to use the allowlist.",
                             Control::GitHubApproval,
                         ),
+                        Setting::new(
+                            "Issues destination",
+                            "Where to send reports from /issues.",
+                            Edit(Editor::Issues(
+                                morpheus::github::issues::routing::Setting::Destination,
+                            )),
+                        ),
+                        Setting::new(
+                            "Issues harness",
+                            "Morpheus is the default. Manage the Auto fallback chain in the terminal’s /router → Fallback Issues.",
+                            Edit(Editor::Issues(
+                                morpheus::github::issues::routing::Setting::Harness,
+                            )),
+                        ),
+                        Setting::new(
+                            "Issues mode",
+                            "Direct external background runs support Build and Yolo. In Build, requests that need approval are declined.",
+                            Edit(Editor::Issues(
+                                morpheus::github::issues::routing::Setting::Mode,
+                            )),
+                        ),
                         Setting::toggle(
                             "OpenCode native transport",
                             "Use OpenCode’s native server. Turn off to use ACP. Applies on next launch.",

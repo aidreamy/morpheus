@@ -1,7 +1,7 @@
 use gpui::{App, Global, Hsla, rgb, rgba};
 use morpheus::{
     harness::Mode,
-    theme::{contrast_ratio as contrast, contrasting_ink as opposite_ink},
+    theme::{MORPHEUS_ISSUE_FLAG, contrast_ratio as contrast, contrasting_ink as opposite_ink},
 };
 use morpheus_tui::core::lib::rgba::RGBA;
 
@@ -37,6 +37,7 @@ pub(crate) struct Theme {
     pub(crate) warning: Hsla,
     pub(crate) error: Hsla,
     pub(crate) error_surface: Hsla,
+    pub(crate) issue_flag: Hsla,
     pub(crate) scrim: Hsla,
     pub(crate) prompt: PromptColors,
     pub(crate) markdown: MarkdownColors,
@@ -136,6 +137,7 @@ pub(crate) fn morpheus() -> Theme {
         warning: rgb(0xd4a742).into(),
         error: rgb(0xe06c75).into(),
         error_surface: rgb(0x1a0a0a).into(),
+        issue_flag: hsla_of(MORPHEUS_ISSUE_FLAG),
         scrim: rgba(0x00000066).into(),
         prompt: PromptColors {
             fill: canvas.opacity(0.90),
@@ -248,6 +250,7 @@ pub(crate) fn named(name: &str) -> Option<Theme> {
         warning: accent(source.warning),
         error: color(error_rgba),
         error_surface: color(error_surface_rgba),
+        issue_flag: color(source.issue_flag),
         scrim: rgba(0x00000066).into(),
         prompt: PromptColors {
             fill: canvas,
@@ -386,6 +389,20 @@ fn tint_with_contrast(background: RGBA, text: RGBA, amount: f32) -> RGBA {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_issue_flags_use_the_shared_palette_and_readable_ink() {
+        for def in morpheus::theme::ThemeRegistry::new().themes {
+            let theme = named(def.name).unwrap();
+            assert_eq!(
+                theme.issue_flag,
+                hsla_of(def.theme.issue_flag),
+                "{}",
+                def.name
+            );
+            assert!(contrast_hsla(contrast_text(theme.issue_flag), theme.issue_flag) >= 4.49);
+        }
+    }
 
     #[test]
     fn mode_labels_are_readable_in_each_theme() {

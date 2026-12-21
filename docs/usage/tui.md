@@ -31,7 +31,7 @@ Type `/` to open the command menu and keep typing to filter it.
 | --- | --- |
 | `/models` | Provider, model and reasoning effort. |
 | `/providers` | Add a provider and enter its API key. |
-| `/router` | Fallback chain and the fallback prompt corrector. |
+| `/router` | Fallback chains for models, prompt correction and Issues harnesses. |
 | `/settings` | Every persistent setting, grouped by section. |
 | `/download` | Download local model bundles: text-to-speech (speak builds), speech-to-text (listen builds), decision (ONNX builds) and embedding (embed builds). |
 | `/issues` | Issue and review metrics dashboard for the current project. |
@@ -222,24 +222,43 @@ Save with `Ctrl+S` or cancel the current edit with `Esc`. Use **Reset draft** to
 restore the initial draft. Choose **Review & send** to check it. You can also
 send the original report from a metric's source view.
 
-Sending requires a live snapshot for the session's GitHub checkout and an idle
-**Ask** or **Build** session with a model that supports native tool calls.
-Morpheus fetches the selected report again and checks it in a separate observation
-turn before forwarding it to the session agent. Sent reports become part of the
-session history and follow its model and summarization routes.
+**Settings → Integrations → Issues destination** controls where the report
+goes. Scroll below the dashboard or press `PageDown` to reach
+**Configure issue delegation** and open those settings.
 
-The [GitHub approval policy](setup.md#github) determines whether a clean
-report proceeds directly. Suspicious content, an unavailable verdict and
-missing approval for any source require confirmation. Explicit prompt
-injection blocks delivery in both modes.
+| Destination | Where to follow the work |
+| --- | --- |
+| New background session | A separate entry in the session list. Your current chat stays selected; the turn output is written to a log file under `issues/logs/` in the data directory. |
+| New visible session | A new session that becomes current. The terminal has no tab bar, so use the desktop app for this destination; the terminal reports that it is desktop-only. |
+| New agent pane in this chat | A fresh pane in this chat’s Agents view using the selected harness. |
+| External agent in background | Runs the selected external ACP agent or native server directly in the background and writes its output to a log file under `issues/logs/`. No Morpheus session, tab or pane opens. |
 
-The confirmation shows the report content and the source chain in order.
-**Copy source IDs** copies the verified identities for use in Settings.
-Choose **Approve and send** to continue with the content shown, or **Back**
-to cancel. If access or the report changes before sending, review it again.
-The agent receives the report as evidence and applies its normal
-tool permissions. **Ask** investigates and reports findings. **Build** can
-make and test a local fix when warranted. Refresh updates the inbox and metrics.
+Reports always start new work. Morpheus destinations never reuse an existing
+chat, and a new agent pane never takes over an existing or busy pane.
+
+**Morpheus** is the default **Issues harness** for new sessions and agent panes.
+**Auto (Router → Fallback Issues)** uses the first compatible installed harness
+in the `/router` chain. **External agent in background** requires an external harness
+such as Codex, OpenCode, Claude or Goose. It supports **Build** and **Yolo**.
+Build declines requests that require approval. Use an agent pane for interactive
+approval or **Ask**. The terminal runs one primary turn at a time across its
+sessions. Agent panes can run while a primary turn is active. Background
+external agents run outside the primary session.
+
+The report keeps the mode shown at review and is verified when its turn starts.
+
+Reports require a live source from the current GitHub checkout. **Always ask**
+opens a confirmation with the report, the destination, and the source chain.
+**Ask unless allowlisted** also checks the report with the configured model
+before automatic delivery. Suspicious content, an unavailable verdict, and
+unapproved sources require confirmation. An explicit injection verdict
+blocks automatic-policy delivery.
+
+Use **Copy source IDs** to copy verified identities for Settings. Choose
+**Approve and send** to continue with the content shown. Morpheus verifies
+the report and destination checkout before starting the turn. The agent
+receives the report as evidence and applies the tool permissions of its mode,
+including **Yolo** when selected.
 
 ### Development mock
 
@@ -323,7 +342,8 @@ variables, never in `setup.json`.
 3. `/models` picks the provider, model and reasoning effort. `Ctrl+R` cycles the
    reasoning effort from the prompt.
 4. `/router` edits the fallback chain used when the active model cannot answer,
-   plus models or ACP agents used to correct a prompt.
+   plus models or ACP agents used to correct a prompt, and the harness fallback
+   chain used by Issues delegation.
 
 Run `morpheus --check-keyring` when key storage seems broken. Every provider's
 key can be re-entered from `/providers`.

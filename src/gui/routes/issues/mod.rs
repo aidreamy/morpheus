@@ -10,18 +10,18 @@ use morpheus::{
     github::{
         GitHubReport, ReportAssessment,
         dashboard::{Evidence, Metric, Row, RowAction},
-        issues::{self, CheckedReport, Loaded, Problem, RulePreview},
+        issues::{self, CheckedReport, Loaded, Problem, RulePreview, VerifiedReport},
     },
     setup::{GitHubSettings, Setup},
 };
 use tokio::{sync::oneshot, task::AbortHandle};
 
-use super::session::{Chat, GitHubTurnTarget};
+use super::session::{Chat, GitHubDispatch, GitHubTurnTarget};
 use crate::component::prompt::Prompt;
 
 pub(crate) enum Navigate {
     Settings,
-    Send { human_approved: bool },
+    Send,
 }
 
 struct Job {
@@ -75,12 +75,16 @@ enum Review {
     Checking,
     Failed(String),
     Checked(Box<(GitHubTurnTarget, CheckedReport)>),
+    Sending,
+    Dispatching(GitHubTurnTarget, VerifiedReport),
 }
 
 pub(crate) struct Issues {
     chat: WeakEntity<Chat>,
     cwd: PathBuf,
     settings: GitHubSettings,
+    credential_revision: u64,
+    active: bool,
     focus: FocusHandle,
     metric_focus: [FocusHandle; Metric::ALL.len()],
     overlay: Option<Overlay>,
@@ -119,10 +123,12 @@ impl Issues {
                 })
         });
 
-        let mut view = Self {
+        let view = Self {
             cwd: PathBuf::from(chat.read(cx).cwd()),
             chat: chat.downgrade(),
             settings: Setup::load().github,
+            credential_revision: super::settings::github::credential_revision(),
+            active: false,
             focus: cx.focus_handle(),
             metric_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             overlay: None,
@@ -142,10 +148,15 @@ impl Issues {
             mock,
         };
         cx.observe(chat, |this, chat, cx| {
+            if !this.active {
+                return;
+            }
             if this.cwd != std::path::Path::new(chat.read(cx).cwd()) {
-                this.refresh(cx);
+                this.refresh(false, cx);
             } else if let Page::Review(_, Review::Checked(checked)) = &this.page
-                && !chat.read(cx).matches_github_target(&checked.0, cx)
+                && !chat
+                    .read(cx)
+                    .matches_github_target(&checked.0, &this.settings.delegation)
             {
                 this.fail_review(
                     "Session changed during report review. Start the review again.",
@@ -155,8 +166,26 @@ impl Issues {
         })
         .detach();
 
-        view.refresh(cx);
         view
+    }
+
+    pub(crate) fn belongs_to(&self, chat: &Entity<Chat>, mock: bool) -> bool {
+        self.chat.entity_id() == chat.entity_id() && self.mock_active() == mock
+    }
+
+    pub(crate) fn enter(&mut self, cx: &mut Context<Self>) {
+        self.active = true;
+        self.refresh(false, cx);
+    }
+
+    pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
+        self.active = false;
+        self.overlay = None;
+        self.draft = None;
+        self.change_page(Page::Dashboard, cx);
+        if self.loaded.as_ref().is_some_and(|data| data.private) {
+            self.loaded = None;
+        }
     }
 
     pub(crate) fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
@@ -169,32 +198,43 @@ impl Issues {
 
     fn mock_active(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.mock.is_some() {
-            return true;
+        {
+            self.mock.is_some()
         }
-        false
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    fn refresh(&mut self, requested: bool, cx: &mut Context<Self>) {
         let Some(chat) = self.chat.upgrade() else {
             return;
         };
         let cwd = PathBuf::from(chat.read(cx).cwd());
         let settings = Setup::load().github;
-        if self.cwd == cwd && self.settings == settings && self.refresh_job.is_some() {
+        let credential_revision = super::settings::github::credential_revision();
+        let source_changed = self.cwd != cwd
+            || self.settings.repository.trim() != settings.repository.trim()
+            || self.credential_revision != credential_revision;
+        self.settings = settings;
+        self.credential_revision = credential_revision;
+        if source_changed {
+            self.loaded = None;
+            self.refresh_job = None;
+            self.dashboard_scroll = ScrollHandle::new();
+            self.row_limits.fill(render::ROWS_PER_PAGE);
+            self.inbox_limit = render::ROWS_PER_PAGE;
+        } else if self.refresh_job.is_some()
+            || (!requested
+                && self.problem.is_none()
+                && self.loaded.as_ref().is_some_and(Loaded::is_fresh_public))
+        {
             return;
         }
-        // The effective origin or its visibility can change without changing
-        // the working directory. Only this refresh can publish visible data.
-        let mut previous = self.loaded.take();
-        if self.cwd != cwd || self.settings != settings {
-            previous = None;
-            self.dashboard_scroll = ScrollHandle::new();
-        }
         self.cwd = cwd.clone();
-        self.settings = settings;
         self.draft = None;
-        self.inbox_limit = render::ROWS_PER_PAGE;
+        self.overlay = None;
         self.change_page(Page::Dashboard, cx);
         self.problem = None;
 
@@ -233,14 +273,14 @@ impl Issues {
             abort: worker.abort_handle(),
         });
         cx.spawn(async move |view, cx| {
-            if let Ok(initial) = initial.await
-                && let Some(cached) = initial.cached
-            {
+            if let Ok(initial) = initial.await {
                 let _ = view.update(cx, |this, cx| {
-                    if this.refresh_job.as_ref().is_some_and(|job| job.id == id)
-                        && this.loaded.is_none()
-                    {
-                        this.loaded = Some(cached);
+                    if this.refresh_job.as_ref().is_some_and(|job| job.id == id) {
+                        if initial.apply(&mut this.loaded) && !matches!(this.page, Page::Dashboard)
+                        {
+                            this.draft = None;
+                            this.change_page(Page::Dashboard, cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -249,31 +289,38 @@ impl Issues {
                 "Refresh interrupted",
                 "Try refreshing again.",
             )));
-            let _ = view.update(cx, |this, cx| this.finish_refresh(id, result, previous, cx));
+            let _ = view.update(cx, |this, cx| this.finish_refresh(id, result, cx));
         })
         .detach();
     }
 
-    fn finish_refresh(
-        &mut self,
-        id: u64,
-        result: Result<Loaded, Problem>,
-        mut previous: Option<Loaded>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_refresh(&mut self, id: u64, result: Result<Loaded, Problem>, cx: &mut Context<Self>) {
         if self.refresh_job.as_ref().is_none_or(|job| job.id != id) {
             return;
         }
         self.refresh_job = None;
         match result {
             Ok(mut data) => {
-                data.reuse_history(previous.as_mut());
-                self.loaded = Some(data);
-                // A cache can expose read-only metric and history details
-                // while the live sample loads. Keep those controls focused.
+                data.reuse_history(self.loaded.as_mut());
+                self.loaded = (!data.private || self.active).then_some(data);
                 self.row_limits.fill(render::ROWS_PER_PAGE);
+                if !matches!(self.page, Page::Dashboard) {
+                    self.draft = None;
+                    self.change_page(Page::Dashboard, cx);
+                }
             }
-            Err(problem) => self.problem = Some(problem),
+            Err(problem) => {
+                if self
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|data| !problem.retains_snapshot(data))
+                {
+                    self.loaded = None;
+                    self.overlay = None;
+                    self.change_page(Page::Dashboard, cx);
+                }
+                self.problem = Some(problem);
+            }
         }
         cx.notify();
     }
@@ -387,6 +434,7 @@ impl Issues {
     fn can_review(&self) -> bool {
         !self.mock_active()
             && self.refresh_job.is_none()
+            && self.problem.is_none()
             && self.loaded.as_ref().is_some_and(Loaded::can_send_report)
     }
 
@@ -419,27 +467,30 @@ impl Issues {
             );
             return;
         };
-        let target = self
-            .chat
-            .upgrade()
-            .ok_or("The chat was closed.")
-            .and_then(|chat| chat.read(cx).github_target(cx))
-            .and_then(|target| target.observer().map(|observer| (target, observer)));
-        let (target, observer) = match target {
+        let Some(chat) = self.chat.upgrade() else {
+            self.fail_review("The chat was closed.", cx);
+            return;
+        };
+        let chat = chat.read(cx);
+        let target = match chat.github_target(&self.settings.delegation) {
             Ok(target) => target,
             Err(error) => {
                 self.fail_review(error, cx);
                 return;
             }
         };
+        let observer = (self.settings.approval_mode
+            == morpheus::setup::GitHubApprovalMode::AskUnlessAllowlisted)
+            .then(|| chat.github_observer())
+            .flatten();
 
         self.sequence += 1;
         let id = self.sequence;
         let draft = self.draft.clone();
         let worker = agent_runtime().spawn(async move {
             match report {
-                Some(report) => source.review_draft(&observer, report, draft).await,
-                None => source.review(&observer).await,
+                Some(report) => source.review_draft(observer.as_ref(), report, draft).await,
+                None => source.review(observer.as_ref()).await,
             }
         });
         self.detail_job = Some(Job {
@@ -455,7 +506,7 @@ impl Issues {
                     }
                     match result {
                         Ok(Ok(checked)) => {
-                        if this.chat.upgrade().is_none_or(|chat| !chat.read(cx).matches_github_target(&target, cx)) {
+                        if this.chat.upgrade().is_none_or(|chat| !chat.read(cx).matches_github_target(&target, &this.settings.delegation)) {
                             this.fail_review("The chat changed during report review. Start the review again.", cx);
                             return;
                         }
@@ -488,49 +539,94 @@ impl Issues {
     }
 
     fn send_review(&mut self, human_approved: bool, cx: &mut Context<Self>) {
-        cx.emit(Navigate::Send { human_approved });
-    }
-
-    pub(crate) fn dispatch_review(
-        &mut self,
-        chat: &Entity<Chat>,
-        human_approved: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.chat.entity_id() != chat.entity_id() {
-            self.fail_review(
-                "The chat changed during report review. Start the review again.",
-                cx,
-            );
-            return false;
-        }
-        let Page::Review(_, Review::Checked(checked)) = &mut self.page else {
-            return false;
+        let Page::Review(selection, Review::Checked(checked)) = &self.page else {
+            return;
         };
         if !matches!(
             (checked.1.review.assessment(), human_approved),
             (ReportAssessment::Ready(_), false)
                 | (ReportAssessment::AwaitingHumanApproval(_), true)
         ) {
-            return false;
+            return;
         }
-        let Page::Review(selection, Review::Checked(checked)) =
+        let selection = *selection;
+        let Page::Review(_, Review::Checked(checked)) =
             std::mem::replace(&mut self.page, Page::Dashboard)
         else {
             unreachable!()
         };
         let (target, checked) = *checked;
-        let result = checked
-            .into_handoff(human_approved)
-            .ok_or("The reviewed report is unavailable.")
-            .and_then(|report| {
-                chat.update(cx, |chat, cx| chat.start_github_report(target, report, cx))
+        let Some(report) = checked.into_handoff(human_approved) else {
+            self.change_page(
+                Page::Review(
+                    selection,
+                    Review::Failed("The reviewed report is unavailable.".into()),
+                ),
+                cx,
+            );
+            return;
+        };
+        self.change_page(Page::Review(selection, Review::Sending), cx);
+        let cwd = target.cwd.clone();
+        let worker = agent_runtime().spawn(async move { report.verify_for(&cwd).await });
+        self.sequence += 1;
+        let id = self.sequence;
+        self.detail_job = Some(Job {
+            id,
+            abort: worker.abort_handle(),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = worker
+                .await
+                .unwrap_or_else(|_| Err("Report verification interrupted. Try again.".into()));
+            let _ = view.update(cx, |this, cx| {
+                if this.detail_job.as_ref().is_none_or(|job| job.id != id) {
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        this.change_page(
+                            Page::Review(selection, Review::Dispatching(target, report)),
+                            cx,
+                        );
+                        cx.emit(Navigate::Send);
+                    }
+                    Err(error) => this.fail_review(error, cx),
+                }
             });
+        })
+        .detach();
+    }
+
+    pub(crate) fn dispatch_review(
+        &mut self,
+        chat: &Entity<Chat>,
+        cx: &mut Context<Self>,
+    ) -> Option<GitHubDispatch> {
+        if self.chat.entity_id() != chat.entity_id() {
+            self.fail_review(
+                "The chat changed during report review. Review the report again.",
+                cx,
+            );
+            return None;
+        }
+        let Page::Review(selection, Review::Dispatching(..)) = &self.page else {
+            return None;
+        };
+        let selection = *selection;
+        let Page::Review(_, Review::Dispatching(target, report)) =
+            std::mem::replace(&mut self.page, Page::Dashboard)
+        else {
+            unreachable!()
+        };
+        let result = chat.update(cx, |chat, cx| {
+            chat.dispatch_github_report(target, &self.settings.delegation, report, cx)
+        });
         match result {
-            Ok(()) => true,
+            Ok(destination) => Some(destination),
             Err(error) => {
-                self.change_page(Page::Review(selection, Review::Failed(error.into())), cx);
-                false
+                self.change_page(Page::Review(selection, Review::Failed(error)), cx);
+                None
             }
         }
     }

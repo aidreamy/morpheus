@@ -753,18 +753,18 @@ fn refresh_animates_the_shared_spinner_until_the_request_finishes() {
     draw(&mut view, 106, 31);
     let panel_rects = view.panel_rects.clone();
     let runtime = current_thread_runtime();
-    let pending = |view: &mut IssuesView, spinner| {
+    let pending = |view: &mut IssuesView| {
         let (tx, result) = oneshot::channel();
         view.job = Some(Job {
             target: RefreshTarget::default(),
             initial: None,
             result,
             task: runtime.spawn(std::future::pending()),
-            spinner,
+            spinner: SpinnerState::new(),
         });
         tx
     };
-    let tx = pending(&mut view, Some(SpinnerState::new()));
+    let tx = pending(&mut view);
 
     let initial = draw(&mut view, 106, 31);
     assert_eq!(initial.chars().nth(104), Some(SPINNER_FRAMES[0]));
@@ -783,12 +783,12 @@ fn refresh_animates_the_shared_spinner_until_the_request_finishes() {
     assert!(!view.is_refreshing());
     assert!(view.hits.iter().any(|(_, hit)| *hit == Action::Refresh));
 
-    view.close();
-    let tx = pending(&mut view, None);
+    view.invalidate();
+    let tx = pending(&mut view);
     let loading = draw(&mut view, 106, 31);
     assert!(loading.contains("Issues"));
-    assert_eq!(&loading[98..105], "Refresh");
-    assert!(view.hits.iter().any(|(_, hit)| *hit == Action::Refresh));
+    assert_eq!(loading.chars().nth(104), Some(SPINNER_FRAMES[0]));
+    assert!(!view.hits.iter().any(|(_, hit)| *hit == Action::Refresh));
     assert!(loading.contains("Repository      _"));
     assert!(loading.contains("Issue histories _"));
     for metric in morpheus::github::dashboard::Metric::ALL {
@@ -828,12 +828,13 @@ fn changing_the_practice_catalog_invalidates_old_findings_during_refresh() {
         initial: Some(initial),
         result,
         task: runtime.spawn(std::future::pending()),
-        spinner: None,
+        spinner: SpinnerState::new(),
     });
     view.activate(Action::Detail(Metric::Practices as usize, 0));
     assert!(
         publish_initial
             .send(InitialIssues {
+                repository: view.loaded.as_ref().unwrap().snapshot.repository.clone(),
                 catalog: PracticeCatalog::default(),
                 cached: None,
             })
@@ -903,7 +904,7 @@ fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
         initial: Some(initial),
         result,
         task: runtime.spawn(std::future::pending()),
-        spinner: None,
+        spinner: SpinnerState::new(),
     });
     let mut data = fixture().loaded.unwrap();
     for panel in &mut data.snapshot.panels {
@@ -921,6 +922,7 @@ fn cached_metrics_and_history_are_accessible_while_http_is_pending() {
     assert!(
         publish_initial
             .send(InitialIssues {
+                repository: data.snapshot.repository.clone(),
                 catalog: data.snapshot.practice_catalog.clone(),
                 cached: Some(data),
             })
@@ -978,7 +980,7 @@ async fn mock_issues_preserves_route_interactions_without_touching_the_checkout(
         );
     };
     refresh(&mut view, RefreshTrigger::Background);
-    assert!(view.job.as_ref().unwrap().spinner.is_none());
+    assert!(view.is_refreshing());
     (&mut view.job.as_mut().unwrap().task).await.unwrap();
     view.tick(0);
     let chart = draw(&mut view, 128, 40);
@@ -1048,7 +1050,7 @@ async fn mock_issues_preserves_route_interactions_without_touching_the_checkout(
 
     view.close();
     refresh(&mut view, RefreshTrigger::Requested);
-    assert!(view.job.as_ref().unwrap().spinner.is_some());
+    assert!(view.is_refreshing());
     (&mut view.job.as_mut().unwrap().task).await.unwrap();
     view.tick(0);
     assert!(draw(&mut view, 128, 40).contains("fixtures/issues-demo"));
@@ -1239,9 +1241,99 @@ fn issues_grid_distributes_the_entire_viewport_on_wide_and_stacked_layouts() {
 }
 
 #[test]
+fn issue_configuration_is_scrolled_into_view_below_the_dashboard() {
+    let mut view = fixture();
+    let before = draw(&mut view, 110, 38);
+    let panels = view.panel_rects.clone();
+    assert!(!before.contains("Open Issues settings"));
+    assert!(!before[..110].contains("Routing"));
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let action = view.key(key(KeyCode::PageDown)).unwrap();
+    view.activate(action);
+    let scrolled = draw(&mut view, 110, 38);
+    assert!(scrolled.contains("Configure issue delegation"));
+    assert!(scrolled.contains("Issues destination"));
+    assert_eq!(
+        mouse_action(&mut view, Action::OpenIssueSettings, MouseEventType::Up),
+        Some(Action::OpenIssueSettings)
+    );
+
+    let (rect, panel, _) = view.panel_rects[0];
+    view.row_offsets[panel] = 1;
+    let wheel = MouseEvent::new(
+        MouseEventType::ScrollUp,
+        MouseButton::Left,
+        rect.x,
+        rect.y,
+        MouseModifiers::none(),
+    );
+    assert_eq!(
+        view.mouse(&wheel, |_| {}),
+        Some(Action::ScrollDashboard(-3))
+    );
+    view.row_offsets[panel] = 0;
+
+    let action = view.key(key(KeyCode::PageUp)).unwrap();
+    view.activate(action);
+    draw(&mut view, 110, 38);
+    assert_eq!(view.panel_rects, panels);
+
+    draw(&mut view, 21, 11);
+    view.activate(Action::ScrollDashboard(i16::MAX));
+    let compact = draw(&mut view, 21, 11);
+    assert!(compact.contains("Open Issues set"));
+}
+
+#[test]
+fn reopening_issues_reuses_public_data_and_retries_failed_refreshes() {
+    let mut view = fixture();
+    let runtime = current_thread_runtime();
+    let repository = "aidreamy/morpheus".to_owned();
+    view.loaded_target = Some(RefreshTarget {
+        cwd: "/checkout".into(),
+        repository: repository.clone(),
+    });
+
+    let reopen = |view: &mut IssuesView| {
+        view.close();
+        view.refresh(
+            runtime.handle(),
+            "/checkout".into(),
+            repository.clone(),
+            RefreshTrigger::Background,
+        );
+    };
+    reopen(&mut view);
+    assert!(view.loaded.is_some());
+    assert!(
+        view.job.is_none(),
+        "a fresh public sample avoids a second collection"
+    );
+
+    view.error = Some(SourceProblem::Unavailable.into());
+    reopen(&mut view);
+    let pending = view.job.as_ref().unwrap().task.id();
+    assert!(view.loaded.is_some());
+    assert!(!view.can_send_report());
+    reopen(&mut view);
+    assert_eq!(view.job.as_ref().unwrap().task.id(), pending);
+
+    view.job = None;
+    view.loaded.as_mut().unwrap().private = true;
+    reopen(&mut view);
+    assert!(
+        view.loaded.is_none(),
+        "private samples require fresh access verification"
+    );
+    assert!(view.job.is_some());
+}
+
+#[test]
 fn issues_refresh_coalesces_matches_and_replaces_a_job_for_another_target() {
     let runtime = current_thread_runtime();
     let mut view = fixture();
+    view.loaded.as_mut().unwrap().snapshot.updated -= chrono::Duration::minutes(2);
     view.loaded_target = Some(RefreshTarget {
         cwd: "/first".into(),
         repository: "owner/first".into(),
@@ -1260,7 +1352,7 @@ fn issues_refresh_coalesces_matches_and_replaces_a_job_for_another_target() {
         RefreshTrigger::Requested,
     );
     assert_eq!(view.job.as_ref().unwrap().task.id(), original);
-    assert!(view.loaded.is_some() && view.job.as_ref().unwrap().spinner.is_some());
+    assert!(view.loaded.is_some() && view.is_refreshing());
     view.refresh(
         runtime.handle(),
         "/second".into(),

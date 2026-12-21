@@ -2206,6 +2206,48 @@ async fn esc_during_terminal_retry_never_stops_or_wipes_but_exits() {
 /// reached when nothing else claims Esc. The one live state that must never
 /// reach it is `Working` - the loop-stop branch intercepts Esc there.
 #[tokio::test]
+async fn esc_in_another_chat_leaves_background_turn_and_local_queue_alone() {
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.state
+        .add_empty_session("visible".into(), "Visible".into(), 0);
+    app.state
+        .add_empty_session("background".into(), "Background".into(), 0);
+    app.state.current_session_id = Some("visible".into());
+    app.state.status = crate::types::SessionStatus::Working;
+    app.active_loop_session_id = Some("background".into());
+    app.state
+        .current_pending_queues_mut()
+        .unwrap()
+        .next_loop
+        .push_back("Follow up".into());
+
+    app.process_key_event(mod_key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.stop_signal.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        app.state.current_pending_queues().unwrap().queued_count(),
+        1
+    );
+    assert!(app.is_confirm_dialog_visible());
+
+    app.dialog.clear();
+    app.state.current_session_id = Some("background".into());
+    app.process_key_event(mod_key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.stop_signal.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        app.state
+            .pending_queues
+            .get("visible")
+            .unwrap()
+            .queued_count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn esc_while_working_never_offers_to_quit() {
     let _home = HOME_LOCK.lock();
     isolate_home();

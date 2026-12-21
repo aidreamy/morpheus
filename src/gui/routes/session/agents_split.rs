@@ -240,8 +240,16 @@ impl AgentPane {
             worktree,
             mode,
             instance_id: self.instance_id(cx).map(str::to_owned),
+            issue_origin: self.issue_origin(cx),
         }
         .with_cwd(cwd)
+    }
+
+    pub(super) fn issue_origin(&self, cx: &App) -> bool {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).issue_origin,
+            Self::External(pane) => pane.read(cx).issue_origin,
+        }
     }
 
     pub(super) fn model_details<'a>(&self, cx: &'a App) -> (Option<&'a str>, Option<&'a str>) {
@@ -293,6 +301,46 @@ impl AgentPane {
             }),
             Self::External(pane) => pane.update(cx, |pane, cx| {
                 pane.submit(text, images, delivery, coworker, cx)
+            }),
+        }
+    }
+
+    pub(super) fn github_ready(&self, cx: &App) -> bool {
+        match self {
+            Self::Morpheus(chat) => chat.read(cx).github_ready(),
+            Self::External(pane) => {
+                let pane = pane.read(cx);
+                !pane.queue_busy() && pane.queue.is_empty() && !pane.queue.deferred()
+            }
+        }
+    }
+
+    pub(super) fn start_github_report(
+        &self,
+        cwd: &std::path::Path,
+        mode: Mode,
+        report: morpheus::github::issues::VerifiedReport,
+        cx: &mut App,
+    ) -> Result<(), &'static str> {
+        if !self.github_ready(cx) || self.cwd(cx) != cwd {
+            return Err("The agent pane changed during review. Review the report again.");
+        }
+        match self {
+            Self::Morpheus(chat) => chat.update(cx, |chat, cx| {
+                chat.start_github_report(cwd, mode, report, cx)
+            }),
+            Self::External(pane) => pane.update(cx, |pane, cx| {
+                pane.prompt
+                    .update(cx, |prompt, _| prompt.set_initial_mode(mode));
+                pane.submit_with_display(
+                    &report.external_input(mode),
+                    Vec::new(),
+                    Delivery::Turn,
+                    None,
+                    Some(&report.title),
+                    cx,
+                );
+                Ok(())
             }),
         }
     }
@@ -460,6 +508,7 @@ impl ExternalTurn {
 pub(super) struct ExternalPane {
     agent: String,
     pub(super) instance_id: Option<String>,
+    pub(super) issue_origin: bool,
     /// The directory the pane ACTUALLY runs in (`workspace` unless a `/cwd`
     /// override is set). Every session open/prompt uses this field.
     cwd: PathBuf,
@@ -564,6 +613,7 @@ impl ExternalPane {
         Self {
             agent,
             instance_id: Some(pane_instance_id(cx.entity_id())),
+            issue_origin: false,
             cwd,
             workspace,
             cwd_override: None,
@@ -633,6 +683,7 @@ impl ExternalPane {
     }
 
     fn restore(&mut self, reference: &AgentPaneRef, cx: &mut Context<Self>) {
+        self.issue_origin = reference.issue_origin();
         if let Some(id) = reference.instance_id() {
             self.instance_id = Some(id.into());
         }
@@ -885,6 +936,18 @@ impl ExternalPane {
         coworker: Option<super::coworkers::DelegatedTurn>,
         cx: &mut Context<Self>,
     ) {
+        self.submit_with_display(text, images, delivery, coworker, None, cx);
+    }
+
+    fn submit_with_display(
+        &mut self,
+        text: &str,
+        images: Vec<Vec<u8>>,
+        delivery: Delivery,
+        coworker: Option<super::coworkers::DelegatedTurn>,
+        display: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         if self.turn.is_some()
             || self.restoring
             || self.changing_worktree
@@ -926,6 +989,7 @@ impl ExternalPane {
         let existing = self.session.clone();
         let manager = self.manager.clone();
         let requires_approval = mode != Mode::Yolo || manager.is_some();
+        let requires_ask = display.is_some() && mode == Mode::Ask;
         let modes = self.modes.clone();
         let config_options = self.config_options.clone();
         let picked_config_ids = self.picked_config_ids.clone();
@@ -934,7 +998,7 @@ impl ExternalPane {
             prompt.set_queueable(true, Some(mode), cx);
         });
         self.activity.push_prompt(
-            text.to_owned(),
+            display.unwrap_or(text).to_owned(),
             images
                 .iter()
                 .map(|png| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone())))
@@ -997,6 +1061,25 @@ impl ExternalPane {
             .map_err(|error| error.to_string())??;
             if stop.load(Ordering::Relaxed) || opened_tx.send(session.clone()).is_err() {
                 return Err("Turn stopped before the agent started.".to_owned());
+            }
+            if requires_ask {
+                return Ok(session
+                    .0
+                    .run_turn_requiring_mode(
+                        acp::LivePrompt {
+                            text: input,
+                            images,
+                            picks,
+                            expected_session: None,
+                            require_existing_session: false,
+                            interactive_questions: false,
+                        },
+                        morpheus::harness::agent_mode::require_ask_mode,
+                        requires_approval.then_some(permission_rx),
+                        stop,
+                        events,
+                    )
+                    .await);
             }
             let mapped = if let Some(native) = session.0.native_modes(&stop).await? {
                 let ids = if mode == Mode::Ask {
@@ -1590,6 +1673,38 @@ impl Chat {
         let id = self.insert_agent(agent, None, None, cx)?;
         self.persist_panes(cx);
         Some(id)
+    }
+
+    pub(super) fn can_create_issue_pane(&self) -> Result<(), &'static str> {
+        if self.agents.panes.len() >= MAX_PANES {
+            Err("All agent pane slots are in use. Close a pane or change Issues destination.")
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn create_issue_pane(
+        &mut self,
+        agent: &str,
+        cwd: &std::path::Path,
+        mode: Mode,
+        cx: &mut Context<Self>,
+    ) -> Result<EntityId, &'static str> {
+        self.can_create_issue_pane()?;
+        if agent != MORPHEUS && !acp::installed_agents_snapshot().contains(&agent) {
+            return Err("This harness is unavailable. Choose an installed harness in Settings.");
+        }
+        let reference = AgentPaneRef::WithMode {
+            agent: agent.to_owned(),
+            mode,
+            worktree: None,
+            session_id: None,
+            instance_id: None,
+            issue_origin: true,
+        }
+        .with_cwd((self.workspace_cwd != cwd).then(|| cwd.to_owned()));
+        self.insert_agent(agent, Some(&reference), None, cx)
+            .ok_or("Could not create the agent pane.")
     }
 
     fn insert_agent(

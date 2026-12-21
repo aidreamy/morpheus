@@ -108,6 +108,7 @@ enum SwitchAction {
 
 #[derive(PartialEq, Eq)]
 enum ChoiceInput {
+    Issues(morpheus::github::issues::routing::Setting),
     /// Cache-duration input keyed by the Settings-item id
     /// ("anthropic_cache_ttl" / "openai_cache_retention").
     Cache(&'static str),
@@ -296,6 +297,30 @@ const INTEGRATIONS: SettingsSection = SettingsSection {
             kind: SettingKind::Switch(SwitchAction::GitHubAlwaysAsk),
         },
         SettingsItem {
+            id: "issues_destination",
+            label: "Issues destination",
+            description: "Where to send reports from /issues",
+            kind: SettingKind::Choice(ChoiceInput::Issues(
+                morpheus::github::issues::routing::Setting::Destination,
+            )),
+        },
+        SettingsItem {
+            id: "issues_harness",
+            label: "Issues harness",
+            description: "Choose the harness for new sessions, agent panes or background agents",
+            kind: SettingKind::Choice(ChoiceInput::Issues(
+                morpheus::github::issues::routing::Setting::Harness,
+            )),
+        },
+        SettingsItem {
+            id: "issues_mode",
+            label: "Issues mode",
+            description: "Permission mode for new issue sessions, panes and background agents",
+            kind: SettingKind::Choice(ChoiceInput::Issues(
+                morpheus::github::issues::routing::Setting::Mode,
+            )),
+        },
+        SettingsItem {
             id: "mcp",
             label: "MCP servers",
             description: "External tool servers connected over stdio or HTTP",
@@ -440,6 +465,13 @@ fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
         "openai_cache_retention" => Some(morpheus::setup::format_cache_duration(
             setup.cache.openai_retention_min,
         )),
+        "issues_destination" => Some(setup.github.delegation.destination.label().into()),
+        "issues_harness" => Some(setup.github.delegation.harness_value()),
+        "issues_mode" => Some(
+            morpheus::github::issues::routing::Setting::Mode
+                .current(&setup.github.delegation)
+                .label(),
+        ),
         "github_repository" => Some(if setup.github.repository.is_empty() {
             "Project origin".into()
         } else {
@@ -990,6 +1022,7 @@ pub enum SettingsAction {
     OpenGitHubRepositoryInput,
     OpenGitHubAccount,
     ToggleGitHubApproval,
+    OpenIssuesSetting(morpheus::github::issues::routing::Setting),
     /// Open the skill-directories input box (Settings → Skill directories;
     /// setup.json `skills.dirs`). Blank = the `~/.skills` default.
     OpenSkillsInput,
@@ -1046,6 +1079,14 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
+    pub(crate) fn select_issues_destination(&mut self, setup: &Setup) {
+        if let Some(index) = selectable_rows(setup).iter().position(|row| {
+            matches!(row, SettingsRow::Category(index) if item_at(*index).id == "issues_destination")
+        }) {
+            self.selection.selected_index = index;
+        }
+    }
+
     /// Shared by keyboard shortcuts and the inline mouse controls.
     pub fn change_summarizer(&mut self, setup: &mut Setup, operation: &str) -> bool {
         let rows = selectable_rows(setup);
@@ -1227,6 +1268,9 @@ impl SettingsView {
                     }
                     SettingKind::Choice(ChoiceInput::Editor) => {
                         return Some(SettingsAction::OpenEditorInput);
+                    }
+                    SettingKind::Choice(ChoiceInput::Issues(setting)) => {
+                        return Some(SettingsAction::OpenIssuesSetting(*setting));
                     }
                     SettingKind::Choice(ChoiceInput::GitHubRepository) => {
                         return Some(SettingsAction::OpenGitHubRepositoryInput);
@@ -2417,6 +2461,7 @@ mod tests {
                 cat("github_repository"),
                 cat("github_account"),
                 cat("github_approval"),
+                cat("issues_destination"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
                 cat("acp_agents"),
@@ -2470,6 +2515,7 @@ mod tests {
                 cat("github_repository"),
                 cat("github_account"),
                 cat("github_approval"),
+                cat("issues_destination"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
                 cat("acp_agents"),

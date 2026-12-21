@@ -89,51 +89,91 @@ async fn native_history_and_chat_headers_use_separate_columns() {
     }
 }
 
-#[cfg(debug_assertions)]
 #[tokio::test]
-async fn issues_overlay_owns_an_outside_click_on_the_route_header() {
+async fn issue_origin_paints_the_i_flag_after_an_external_agent_in_the_header() {
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.state
+        .add_empty_session("issue-chat".into(), "Issue chat".into(), 0);
+    app.state.current_session_id = Some("issue-chat".into());
+    app.sidebar.open = false;
+    let session = app.state.current_session_mut().unwrap();
+    session.execution.primary_harness = PrimaryHarness::External {
+        agent: "codex".into(),
+        transport: AgentTransport::Acp,
+    };
+    session.execution.issue_origin = true;
+    app.set_test_size(120, 30);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+    let buf = terminal.backend().buffer();
+    let link = app.back_link_area.unwrap();
+    let brand_x = link.right() + 2;
+    let brand = morpheus_agents::palette::display_name("codex");
+    let flag_x = brand_x + brand.chars().count() as u16 + 2;
+    assert_eq!(buf[(flag_x + 1, 0)].symbol(), "I");
+    assert_eq!(
+        buf[(flag_x + 1, 0)].bg,
+        crate::theme::rgba_color(app.theme.issue_flag),
+        "the header issue flag uses the Issues background"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn issues_overlay_owns_an_outside_click_on_the_route_header() {
     use crate::routes::issues::Action;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend};
 
     let _home = HOME_LOCK.lock();
     isolate_home();
-    let mut app = App::new("/tmp".to_string());
-    app.set_test_size(106, 31);
-    app.open_mock_issues().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while app.issues_view.is_refreshing() {
-            app.issues_view.tick(0);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut app = App::new("/tmp".to_string());
+        app.set_test_size(106, 31);
+        app.open_mock_issues().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.issues_view.is_refreshing() {
+                app.issues_view.tick(0);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
 
-    app.run_issues_action(Action::ExplainMetric(0));
-    let mut terminal = Terminal::new(TestBackend::new(106, 31)).unwrap();
-    terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
-    let header = app.back_link_area.unwrap();
-    let event = |kind| MouseEvent {
-        kind,
-        column: header.x,
-        row: header.y,
-        modifiers: KeyModifiers::NONE,
-    };
+        app.run_issues_action(Action::ExplainMetric(0));
+        let mut terminal = Terminal::new(TestBackend::new(106, 31)).unwrap();
+        terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+        let header = app.back_link_area.unwrap();
+        let event = |kind| MouseEvent {
+            kind,
+            column: header.x,
+            row: header.y,
+            modifiers: KeyModifiers::NONE,
+        };
 
-    app.handle_mouse_event(event(MouseEventKind::Down(MouseButton::Left)))
-        .unwrap();
-    terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
-    app.handle_mouse_event(event(MouseEventKind::Up(MouseButton::Left)))
-        .unwrap();
-    assert!(app.show_issues);
-    assert!(!app.issues_view.captures_mouse());
+        app.handle_mouse_event(event(MouseEventKind::Down(MouseButton::Left)))
+            .unwrap();
+        terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+        app.handle_mouse_event(event(MouseEventKind::Up(MouseButton::Left)))
+            .unwrap();
+        assert!(app.show_issues);
+        assert!(!app.issues_view.captures_mouse());
 
-    app.handle_mouse_event(event(MouseEventKind::Down(MouseButton::Left)))
-        .unwrap();
-    app.handle_mouse_event(event(MouseEventKind::Up(MouseButton::Left)))
-        .unwrap();
-    assert!(!app.show_issues);
+        app.handle_mouse_event(event(MouseEventKind::Down(MouseButton::Left)))
+            .unwrap();
+        app.handle_mouse_event(event(MouseEventKind::Up(MouseButton::Left)))
+            .unwrap();
+        assert!(!app.show_issues);
+    });
 }
 
 #[tokio::test]
@@ -274,6 +314,7 @@ fn pending_queue_layout_truncates_long_messages() {
             "short".to_string(),
             "uma mensagem bem longa que com certeza nao cabe em uma linha so".to_string(),
         ]),
+        ..PendingQueues::default()
     };
 
     // Width 30 → cap width 9 → text width 30 − (9 + 5) = 16 display columns
@@ -338,6 +379,7 @@ fn pending_queue_layout_truncation_never_splits_wide_graphemes() {
     let queues = PendingQueues {
         next_loop: VecDeque::new(),
         next_request: VecDeque::from(["日本語テキスト日本語テキスト日本".to_string()]),
+        ..PendingQueues::default()
     };
     let rows = App::pending_queue_layout(&queues, 30);
     let line = match &rows[1] {
@@ -358,6 +400,7 @@ fn pending_queue_layout_keep_empty_messages_visible() {
     let queues = PendingQueues {
         next_loop: VecDeque::from([String::new()]),
         next_request: VecDeque::new(),
+        ..PendingQueues::default()
     };
     let rows = App::pending_queue_layout(&queues, 40);
     // The empty message owns its top pad, its single (blank) text row and

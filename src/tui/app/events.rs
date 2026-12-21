@@ -284,6 +284,7 @@ impl App {
     /// (the turn is over) and, when the owner was left in the background,
     /// its session open-lock - the viewed owner keeps its own lock.
     fn end_loop_owner_turn(&mut self) {
+        self.background_issue_turn = false;
         self.state.unpin_session();
         if let Some(owner) = self.active_loop_session_id.clone()
             && self.state.current_session_id.as_deref() != Some(owner.as_str())
@@ -1636,7 +1637,11 @@ impl App {
                     stop_reason,
                     model,
                 } => {
-                    if self.active_loop_session_id.as_deref() != Some(session_id.as_str()) {
+                    let deleted =
+                        self.deleted_loop_session_id.as_deref() == Some(session_id.as_str());
+                    if !deleted
+                        && self.active_loop_session_id.as_deref() != Some(session_id.as_str())
+                    {
                         continue;
                     }
                     self.close_native_question();
@@ -1647,25 +1652,34 @@ impl App {
                     let start = self.external_primary_turn_start.take();
                     let failed = stop_reason == "error";
                     let cancelled = stop_reason == "cancelled";
+                    if !deleted && self.is_background_issue() {
+                        morpheus::github::issues::append_background_log(
+                            &session_id,
+                            &format!("=== {stop_reason} ===\n{output}"),
+                        );
+                    }
                     use morpheus::harness::agent_coworkers::{
                         AgentCoworkerReport, AgentCoworkerTurnEnd, PRIMARY_MANAGER_QUEUE,
                         complete_request,
                     };
-                    let _ = complete_request(
-                        PRIMARY_MANAGER_QUEUE,
-                        AgentCoworkerReport::new(
-                            if failed {
-                                Err(output.clone())
-                            } else {
-                                Ok(output.clone())
-                            },
-                            AgentCoworkerTurnEnd::parse(&stop_reason),
-                        ),
-                    );
-                    self.seal_stream_attempt();
-                    self.mirror_main_done(failed || cancelled);
-                    if self.deleted_loop_session_id.is_none()
-                        && let Some(session) = self.state.session_cache.get_mut(&session_id)
+                    if !deleted && !self.is_background_issue() {
+                        let _ = complete_request(
+                            PRIMARY_MANAGER_QUEUE,
+                            AgentCoworkerReport::new(
+                                if failed {
+                                    Err(output.clone())
+                                } else {
+                                    Ok(output.clone())
+                                },
+                                AgentCoworkerTurnEnd::parse(&stop_reason),
+                            ),
+                        );
+                    }
+                    if !deleted {
+                        self.seal_stream_attempt();
+                        self.mirror_main_done(failed || cancelled);
+                    }
+                    if !deleted && let Some(session) = self.state.session_cache.get_mut(&session_id)
                     {
                         if let (
                             Some(start),
@@ -1709,7 +1723,7 @@ impl App {
                         self.session_store.save_session_async(session);
                         self.state.ensure_session_summary(&session_id);
                     }
-                    if failed {
+                    if failed && !deleted {
                         self.toast_state.show(ToastOptions {
                             title: Some("External harness".into()),
                             message: output,
@@ -1737,7 +1751,15 @@ impl App {
                     self.awaiting_pane_reports = false;
                     self.set_agent_activity(crate::types::AgentActivity::Working);
                     self.end_loop_owner_turn();
-                    if !self.handle_loop_end(!failed) && !self.any_agent_running() {
+                    if deleted {
+                        self.external_primary = None;
+                    } else {
+                        self.release_external_background_turn();
+                    }
+                    let started_next = self.handle_loop_end(!failed);
+                    if deleted {
+                        self.deleted_loop_session_id = None;
+                    } else if !started_next && !self.any_agent_running() {
                         self.trigger_bell();
                     }
                 }
@@ -1749,7 +1771,8 @@ impl App {
                         AgentCoworkerReport, AgentCoworkerTurnEnd, PRIMARY_MANAGER_QUEUE,
                         complete_request, serving_manager_request,
                     };
-                    if serving_manager_request(PRIMARY_MANAGER_QUEUE) {
+                    if !self.is_background_issue() && serving_manager_request(PRIMARY_MANAGER_QUEUE)
+                    {
                         use morpheus::harness::context::ContextItem;
                         let output = context
                             .items
@@ -1781,9 +1804,21 @@ impl App {
                             AgentCoworkerReport::new(output, end),
                         );
                     }
+                    if self.is_background_issue()
+                        && let Some(id) = self.active_loop_session_id.as_deref()
+                    {
+                        let output = morpheus::github::issues::final_answer_text(&context)
+                            .unwrap_or_else(|| "(no final answer)".into());
+                        morpheus::github::issues::append_background_log(
+                            id,
+                            &format!("=== Done ===\n{output}"),
+                        );
+                    }
                     // Capture the plan BEFORE `context` is consumed by the
                     // save below: the pending-todos wake (fired after the
                     // persist) reads this snapshot.
+                    let owner_is_viewed =
+                        !self.primary_turn_is_offscreen() && self.deleted_loop_session_id.is_none();
                     let todo_snapshot = context.todo.clone();
                     let resume_context = self.coworker_resume_context(&context);
                     // The main-agent mirror seals its turn BEFORE the status
@@ -1866,7 +1901,10 @@ impl App {
                         // generated here (the TUI is a plain terminal there);
                         // the flag is per-turn, so a later real agent turn in
                         // the same session still gets its semantic title.
-                        if !self.title_generated && !self.command_mode_turn {
+                        if !session.title_generated
+                            && !self.title_generated
+                            && !self.command_mode_turn
+                        {
                             // Extract the first user message text.
                             let first_user = session.messages.iter().find_map(|m| {
                                 if m.role == MessageRole::User {
@@ -1963,7 +2001,9 @@ impl App {
                         // Runs only when nothing else starts (a queued
                         // next-loop message outranks the stale list) and no
                         // agent is running anywhere.
-                        self.wake_main_agent_if_pending_todos(todo_snapshot.as_ref());
+                        if owner_is_viewed {
+                            self.wake_main_agent_if_pending_todos(todo_snapshot.as_ref());
+                        }
                     }
                 }
 
@@ -2056,13 +2096,25 @@ impl App {
                         AgentCoworkerReport, AgentCoworkerTurnEnd, PRIMARY_MANAGER_QUEUE,
                         complete_request,
                     };
-                    let _ = complete_request(
-                        PRIMARY_MANAGER_QUEUE,
-                        AgentCoworkerReport::new(
-                            Err("The primary Manager was stopped.".into()),
-                            AgentCoworkerTurnEnd::Cancelled,
-                        ),
-                    );
+                    if !self.is_background_issue() {
+                        let _ = complete_request(
+                            PRIMARY_MANAGER_QUEUE,
+                            AgentCoworkerReport::new(
+                                Err("The primary Manager was stopped.".into()),
+                                AgentCoworkerTurnEnd::Cancelled,
+                            ),
+                        );
+                    }
+                    if self.is_background_issue()
+                        && let Some(id) = self.active_loop_session_id.as_deref()
+                    {
+                        let output = morpheus::github::issues::final_answer_text(&context)
+                            .unwrap_or_else(|| "(stopped without a final answer)".into());
+                        morpheus::github::issues::append_background_log(
+                            id,
+                            &format!("=== Stopped ===\n{output}"),
+                        );
+                    }
                     let resume_context = self.coworker_resume_context(&context);
                     // The main-agent mirror seals its interrupted turn as
                     // Failed, with the interruption notice as the transcript's
@@ -2294,6 +2346,15 @@ impl App {
                     // while the guard is set (`start_agent_loop_with_context`),
                     // so the flag cannot misclassify a concurrent loop error.
                     let manual = self.manual_compaction_active;
+                    let background_issue = self.is_background_issue();
+                    if background_issue
+                        && let Some(id) = self.active_loop_session_id.as_deref()
+                    {
+                        morpheus::github::issues::append_background_log(
+                            id,
+                            &format!("=== Error ===\n{message}"),
+                        );
+                    }
                     let error_target = if manual {
                         self.manual_compaction_session_id.clone()
                     } else {
@@ -2317,7 +2378,9 @@ impl App {
                         use morpheus::harness::agent_coworkers::{
                             PRIMARY_MANAGER_QUEUE, fail_serving,
                         };
-                        fail_serving(PRIMARY_MANAGER_QUEUE, message.clone());
+                        if !background_issue {
+                            fail_serving(PRIMARY_MANAGER_QUEUE, message.clone());
+                        }
                         // The decision model's audit of a heuristic guard stop:
                         // an improper stop is never silent.
                         // Record-everywhere, toast-on-disagreement: the verdict
@@ -2340,9 +2403,19 @@ impl App {
                         // flips.
                         self.mirror_main_message(&error_text);
                         self.mirror_main_done(true);
-                        self.state.status = SessionStatus::Retry {
-                            message: message.clone(),
-                            action: None,
+                        self.state.status = if background_issue {
+                            self.toast_state.show(ToastOptions {
+                                title: Some("Issues".into()),
+                                message: format!("The background issue session failed. {message}"),
+                                variant: ToastVariant::Error,
+                                duration_ms: 5000,
+                            });
+                            SessionStatus::Idle
+                        } else {
+                            SessionStatus::Retry {
+                                message: message.clone(),
+                                action: None,
+                            }
                         };
                         self.set_agent_activity(crate::types::AgentActivity::Working);
                         self.seal_stream_attempt();
@@ -2425,12 +2498,15 @@ impl App {
                         // First failure of the keyless OpenCode path (missing key
                         // or auth rejection): offer the one-time free-gateway
                         // recommendation. Write-once - never offered again once answered.
-                        self.maybe_offer_gateway_on_error(&message);
+                        if !background_issue {
+                            self.maybe_offer_gateway_on_error(&message);
+                        }
 
                         // Image-failure retry: if this turn carried images and the
                         // provider rejected the payload, retry once with the
                         // original locations as plain text (no image attached).
-                        if self.turn_had_images
+                        if !background_issue
+                            && self.turn_had_images
                             && !self.image_retry_done
                             && !self.last_image_sources.is_empty()
                         {
@@ -2638,8 +2714,10 @@ impl App {
     ) -> Option<ContextManagerState> {
         use morpheus::harness::agent_coworkers::{MAIN, has_wake_reports};
 
-        (!self.stop_signal.load(std::sync::atomic::Ordering::Relaxed) && has_wake_reports(MAIN))
-            .then(|| context.clone())
+        (!self.is_background_issue()
+            && !self.stop_signal.load(std::sync::atomic::Ordering::Relaxed)
+            && has_wake_reports(MAIN))
+        .then(|| context.clone())
     }
 
     /// Incremental persistence: called on each throttled `ContextSnapshot`

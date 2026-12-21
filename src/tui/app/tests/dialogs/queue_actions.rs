@@ -1,6 +1,7 @@
 use super::super::{App, HOME_LOCK, isolate_home};
 use crate::routes::session::queue_choice::QueueTarget;
 use crate::types::{Message, SessionStatus};
+use crate::ui::dialogs::QueueAction;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use morpheus::harness::Mode;
 
@@ -81,7 +82,7 @@ async fn queue_actions_keyboard_cycles_three_options() {
 async fn queue_actions_edit_moves_message_into_prompt_in_place() {
     let _guard = HOME_LOCK.lock();
     let mut app = app_with_queues();
-    app.run_queue_action(0, QueueTarget::NextRequest, 0);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 0);
     assert_eq!(app.prompt_view.input, "request-one");
     assert_eq!(app.prompt_view.cursor_pos, app.prompt_view.input.len());
     let queues = app.state.current_pending_queues().unwrap();
@@ -97,7 +98,7 @@ async fn queue_actions_edit_moves_message_into_prompt_in_place() {
 async fn queue_actions_delete_removes_only_target_row() {
     let _guard = HOME_LOCK.lock();
     let mut app = app_with_queues();
-    app.run_queue_action(1, QueueTarget::NextLoop, 0);
+    app.run_queue_action(QueueAction::Remove, QueueTarget::NextLoop, 0);
     let queues = app.state.current_pending_queues().unwrap();
     assert_eq!(
         queues.next_loop.iter().collect::<Vec<_>>(),
@@ -111,7 +112,7 @@ async fn queue_actions_delete_removes_only_target_row() {
 async fn queue_actions_copy_missing_index_is_noop() {
     let _guard = HOME_LOCK.lock();
     let mut app = app_with_queues();
-    app.run_queue_action(2, QueueTarget::NextRequest, 99);
+    app.run_queue_action(QueueAction::Copy, QueueTarget::NextRequest, 99);
     // No panic, queues untouched, dialog stack untouched.
     assert_eq!(
         app.state.current_pending_queues().unwrap().queued_count(),
@@ -124,7 +125,7 @@ async fn edited_message_requeued_into_same_queue_restores_position() {
     let _guard = HOME_LOCK.lock();
     let mut app = app_with_queues();
     // Edit "loop-two" (index 1 of next_loop) and send it back unchanged.
-    app.run_queue_action(0, QueueTarget::NextLoop, 1);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextLoop, 1);
     assert_eq!(app.prompt_view.input, "loop-two");
     app.enqueue_pending_message(QueueTarget::NextLoop, "loop-two".into());
     let queues = app.state.current_pending_queues().unwrap();
@@ -142,7 +143,7 @@ async fn edited_message_moved_to_other_queue_goes_to_the_end() {
     let mut app = app_with_queues();
     // Edit "request-one" (index 0 of next_request) but re-queue it into the
     // OTHER queue: it must be appended at the end.
-    app.run_queue_action(0, QueueTarget::NextRequest, 0);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 0);
     app.enqueue_pending_message(QueueTarget::NextLoop, "request-one".into());
     let queues = app.state.current_pending_queues().unwrap();
     assert_eq!(
@@ -161,7 +162,7 @@ async fn edited_text_change_still_restores_position_in_same_queue() {
     let mut app = app_with_queues();
     // Edit "loop-two" (index 1) and re-queue an EDITED version of it into
     // the same queue: editing is the point, so the slot is preserved.
-    app.run_queue_action(0, QueueTarget::NextLoop, 1);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextLoop, 1);
     app.enqueue_pending_message(QueueTarget::NextLoop, "loop-two (edited)".into());
     assert_eq!(
         app.state
@@ -182,7 +183,7 @@ async fn full_edit_resend_flow_restores_position_via_keys() {
     app.active_loop_session_id = Some("t".into());
 
     // Edit "request-one" (head of next_request).
-    app.run_queue_action(0, QueueTarget::NextRequest, 0);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 0);
     assert_eq!(
         app.state
             .current_pending_queues()
@@ -229,7 +230,7 @@ async fn requeue_position_tracks_delivered_heads() {
     app.active_loop_session_id = Some("t".into());
 
     // Edit "request-two" (index 1); deliver and acknowledge "request-one".
-    app.run_queue_action(0, QueueTarget::NextRequest, 1);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 1);
     app.queue_actions_grace_until = Some(Instant::now() - Duration::from_millis(1));
     app.pump_queued_messages();
     app.event_tx
@@ -281,7 +282,7 @@ async fn injection_ack_without_in_flight_marker_pops_nothing() {
 async fn promotion_remaps_the_edit_hint_to_next_loop() {
     let _guard = HOME_LOCK.lock();
     let mut app = app_with_queues();
-    app.run_queue_action(0, QueueTarget::NextRequest, 1);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 1);
     match &app.edit_requeue_hint {
         Some(h) => assert_eq!(
             (h.session_id.as_str(), h.queue, h.index),
@@ -306,9 +307,9 @@ async fn deleting_a_row_before_the_hint_shifts_its_home_slot() {
     let _guard = HOME_LOCK.lock();
     let mut app = app_with_queues();
     // Edit "request-two" (index 1): queue becomes ["request-one"].
-    app.run_queue_action(0, QueueTarget::NextRequest, 1);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 1);
     // Delete the row that sat BEFORE the edited message's home slot.
-    app.run_queue_action(1, QueueTarget::NextRequest, 0);
+    app.run_queue_action(QueueAction::Remove, QueueTarget::NextRequest, 0);
     // Re-submit: with "request-one" gone, index 1 clamps to the end - but
     // the hint slid to 0, so the message must land at the FRONT, not after
     // unrelated survivors.
@@ -328,7 +329,7 @@ async fn deleting_a_row_before_the_hint_shifts_its_home_slot() {
 async fn edit_hint_is_dropped_when_submitting_from_another_session() {
     let _guard = HOME_LOCK.lock();
     let mut app = app_with_queues();
-    app.run_queue_action(0, QueueTarget::NextRequest, 0);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 0);
     assert!(app.edit_requeue_hint.is_some());
     // Switch to a different session and submit a fresh message there: it
     // must be sent directly, never requeued into B's queues at A's slot.
@@ -475,6 +476,54 @@ async fn in_flight_message_survives_loop_end_without_injection() {
 }
 
 #[tokio::test]
+async fn offscreen_loop_end_updates_only_its_own_queue() {
+    let _home = HOME_LOCK.lock();
+    let mut app = app_with_queues();
+    app.active_loop_session_id = Some("t".into());
+    app.state
+        .add_empty_session("other".into(), "Other".into(), 0);
+    app.state.current_session_id = Some("other".into());
+    let visible = app.state.current_pending_queues_mut().unwrap();
+    visible.next_loop.push_back("other turn".into());
+    visible.resume_when_idle = true;
+    app.next_request_in_flight = true;
+
+    assert!(!app.handle_loop_end(true));
+    assert!(app.state.pending_queues["t"].resume_when_idle);
+    assert!(!app.next_request_in_flight);
+    assert!(app.state.pending_queues["other"].resume_when_idle);
+    assert_eq!(app.state.pending_queues["other"].next_loop.len(), 1);
+
+    assert!(!app.handle_loop_end(false));
+    assert!(!app.state.pending_queues["t"].resume_when_idle);
+    assert!(app.state.pending_queues["other"].resume_when_idle);
+}
+
+#[tokio::test]
+async fn deferred_queue_start_survives_resuming_another_session() {
+    let _home = HOME_LOCK.lock();
+    let mut app = app_with_queues();
+    app.state
+        .add_empty_session("other".into(), "Other".into(), 0);
+    app.state
+        .pending_queues
+        .get_mut("t")
+        .unwrap()
+        .resume_when_idle = true;
+    app.state.current_session_id = Some("other".into());
+    let queue = app.state.current_pending_queues_mut().unwrap();
+    queue.next_loop.push_back("other turn".into());
+    queue.resume_when_idle = true;
+
+    app.pump_queued_messages();
+
+    assert!(app.state.pending_queues["t"].resume_when_idle);
+    assert_eq!(app.state.pending_queues["t"].next_loop.len(), 2);
+    assert!(app.state.pending_queues["other"].is_empty());
+    assert!(!app.state.pending_queues["other"].resume_when_idle);
+}
+
+#[tokio::test]
 async fn loop_end_while_held_defers_the_auto_start() {
     let _guard = HOME_LOCK.lock();
     use std::time::{Duration, Instant};
@@ -485,7 +534,7 @@ async fn loop_end_while_held_defers_the_auto_start() {
     // Clean end while held: neither promotion nor auto-start may touch the
     // queues - stored dialog indexes must stay valid.
     assert!(app.handle_loop_end(true));
-    assert!(app.queue_actions_deferred_start);
+    assert!(app.state.current_pending_queues().unwrap().resume_when_idle);
     let queues = app.state.current_pending_queues().unwrap();
     assert_eq!(
         queues.next_loop.iter().collect::<Vec<_>>(),
@@ -501,7 +550,7 @@ async fn loop_end_while_held_defers_the_auto_start() {
     app.dialog.pop();
     app.queue_actions_grace_until = Some(Instant::now() - Duration::from_millis(1));
     app.pump_queued_messages();
-    assert!(!app.queue_actions_deferred_start);
+    assert!(!app.state.current_pending_queues().unwrap().resume_when_idle);
     assert_eq!(
         app.state
             .current_pending_queues()
@@ -693,7 +742,7 @@ async fn edited_submit_after_loop_end_requeues_instead_of_direct_send() {
     let mut app = app_with_queues();
     // Edit "request-two" (index 1 of next_request): it leaves the queue and
     // the edit hint is armed.
-    app.run_queue_action(0, QueueTarget::NextRequest, 1);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 1);
 
     // The agent loop ends right at that moment: status is already Idle when
     // the user submits.
@@ -724,7 +773,7 @@ async fn edited_next_loop_submit_after_loop_end_starts_from_queue_head() {
     let _guard = HOME_LOCK.lock();
     let mut app = app_with_queues();
     // Edit the HEAD of next_loop.
-    app.run_queue_action(0, QueueTarget::NextLoop, 0);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextLoop, 0);
 
     app.state.status = SessionStatus::Idle;
     app.prompt_view.input = "loop-one".into();
@@ -752,7 +801,7 @@ async fn edited_submit_during_hold_defers_the_chain_start() {
     let _guard = HOME_LOCK.lock();
     use std::time::{Duration, Instant};
     let mut app = app_with_queues();
-    app.run_queue_action(0, QueueTarget::NextRequest, 1);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 1);
 
     // Loop ended AND the 5s grace from opening the box is still active.
     app.state.status = SessionStatus::Idle;
@@ -763,7 +812,7 @@ async fn edited_submit_during_hold_defers_the_chain_start() {
 
     // Nothing starts while held; the message sits in its slot.
     assert_eq!(app.state.status, SessionStatus::Idle);
-    assert!(app.queue_actions_deferred_start);
+    assert!(app.state.current_pending_queues().unwrap().resume_when_idle);
     let queues = app.state.current_pending_queues().unwrap();
     assert_eq!(
         queues.next_request.iter().collect::<Vec<_>>(),
@@ -828,7 +877,7 @@ async fn deleting_in_flight_next_request_head_retracts_it_from_the_loop() {
     app.queued_input.push("request-one".into());
 
     // Delete the in-flight head.
-    app.run_queue_action(1, QueueTarget::NextRequest, 0);
+    app.run_queue_action(QueueAction::Remove, QueueTarget::NextRequest, 0);
 
     // The shared queue no longer carries it: the model will never see it.
     assert!(
@@ -871,7 +920,7 @@ async fn editing_in_flight_next_request_head_retracts_the_stale_copy() {
     app.queued_input.push("request-one".into());
 
     // Edit the in-flight head.
-    app.run_queue_action(0, QueueTarget::NextRequest, 0);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextRequest, 0);
 
     assert!(
         app.queued_input.is_empty(),
@@ -897,7 +946,7 @@ async fn editing_next_queue_head_holds_the_deferred_auto_start() {
     app.active_loop_session_id = Some("t".into());
 
     // Edit the head of the Next queue (the immediate message).
-    app.run_queue_action(0, QueueTarget::NextLoop, 0);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextLoop, 0);
     assert_eq!(app.edit_hold_queue, Some(QueueTarget::NextLoop));
     assert_eq!(app.prompt_view.input, "loop-one");
     // The message is out of the queue while being edited.
@@ -966,7 +1015,7 @@ async fn editing_next_queue_head_while_working_waits_at_loop_closure() {
     app.active_loop_session_id = Some("t".into());
 
     // Edit the head of the Next queue while a loop is still running.
-    app.run_queue_action(0, QueueTarget::NextLoop, 0);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextLoop, 0);
     assert_eq!(app.edit_hold_queue, Some(QueueTarget::NextLoop));
 
     // The loop closes cleanly (the Done handler sets Idle before the
@@ -974,7 +1023,7 @@ async fn editing_next_queue_head_while_working_waits_at_loop_closure() {
     // deferred, not fired over the user's edit.
     app.state.status = SessionStatus::Idle;
     assert!(app.handle_loop_end(true));
-    assert!(app.queue_actions_deferred_start);
+    assert!(app.state.current_pending_queues().unwrap().resume_when_idle);
     assert_eq!(app.state.status, SessionStatus::Idle);
     assert_eq!(
         app.state
@@ -1018,13 +1067,13 @@ async fn editing_a_non_head_message_never_holds_the_chain() {
     app.active_loop_session_id = Some("t".into());
 
     // Edit the SECOND next-loop message.
-    app.run_queue_action(0, QueueTarget::NextLoop, 1);
+    app.run_queue_action(QueueAction::Edit, QueueTarget::NextLoop, 1);
     assert!(app.edit_hold_queue.is_none(), "only the head may hold");
     assert_eq!(app.prompt_view.input, "loop-two");
 
     // Delete a next-request message mid-queue: also no hold (the shared
     // retraction handles correctness).
-    app.run_queue_action(1, QueueTarget::NextRequest, 1);
+    app.run_queue_action(QueueAction::Remove, QueueTarget::NextRequest, 1);
     assert!(app.edit_hold_queue.is_none());
 
     // The chain behaves normally (grace aside).
@@ -1046,7 +1095,7 @@ async fn deleting_next_queue_head_does_not_hold_the_chain() {
     app.active_loop_session_id = Some("t".into());
 
     // Delete the head of the Next queue.
-    app.run_queue_action(1, QueueTarget::NextLoop, 0);
+    app.run_queue_action(QueueAction::Remove, QueueTarget::NextLoop, 0);
     assert!(app.edit_hold_queue.is_none(), "delete never holds");
     assert_eq!(
         app.state

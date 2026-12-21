@@ -1,8 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
-    sync::OnceLock,
-    time::Duration,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
@@ -17,6 +20,12 @@ use super::{
 
 const API_URL: &str = "https://api.github.com/";
 const API_VERSION: &str = "2026-03-10";
+const GET_TIMEOUT: Duration = Duration::from_secs(30);
+const GET_RETRY_BUDGET: Duration = Duration::from_secs(45);
+const GET_RETRY_DELAYS_MS: [u64; 2] = [500, 1_000];
+// Dashboard sampling fans out into several reads. Share extra attempts across
+// the collection so a service outage cannot multiply retries by its fan-out.
+const COLLECTION_EXTRA_ATTEMPTS: usize = 4;
 static API_TRANSPORT: OnceLock<Option<Client>> = OnceLock::new();
 
 mod dashboard;
@@ -47,6 +56,7 @@ pub struct GitHubClient {
     http: Client,
     base: Url,
     authorization: Option<header::HeaderValue>,
+    extra_attempts: Option<Arc<AtomicUsize>>,
 }
 
 impl GitHubClient {
@@ -55,6 +65,11 @@ impl GitHubClient {
     pub fn new(token: Option<&str>) -> Result<Self, GitHubClientError> {
         let base = Url::parse(API_URL).expect("valid GitHub API URL");
         Self::with_transport(base, Self::live_transport()?.clone(), token)
+    }
+
+    pub(super) fn with_read_retries(mut self) -> Self {
+        self.extra_attempts = Some(Arc::new(AtomicUsize::new(0)));
+        self
     }
 
     pub(super) fn live_transport() -> Result<&'static Client, GitHubClientError> {
@@ -87,7 +102,8 @@ impl GitHubClient {
         Client::builder()
             .user_agent(concat!("morpheus/", env!("CARGO_PKG_VERSION")))
             .default_headers(headers)
-            .timeout(Duration::from_secs(30))
+            .timeout(GET_TIMEOUT)
+            .retry(reqwest::retry::never())
             .redirect(redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() < 10 && same_api(&api, attempt.url()) {
                     attempt.follow()
@@ -118,6 +134,7 @@ impl GitHubClient {
             http,
             base,
             authorization,
+            extra_attempts: None,
         })
     }
 
@@ -434,7 +451,11 @@ impl GitHubClient {
         if let Some(value) = &self.authorization {
             request = request.header(header::AUTHORIZATION, value.clone());
         }
-        let response = request.send().await?;
+        let response = if let Some(budget) = &self.extra_attempts {
+            Self::get_with_retry(request, budget).await?
+        } else {
+            request.send().await?
+        };
         if self.bound_endpoint(&url) && response.url().path() != url.path() {
             return Err(GitHubClientError::RepositoryUnverified);
         }
@@ -448,6 +469,57 @@ impl GitHubClient {
             return Err(GitHubClientError::Http(status));
         }
         Ok(response)
+    }
+
+    async fn get_with_retry(
+        request: reqwest::RequestBuilder,
+        budget: &AtomicUsize,
+    ) -> reqwest::Result<Response> {
+        let deadline = Instant::now() + GET_RETRY_BUDGET;
+        let mut delays = GET_RETRY_DELAYS_MS.into_iter();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = request
+                .try_clone()
+                .expect("GET requests have no body")
+                .timeout(GET_TIMEOUT.min(remaining))
+                .send()
+                .await;
+            let transient = match &result {
+                Ok(response) => {
+                    matches!(
+                        response.status(),
+                        StatusCode::REQUEST_TIMEOUT
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                            | StatusCode::INTERNAL_SERVER_ERROR
+                    ) && !response.headers().contains_key(header::RETRY_AFTER)
+                        && response
+                            .headers()
+                            .get("x-ratelimit-remaining")
+                            .is_none_or(|value| value != "0")
+                }
+                Err(error) => error.is_connect() || error.is_timeout(),
+            };
+            let Some(backoff) = delays.next().filter(|_| transient) else {
+                return result;
+            };
+            let mut random = [0_u8; 2];
+            let delay = if getrandom::fill(&mut random).is_ok() {
+                backoff / 2 + u64::from(u16::from_ne_bytes(random)) % (backoff / 2)
+            } else {
+                backoff
+            };
+            let delay = Duration::from_millis(delay);
+            if deadline.saturating_duration_since(Instant::now()) <= delay
+                || budget.fetch_add(1, Ordering::Relaxed) >= COLLECTION_EXTRA_ATTEMPTS
+            {
+                return result;
+            }
+            drop(result);
+            tokio::time::sleep(delay).await;
+        }
     }
 
     fn bound_endpoint(&self, url: &Url) -> bool {

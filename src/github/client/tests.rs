@@ -52,6 +52,111 @@ async fn shared_transport_keeps_authorization_on_each_client() {
     );
 }
 
+#[tokio::test]
+async fn issue_collection_retries_transient_gets_and_recovers() {
+    let failure = |status| Reply {
+        status,
+        headers: String::new(),
+        body: String::new(),
+    };
+    let (address, server) = serve(vec![
+        failure("502 Bad Gateway"),
+        failure("503 Service Unavailable"),
+        Reply::json(json!({"id": 514, "private": false})),
+    ])
+    .await;
+    let metadata = client(address)
+        .with_read_retries()
+        .repository_metadata(&repo())
+        .await
+        .unwrap();
+    assert_eq!(metadata.id, id(514));
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.header == requests[0].header)
+    );
+}
+
+#[tokio::test]
+async fn issue_collection_shares_the_retry_budget_across_reads() {
+    use crate::github::test_support::serve_with_quiet_period;
+
+    let failure = || Reply {
+        status: "502 Bad Gateway",
+        headers: String::new(),
+        body: String::new(),
+    };
+    let mut replies = Vec::new();
+    for _ in 0..COLLECTION_EXTRA_ATTEMPTS {
+        replies.push(failure());
+        replies.push(Reply::json(json!({"id": 514, "private": false})));
+    }
+    replies.push(failure());
+
+    let (address, server) = serve_with_quiet_period(replies, Duration::from_millis(600)).await;
+    let client = client(address).with_read_retries();
+    for _ in 0..COLLECTION_EXTRA_ATTEMPTS {
+        assert!(client.clone().repository_metadata(&repo()).await.is_ok());
+    }
+    assert!(matches!(
+        client.repository_metadata(&repo()).await,
+        Err(GitHubClientError::Http(StatusCode::BAD_GATEWAY))
+    ));
+    assert_eq!(
+        server.await.unwrap().len(),
+        2 * COLLECTION_EXTRA_ATTEMPTS + 1
+    );
+}
+
+#[tokio::test]
+async fn issue_collection_stops_retrying_and_respects_auth_and_rate_limits() {
+    use crate::github::test_support::serve_with_quiet_period;
+
+    let quiet_period = Duration::from_millis(600);
+    for (status, headers, attempts, expected) in [
+        ("502 Bad Gateway", "", 3, StatusCode::BAD_GATEWAY),
+        ("401 Unauthorized", "", 1, StatusCode::UNAUTHORIZED),
+        (
+            "503 Service Unavailable",
+            "Retry-After: 60\r\n",
+            1,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            1,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+    ] {
+        let replies = (0..attempts)
+            .map(|_| Reply {
+                status,
+                headers: headers.into(),
+                body: String::new(),
+            })
+            .collect();
+        let (address, server) = serve_with_quiet_period(replies, quiet_period).await;
+        let error = client(address)
+            .with_read_retries()
+            .repository_metadata(&repo())
+            .await
+            .unwrap_err();
+        assert!(
+            match error {
+                GitHubClientError::RateLimited => expected == StatusCode::TOO_MANY_REQUESTS,
+                GitHubClientError::Http(actual) => actual == expected,
+                _ => false,
+            },
+            "{error}"
+        );
+        assert_eq!(server.await.unwrap().len(), attempts);
+    }
+}
+
 fn human() -> Value {
     json!({"login": "contributor-renamed", "id": 42, "type": "User"})
 }

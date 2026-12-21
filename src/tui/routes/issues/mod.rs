@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use morpheus::github::dashboard::{Metric, RowAction};
+use morpheus::github::issues::VerifiedReport;
 pub use morpheus::github::issues::{GITHUB_TOKEN_KEY, ReportHandoff};
 use morpheus::github::{
     GitHubObserver, GitHubReport, ReportAssessment,
@@ -31,7 +32,7 @@ struct Job {
     initial: Option<oneshot::Receiver<InitialIssues>>,
     result: oneshot::Receiver<Result<Loaded, Problem>>,
     task: JoinHandle<()>,
-    spinner: Option<SpinnerState>,
+    spinner: SpinnerState,
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +67,8 @@ pub enum Action {
     OpenGitHub(usize),
     SendToAgent(usize),
     ApproveReport,
+    OpenIssueSettings,
+    ScrollDashboard(i16),
     CopySourceIdentities,
     Prepare,
     SaveRule,
@@ -84,6 +87,8 @@ pub struct IssuesView {
     error: Option<Problem>,
     feedback: Option<String>,
     panel_start: usize,
+    configuration_scroll: u16,
+    configuration_scroll_limit: u16,
     row_offsets: [usize; Metric::ALL.len()],
     overlay: Option<Overlay>,
     detail_box: DetailBox,
@@ -97,6 +102,8 @@ pub struct IssuesView {
     panel_window: (usize, usize),
     draft: Option<String>,
     editor: Option<Box<PromptView>>,
+    destination: String,
+    review_destination: Option<String>,
 }
 
 struct Overlay {
@@ -120,20 +127,22 @@ enum DetailPage {
     Review(ReviewPage),
 }
 
-struct ReviewJob {
-    result: oneshot::Receiver<Result<CheckedReport, Problem>>,
+struct ReviewJob<T, E> {
+    result: oneshot::Receiver<Result<T, E>>,
     task: JoinHandle<()>,
     spinner: SpinnerState,
 }
 
-impl Drop for ReviewJob {
+impl<T, E> Drop for ReviewJob<T, E> {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
 enum ReviewPage {
-    Checking(ReviewJob),
+    Checking(ReviewJob<CheckedReport, Problem>),
+    Sending(ReviewJob<VerifiedReport, String>),
+    DeliveryFailed(String),
     Checked(Box<CheckedReport>),
     Failed(Problem),
 }
@@ -141,7 +150,7 @@ enum ReviewPage {
 impl IssuesView {
     #[cfg(debug_assertions)]
     pub fn enable_mock(&mut self) -> std::io::Result<()> {
-        self.close();
+        self.invalidate();
         self.mock_workspace = Some(
             tempfile::Builder::new()
                 .prefix("morpheus-issues-mock-")
@@ -152,10 +161,13 @@ impl IssuesView {
 
     fn source_links_enabled(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.mock_workspace.is_some() {
-            return false;
+        {
+            self.mock_workspace.is_none()
         }
-        true
+        #[cfg(not(debug_assertions))]
+        {
+            true
+        }
     }
 
     pub fn refresh(
@@ -166,12 +178,7 @@ impl IssuesView {
         trigger: RefreshTrigger,
     ) {
         let target = RefreshTarget { cwd, repository };
-        if let Some(job) = &mut self.job
-            && job.target == target
-        {
-            if matches!(trigger, RefreshTrigger::Requested) {
-                job.spinner.get_or_insert_with(SpinnerState::new);
-            }
+        if self.job.as_ref().is_some_and(|job| job.target == target) {
             return;
         }
         if self
@@ -183,6 +190,18 @@ impl IssuesView {
             self.loaded_target = None;
             self.panel_start = 0;
             self.row_offsets.fill(0);
+        }
+        if matches!(trigger, RefreshTrigger::Background) {
+            if self.loaded.as_ref().is_some_and(|data| data.private) {
+                self.loaded = None;
+                self.loaded_target = None;
+            }
+            if self.loaded_target.as_ref() == Some(&target)
+                && self.error.is_none()
+                && self.loaded.as_ref().is_some_and(Loaded::is_fresh_public)
+            {
+                return;
+            }
         }
         let _ = self.job.take();
         let (tx, result) = oneshot::channel();
@@ -210,7 +229,7 @@ impl IssuesView {
             initial: Some(initial),
             result,
             task,
-            spinner: matches!(trigger, RefreshTrigger::Requested).then(SpinnerState::new),
+            spinner: SpinnerState::new(),
         });
     }
 
@@ -243,39 +262,38 @@ impl IssuesView {
                 }
             }
         }
+        if let Some(Overlay {
+            page: DetailPage::Review(ReviewPage::Sending(job)),
+            ..
+        }) = &mut self.overlay
+        {
+            for _ in 0..animation_ticks {
+                job.spinner.advance();
+            }
+        }
         let Some(job) = self.job.as_mut() else { return };
-        let mut catalog_changed = false;
+        let mut sample_invalidated = false;
         if let Some(initial) = job.initial.as_mut() {
             match initial.try_recv() {
                 Ok(initial) => {
-                    if let Some(loaded) = &mut self.loaded {
-                        catalog_changed = loaded.update_practice_catalog(initial.catalog);
-                    } else if let Some(loaded) = initial.cached {
-                        self.loaded = Some(loaded);
-                        self.loaded_target = Some(job.target.clone());
-                    }
+                    sample_invalidated = initial.apply(&mut self.loaded);
+                    self.loaded_target = self.loaded.as_ref().map(|_| job.target.clone());
                     job.initial = None;
                 }
                 Err(TryRecvError::Closed) => job.initial = None,
                 Err(TryRecvError::Empty) => {}
             }
         }
-        if catalog_changed {
-            self.row_offsets[Metric::Practices as usize] = 0;
-            if self.overlay.as_ref().is_some_and(|overlay| {
-                overlay.panel == Metric::Practices as usize && overlay.row.is_some()
-            }) {
-                self.dismiss_overlay();
-            }
+        if sample_invalidated {
+            self.row_offsets.fill(0);
+            self.dismiss_overlay();
         }
         let Some(job) = self.job.as_mut() else { return };
         let result = match job.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => {
-                if let Some(spinner) = &mut job.spinner {
-                    for _ in 0..animation_ticks {
-                        spinner.advance();
-                    }
+                for _ in 0..animation_ticks {
+                    job.spinner.advance();
                 }
                 return;
             }
@@ -290,7 +308,7 @@ impl IssuesView {
                 loaded.reuse_history(self.loaded.as_mut());
                 self.loaded = Some(loaded);
                 self.loaded_target = Some(target);
-                self.panel_start = 0;
+                // Offsets and report indices refer to the preceding sample.
                 self.row_offsets.fill(0);
                 if self.overlay.as_ref().is_some_and(|overlay| {
                     overlay.row.is_some()
@@ -302,8 +320,13 @@ impl IssuesView {
                 self.focus = None;
             }
             Err(error) => {
-                if error.hide_private && self.loaded.as_ref().is_some_and(|data| data.private) {
+                if self
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|data| !error.retains_snapshot(data))
+                {
                     self.loaded = None;
+                    self.loaded_target = None;
                     self.dismiss_overlay();
                     self.focus = None;
                 }
@@ -315,7 +338,9 @@ impl IssuesView {
     pub fn is_checking_report(&self) -> bool {
         matches!(
             self.overlay.as_ref().map(|overlay| &overlay.page),
-            Some(DetailPage::Review(ReviewPage::Checking(_)))
+            Some(DetailPage::Review(
+                ReviewPage::Checking(_) | ReviewPage::Sending(_)
+            ))
         )
     }
 
@@ -337,7 +362,7 @@ impl IssuesView {
         index: usize,
         cwd: PathBuf,
         settings: &morpheus::setup::GitHubSettings,
-        observer: GitHubObserver,
+        observer: Option<GitHubObserver>,
         handle: &Handle,
     ) -> bool {
         let target = RefreshTarget {
@@ -375,8 +400,8 @@ impl IssuesView {
         let (tx, result) = oneshot::channel();
         let task = handle.spawn(async move {
             let checked = match report {
-                Some(report) => source.review_draft(&observer, report, draft).await,
-                None => source.review(&observer).await,
+                Some(report) => source.review_draft(observer.as_ref(), report, draft).await,
+                None => source.review(observer.as_ref()).await,
             };
             let _ = tx.send(checked);
         });
@@ -390,8 +415,47 @@ impl IssuesView {
 
     fn can_send_report(&self) -> bool {
         self.job.is_none()
+            && self.error.is_none()
             && self.source_links_enabled()
             && self.loaded.as_ref().is_some_and(Loaded::can_send_report)
+    }
+
+    pub fn set_destination(&mut self, destination: String) {
+        self.destination = destination;
+        self.review_destination = None;
+    }
+
+    pub fn set_review_destination(&mut self, label: String) {
+        self.review_destination = Some(label);
+    }
+
+    pub fn fail_delivery(&mut self, message: String) {
+        self.set_page(DetailPage::Review(ReviewPage::DeliveryFailed(message)));
+    }
+
+    pub fn verify_delivery(&mut self, report: ReportHandoff, cwd: PathBuf, handle: &Handle) {
+        let (tx, result) = oneshot::channel();
+        let task = handle.spawn(async move {
+            let _ = tx.send(report.verify_for(&cwd).await);
+        });
+        self.set_page(DetailPage::Review(ReviewPage::Sending(ReviewJob {
+            result,
+            task,
+            spinner: SpinnerState::new(),
+        })));
+    }
+
+    pub fn poll_delivery(&mut self) -> Option<Result<VerifiedReport, String>> {
+        let DetailPage::Review(ReviewPage::Sending(job)) = &mut self.overlay.as_mut()?.page else {
+            return None;
+        };
+        match job.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some(Err("Report verification interrupted. Try again.".into()))
+            }
+        }
     }
 
     pub fn take_delegation(&mut self, human_approved: bool) -> Option<ReportHandoff> {
@@ -413,6 +477,21 @@ impl IssuesView {
     }
 
     pub fn close(&mut self) {
+        self.dismiss_overlay();
+        self.pointer = None;
+        self.pressed = None;
+        self.dismissed_on_press = false;
+        self.hits.clear();
+        self.panel_rects.clear();
+        self.feedback = None;
+        self.configuration_scroll = 0;
+        if self.loaded.as_ref().is_some_and(|data| data.private) {
+            self.loaded = None;
+            self.loaded_target = None;
+        }
+    }
+
+    pub fn invalidate(&mut self) {
         *self = Self {
             #[cfg(debug_assertions)]
             mock_workspace: self.mock_workspace.take(),
@@ -509,6 +588,13 @@ impl IssuesView {
                     5
                 } else {
                     -5
+                }))
+            }
+            KeyCode::PageDown | KeyCode::PageUp => {
+                Some(Action::ScrollDashboard(if key.code == KeyCode::PageDown {
+                    i16::MAX
+                } else {
+                    i16::MIN
                 }))
             }
             KeyCode::Tab
@@ -640,6 +726,9 @@ impl IssuesView {
                 if self.overlay.is_some() {
                     return Some(Action::ScrollDetails(if down { 3 } else { -3 }));
                 }
+                if self.configuration_scroll != 0 {
+                    return Some(Action::ScrollDashboard(if down { 3 } else { -3 }));
+                }
                 if let Some((_, panel, page_size)) = self
                     .panel_rects
                     .iter()
@@ -658,15 +747,14 @@ impl IssuesView {
                     }
                 }
                 let (step, total_visible) = self.panel_window;
-                if total_visible < Metric::ALL.len() {
-                    let start = if down {
-                        self.panel_start + step
-                    } else {
-                        self.panel_start.saturating_sub(step)
-                    };
-                    return Some(Action::PanelWindow(start));
+                if down && total_visible > 0 && self.panel_start + total_visible < Metric::ALL.len()
+                {
+                    return Some(Action::PanelWindow(self.panel_start + step));
                 }
-                None
+                if !down && self.panel_start > 0 {
+                    return Some(Action::PanelWindow(self.panel_start.saturating_sub(step)));
+                }
+                down.then_some(Action::ScrollDashboard(3))
             }
             _ => None,
         }
@@ -674,6 +762,12 @@ impl IssuesView {
 
     pub fn activate(&mut self, action: Action) {
         match action {
+            Action::ScrollDashboard(delta) => {
+                self.configuration_scroll = self
+                    .configuration_scroll
+                    .saturating_add_signed(delta)
+                    .min(self.configuration_scroll_limit);
+            }
             Action::PanelWindow(start) => {
                 self.panel_start = start.min(Metric::ALL.len() - self.panel_window.1)
             }
@@ -843,7 +937,11 @@ impl IssuesView {
                     self.detail_box.cancel_selection();
                 }
             }
-            Action::Refresh | Action::Back | Action::SendToAgent(_) | Action::ApproveReport => {}
+            Action::Refresh
+            | Action::Back
+            | Action::SendToAgent(_)
+            | Action::ApproveReport
+            | Action::OpenIssueSettings => {}
         }
     }
 

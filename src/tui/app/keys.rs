@@ -312,6 +312,7 @@ impl App {
             // raising the shared stop signal for it would stop a dead loop.
             if key.code == KeyCode::Esc
                 && self.state.status == crate::types::SessionStatus::Working
+                && !self.primary_turn_is_offscreen()
                 && !self.modal_box_open()
                 // Only the Session screen owns the "Esc interrupts the
                 // running agent" gesture. Overlay routers (settings, tools,
@@ -959,13 +960,13 @@ impl App {
                     _ if self.native_history.source.is_some()
                         && matches!(self.left_panel, Mode::History) => {}
                     KeyCode::Up => {
-                        if self.state.status == crate::types::SessionStatus::Idle {
+                        if self.session_navigation_status() == crate::types::SessionStatus::Idle {
                             self.sidebar.select_prev(self.state.session_summaries.len());
                         }
                         return Ok(false);
                     }
                     KeyCode::Down => {
-                        if self.state.status == crate::types::SessionStatus::Idle {
+                        if self.session_navigation_status() == crate::types::SessionStatus::Idle {
                             self.sidebar.select_next(self.state.session_summaries.len());
                         }
                         return Ok(false);
@@ -996,7 +997,8 @@ impl App {
                         .handle_key(key.code, &self.state.session_summaries)
                     {
                         SessionsAction::SwitchTo(session_id) => {
-                            if self.state.status != crate::types::SessionStatus::Idle {
+                            if self.session_navigation_status() != crate::types::SessionStatus::Idle
+                            {
                                 use crate::ui::toast::{ToastOptions, ToastVariant};
                                 self.toast_state.show(ToastOptions {
                                     title: Some("Switch session".into()),
@@ -1154,6 +1156,9 @@ impl App {
                             }
                             Some(crate::routes::settings::SettingsAction::OpenGitHubAccount) => {
                                 self.open_github_account();
+                            }
+                            Some(crate::routes::settings::SettingsAction::OpenIssuesSetting(setting)) => {
+                                self.open_issues_setting(setting);
                             }
                             Some(crate::routes::settings::SettingsAction::ToggleGitHubApproval) => {
                                 self.toggle_github_approval();
@@ -1316,6 +1321,12 @@ impl App {
                             FocusTarget::PromptCorrectorFallbacks => {
                                 self.router_view.select_prev_prompt_corrector_fallback();
                             }
+                            FocusTarget::IssueHarnesses => {
+                                self.router_view.select_prev_issue_harness();
+                            }
+                            FocusTarget::IssueFallbacks => {
+                                self.router_view.select_prev_issue_fallback();
+                            }
                         }
                         return Ok(false);
                     }
@@ -1332,6 +1343,12 @@ impl App {
                             }
                             FocusTarget::PromptCorrectorFallbacks => {
                                 self.router_view.select_next_prompt_corrector_fallback();
+                            }
+                            FocusTarget::IssueHarnesses => {
+                                self.router_view.select_next_issue_harness();
+                            }
+                            FocusTarget::IssueFallbacks => {
+                                self.router_view.select_next_issue_fallback();
                             }
                         }
                         return Ok(false);
@@ -1364,8 +1381,17 @@ impl App {
                                     );
                                 }
                             }
+                            FocusTarget::IssueHarnesses => {
+                                if self.router_view.add_selected_issue_to_fallback() {
+                                    fallback::save_issue_fallbacks(
+                                        &mut self.setup,
+                                        &self.router_view.issue_fallbacks,
+                                    );
+                                }
+                            }
                             FocusTarget::Fallbacks => {}
                             FocusTarget::PromptCorrectorFallbacks => {}
+                            FocusTarget::IssueFallbacks => {}
                         }
                         return Ok(false);
                     }
@@ -1395,7 +1421,21 @@ impl App {
                             && !self.router_view.prompt_model_search_bar.is_empty()
                         {
                             self.router_view.pop_prompt_model_filter_char();
-                        } else if let Some(selected) = self.router_view.selected_model(&all_models)
+                        } else if self.router_view.focus == FocusTarget::IssueHarnesses
+                            && !self.router_view.issue_search_bar.is_empty()
+                        {
+                            self.router_view.pop_issue_filter_char();
+                        } else if self.router_view.focus == FocusTarget::IssueFallbacks {
+                            if self.router_view.remove_selected_issue_fallback() {
+                                fallback::save_issue_fallbacks(
+                                    &mut self.setup,
+                                    &self.router_view.issue_fallbacks,
+                                );
+                            }
+                        } else if matches!(
+                            self.router_view.focus,
+                            FocusTarget::Models | FocusTarget::Fallbacks
+                        ) && let Some(selected) = self.router_view.selected_model(&all_models)
                         {
                             let idx = self.router_view.fallbacks.iter().position(|f| {
                                 f.provider == selected.provider && f.model == selected.model
@@ -1446,6 +1486,13 @@ impl App {
                         }
                         FocusTarget::PromptCorrectorModels => {
                             self.router_view.push_prompt_model_filter_char(ch);
+                        }
+                        FocusTarget::IssueHarnesses => {
+                            if ch.is_ascii_digit() {
+                                self.router_view.handle_number_input(ch);
+                            } else {
+                                self.router_view.push_issue_filter_char(ch);
+                            }
                         }
                         _ => {}
                     },
@@ -1967,6 +2014,7 @@ impl App {
                         return Ok(false);
                     } else if matches!(self.mode(), AppMode::Session)
                         && self.state.status == crate::types::SessionStatus::Working
+                        && !self.primary_turn_is_offscreen()
                     {
                         // ONLY `Working` - same contract as the Cancel arm
                         // below: `Retry` is a terminal state (the harness
@@ -2025,6 +2073,7 @@ impl App {
                         return Ok(false);
                     } else if matches!(self.mode(), AppMode::Session)
                         && self.state.status == crate::types::SessionStatus::Working
+                        && !self.primary_turn_is_offscreen()
                     {
                         // ONLY `Working`: a live loop owns Esc here.
                         // `SessionStatus::Retry` is deliberately excluded -
@@ -2048,7 +2097,6 @@ impl App {
                         }
                         self.queued_input.clear();
                         self.next_request_in_flight = false;
-                        self.queue_actions_deferred_start = false;
                         self.edit_requeue_hint = None;
                         self.edit_hold_queue = None;
                         self.hovered_queue_row = None;
@@ -2070,7 +2118,13 @@ impl App {
                         // would strand the user.
                         self.pending_delete = None;
                         self.dialog.show(DialogType::Confirm {
-                            message: "Quit morpheus?".into(),
+                            message: if self.state.status == crate::types::SessionStatus::Working
+                                && self.primary_turn_is_offscreen()
+                            {
+                                "A background session is running. Quit Morpheus?".into()
+                            } else {
+                                "Quit morpheus?".into()
+                            },
                         });
                         if let Some(d) = self.dialog.current_mut() {
                             d.selected = 1;

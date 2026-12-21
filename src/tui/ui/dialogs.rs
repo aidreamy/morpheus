@@ -472,17 +472,37 @@ fn confirm_options_y(dialog_y: u16, dialog_h: u16) -> u16 {
 /// hit-test always walks the frame the renderer painted.
 pub(crate) fn agent_config_dialog_w(
     title: &str,
+    subtitle: Option<&str>,
     options: &[(String, String)],
     area_width: u16,
 ) -> u16 {
     let longest = options
         .iter()
         .map(|(_, name)| name.chars().count() as u16)
-        .chain(std::iter::once(title.chars().count() as u16))
+        .map(|width| width.saturating_add(6))
+        .chain(std::iter::once(
+            (title.chars().count() as u16).saturating_add(12),
+        ))
+        .chain(subtitle.map(|text| (text.chars().count() as u16).saturating_add(8)))
         .max()
         .unwrap_or(0);
-    let needed = longest + 6;
-    28u16.max(needed).min(area_width.saturating_sub(4)).max(16)
+    28u16.max(longest).min(area_width.saturating_sub(4)).max(16)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueueAction {
+    Edit,
+    Remove,
+    Copy,
+}
+
+pub(crate) fn queue_action_options() -> &'static [(QueueAction, &'static str, &'static str)] {
+    use QueueAction::{Copy, Edit, Remove};
+    &[
+        (Edit, "Edit", "Load the message into the prompt"),
+        (Remove, "Delete", "Remove it from the queue"),
+        (Copy, "Copy", "Copy message text to clipboard"),
+    ]
 }
 
 /// Phases of the [`DialogType::DeviceLogin`] sign-in, mirroring the
@@ -588,6 +608,7 @@ pub enum DialogType {
     /// render the exact shape of the morpheus reasoning picker).
     AgentConfigList {
         title: String,
+        subtitle: Option<String>,
         options: Vec<(String, String)>,
         current: String,
         search: bool,
@@ -916,6 +937,7 @@ impl std::fmt::Debug for DialogType {
                 current,
                 search,
                 filter,
+                ..
             } => f
                 .debug_struct("AgentConfigList")
                 .field("title", title)
@@ -1142,6 +1164,7 @@ impl std::fmt::Debug for DialogType {
                 queue,
                 index,
                 preview,
+                ..
             } => f
                 .debug_struct("QueueActions")
                 .field("queue", queue)
@@ -1538,7 +1561,7 @@ impl DialogState {
                 let dialog_w = max_w.max(28).min(area.width.saturating_sub(2));
                 let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
 
-                let max_visible = 3usize;
+                let max_visible = queue_action_options().len();
                 let dialog_h = (max_visible + 5) as u16;
                 let dialog_y = area
                     .y
@@ -1699,6 +1722,7 @@ impl DialogState {
             }
             DialogType::AgentConfigList {
                 title,
+                subtitle,
                 options,
                 search,
                 filter,
@@ -1714,7 +1738,7 @@ impl DialogState {
                 // dismiss; on a row → select it (release then confirms -
                 // one click applies, like the model list).
                 let rows = filter_matches(options, &filter.filter);
-                let max_w = agent_config_dialog_w(title, options, area.width);
+                let max_w = agent_config_dialog_w(title, subtitle.as_deref(), options, area.width);
                 let layout = filter.layout(
                     filter.clamped(rows.len()),
                     rows.len(),
@@ -1722,7 +1746,7 @@ impl DialogState {
                     max_w,
                     max_w,
                     area,
-                    false,
+                    subtitle.is_some(),
                     *search,
                 );
                 match filter.mouse_hit(&layout, x, y_click) {
@@ -3411,12 +3435,13 @@ impl DialogState {
                 }
             }
             DialogType::QueueActions { preview, .. } => {
-                let selection = instance.selected.min(2);
+                let options = queue_action_options();
+                let selection = instance.selected.min(options.len() - 1);
                 let max_w = 64u16.min(area.width.saturating_sub(4));
                 let dialog_w = max_w.max(28).min(area.width.saturating_sub(2));
                 let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
 
-                let items = 3usize;
+                let items = options.len();
                 // +1 line of content padding at the top, matching the blank
                 // line already left below the last option.
                 let dialog_h = (items + 5) as u16;
@@ -3475,13 +3500,7 @@ impl DialogState {
                 let list_pad = 1;
                 let list_x = dialog_x + list_pad;
                 let list_w = dialog_w.saturating_sub(list_pad * 2);
-                let options = [
-                    ("Edit", "Load the message into the prompt"),
-                    ("Delete", "Remove it from the queue"),
-                    ("Copy", "Copy message text to clipboard"),
-                ];
-
-                for (idx, (name, desc)) in options.iter().enumerate() {
+                for (idx, (_, name, desc)) in options.iter().enumerate() {
                     let y = list_top + idx as u16;
                     let is_selected = idx == selection;
 
@@ -3978,6 +3997,7 @@ impl DialogState {
             }
             DialogType::AgentConfigList {
                 title,
+                subtitle,
                 options,
                 current,
                 search,
@@ -3993,7 +4013,7 @@ impl DialogState {
                 // on the active value.
                 let rows = filter_matches(options, &filter.filter);
                 let selection = filter.clamped(rows.len());
-                let max_w = agent_config_dialog_w(title, options, area.width);
+                let max_w = agent_config_dialog_w(title, subtitle.as_deref(), options, area.width);
                 let layout = filter.layout(
                     selection,
                     rows.len(),
@@ -4001,10 +4021,18 @@ impl DialogState {
                     max_w,
                     max_w,
                     area,
-                    false,
+                    subtitle.is_some(),
                     *search,
                 );
-                list_dialog::render_chrome(buf, &layout, theme, now, filter, title, None);
+                list_dialog::render_chrome(
+                    buf,
+                    &layout,
+                    theme,
+                    now,
+                    filter,
+                    title,
+                    subtitle.as_deref(),
+                );
                 if rows.is_empty() {
                     // Same inset as the model/theme boxes: one padding cell
                     // in from the box edge, not the header's four.
@@ -5030,6 +5058,64 @@ mod hook_panel_tests {
             form_panel_hit_field(area, demand, &values, dialog_x + 1, dialog_y + 1),
             None
         );
+    }
+
+    #[test]
+    fn issue_destination_picker_separates_title_and_close_and_clicks_the_painted_row() {
+        use morpheus::github::issues::routing::{Routing, Setting};
+
+        let options: Vec<_> = Setting::Destination
+            .choices(&Routing::default())
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| (index.to_string(), choice.label()))
+            .collect();
+        let title = Setting::Destination.title();
+        let subtitle = "Reports create a new session or pane.";
+        let area = Rect::new(0, 0, 40, 14);
+        let width = agent_config_dialog_w(title, Some(subtitle), &options, area.width);
+        let filter = FilterState::new();
+        let layout = filter.layout(0, options.len(), 10, width, width, area, true, false);
+        let mut state = DialogState::new();
+        state.show(DialogType::AgentConfigList {
+            title: title.into(),
+            subtitle: Some(subtitle.into()),
+            current: "0".into(),
+            options,
+            search: false,
+            filter,
+        });
+        let theme = ThemeRegistry::new().default_theme().clone();
+        let mut buffer = Buffer::empty(area);
+        state.render(&mut buffer, area, &theme, SystemTime::now());
+        let row = |y| {
+            (0..area.width)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>()
+        };
+        let header = row(layout.y);
+        assert!(header.contains(title));
+        assert!(header.contains(" esc"));
+        assert!(row(layout.row_y(0)).contains("New background session"));
+        assert!(row(layout.row_y(1)).contains("New visible session"));
+        assert!(row(layout.row_y(2)).contains("New agent pane in this chat"));
+        assert!(row(layout.row_y(3)).contains("External agent in background"));
+
+        let mouse = MouseEvent::new(
+            MouseEventType::Up,
+            MouseButton::Left,
+            layout.x + 3,
+            layout.row_y(2),
+            MouseModifiers::none(),
+        );
+        assert_eq!(
+            state.handle_mouse(&mouse, area, &theme),
+            DialogAction::Confirmed
+        );
+        assert!(matches!(
+            state.current().map(|instance| &instance.dialog_type),
+            Some(DialogType::AgentConfigList { filter, .. }) if filter.selected == 2
+        ));
     }
 
     #[test]

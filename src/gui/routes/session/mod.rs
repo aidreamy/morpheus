@@ -55,7 +55,7 @@ use self::agent_loop::{Turn, TurnInput};
 use self::commands::Compaction;
 use self::queue::QueueOwner;
 pub(crate) use coworkers::ConfidenceTarget;
-pub(crate) use github::GitHubTurnTarget;
+pub(crate) use github::{GitHubDispatch, GitHubTurnTarget};
 pub(crate) use right_panel::View as PanelView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +87,20 @@ impl EventEmitter<NativeBindingChanged> for Chat {}
 
 pub(crate) struct AttentionChanged;
 impl EventEmitter<AttentionChanged> for Chat {}
+
+pub(super) fn issue_flag(theme: &theme::Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(4.))
+        .rounded(px(3.))
+        .bg(theme.issue_flag)
+        .text_color(theme::contrast_text(theme.issue_flag))
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::BOLD)
+        .child("I")
+}
 
 /// A transient notification the active chat wants the desktop to show.
 #[derive(Clone, Debug)]
@@ -168,6 +182,8 @@ pub(crate) struct Chat {
     coworkers: morpheus::harness::agent_coworkers::CoworkerRegistry,
     _coworker_watch: Option<gpui::Task<()>>,
     is_agent_pane: bool,
+    /// Whether an Issues report created this chat or pane.
+    issue_origin: bool,
     /// The chat's workspace directory, from which panes start. A pane's own
     /// `/cwd` override is applied on top of it, never written back here.
     workspace_cwd: std::path::PathBuf,
@@ -180,6 +196,9 @@ pub(crate) struct Chat {
     external_primary_snapshot_loading: Option<agent_loop::PrimarySnapshotKey>,
     queue: queue::Queue,
     compaction: Option<Compaction>,
+    /// Session id of a background Issues turn; its output is appended to the
+    /// matching log file when the turn ends.
+    background_issue_log: Option<String>,
     next_approval: u64,
     pane_attention: HashMap<gpui::EntityId, Attention>,
     permission_focus: FocusHandle,
@@ -351,12 +370,14 @@ impl Chat {
             coworkers,
             _coworker_watch: coworker_watch,
             is_agent_pane,
+            issue_origin: false,
             turn: None,
             external_primary: None,
             external_primary_snapshot: None,
             external_primary_snapshot_loading: None,
             queue: queue::Queue::default(),
             compaction: None,
+            background_issue_log: None,
             next_approval: 0,
             pane_attention: HashMap::new(),
             permission_focus: cx.focus_handle().tab_stop(true),
@@ -1585,6 +1606,7 @@ impl Render for Chat {
                         .id("primary-harness-logo"),
                 )
             }))
+            .when(self.issue_origin, |header| header.child(issue_flag(&theme)))
             .children(managing.then_some("Manager"))
             .children(usage.map(|(tokens, limit)| {
                 div()
@@ -1594,7 +1616,10 @@ impl Render for Chat {
         let column = div().flex().flex_col().flex_1().min_w_0().min_h_0();
         let column = if self.agents.chat.is_empty() {
             column
-                .children((brand.is_some() || managing || usage.is_some()).then_some(header))
+                .children(
+                    (brand.is_some() || managing || usage.is_some() || self.issue_origin)
+                        .then_some(header),
+                )
                 .child(transcript)
                 .child(composer_frame(compact, |footer| {
                     feedback(footer).children((!attached).then_some(prompt))

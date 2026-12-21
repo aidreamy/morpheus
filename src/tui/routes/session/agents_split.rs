@@ -45,7 +45,7 @@ use crate::routes::session::right_panel::types::{
     subagent_diff_block, subagent_diff_content_key, subagent_diff_rows,
 };
 use crate::speech::{SpeechButton, SpeechState, VoiceTarget};
-use crate::theme::{Theme, blend, contrast_fg, luminance, rgba_color};
+use crate::theme::{Theme, blend, contrast_fg, contrasting_ink, luminance, rgba_color};
 use crate::util::text_region::{TextRegion, extract_text_in_region, text_from_cell_row};
 use morpheus::harness::Mode;
 
@@ -139,6 +139,8 @@ pub struct PanePermissionRequest {
 pub struct AgentPane {
     /// Agent CLI name (`"claude"`, `"kilo"`, …). The Morpheus pane is `"morpheus"`.
     pub agent: String,
+    /// Whether an Issues report created this pane.
+    pub issue_origin: bool,
     /// Stable identity of THIS pane object, stamped by [`AgentPane::new`]
     /// and carried unchanged by every pane-set rebuild that keeps the pane
     /// (`AgentsSplitState::reconciled_from`). Every pane event is stamped
@@ -426,6 +428,7 @@ impl AgentPane {
     pub fn new(agent: String) -> Self {
         Self {
             agent,
+            issue_origin: false,
             id: next_pane_id(),
             instance_id: None,
             activity: SubagentActivity::default(),
@@ -498,6 +501,7 @@ impl AgentPane {
     #[must_use]
     pub fn from_ref(pane_ref: &crate::types::AgentPaneRef) -> Self {
         let mut pane = Self::new(pane_ref.agent().to_string());
+        pane.issue_origin = pane_ref.issue_origin();
         pane.session_id = pane_ref.session_id().map(str::to_string);
         pane.instance_id = pane_ref.instance_id().map(str::to_owned);
         pane.worktree = pane_ref.worktree().cloned();
@@ -527,6 +531,7 @@ impl AgentPane {
                 session_id: self.session_id.clone(),
                 worktree: self.worktree.clone(),
                 mode: self.harness_mode,
+                issue_origin: self.issue_origin,
             }
         } else if let Some(mode) = self.harness_mode {
             crate::types::AgentPaneRef::WithMode {
@@ -535,6 +540,7 @@ impl AgentPane {
                 worktree: self.worktree.clone(),
                 mode,
                 instance_id: self.instance_id.clone(),
+                issue_origin: self.issue_origin,
             }
         } else {
             match &self.session_id {
@@ -1499,12 +1505,15 @@ impl AgentsSplitState {
             morpheus::commands::Command::Manager.into(),
         ];
         let options = pane.config_options.as_deref().unwrap_or_default();
-        entries.extend(super::agent_command_map::synthesized_group_commands(options));
+        entries.extend(super::agent_command_map::synthesized_group_commands(
+            options,
+        ));
         let commands = pane.commands.as_deref().unwrap_or_default();
         let mut local_names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
         // `/harness` is a primary-chat control and never belongs to a pane.
         local_names.push("harness".to_string());
-        let extras = super::agent_command_map::external_extras(commands, agent, options, &local_names);
+        let extras =
+            super::agent_command_map::external_extras(commands, agent, options, &local_names);
         entries.extend(
             extras
                 .into_iter()
@@ -2360,6 +2369,15 @@ fn render_pane(
     // Padded square: one space on each side of the letter, all three cells
     // painted with the mode color so the glyph reads as a small chip.
     let badge_y = rect.bottom().saturating_sub(1);
+    if pane.issue_origin && rect.width >= 8 {
+        draw_issue_flag(
+            buf,
+            rect.right().saturating_sub(8),
+            badge_y,
+            rect.right(),
+            theme,
+        );
+    }
     let badge_start = rect.right().saturating_sub(4);
     for (i, ch) in [' ', letter, ' '].iter().enumerate() {
         let Ok(i) = u16::try_from(i) else { break };
@@ -3181,6 +3199,27 @@ fn draw_activity_line(
 /// the scratch buffer always matches the clipped blit.
 fn h_from(text: &str, wrap_w: u16) -> u16 {
     morpheus_tui::core::renderables::markdown::estimate_height(text, wrap_w).max(1)
+}
+
+/// Paint the padded `I` chip marking a pane or chat created by an Issues
+/// report. Match the mode chips' filled style with the theme's Issues color.
+pub(crate) fn draw_issue_flag(buf: &mut Buffer, x: u16, y: u16, max_x: u16, theme: &Theme) {
+    let bg = theme.issue_flag;
+    let style = Style::default()
+        .fg(rgba_color(contrasting_ink(bg)))
+        .bg(rgba_color(bg))
+        .add_modifier(Modifier::BOLD);
+    for (i, ch) in [' ', 'I', ' '].iter().enumerate() {
+        let Ok(i) = u16::try_from(i) else { break };
+        let Some(cx) = x.checked_add(i) else { break };
+        if cx >= max_x {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((cx, y)) {
+            cell.set_char(*ch);
+            cell.set_style(style);
+        }
+    }
 }
 
 /// The pane header's agent name: bold, painted with the agent's OWN logo
@@ -5722,6 +5761,61 @@ mod tests {
             "only the mode badge remains on the reserved row: {last_row:?}"
         );
     }
+
+    #[test]
+    fn render_pane_marks_issue_origin_with_a_colored_i_chip_next_to_the_mode_badge() {
+        let theme = test_theme();
+        let mut state = AgentsSplitState::new(vec!["claude".into()]);
+        state.panes[0].issue_origin = true;
+        let area = Rect::new(0, 0, 40, 12);
+        let mut buf = Buffer::empty(area);
+        render(
+            &mut buf,
+            area,
+            &mut state,
+            &theme,
+            morpheus::harness::Mode::Build,
+            &crate::agent_colors::AgentColors::from_theme(&theme),
+            &[],
+            0.0,
+        );
+        let row: String = (0..40)
+            .map(|x| {
+                buf.cell((x, 11))
+                    .map(|c| c.symbol().to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            row.trim(),
+            "I   B",
+            "issue chip beside the mode chip: {row:?}"
+        );
+        let i_x = row.chars().position(|c| c == 'I').unwrap() as u16;
+        assert_eq!(
+            buf.cell((i_x, 11)).unwrap().bg,
+            rgba_color(theme.issue_flag),
+            "the issue chip uses the Issues background"
+        );
+    }
+
+    #[test]
+    fn issue_origin_round_trips_through_the_pane_reference() {
+        let reference = AgentPaneRef::WithMode {
+            agent: "claude".into(),
+            session_id: None,
+            worktree: None,
+            mode: morpheus::harness::Mode::Build,
+            instance_id: None,
+            issue_origin: true,
+        };
+        let pane = AgentPane::from_ref(&reference);
+        assert!(pane.issue_origin);
+        let saved = pane.to_ref();
+        assert!(saved.issue_origin());
+        assert!(AgentPane::from_ref(&saved).issue_origin);
+        assert!(!AgentPane::from_ref(&AgentPaneRef::Name("kilo".into())).issue_origin);
+    }
 }
 
 #[cfg(test)]
@@ -5921,6 +6015,7 @@ mod hide_tests {
             worktree: None,
             mode: Mode::Manager,
             instance_id: None,
+            issue_origin: false,
         };
         assert_eq!(
             AgentPane::from_ref(&reference).harness_mode,

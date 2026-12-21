@@ -5,12 +5,12 @@ use gpui::{
 use morpheus::github::{
     DiffSide, ProvenanceRole, ReportAssessment, ReviewReason,
     dashboard::{CLARIFICATION_LABELS, Metric, RowAction, SampleCoverage, history::Month},
-    issues::{CheckedReport, HistoryProblem, InboxEntry, Problem, report_text},
+    issues::{CheckedReport, HistoryProblem, InboxEntry, Problem, SETTINGS_GUIDE, report_text},
 };
 
 use super::{Issues, Navigate, OverlayKind, Page, ReportSelection, Review, Selection};
 use crate::{
-    component::detail_box::render as card,
+    component::{detail_box::render as card, spinner::spinner},
     keymap::Cancel,
     routes::{activate, content, handle_tab, message, section, titled_section},
     theme::{self, Theme},
@@ -88,7 +88,23 @@ impl Render for Issues {
                                     .as_deref()
                                     .map(|text| message(&theme, text.to_owned())),
                             )
-                            .child(body),
+                            .child(body)
+                            .when(dashboard, |section| {
+                                section.child(
+                                    card(&theme)
+                                        .child(title("Configure issue delegation"))
+                                        .child(message(&theme, SETTINGS_GUIDE))
+                                        .child(controls().child(activate(
+                                            cx,
+                                            button(
+                                                &theme,
+                                                "issues-settings",
+                                                "Open Issues settings",
+                                            ),
+                                            |_, cx| cx.emit(Navigate::Settings),
+                                        ))),
+                                )
+                            }),
                     )),
             )
             .children(self.render_overlay(theme, cx))
@@ -194,6 +210,8 @@ impl Issues {
                         snapshot.updated.format("%b %d, %Y"),
                         if data.cached {
                             "Saved sample"
+                        } else if loading || self.problem.is_some() {
+                            "Previous sample"
                         } else {
                             "Latest sample"
                         },
@@ -230,20 +248,22 @@ impl Issues {
         activity = activity.child(
             controls()
                 .child(if loading {
-                    message(
-                        theme,
-                        if self.loaded.is_some() {
-                            "Refreshing…"
-                        } else {
-                            "Loading GitHub activity…"
-                        },
-                    )
-                    .into_any_element()
+                    controls()
+                        .child(spinner(theme.text, 14.))
+                        .child(message(
+                            theme,
+                            if self.loaded.is_some() {
+                                "Refreshing"
+                            } else {
+                                "Loading GitHub activity"
+                            },
+                        ))
+                        .into_any_element()
                 } else {
                     button(theme, "refresh", "Refresh")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.focus(window, cx);
-                            this.refresh(cx);
+                            this.refresh(true, cx);
                         }))
                         .into_any_element()
                 })
@@ -251,13 +271,6 @@ impl Issues {
                     bar.child(button(theme, "history", "History").on_click(cx.listener(
                         |this, _, window, cx| this.open_overlay(OverlayKind::History, window, cx),
                     )))
-                })
-                .when(!self.mock_active(), |bar| {
-                    bar.child(activate(
-                        cx,
-                        button(theme, "issues-settings", "GitHub settings"),
-                        |_, cx| cx.emit(Navigate::Settings),
-                    ))
                 }),
         );
         let Some(_) = self.loaded else {
@@ -533,7 +546,10 @@ impl Issues {
                             }),
                     );
                     if self.can_review() {
-                        body = body.child(message(theme, "The main chat model checks the report. Sent reports are saved in the session’s model context, which is included in transcript exports."));
+                        body = body.child(message(
+                            theme,
+                            format!("Destination · {}", self.settings.delegation.summary()),
+                        ));
                     }
                 }
                 body
@@ -611,11 +627,20 @@ impl Issues {
                     ))
             }
             Page::Review(_, review) => match review {
-                Review::Checking => card(theme).child(title("Checking GitHub report…")),
+                Review::Checking => card(theme).child(
+                    controls()
+                        .child(spinner(theme.text, 14.))
+                        .child(title("Checking GitHub report")),
+                ),
+                Review::Sending | Review::Dispatching(..) => card(theme).child(
+                    controls()
+                        .child(spinner(theme.text, 14.))
+                        .child(title("Verifying report for delivery")),
+                ),
                 Review::Failed(error) => card(theme)
                     .child(title("Could not send report"))
                     .child(prose(error.clone())),
-                Review::Checked(checked) => self.review_detail(&checked.1, theme, cx),
+                Review::Checked(checked) => self.review_detail(&checked.1, &checked.0, theme, cx),
             },
         }
     }
@@ -630,6 +655,12 @@ impl Issues {
         let entry = report.inbox_entry();
         let mut body = card(theme)
             .child(title(entry.headline))
+            .when(can_review, |body| {
+                body.child(message(
+                    theme,
+                    format!("Destination · {}", self.settings.delegation.summary()),
+                ))
+            })
             .child(
                 controls()
                     .child(message(theme, entry.source))
@@ -710,7 +741,13 @@ impl Issues {
         )))
     }
 
-    fn review_detail(&self, checked: &CheckedReport, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn review_detail(
+        &self,
+        checked: &CheckedReport,
+        destination: &super::GitHubTurnTarget,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let assessment = checked.review.assessment();
         let report = &checked.report;
         let repository = report.repository();
@@ -745,6 +782,10 @@ impl Issues {
             .join(", ");
         let mut body = card(theme)
             .child(title("GitHub report review"))
+            .child(message(
+                theme,
+                format!("Destination · {}", destination.label),
+            ))
             .child(prose(status).text_color(if needs_approval {
                 theme.warning
             } else {

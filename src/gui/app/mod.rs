@@ -39,6 +39,7 @@ pub(crate) struct Desktop {
     sidebar: LeftPanel,
     session_store: SessionStore,
     route: Option<commands::Route>,
+    issues: Option<Entity<crate::routes::issues::Issues>>,
     #[cfg(debug_assertions)]
     mock_issues: bool,
     dialog: Option<commands::ActiveDialog>,
@@ -86,6 +87,7 @@ impl Desktop {
             sidebar: LeftPanel::new(cx),
             session_store: SessionStore::new(),
             route: None,
+            issues: None,
             #[cfg(debug_assertions)]
             mock_issues: false,
             dialog: None,
@@ -212,6 +214,7 @@ impl Desktop {
         );
         self.sidebar.history.notice = None;
         self.chat_navigation[index].return_to_chat();
+        self.leave_issues(cx);
         self.route = None;
         self.dialog = None;
         self.explorer_menu = None;

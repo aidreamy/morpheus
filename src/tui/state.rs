@@ -25,6 +25,9 @@ pub struct PendingQueues {
     pub next_request: VecDeque<String>,
     /// FIFO of messages for the next agent loop.
     pub next_loop: VecDeque<String>,
+    /// Resume waiting turns when this session is in view and the primary
+    /// slot is idle. Each session keeps its own deferred start.
+    pub resume_when_idle: bool,
 }
 
 impl PendingQueues {
@@ -44,6 +47,7 @@ impl PendingQueues {
     pub fn clear(&mut self) {
         self.next_request.clear();
         self.next_loop.clear();
+        self.resume_when_idle = false;
     }
 }
 

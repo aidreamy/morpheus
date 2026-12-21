@@ -158,6 +158,7 @@ pub struct GitHubSettings {
     pub repository: String,
     pub approval_mode: GitHubApprovalMode,
     pub allowlist: Vec<crate::github::GitHubIdentity>,
+    pub delegation: crate::github::issues::Routing,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1440,6 +1441,9 @@ impl Setup {
         if self.github.approval_mode != baseline.github.approval_mode {
             merged.github.approval_mode = self.github.approval_mode;
         }
+        self.github
+            .delegation
+            .merge_changes(&baseline.github.delegation, &mut merged.github.delegation);
         if self.github.allowlist != baseline.github.allowlist {
             if merged.github.allowlist == baseline.github.allowlist {
                 merged.github.allowlist.clone_from(&self.github.allowlist);
@@ -2219,6 +2223,39 @@ mod tests {
             Some("openai/gpt-oss-120b"),
             "process A's own change must persist too"
         );
+    }
+
+    #[test]
+    fn stale_issue_editors_preserve_concurrent_changes_to_other_delegation_fields() {
+        use crate::github::issues::routing::{Choice, Destination, NewWorkMode};
+        use crate::session::execution::PrimaryHarness;
+
+        let _env_guard = ENV_LOCK.lock();
+        let _isolated = IsolatedConfig::new();
+        assert!(Setup::default().save());
+
+        let mut destination = Setup::load();
+        let mut harness = Setup::load();
+        let mut mode = Setup::load();
+        let mut fallback = Setup::load();
+        Choice::Destination(Destination::NewPane).apply(&mut destination.github.delegation);
+        Choice::AutoHarness.apply(&mut harness.github.delegation);
+        Choice::Mode(NewWorkMode::Yolo).apply(&mut mode.github.delegation);
+        fallback
+            .github
+            .delegation
+            .fallback_harness
+            .push(PrimaryHarness::Morpheus);
+        assert!(destination.save());
+        assert!(harness.save());
+        assert!(mode.save());
+        assert!(fallback.save());
+
+        let routing = Setup::load().github.delegation;
+        assert_eq!(routing.destination, Destination::NewPane);
+        assert_eq!(routing.mode, NewWorkMode::Yolo);
+        assert!(routing.harness_auto);
+        assert_eq!(routing.fallback_harness, [PrimaryHarness::Morpheus]);
     }
 
     #[test]

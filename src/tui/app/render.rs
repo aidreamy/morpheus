@@ -215,6 +215,24 @@ impl App {
                 );
                 header_left_end = x + width;
             }
+            let issue_origin = matches!(self.mode(), AppMode::Session)
+                && self
+                    .state
+                    .current_session()
+                    .is_some_and(|session| session.execution.issue_origin);
+            if issue_origin && !header.is_empty() {
+                let x = header_left_end.saturating_add(2);
+                if x + 3 <= header.right() {
+                    crate::routes::session::agents_split::draw_issue_flag(
+                        buf,
+                        x,
+                        header.y,
+                        header.right(),
+                        &self.theme,
+                    );
+                    header_left_end = x + 3;
+                }
+            }
 
             // The ASCII wallpaper is the BASE layer: painted right after the
             // background fill, with no background style of its own, so every

@@ -1847,6 +1847,43 @@ impl App {
         from_agent: bool,
         images: Vec<Vec<u8>>,
     ) {
+        self.dispatch_pane_input(pane, msg, from_agent, images, None);
+    }
+
+    pub(super) fn send_issue_to_pane(
+        &mut self,
+        index: usize,
+        report: morpheus::github::issues::VerifiedReport,
+    ) -> Result<String, String> {
+        let title = report.title.clone();
+        let pane = either_split(&self.agents_split, &self.parked_agents_split)
+            .and_then(|split| split.panes.get(index))
+            .ok_or("The agent pane was closed.")?;
+        let agent = morpheus_agents::palette::display_name(&pane.agent).to_owned();
+        self.dispatch_pane_input(index, title.clone(), false, Vec::new(), Some(report));
+        let split = either_split_mut(&mut self.agents_split, &mut self.parked_agents_split)
+            .ok_or("The agent pane was closed.")?;
+        if !split.panes[index].running {
+            return Err("Could not start a turn in the selected pane.".into());
+        }
+        split.focused = Some(index);
+        split.maximized = None;
+        self.attach_parked_agents_split();
+        sync_slash_source(self);
+        Ok(format!(
+            "Starting in pane {} ({agent}) · {title}",
+            index + 1
+        ))
+    }
+
+    fn dispatch_pane_input(
+        &mut self,
+        pane: usize,
+        msg: String,
+        from_agent: bool,
+        images: Vec<Vec<u8>>,
+        report: Option<morpheus::github::issues::VerifiedReport>,
+    ) {
         // Snapshot everything the spawned turn needs BEFORE any effect
         // below: the agent name, resume id and the Morpheus pane's connector
         // config (only when the focused pane IS the Morpheus pane - the connector
@@ -1993,7 +2030,7 @@ impl App {
         // agent's queued input with the distinct rail. After the guards
         // above - a refused turn must not write to the timeline either.
         // The echo goes wherever the pane lives (live or parked).
-        let handoff_consumed = handoff.is_some();
+        let handoff_consumed = handoff.is_some() && (report.is_none() || !is_morpheus_pane);
         let rewind_consumed = rewind.is_some();
         // A picture rides the turn as bytes, so the echoed prompt would show
         // text only. Append the same `[image]` marker the main chat records
@@ -2203,15 +2240,14 @@ impl App {
             // panes context block - so the handoff block is the ONE thing
             // prepended here. Without it the first post-move turn would
             // start in a new checkout with no word about what it was doing.
-            let input = match handoff {
-                Some(summary) => {
-                    format!(
-                        "[workspace moved] Your working directory changed to {} - \
-                         work only inside it. What you were doing, carried over:\n\n{summary}\n\n",
-                        cwd_string
-                    )
-                }
-                None => msg,
+            let new_report = report.is_some();
+            let input = match (report, handoff) {
+                (Some(report), _) => report.evidence,
+                (None, Some(summary)) => format!(
+                    "[workspace moved] Your working directory changed to {cwd_string} - \
+                     work only inside it. What you were doing, carried over:\n\n{summary}\n\n{msg}"
+                ),
+                (None, None) => msg,
             };
             // The Morpheus pane runs the user's real mode (the mapped ACP mode
             // above only concerns EXTERNAL agents; this pane needs no
@@ -2315,6 +2351,7 @@ impl App {
                     epoch,
                     turn,
                     input,
+                    new_report,
                     permission_rx,
                     signal,
                     steer.clone().unwrap_or_default(),
@@ -2360,12 +2397,13 @@ impl App {
                 (Some(handoff), Some(rewind)) => Some(format!("{handoff}{rewind}")),
                 (handoff, rewind) => rewind.or(handoff),
             };
+            let requires_ask = report.is_some() && own_mode == morpheus::harness::Mode::Ask;
             let input = assemble_turn_input(
                 carried_block,
                 (!external_manager)
                     .then(|| morpheus::harness::agent_coworkers::take_preamble(coworker_identity))
                     .flatten(),
-                msg,
+                report.map_or(msg, |report| report.external_input(own_mode)),
             );
             // External managers always forward ACP permission requests to
             // the pane dialog. Worker turns keep the pane mode's existing
@@ -2463,15 +2501,36 @@ impl App {
                 let _worker = worker;
                 let (chunk_tx, mut chunk_rx) =
                     tokio::sync::mpsc::unbounded_channel::<SubagentEvent>();
-                let turn_future = live.run_turn(
-                    input,
-                    images,
-                    &picks,
-                    mapped_mode.as_deref(),
-                    permission_rx,
-                    signal,
-                    chunk_tx,
-                );
+                let turn_future = async {
+                    if requires_ask {
+                        live.run_turn_requiring_mode(
+                            morpheus_agents::acp::LivePrompt {
+                                text: input,
+                                images,
+                                picks,
+                                expected_session: None,
+                                require_existing_session: false,
+                                interactive_questions: false,
+                            },
+                            morpheus::harness::agent_mode::require_ask_mode,
+                            permission_rx,
+                            signal,
+                            chunk_tx,
+                        )
+                        .await
+                    } else {
+                        live.run_turn(
+                            input,
+                            images,
+                            &picks,
+                            mapped_mode.as_deref(),
+                            permission_rx,
+                            signal,
+                            chunk_tx,
+                        )
+                        .await
+                    }
+                };
                 tokio::pin!(turn_future);
                 let mut chunks_open = true;
                 let outcome = loop {
@@ -3889,6 +3948,7 @@ fn run_morpheus_turn(
     // Done are recognizable as stale.
     turn: u64,
     input: String,
+    new_report: bool,
     permission_rx: Option<
         tokio::sync::mpsc::UnboundedReceiver<morpheus_agents::events::PanePermissionAnswer>,
     >,
@@ -3936,6 +3996,12 @@ fn run_morpheus_turn(
             // pane id, no queued input, no audit). An assembly failure
             // closes the pane's turn with it instead of an Error event (the
             // pane has its own Done contract, not the main chat's).
+            use morpheus::github::issues;
+            let has_report = new_report
+                || assembly
+                    .ctx_state
+                    .as_ref()
+                    .is_some_and(issues::has_report_context);
             let mut manager = match morpheus::assembly::assemble(assembly, &event_tx).await {
                 Ok(manager) => manager,
                 Err(error) => {
@@ -3963,6 +4029,10 @@ fn run_morpheus_turn(
                     return;
                 }
             };
+
+            if has_report {
+                manager = issues::guard_harness(manager, new_report);
+            }
 
             // The TUI's answer → the pane loop's permission action. The
             // mapping mirrors the main dialog's semantics: the first
@@ -4435,7 +4505,10 @@ pub(in crate::app) fn morpheus_context_display(
         let mut parts: Vec<Part> = Vec::new();
         for item in group {
             match item {
-                ContextItem::User { original, .. } => parts.push(text_part(original)),
+                ContextItem::User { original, .. } => {
+                    let title = morpheus::github::issues::report_input_title(original);
+                    parts.push(text_part(title.as_deref().unwrap_or(original)));
+                }
                 ContextItem::Compaction { summary, .. } => parts.push(text_part(summary)),
                 ContextItem::UserCommand { content, .. } => parts.push(text_part(content)),
                 ContextItem::Error { content, .. } => parts.push(text_part(content)),

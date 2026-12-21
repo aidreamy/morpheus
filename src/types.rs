@@ -34,6 +34,9 @@ pub enum AgentPaneRef {
         mode: Option<crate::harness::Mode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instance_id: Option<String>,
+        /// Whether an Issues report created this pane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        issue_origin: bool,
     },
     /// An identified pane whose mode can still follow the primary chat.
     Identified {
@@ -45,6 +48,9 @@ pub enum AgentPaneRef {
         worktree: Option<crate::git::worktree::PaneWorktree>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<crate::harness::Mode>,
+        /// Whether an Issues report created this pane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        issue_origin: bool,
     },
     /// A freshly picked pane that never ran yet: just the agent name. The
     /// next turn creates a new session and the pane promotes to `Bound`.
@@ -70,6 +76,9 @@ pub enum AgentPaneRef {
         mode: crate::harness::Mode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instance_id: Option<String>,
+        /// Whether an Issues report created this pane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        issue_origin: bool,
     },
     /// A pane with a durable agent context: `session_id` is the ACP session
     /// id the pane resumes on its next dispatch (its independent instance -
@@ -189,6 +198,74 @@ impl AgentPaneRef {
         }
     }
 
+    /// Whether an Issues report created this pane.
+    #[must_use]
+    pub fn issue_origin(&self) -> bool {
+        match self {
+            Self::WithCwd { issue_origin, .. }
+            | Self::Identified { issue_origin, .. }
+            | Self::WithMode { issue_origin, .. } => *issue_origin,
+            _ => false,
+        }
+    }
+
+    /// Mark this pane's Issues origin, keeping every other part of its
+    /// identity. Only the mode-carrying shapes hold the flag, since a pane
+    /// created by an Issues report always carries its own mode.
+    #[must_use]
+    pub fn with_issue_origin(self, issue_origin: bool) -> Self {
+        match self {
+            Self::WithCwd {
+                agent,
+                cwd,
+                session_id,
+                worktree,
+                mode,
+                instance_id,
+                ..
+            } => Self::WithCwd {
+                agent,
+                cwd,
+                session_id,
+                worktree,
+                mode,
+                instance_id,
+                issue_origin,
+            },
+            Self::Identified {
+                agent,
+                instance_id,
+                session_id,
+                worktree,
+                mode,
+                ..
+            } => Self::Identified {
+                agent,
+                instance_id,
+                session_id,
+                worktree,
+                mode,
+                issue_origin,
+            },
+            Self::WithMode {
+                agent,
+                session_id,
+                worktree,
+                mode,
+                instance_id,
+                ..
+            } => Self::WithMode {
+                agent,
+                session_id,
+                worktree,
+                mode,
+                instance_id,
+                issue_origin,
+            },
+            other => other,
+        }
+    }
+
     /// This pane REBOUND to the session its first turn created, pinned to
     /// `worktree` (the live pane's pin wins over the persisted one). A pane
     /// with a mode of its own stays [`Self::WithMode`]: binding a session
@@ -199,6 +276,7 @@ impl AgentPaneRef {
         session_id: String,
         worktree: Option<crate::git::worktree::PaneWorktree>,
     ) -> Self {
+        let issue_origin = self.issue_origin();
         if let Some(cwd) = self.cwd() {
             return Self::WithCwd {
                 agent: self.agent().to_string(),
@@ -207,6 +285,7 @@ impl AgentPaneRef {
                 worktree,
                 mode: self.mode(),
                 instance_id: self.instance_id().map(str::to_owned),
+                issue_origin,
             };
         }
         if let Some(instance_id) = self.instance_id() {
@@ -216,6 +295,7 @@ impl AgentPaneRef {
                 session_id: Some(session_id),
                 worktree,
                 mode: self.mode(),
+                issue_origin,
             };
         }
         match self.mode() {
@@ -225,6 +305,7 @@ impl AgentPaneRef {
                 worktree,
                 mode,
                 instance_id: self.instance_id().map(str::to_owned),
+                issue_origin,
             },
             None => Self::Bound {
                 agent: self.agent().to_string(),
@@ -240,6 +321,7 @@ impl AgentPaneRef {
     #[must_use]
     pub fn with_cwd(&self, cwd: Option<std::path::PathBuf>) -> Self {
         let agent = self.agent().to_string();
+        let issue_origin = self.issue_origin();
         if let Some(cwd) = cwd {
             return Self::WithCwd {
                 agent,
@@ -248,6 +330,7 @@ impl AgentPaneRef {
                 worktree: self.worktree().cloned(),
                 mode: self.mode(),
                 instance_id: self.instance_id().map(str::to_owned),
+                issue_origin,
             };
         }
         if let Some(instance_id) = self.instance_id() {
@@ -257,15 +340,17 @@ impl AgentPaneRef {
                 session_id: self.session_id().map(str::to_owned),
                 worktree: self.worktree().cloned(),
                 mode: self.mode(),
+                issue_origin,
             };
         }
         if let Some(mode) = self.mode() {
             return Self::WithMode {
                 agent,
-                session_id: self.session_id().map(str::to_string),
+                session_id: self.session_id().map(str::to_owned),
                 worktree: self.worktree().cloned(),
                 mode,
                 instance_id: self.instance_id().map(str::to_owned),
+                issue_origin,
             };
         }
         if let Some(session_id) = self.session_id() {
@@ -1042,6 +1127,7 @@ mod tests {
             worktree: None,
             mode: Some(crate::harness::Mode::Ask),
             instance_id: Some("test-pane-7".into()),
+            issue_origin: true,
         };
         let json = serde_json::to_string(&pinned).expect("serialize");
         assert!(json.contains("\"cwd\""), "{json:?}");
@@ -1050,6 +1136,7 @@ mod tests {
         assert_eq!(back.cwd(), Some(std::path::Path::new("/tmp/other-project")));
         assert_eq!(back.session_id(), Some("sess-7"));
         assert_eq!(back.mode(), Some(crate::harness::Mode::Ask));
+        assert!(back.issue_origin());
 
         // Applying/clearing the override preserves every other field.
         let cleared = pinned.with_cwd(None);
@@ -1057,10 +1144,10 @@ mod tests {
         assert_eq!(cleared.session_id(), Some("sess-7"));
         assert_eq!(cleared.mode(), Some(crate::harness::Mode::Ask));
         assert_eq!(cleared.instance_id(), Some("test-pane-7"));
-        assert_eq!(
-            cleared.bound_to("sess-8".into(), None).instance_id(),
-            Some("test-pane-7")
-        );
+        assert!(cleared.issue_origin());
+        let rebound = cleared.bound_to("sess-8".into(), None);
+        assert_eq!(rebound.instance_id(), Some("test-pane-7"));
+        assert!(rebound.issue_origin());
 
         // Legacy bound bytes still land in `Bound` (no cwd key).
         let legacy = serde_json::from_str::<AgentPaneRef>(r#"{"agent":"claude","session_id":"s"}"#)

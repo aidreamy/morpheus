@@ -120,7 +120,7 @@ pub(super) async fn load_report(
     Ok((client, report))
 }
 
-fn same_repository(a: &Repository, b: &Repository) -> bool {
+pub(super) fn same_repository(a: &Repository, b: &Repository) -> bool {
     a.owner().eq_ignore_ascii_case(b.owner()) && a.name().eq_ignore_ascii_case(b.name())
 }
 
@@ -139,13 +139,13 @@ pub async fn load(
         None => None,
     };
     let repository = if configured.is_empty() {
-        origin.clone().ok_or(Problem::new(
+        origin.clone().ok_or(Problem::invalid_source(
             "No repository selected",
             "Set a GitHub repository in /settings → Integrations or configure a GitHub origin.",
         ))?
     } else {
         Repository::from_slug(&configured).map_err(|_| {
-            Problem::new(
+            Problem::invalid_source(
                 "Invalid GitHub repository",
                 "Enter owner/repository in /settings → Integrations.",
             )
@@ -187,6 +187,7 @@ pub async fn load(
         }
     };
     let _ = publish_initial.send(InitialIssues {
+        repository: repository.clone(),
         catalog: catalog.clone(),
         cached,
     });
@@ -197,7 +198,9 @@ pub async fn load(
     });
     let token = read_token().await?;
     let problem = |error| source_problem(error, token.is_some());
-    let client = GitHubClient::new(token.as_deref()).map_err(problem)?;
+    let client = GitHubClient::new(token.as_deref())
+        .map_err(problem)?
+        .with_read_retries();
     let metadata = client
         .repository_metadata(&repository)
         .await
@@ -271,13 +274,10 @@ pub async fn load(
 }
 
 fn repository_changed() -> Problem {
-    Problem {
-        hide_private: true,
-        ..Problem::new(
-            "GitHub repository changed",
-            "Refresh Issues to verify the current repository.",
-        )
-    }
+    Problem::invalid_source(
+        "GitHub repository changed",
+        "Refresh Issues to verify the current repository.",
+    )
 }
 
 fn source_problem(error: GitHubClientError, authenticated: bool) -> Problem {

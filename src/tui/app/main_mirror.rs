@@ -267,7 +267,10 @@ impl App {
     /// and thinking streaming below a static viewport - non-sequential,
     /// and absent entirely on a tool-less turn).
     pub(super) fn mirror_main_event(&mut self, event: &HarnessEvent, running: bool) {
-        if !self.agents_split.is_some() || !self.main_mirror_open() {
+        if self.primary_turn_is_offscreen()
+            || self.agents_split.is_none()
+            || !self.main_mirror_open()
+        {
             return;
         }
         for sub in mirror_events(&mut self.main_mirror_bridge, event) {
@@ -308,7 +311,10 @@ impl App {
     /// window renders for its failure text. A visible append re-pins the
     /// follow like any other mirror event.
     pub(super) fn mirror_main_message(&mut self, text: &str) {
-        if !self.agents_split.is_some() || !self.main_mirror_open() {
+        if self.primary_turn_is_offscreen()
+            || self.agents_split.is_none()
+            || !self.main_mirror_open()
+        {
             return;
         }
         self.main_mirror_bridge = MirrorBridge::default();
@@ -326,7 +332,10 @@ impl App {
     /// Seal the mirror's terminal marker for the turn that just ended
     /// (`failed` = Stopped/Error - the same rule `close_turn` applies).
     pub(super) fn mirror_main_done(&mut self, failed: bool) {
-        if !self.agents_split.is_some() || !self.main_mirror_open() {
+        if self.primary_turn_is_offscreen()
+            || self.agents_split.is_none()
+            || !self.main_mirror_open()
+        {
             return;
         }
         self.main_mirror_bridge = MirrorBridge::default();

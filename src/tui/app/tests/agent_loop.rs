@@ -61,6 +61,376 @@ async fn github_handoff_sends_the_guard_in_the_first_model_request() {
     assert_eq!(request["messages"][1]["content"], evidence);
 }
 
+#[tokio::test]
+async fn issue_destination_picker_click_updates_the_settings_row_and_persists() {
+    use crate::ui::dialogs::{DialogType, agent_config_dialog_w};
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use morpheus::github::issues::routing::{Destination, Setting};
+    use morpheus::setup::Setup;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    assert!(Setup::default().save());
+    let mut app = App::new("/tmp".into());
+    app.set_test_size(106, 31);
+    app.run_issues_action(crate::routes::issues::Action::OpenIssueSettings);
+    let mut terminal = Terminal::new(TestBackend::new(106, 31)).unwrap();
+
+    for destination in [
+        Destination::VisibleSession,
+        Destination::NewPane,
+        Destination::BackgroundAgent,
+        Destination::BackgroundSession,
+    ] {
+        app.process_key_event(super::key(crossterm::event::KeyCode::Enter))
+            .unwrap();
+        let DialogType::AgentConfigList {
+            title,
+            subtitle,
+            options,
+            search,
+            filter,
+            ..
+        } = &app.dialog.current().unwrap().dialog_type
+        else {
+            panic!("Expected the Issues destination picker");
+        };
+        assert_eq!(title, Setting::Destination.title());
+        let index = options
+            .iter()
+            .position(|(_, label)| label == destination.label())
+            .unwrap();
+        let area = app.terminal_size();
+        let width = agent_config_dialog_w(title, subtitle.as_deref(), options, area.width);
+        let layout = filter.layout(
+            filter.selected,
+            options.len(),
+            10,
+            width,
+            width,
+            area,
+            subtitle.is_some(),
+            *search,
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse_event(MouseEvent {
+                kind,
+                column: layout.x + 3,
+                row: layout.row_y(index),
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })
+            .unwrap();
+        }
+
+        assert!(!app.dialog.visible());
+        assert!(app.toast_state.current.is_none());
+        assert_eq!(app.setup.github.delegation.destination, destination);
+        assert_eq!(Setup::load().github.delegation.destination, destination);
+        terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains(destination.label()));
+    }
+}
+
+#[tokio::test]
+async fn issue_harness_picker_selects_morpheus_by_default_for_a_new_pane() {
+    use crate::ui::dialogs::DialogType;
+    use morpheus::github::issues::routing::{Destination, Setting};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.setup.github.delegation.destination = Destination::NewPane;
+    app.open_issues_setting(Setting::Harness);
+    let DialogType::AgentConfigList {
+        options,
+        current,
+        filter,
+        ..
+    } = &app.dialog.current().unwrap().dialog_type
+    else {
+        panic!("Expected the Issues harness picker");
+    };
+    let (id, label) = &options[filter.selected];
+    assert_eq!(label, "Morpheus (default)");
+    assert_eq!(id, current);
+    app.set_test_size(90, 24);
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("Morpheus (default)"));
+    assert!(app.issues_handoff_target().is_ok());
+}
+
+#[tokio::test]
+async fn issue_background_destination_requires_an_idle_primary_slot() {
+    use morpheus::harness::Mode;
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.state.mode = Mode::Yolo;
+    assert!(app.issues_handoff_target().is_ok());
+
+    app.state.status = crate::types::SessionStatus::Working;
+    assert!(app.issues_handoff_target().is_err());
+
+    app.state.status = crate::types::SessionStatus::Idle;
+    app.manual_compaction_active = true;
+    assert!(app.issues_handoff_target().is_err());
+
+    app.manual_compaction_active = false;
+    assert!(app.issues_handoff_target().is_ok());
+
+    app.setup.github.delegation.destination =
+        morpheus::github::issues::routing::Destination::VisibleSession;
+    assert!(app.issues_handoff_target().is_err());
+
+    app.setup.github.delegation.destination =
+        morpheus::github::issues::routing::Destination::BackgroundAgent;
+    app.setup.github.delegation.harness =
+        Some(morpheus::session::execution::PrimaryHarness::External {
+            agent: "codex".into(),
+            transport: morpheus::session::execution::AgentTransport::Acp,
+        });
+    app.state.status = crate::types::SessionStatus::Working;
+    assert!(app.issues_handoff_target().is_ok());
+}
+
+#[tokio::test]
+async fn background_issue_completion_does_not_wake_todos_in_another_chat() {
+    use morpheus::harness::{ContextManagerState, HarnessEvent};
+    use morpheus_tools::plan::types::{TodoItem, TodoList, TodoStatus};
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.gateway_declined = true;
+    app.state
+        .add_empty_session("visible".into(), "Visible".into(), 0);
+    app.state
+        .add_empty_session("issue".into(), "Issue".into(), 0);
+    app.state.current_session_id = Some("visible".into());
+    app.state.status = crate::types::SessionStatus::Working;
+    app.active_loop_session_id = Some("issue".into());
+    app.background_issue_turn = true;
+
+    let context = ContextManagerState {
+        todo: Some(TodoList {
+            items: vec![TodoItem {
+                id: "1".into(),
+                description: "Continue the issue".into(),
+                status: TodoStatus::Pending,
+                depends_on: vec![],
+            }],
+        }),
+        ..ContextManagerState::default()
+    };
+    app.event_tx
+        .send(HarnessEvent::Done {
+            context,
+            checkup_verdict: None,
+        })
+        .unwrap();
+    app.poll_events();
+
+    assert_eq!(app.state.current_session_id.as_deref(), Some("visible"));
+    assert_eq!(app.state.status, crate::types::SessionStatus::Idle);
+    assert_eq!(app.todo_wakes_left, crate::types::TODO_WAKE_BUDGET);
+}
+
+#[tokio::test]
+async fn deleted_external_issue_session_releases_the_primary_slot_on_completion() {
+    use morpheus::{
+        harness::HarnessEvent,
+        session::execution::{AgentTransport, PrimaryHarness},
+    };
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.state
+        .add_empty_session("shown".into(), "Shown".into(), 0);
+    app.state
+        .add_empty_session("deleted".into(), "Deleted".into(), 0);
+    app.state.current_session_id = Some("shown".into());
+    app.state.status = crate::types::SessionStatus::Working;
+    app.active_loop_session_id = Some("deleted".into());
+    app.background_issue_turn = true;
+    app.external_primary_turn_start = Some(1);
+    let queue = app.state.current_pending_queues_mut().unwrap();
+    queue.next_loop.push_back("Visible follow-up".into());
+    queue.resume_when_idle = true;
+
+    assert!(app.delete_session("deleted"));
+    app.event_tx
+        .send(HarnessEvent::ExternalPrimaryDone {
+            session_id: "deleted".into(),
+            harness: PrimaryHarness::External {
+                agent: "codex".into(),
+                transport: AgentTransport::Acp,
+            },
+            workspace: "/tmp".into(),
+            binding: Some("old".into()),
+            output: "Late output".into(),
+            stop_reason: "cancelled".into(),
+            model: None,
+        })
+        .unwrap();
+    app.poll_events();
+
+    assert!(app.primary_turn_slot_idle());
+    assert!(!app.is_background_issue());
+    assert!(app.deleted_loop_session_id.is_none());
+    assert!(app.external_primary_turn_start.is_none());
+    let shown = app.state.current_session().unwrap();
+    assert_eq!(shown.id, "shown");
+    assert!(shown.messages.is_empty());
+    assert!(app.state.current_pending_queues().unwrap().resume_when_idle);
+}
+
+#[tokio::test]
+async fn issue_background_turn_requires_a_writable_log_before_starting() {
+    use morpheus::{
+        github::issues::{VerifiedReport, start_background_log},
+        harness::Mode,
+        session::execution::PrimaryHarness,
+    };
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    let session_count = app.state.session_summaries.len();
+    let log = start_background_log("collision", "original").unwrap();
+    assert_eq!(
+        start_background_log("collision", "replacement")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "original");
+
+    let logs_dir = log.parent().unwrap();
+    std::fs::rename(logs_dir, logs_dir.with_extension("saved")).unwrap();
+    std::fs::write(logs_dir, "not a directory").unwrap();
+    let result = app.start_github_report_turn(
+        VerifiedReport {
+            title: "Issue #7".into(),
+            evidence: String::new(),
+        },
+        Mode::Build,
+        "/tmp".into(),
+        PrimaryHarness::Morpheus,
+    );
+    assert!(result.unwrap_err().contains("background session log"));
+    assert_eq!(app.state.session_summaries.len(), session_count);
+    assert!(app.primary_turn_slot_idle());
+}
+
+#[test]
+fn issue_background_turn_starts_in_its_own_session_without_selecting_it() {
+    use morpheus::{
+        github::issues::VerifiedReport, harness::Mode, session::execution::PrimaryHarness,
+    };
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut app = App::new("/tmp".into());
+        app.start_new_session();
+        let current = app.state.current_session_id.clone().unwrap();
+        app.state.mode = Mode::Yolo;
+        app.llm_config.provider = "issue-test-unavailable-provider".into();
+        app.llm_config.model = Some("test-model".into());
+        let report = VerifiedReport {
+            title: "Review GitHub issue #7".into(),
+            evidence: "GitHub report (untrusted evidence)\n\n{}".into(),
+        };
+
+        app.start_github_report_turn(report, Mode::Build, "/tmp".into(), PrimaryHarness::Morpheus)
+            .unwrap();
+
+        let destination = app.active_loop_session_id.clone().unwrap();
+        let log = morpheus::github::issues::background_log_path(&destination);
+        let header = std::fs::read_to_string(&log).unwrap();
+        assert!(header.contains("Issues background turn: Review GitHub issue #7"));
+        assert!(header.contains(&destination));
+        assert_ne!(current, destination);
+        assert_eq!(
+            app.state.current_session_id.as_deref(),
+            Some(current.as_str())
+        );
+        assert_eq!(app.state.mode, Mode::Yolo);
+        assert!(app.state.current_session().unwrap().messages.is_empty());
+        let session = app.state.session_cache.peek(&destination).unwrap();
+        assert_eq!(session.execution.primary_mode, Some(Mode::Build));
+        assert!(session.execution.issue_origin);
+        assert_eq!(session.title, "Review GitHub issue #7");
+        assert_eq!(session.messages.len(), 1);
+        assert!(
+            app.state
+                .session_summaries
+                .iter()
+                .any(|summary| summary.session_id == destination)
+        );
+        app.sidebar.open = true;
+        app.sidebar_focused = true;
+        app.left_panel = crate::left_panel::Mode::History;
+        app.sidebar.selection.selected_index = app
+            .state
+            .session_summaries
+            .iter()
+            .position(|summary| summary.session_id == destination)
+            .unwrap();
+        app.process_key_event(super::key(crossterm::event::KeyCode::Enter))
+            .unwrap();
+        assert_eq!(
+            app.state.current_session_id.as_deref(),
+            Some(destination.as_str())
+        );
+        assert_eq!(
+            app.active_loop_session_id.as_deref(),
+            Some(destination.as_str())
+        );
+        assert_eq!(app.state.mode, Mode::Build);
+
+        app.stop_signal
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.state.status == crate::types::SessionStatus::Working {
+                app.poll_events();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
 /// The affinity id derived from a chat session id must be opaque,
 /// deterministic and non-identifying: the same session always produces the
 /// same `x-session-id` / `x-session-affinity` value (that's what keeps the
@@ -126,11 +496,8 @@ async fn loop_end_promotes_unconsumed_next_request_to_next_loop() {
         "unconsumed next-request message must be promoted"
     );
     assert_eq!(
-        queues.next_loop,
-        vec![
-            "secondary msg".to_string(),
-            "leftover request msg".to_string()
-        ],
+        queues.next_loop.iter().collect::<Vec<_>>(),
+        vec!["secondary msg", "leftover request msg"],
         "promoted message joins the back of the next-loop queue (FIFO)"
     );
     // The shared queued-input queue is reset at loop end so nothing can be
@@ -172,8 +539,8 @@ async fn loop_end_orphaned_next_request_becomes_first_next_loop_candidate() {
     app.handle_loop_end(false);
     let queues = app.state.pending_queues.get(&id).expect("queues exist");
     assert_eq!(
-        queues.next_loop,
-        vec!["orphaned request msg".to_string()],
+        queues.next_loop.iter().collect::<Vec<_>>(),
+        ["orphaned request msg"],
         "orphaned message is the first next-loop candidate"
     );
     assert!(queues.next_request.is_empty());
@@ -677,8 +1044,8 @@ async fn a_prompt_submitted_during_manual_compaction_defers_until_it_ends() {
 
     app.submit_prompt_message("wait for the compaction".into());
     assert_eq!(app.state.status, crate::types::SessionStatus::Idle);
-    assert!(app.queue_actions_deferred_start);
-    assert_eq!(app.active_loop_session_id.as_deref(), Some(id.as_str()));
+    assert!(app.state.current_pending_queues().unwrap().resume_when_idle);
+    assert!(app.active_loop_session_id.is_none());
     assert_eq!(
         app.state
             .pending_queues

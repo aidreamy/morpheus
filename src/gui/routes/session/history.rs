@@ -71,6 +71,7 @@ impl Chat {
             }
         }
         self.session = session;
+        self.issue_origin = self.session.execution.issue_origin;
         self.external_primary = None;
         let external = self.session.execution.primary_harness
             != morpheus::session::execution::PrimaryHarness::Morpheus;
@@ -122,6 +123,8 @@ impl Chat {
             self.pending_pane_session = Some(id.to_owned());
             self.notice = Some(message.into());
         }
+        self.issue_origin = reference.issue_origin();
+        self.session.execution.issue_origin = self.issue_origin;
         self.session.main_agent_worktree = reference.worktree().cloned();
         let _ = self.set_cwd_override(reference.cwd().map(std::path::PathBuf::from), cx);
     }

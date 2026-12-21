@@ -88,7 +88,8 @@ records consistently.
 
 ### GitHub settings
 
-The **Integrations** category contains the GitHub fields used by `/issues`:
+Scroll below the Issues dashboard and choose **Open Issues settings** to open
+the **Integrations** category. The GitHub fields used by `/issues` appear there.
 
 - **GitHub repository** - repository for the Issues dashboard. Leave blank to
   use the chat's GitHub origin.
@@ -100,6 +101,16 @@ The **Integrations** category contains the GitHub fields used by `/issues`:
   GitHub report to the agent. Turn it off to use the allowlist.
 - **GitHub identities** - typed allowlist of trusted GitHub accounts. Each
   name is validated before it is saved.
+- **Issues destination** - start a new background session, open a new visible
+  session tab, open a new agent pane in this chat, or run an external agent
+  directly in the background with a log file.
+- **Issues harness** and **Issues mode** - choose the harness and mode for new
+  work. **Morpheus** is the default for new sessions and agent panes.
+  **Auto (Router → Fallback Issues)** follows the harness chain from the
+  terminal `/router` fallback tab. **External agent in background** requires
+  an installed external harness. It supports **Build** and **Yolo**. Build
+  declines requests that need approval. Use an agent pane for interactive
+  approval or **Ask**.
 
 Optional fields show **Add** or **Edit** according to whether a value is
 already saved.
@@ -127,11 +138,15 @@ Collection, credentials, history and checkout validation are shared with the
 terminal dashboard; see [Issues dashboard](tui.md#issues-dashboard) for the
 cards and counts.
 
-Before a report is sent to the main agent, the desktop reviews it against the
-configured GitHub approval policy and revalidates the report, checkout and
-session. Sent evidence stays under a separate guard in agent and
-summarization prompts. Settings changes, OAuth cancellation, checkout changes
-and history states are handled by the same rules as the terminal.
+The report shows the configured destination before sending. Review shows the
+resolved destination and applies the GitHub approval policy. A new background
+session appears as a tab while the current tab stays selected and writes its
+turn output to a log file under `issues/logs/` in the data directory. A new
+visible session appears as a tab and becomes the selected tab. A new agent
+pane always opens a fresh pane with the selected external harness so you can
+see the turn and respond to its requests. Reports never reuse an existing
+chat, pane, or session. The report keeps the mode shown at review and is
+verified when its turn starts.
 
 ## Agent panes and drag-and-drop layout
 

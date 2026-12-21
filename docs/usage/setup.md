@@ -347,6 +347,11 @@ synthesis reloads it.
 | `repository` | `""` | `owner/repository` for `/issues`; empty uses the chat checkout's GitHub origin. |
 | `approval_mode` | `"always_ask"` | `"always_ask"` requires confirmation for every report; `"ask_unless_allowlisted"` skips confirmation when every source identity is approved. |
 | `allowlist` | `[]` | Approved GitHub identities (`app:ID`, `user:ID`, `bot:ID`). |
+| `delegation.destination` | `"background_session"` | `"background_session"` (writes output to a log file under `issues/logs/` in the data directory), `"visible_session"` (new tab in the desktop app), `"new_pane"` (fresh agent pane in the current session), or `"background_agent"` (direct external ACP/native agent run in the background with a log file). Older `"current_session"` loads as `"visible_session"`; `"available_pane"` loads as `"new_pane"`. |
+| `delegation.harness` | `null` | Morpheus, the default for new sessions and agent panes. Direct background external agents require an installed external harness. |
+| `delegation.harness_auto` | `false` | Use the first installed harness from `delegation.fallback_harness` instead of `delegation.harness`. Select **Auto (Router → Fallback Issues)** in Issues harness. |
+| `delegation.fallback_harness` | `[]` | Ordered harnesses for Issues **Auto**. Edit in `/router` → **Fallback Issues**. |
+| `delegation.mode` | `"build"` | Mode for a new session, pane or background agent. Choose `"ask"`, `"build"`, or `"yolo"` as supported by the harness. |
 
 ### GitHub
 

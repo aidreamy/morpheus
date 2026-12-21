@@ -82,6 +82,8 @@ pub const MUTED_LIFT: f32 = 0.25;
 /// morpheus's dark tone staying hardcoded in the painter.
 pub const AGENTS_PANE_LIFT: f32 = 3.0 / 255.0;
 
+pub const MORPHEUS_ISSUE_FLAG: RGBA = RGBA::from_ints(0xd7, 0x54, 0x49, 255);
+
 impl Theme {
     /// Background fill of an `/agents` split pane: this theme's
     /// `background` lifted by [`AGENTS_PANE_LIFT`] per channel,
@@ -114,6 +116,8 @@ pub struct Theme {
     pub warning: RGBA,
     pub error: RGBA,
     pub info: RGBA,
+    /// Background of the Issues origin flag in a chat or agent pane.
+    pub issue_flag: RGBA,
     pub diff_added: RGBA,
     pub diff_removed: RGBA,
     pub diff_context: RGBA,
@@ -396,6 +400,7 @@ fn full_theme(
         warning: RGBA::from_hex(wa),
         error: RGBA::from_hex(er),
         info: RGBA::from_hex(inf),
+        issue_flag: blend(RGBA::from_hex(er), RGBA::from_hex(wa), 0.35),
         diff_added: RGBA::from_hex(da),
         diff_removed: RGBA::from_hex(dr),
         diff_context: RGBA::from_hex(dc),
@@ -549,6 +554,7 @@ fn morpheus() -> Theme {
     // Build-mode chrome in the disabled tone (#474955): morpheus-only, every
     // other theme keeps the per-agent "build" color.
     t.mode_build = Some(RGBA::from_hex("#474955"));
+    t.issue_flag = MORPHEUS_ISSUE_FLAG;
     t.queue_next_loop = RGBA::from_hex("#3A3116");
     t.queue_next_request = RGBA::from_hex("#123A38");
     // Diff blocks (unified and split) blend into the transcript: the box
@@ -568,6 +574,7 @@ fn sakura() -> Theme {
         "#9E9E9E", "#D45D79", "#D45D79", "#343434", "#F48FB1", "#CE93D8", "#BA68C8", "#D45D79",
         "#343434",
     );
+    t.issue_flag = RGBA::from_hex("#A64654");
     t.queue_next_loop = RGBA::from_hex("#F7E3C7");
     t.queue_next_request = RGBA::from_hex("#CDE6EF");
     t
@@ -613,6 +620,7 @@ fn jade() -> Theme {
         "#6B7280", "#04724D", "#059669", "#E8F0FF", "#D97706", "#F59E0B", "#06B6D4", "#10B981",
         "#E8F0FF",
     );
+    t.issue_flag = RGBA::from_hex("#DA6922");
     t.queue_next_loop = RGBA::from_hex("#3A2A0E");
     t.queue_next_request = RGBA::from_hex("#0F3A3A");
     t
@@ -641,6 +649,7 @@ fn orng() -> Theme {
         warning: RGBA::from_hex("#EC5B2B"),
         error: RGBA::from_hex("#e06c75"),
         info: RGBA::from_hex("#56b6c2"),
+        issue_flag: RGBA::from_hex("#F58F62"),
         diff_added: RGBA::from_hex("#6ba1e6"),
         diff_removed: RGBA::from_hex("#c53b53"),
         diff_context: RGBA::from_hex("#828bb8"),
@@ -918,6 +927,26 @@ fn material() -> Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_flag_uses_a_warm_fill_with_readable_ink() {
+        for def in ThemeRegistry::new().themes {
+            let flag = def.theme.issue_flag;
+            let (r, g, b, alpha) = flag.to_ints();
+            assert!(r > g && r > b && alpha == 255, "{}: {flag:?}", def.name);
+            assert_ne!(flag, def.theme.primary, "{}", def.name);
+            assert!(
+                contrast_ratio(flag, contrasting_ink(flag)) >= 4.5,
+                "{}",
+                def.name
+            );
+            assert!(
+                contrast_ratio(flag, def.theme.agents_pane_background()) >= 3.0,
+                "{}: flag against the pane",
+                def.name
+            );
+        }
+    }
 
     #[test]
     fn agents_pane_background_lifts_each_theme_off_its_own_background() {

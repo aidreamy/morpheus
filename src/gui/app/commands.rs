@@ -54,9 +54,7 @@ fn unavailable(command: Command) -> Option<&'static str> {
         | Command::Wallpaper
         | Command::Bell
         | Command::Spinner
-        | Command::Sessions => {
-            Some("This command controls the terminal interface.")
-        }
+        | Command::Sessions => Some("This command controls the terminal interface."),
         Command::Manager => None,
         Command::Harness => None,
         Command::Skill => None,
@@ -654,7 +652,20 @@ impl Desktop {
         true
     }
 
+    pub(super) fn leave_issues(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .route
+            .as_ref()
+            .and_then(|route| route.view.clone().downcast::<Issues>().ok())
+        {
+            view.update(cx, Issues::leave);
+        }
+    }
+
     fn display_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page != Page::Issues {
+            self.leave_issues(cx);
+        }
         self.explorer_menu = None;
         match page {
             Page::Chat => {
@@ -702,7 +713,19 @@ impl Desktop {
         #[cfg(not(debug_assertions))]
         let mock = false;
         let chat = self.chats[self.active].clone();
-        let view = cx.new(|cx| Issues::new(&chat, mock, cx));
+        if self
+            .issues
+            .as_ref()
+            .is_none_or(|view| !view.read(cx).belongs_to(&chat, mock))
+        {
+            self.issues = Some(cx.new(|cx| Issues::new(&chat, mock, cx)));
+        }
+        let view = self
+            .issues
+            .as_ref()
+            .expect("Issues view initialized")
+            .clone();
+        view.update(cx, Issues::enter);
         view.read(cx).focus_handle(cx).focus(window, cx);
         let event = cx.subscribe_in(&view, window, |desktop, view, event, window, cx| {
             if desktop
@@ -714,22 +737,68 @@ impl Desktop {
             }
             match event {
                 Navigate::Settings => desktop.open_page(Page::Integrations, window, cx),
-                Navigate::Send { human_approved } => {
-                    if desktop.dialog.is_some() || desktop.menu.is_open() {
-                        view.update(cx, |issues, cx| {
-                            issues.fail_review(
-                                "Close the open dialog and start report review again.",
-                                cx,
-                            )
-                        });
-                        return;
-                    }
+                Navigate::Send => {
                     let chat = desktop.chats[desktop.active].clone();
-                    if view.update(cx, |issues, cx| {
-                        issues.dispatch_review(&chat, *human_approved, cx)
-                    }) {
-                        desktop.close_route(window, cx);
-                        chat.update(cx, |chat, cx| chat.focus_agent_slot(0, window, cx));
+                    let Some(destination) =
+                        view.update(cx, |issues, cx| issues.dispatch_review(&chat, cx))
+                    else {
+                        return;
+                    };
+                    use crate::routes::session::GitHubDispatch;
+                    desktop.close_route(window, cx);
+                    match destination {
+                        GitHubDispatch::Pane(pane) => {
+                            chat.update(cx, |chat, cx| chat.focus_issue_pane(pane, window, cx))
+                        }
+                        GitHubDispatch::Background(background) => {
+                            let title = background.read(cx).title().to_owned();
+                            let session_id = background.read(cx).session_id().to_owned();
+                            let log = morpheus::github::issues::background_log_path(&session_id);
+                            desktop.add_chat(background, cx);
+                            desktop.refresh_sidebar(true, cx);
+                            desktop.toast_active(
+                                Toast::new(
+                                    format!(
+                                        "Started “{title}” in a new tab. Log: {}",
+                                        log.display()
+                                    ),
+                                    ToastVariant::Info,
+                                )
+                                .title("Issues"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        GitHubDispatch::Visible(background) => {
+                            let title = background.read(cx).title().to_owned();
+                            desktop.add_chat(background, cx);
+                            let index = desktop.chats.len() - 1;
+                            desktop.activate(index, window, cx);
+                            desktop.refresh_sidebar(true, cx);
+                            desktop.toast_active(
+                                Toast::new(
+                                    format!("Started “{title}” in a new tab."),
+                                    ToastVariant::Info,
+                                )
+                                .title("Issues"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        GitHubDispatch::BackgroundAgent { title, log } => {
+                            desktop.toast_active(
+                                Toast::new(
+                                    format!(
+                                        "Dispatched “{title}” to a background agent. Log: {}",
+                                        log.display()
+                                    ),
+                                    ToastVariant::Info,
+                                )
+                                .title("Issues"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
                     }
                 }
             }
@@ -991,11 +1060,8 @@ impl Desktop {
                                     chat.apply_native_restore(messages, cx);
                                 });
                                 desktop.toast_active(
-                                    Toast::new(
-                                        "Provider snapshot restored.",
-                                        ToastVariant::Info,
-                                    )
-                                    .title("Restore snapshot"),
+                                    Toast::new("Provider snapshot restored.", ToastVariant::Info)
+                                        .title("Restore snapshot"),
                                     cx,
                                 );
                             }

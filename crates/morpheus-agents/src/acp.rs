@@ -1395,10 +1395,13 @@ struct TurnRequest {
 }
 
 type ModeSelector = Box<dyn FnOnce(&[super::events::AgentSessionMode]) -> Option<String> + Send>;
+type RequiredMode =
+    Box<dyn FnOnce(&[super::events::AgentSessionMode]) -> Result<String, String> + Send>;
 
 enum TurnMode {
     Fixed(Option<String>),
     Select(ModeSelector),
+    Require(RequiredMode),
 }
 
 /// The provider-neutral payload for a live external prompt.
@@ -1416,10 +1419,18 @@ pub struct LivePrompt {
 }
 
 impl TurnMode {
-    fn resolve(self, modes: &[super::events::AgentSessionMode]) -> Option<String> {
+    fn resolve(self, modes: &[super::events::AgentSessionMode]) -> Result<Option<String>, String> {
         match self {
-            Self::Fixed(mode) => mode,
-            Self::Select(select) => select(modes),
+            Self::Fixed(mode) => Ok(mode),
+            Self::Select(select) => Ok(select(modes)),
+            Self::Require(select) => {
+                let selected = select(modes)?;
+                if modes.iter().any(|mode| mode.id == selected) {
+                    Ok(Some(selected))
+                } else {
+                    Err("The selected mode is unavailable in this agent session.".into())
+                }
+            }
         }
     }
 }
@@ -1773,6 +1784,29 @@ impl SessionHandle {
         .await
     }
 
+    /// Require a mode from the live catalog before sending the prompt.
+    pub async fn run_turn_requiring_mode(
+        &self,
+        prompt: LivePrompt,
+        select_mode: impl FnOnce(&[super::events::AgentSessionMode]) -> Result<String, String>
+        + Send
+        + 'static,
+        permission_rx: Option<
+            tokio::sync::mpsc::UnboundedReceiver<super::events::PanePermissionAnswer>,
+        >,
+        stop_signal: Arc<AtomicBool>,
+        chunk_tx: tokio::sync::mpsc::UnboundedSender<SubagentEvent>,
+    ) -> TurnOutcome {
+        self.run_turn_inner(
+            prompt,
+            TurnMode::Require(Box::new(select_mode)),
+            permission_rx,
+            stop_signal,
+            chunk_tx,
+        )
+        .await
+    }
+
     async fn run_turn_inner(
         &self,
         prompt: LivePrompt,
@@ -1814,10 +1848,18 @@ impl SessionHandle {
                 drop(reply);
                 let mode = match mode {
                     TurnMode::Fixed(mode) => mode,
-                    TurnMode::Select(select) => match session.modes(&stop_signal).await {
-                        Ok(modes) => select(modes.as_deref().unwrap_or_default()),
-                        Err(error) => return failed_outcome(error),
-                    },
+                    mode => {
+                        match session.modes(&stop_signal).await.and_then(|modes| {
+                            if stop_signal.load(Ordering::Relaxed) {
+                                Ok(None)
+                            } else {
+                                mode.resolve(modes.as_deref().unwrap_or_default())
+                            }
+                        }) {
+                            Ok(mode) => mode,
+                            Err(error) => return failed_outcome(error),
+                        }
+                    }
                 };
                 session
                     .run_turn(
@@ -2448,12 +2490,19 @@ async fn run_host_session<T>(
                         }
                     }
                 }
-                let mode = mode.resolve(open_modes.as_ref().map(|(_, modes)| modes.as_slice()).unwrap_or_default());
+                let require_mode = matches!(&mode, TurnMode::Require(_));
+                let mode = match mode.resolve(open_modes.as_ref().map(|(_, modes)| modes.as_slice()).unwrap_or_default()) {
+                    Ok(mode) => mode,
+                    Err(error) => {
+                        let _ = reply.send(failed_outcome(error));
+                        continue;
+                    }
+                };
                 if let Some(mode_id) = mode.as_deref()
                     && open_modes
                         .as_ref()
                         .is_some_and(|(_, modes)| modes.iter().any(|m| m.id == mode_id))
-                    && applied_mode.as_deref() != Some(mode_id)
+                    && (require_mode || applied_mode.as_deref() != Some(mode_id))
                 {
                     let result = handshake_step(
                         "mode bind",
@@ -2485,6 +2534,16 @@ async fn run_host_session<T>(
                             continue;
                         }
                     }
+                }
+
+                if stop_signal.load(Ordering::Relaxed) {
+                    let _ = reply.send(TurnOutcome {
+                        output: String::new(),
+                        stop_reason: "cancelled".into(),
+                        session_id: Some(session_id.0.to_string()),
+                        failed: false,
+                    });
+                    continue;
                 }
 
                 // The badge and the mode list are pane chrome, emitted before

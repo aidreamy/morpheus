@@ -478,8 +478,9 @@ pub fn render_chrome_raw(
     let title_style = Style::default()
         .fg(rgba_color(theme.text))
         .add_modifier(Modifier::BOLD);
-    draw_text_line_compact(buf, title, header_x, header_y, header_w, title_style);
     let esc_label = "esc";
+    let title_w = header_w.saturating_sub(esc_label.len() as u16 + 1);
+    draw_text_line_compact(buf, title, header_x, header_y, title_w, title_style);
     let esc_x = header_x + header_w.saturating_sub(esc_label.len() as u16);
     draw_text_line_compact(
         buf,

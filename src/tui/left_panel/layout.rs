@@ -1,10 +1,8 @@
-//! Single source of truth for the sessions-list geometry - the anti-mirror.
+//! Shared geometry for the sessions list.
 //!
 //! Render (`sessions.rs`), mouse hit-testing (`SessionsView::handle_mouse`)
 //! and the hover tooltip (`app/render.rs`) all derive their coordinates from
-//! here. Never recompute `area.y + 2`, the 🗑 column or the title width
-//! outside this module: a second copy of any of these expressions is the
-//! sync hazard this module exists to kill.
+//! here so the visible rows and click targets stay aligned.
 
 use ratatui::layout::Rect;
 
@@ -12,8 +10,6 @@ use ratatui::layout::Rect;
 pub struct SessionListLayout;
 
 impl SessionListLayout {
-    /// `" Sessions"` header row + separator line.
-    pub const HEADER_ROWS: u16 = 2;
     pub const LEFT_PAD: u16 = 2;
     /// Selection-indicator column pair before the title.
     pub const PREFIX_W: u16 = 2;
@@ -28,18 +24,18 @@ impl SessionListLayout {
     pub const DELETE_ALL_TEXT: &str = "delete all";
     pub const RIGHT_PAD: u16 = 2;
 
-    /// First row of list items (below header + separator).
+    /// First row of list items.
     pub fn content_start_y(area: Rect) -> u16 {
-        area.y + Self::HEADER_ROWS
+        super::header_content_y(area, true)
     }
 
-    /// First row NOT usable by list items: the reserved footer button row.
+    /// First row after the list items, reserved for the panel footer.
     /// List items, scrolling and the item hit-test all stop here.
     pub fn content_end_y(area: Rect) -> u16 {
         area.bottom().saturating_sub(Self::FOOTER_ROWS)
     }
 
-    /// Row of the `delete all` footer button (the panel's last).
+    /// Row for the local delete button or a native history notice.
     pub fn footer_row(area: Rect) -> u16 {
         area.bottom().saturating_sub(1)
     }
@@ -122,8 +118,7 @@ impl SessionListLayout {
     }
 
     /// Index of the list item under row `y`, accounting for the scroll
-    /// offset. `None` outside the list rows (header, separator, footer
-    /// button row, past bottom).
+    /// offset. `None` outside the list rows.
     pub fn item_index_at(area: Rect, scroll: usize, y: u16) -> Option<usize> {
         let start = Self::content_start_y(area);
         if y < start || y >= Self::content_end_y(area) {

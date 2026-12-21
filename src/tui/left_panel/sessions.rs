@@ -6,6 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::left_panel::layout::SessionListLayout;
+use crate::routes::session::agents_split::MORPHEUS_LABEL;
 use crate::session::store::SessionSummary;
 use crate::theme::{Theme, rgba_color};
 use crate::types::SessionStatus;
@@ -98,8 +99,7 @@ impl SessionsView {
         }
 
         // Compute which item was clicked, accounting for scroll offset -
-        // None outside the list rows (header, separator, footer, past
-        // bottom).
+        // Header and footer rows are outside the selection.
         let Some(clicked_idx) =
             SessionListLayout::item_index_at(area, self.selection.scroll_offset, my)
         else {
@@ -232,7 +232,7 @@ impl SessionsView {
         theme: &Theme,
         native: Option<(&str, Option<&str>)>,
     ) {
-        if !self.open {
+        if !self.open || area.is_empty() {
             return;
         }
 
@@ -240,33 +240,8 @@ impl SessionsView {
         bg_box.set_background_color(Some(theme.background_panel.into()));
         bg_box.render_self(buf, area);
 
-        let header_width = area.width.saturating_sub(2);
-        if let Some((agent, _)) = native {
-            crate::routes::session::agents_split::draw_agent_name(
-                buf,
-                agent,
-                area.x + 2,
-                area.y,
-                header_width,
-                theme,
-                true,
-            );
-        } else {
-            draw_text_line(
-                buf,
-                " Sessions",
-                area.x + 1,
-                area.y,
-                header_width,
-                Style::default().fg(rgba_color(theme.text_muted)),
-            );
-        }
-
-        let separator_style = Style::default().fg(rgba_color(theme.border));
-        if let Some(cell) = buf.cell_mut((area.x + 1, area.y + 1)) {
-            cell.set_char('\u{2500}');
-            cell.set_style(separator_style);
-        }
+        let agent = native.map_or(MORPHEUS_LABEL, |(agent, _)| agent);
+        super::draw_header(buf, area, "Sessions", Some(agent), theme);
 
         // ── Clamp and scroll ──
         let content_start_y = SessionListLayout::content_start_y(area);

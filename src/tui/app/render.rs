@@ -10,7 +10,7 @@ use super::{App, AppMode, BACK_LINK_TEXT, MIN_PROMPT_RESERVE_ROWS, SessionArea};
 use crate::component::budget::{budget_bar_style, budget_block, budget_pct_style};
 use crate::component::prompt::PanePromptInfo;
 use crate::component::prompt_avatar;
-use crate::left_panel::{MIN_WIDTH_FOR_LEFT_PANEL, Mode};
+use crate::left_panel::{Mode, layout::SessionListLayout};
 use crate::routes::session::agents_split::{MORPHEUS_LABEL, brand_name_styles};
 use crate::routes::session::footer::FooterView;
 use crate::routes::session::right_panel::render_right_panel;
@@ -161,16 +161,20 @@ impl App {
                 );
             }
 
-            let title_chars: Vec<char> = BACK_LINK_TEXT.chars().collect();
-            let title_w = title_chars.len() as u16;
-            let back_link_area = (area.width > 1).then(|| {
-                Rect::new(
-                    area.x + 1,
-                    area.y,
-                    title_w.min(area.width.saturating_sub(1)),
-                    1,
-                )
-            });
+            let SessionArea {
+                main: main_area,
+                sidebar_w,
+                right_panel_w,
+            } = self.session_main_area(area);
+            let header = Rect::new(
+                main_area.x,
+                main_area.y,
+                main_area.width,
+                main_area.height.min(1),
+            );
+            let title_w = BACK_LINK_TEXT.chars().count() as u16;
+            let back_link_area = (header.width > 1 && !header.is_empty())
+                .then(|| Rect::new(header.x + 1, header.y, title_w.min(header.width - 1), 1));
             if let Some(link) = back_link_area {
                 crate::util::draw::draw_route_header_link(
                     buf,
@@ -182,11 +186,7 @@ impl App {
             }
             self.back_link_area = back_link_area;
 
-            let SessionArea {
-                main: main_area,
-                sidebar_w,
-                right_panel_w,
-            } = self.session_main_area(area);
+            let mut header_left_end = back_link_area.map_or(header.x, |link| link.right());
             let primary_brand = self.state.current_session().and_then(|session| {
                 match &session.execution.primary_harness {
                     morpheus::session::execution::PrimaryHarness::External { agent, .. }
@@ -199,17 +199,21 @@ impl App {
                 }
             });
             let external_metadata = self.external_primary_metadata();
-            if let Some(name) = primary_brand {
-                let x = area.x.saturating_add(title_w).saturating_add(3);
+            if let Some(name) = primary_brand
+                && !header.is_empty()
+            {
+                let x = header_left_end.saturating_add(2).min(header.right());
+                let width = (name.chars().count() as u16).min(header.right() - x);
                 crate::routes::session::agents_split::draw_agent_name(
                     buf,
                     name,
                     x,
-                    area.y,
-                    main_area.right().saturating_sub(x),
+                    header.y,
+                    width,
                     &self.theme,
                     true,
                 );
+                header_left_end = x + width;
             }
 
             // The ASCII wallpaper is the BASE layer: painted right after the
@@ -248,6 +252,7 @@ impl App {
                 }))
             };
             if matches!(self.mode(), AppMode::Session)
+                && !header.is_empty()
                 && has_content
                 && let Some((tokens, max)) = budget
             {
@@ -259,7 +264,7 @@ impl App {
                 // whole right cluster (cost + budget) must fit between the
                 // title's end and the right margin with one separator cell
                 // to spare, i.e.
-                //   cost + gap + block ≤ main.right − max(title_end, main.x) − 2
+                //   cost + gap + block ≤ header.right − header_left_end − 2
                 // Sizing only the budget part let a wide cost push the
                 // cluster over the back button; counting the cost flips to
                 // the compact `9.6k/100k 9%` exactly one column before the
@@ -299,16 +304,9 @@ impl App {
                 // with the variant, so the selection math stays exact.
                 let cost_gap: u16 = if cost_str.is_some() { 2 } else { 0 };
 
-                let brand_width = primary_brand.map_or(0, |name| name.chars().count() as u16 + 3);
-                let title_end = area
-                    .x
-                    .saturating_add(1)
-                    .saturating_add(title_w)
-                    .saturating_add(brand_width);
-                let cluster_left = title_end.max(main_area.x);
-                let avail = main_area
+                let avail = header
                     .right()
-                    .saturating_sub(cluster_left)
+                    .saturating_sub(header_left_end)
                     .saturating_sub(2)
                     .saturating_sub(cost_w + cost_gap);
                 let block = budget_block(tokens, max, avail);
@@ -333,7 +331,7 @@ impl App {
                         + gap as usize
                         + budget_str.chars().count()
                         + pct_str.chars().count())) as u16;
-                let right_x = main_area.right().saturating_sub(display_w + 1);
+                let right_x = header.right().saturating_sub(display_w + 1);
 
                 // Session cost - the leftmost element of the header line.
                 if let Some(cost) = &cost_str {
@@ -342,7 +340,7 @@ impl App {
                         // drawn after it with the plain default style.
                         let mut chars = cost.chars();
                         if let Some(diamond) = chars.next()
-                            && let Some(cell) = buf.cell_mut((right_x, area.y))
+                            && let Some(cell) = buf.cell_mut((right_x, header.y))
                         {
                             cell.set_char(diamond);
                             cell.set_style(
@@ -350,14 +348,14 @@ impl App {
                             );
                         }
                         for (i, ch) in chars.enumerate() {
-                            if let Some(cell) = buf.cell_mut((right_x + 1 + i as u16, area.y)) {
+                            if let Some(cell) = buf.cell_mut((right_x + 1 + i as u16, header.y)) {
                                 cell.set_char(ch);
                             }
                         }
                     } else {
                         let cost_style = Style::default().fg(rgba_color(self.theme.success));
                         for (i, ch) in cost.chars().enumerate() {
-                            if let Some(cell) = buf.cell_mut((right_x + i as u16, area.y)) {
+                            if let Some(cell) = buf.cell_mut((right_x + i as u16, header.y)) {
                                 cell.set_char(ch);
                                 cell.set_style(cost_style);
                             }
@@ -369,7 +367,7 @@ impl App {
                 // budget bar when no price is known yet).
                 let token_x = right_x + cost_w + cost_gap;
                 for (i, ch) in token_str.chars().enumerate() {
-                    if let Some(cell) = buf.cell_mut((token_x + i as u16, area.y)) {
+                    if let Some(cell) = buf.cell_mut((token_x + i as u16, header.y)) {
                         cell.set_char(ch);
                         cell.set_style(Style::default().fg(rgba_color(self.theme.text_muted)));
                     }
@@ -379,7 +377,7 @@ impl App {
                 let offset = cost_w + cost_gap + token_str.chars().count() as u16 + gap;
                 let budget_style = budget_bar_style(pct, &self.theme);
                 for (i, ch) in budget_str.chars().enumerate() {
-                    if let Some(cell) = buf.cell_mut((right_x + offset + i as u16, area.y)) {
+                    if let Some(cell) = buf.cell_mut((right_x + offset + i as u16, header.y)) {
                         cell.set_char(ch);
                         cell.set_style(budget_style);
                     }
@@ -387,7 +385,7 @@ impl App {
                 let pct_style = budget_pct_style(pct, &self.theme);
                 let pct_offset = offset + budget_str.chars().count() as u16;
                 for (i, ch) in pct_str.chars().enumerate() {
-                    if let Some(cell) = buf.cell_mut((right_x + pct_offset + i as u16, area.y)) {
+                    if let Some(cell) = buf.cell_mut((right_x + pct_offset + i as u16, header.y)) {
                         cell.set_char(ch);
                         cell.set_style(pct_style);
                     }
@@ -402,9 +400,6 @@ impl App {
             // covered. Other routers never reach this call.
             let is_session_mode = matches!(self.mode(), AppMode::Session);
             if is_session_mode {
-                let header_strip = Rect::new(main_area.x, area.y, main_area.width, 1);
-                let hint_w = BACK_LINK_TEXT.chars().count() as u16;
-                let protected_hint = Rect::new(area.x + 1, area.y, hint_w, 1);
                 let (fg_r, fg_g, fg_b, _) = self.theme.text.to_ints();
                 // Night-window gate (see component/sparkle.rs): local
                 // minutes since midnight, read here so tests can inject
@@ -414,9 +409,9 @@ impl App {
                     (chrono::Local::now().time().num_seconds_from_midnight() / 60) as u16;
                 self.sparkle.render(
                     crate::component::sparkle::SparkleFrame {
-                        area: header_strip,
+                        area: header,
                         cursor: None,
-                        protected: Some(protected_hint),
+                        protected: back_link_area,
                         session_key: self.state.current_session_id.as_deref(),
                         in_session: true,
                         terminal_focused: self.terminal_focused,
@@ -444,7 +439,8 @@ impl App {
                 self.state.right_panel.handle_auto_scroll(delta_time);
             }
 
-            if self.sidebar.open && area.width >= MIN_WIDTH_FOR_LEFT_PANEL {
+            if sidebar_w > 0 {
+                let sidebar_area = Rect::new(area.x, area.y, sidebar_w, area.height);
                 if matches!(self.left_panel, Mode::Explorer) {
                     // File explorer (Ctrl+F): the tree owns the whole panel,
                     // including the header box.
@@ -457,62 +453,37 @@ impl App {
                             self.explorer_statuses
                                 .refresh(&explorer.root.clone(), watcher);
                         }
-                        explorer.render(
-                            buf,
-                            Rect::new(area.x, area.y, sidebar_w, area.height),
-                            &self.theme,
-                            &self.explorer_statuses,
-                        );
+                        explorer.render(buf, sidebar_area, &self.theme, &self.explorer_statuses);
                     }
                 } else if matches!(self.left_panel, Mode::Dashboard) {
                     // Usage dashboard: a self-contained panel (session usage
                     // + spend per provider/total for the selected period).
                     let data = self.dashboard_data();
-                    crate::left_panel::dashboard::render(
-                        buf,
-                        Rect::new(area.x, area.y, sidebar_w, area.height),
-                        &data,
-                        &self.theme,
-                    );
+                    crate::left_panel::dashboard::render(buf, sidebar_area, &data, &self.theme);
                 } else if let Some(source) = self.native_history.source {
-                    let rect = Rect::new(area.x, area.y, sidebar_w, area.height);
                     let active = self.active_native_history_row();
                     self.native_history.view.render_native(
                         buf,
-                        rect,
+                        sidebar_area,
                         &self.native_history.rows,
                         &self.theme,
                         display_name(source.agent()),
                         active.as_deref(),
                     );
-                    if let Some(diagnostics) = &self.native_history.diagnostics
-                        && rect.height >= crate::left_panel::layout::SessionListLayout::HEADER_ROWS
-                    {
-                        let y = crate::left_panel::layout::SessionListLayout::content_start_y(rect)
-                            .saturating_sub(1);
-                        crate::util::draw::draw_text_line(
-                            buf,
-                            diagnostics,
-                            rect.x + 2,
-                            y,
-                            rect.width.saturating_sub(3),
-                            ratatui::style::Style::default()
-                                .fg(crate::theme::rgba_color(self.theme.text_muted)),
-                        );
-                    }
                     if let Some(notice) = &self.native_history.notice {
+                        let content_start = SessionListLayout::content_start_y(sidebar_area);
                         let y = if self.native_history.rows.is_empty() {
-                            crate::left_panel::layout::SessionListLayout::content_start_y(rect)
+                            content_start
                         } else {
-                            crate::left_panel::layout::SessionListLayout::footer_row(rect)
+                            SessionListLayout::footer_row(sidebar_area)
                         };
-                        if y < rect.bottom() {
+                        if (content_start..sidebar_area.bottom()).contains(&y) {
                             crate::util::draw::draw_text_line(
                                 buf,
                                 notice,
-                                rect.x + 2,
+                                sidebar_area.x + 2,
                                 y,
-                                rect.width.saturating_sub(4),
+                                sidebar_area.width.saturating_sub(4),
                                 ratatui::style::Style::default()
                                     .fg(crate::theme::rgba_color(self.theme.text_muted)),
                             );
@@ -521,7 +492,7 @@ impl App {
                 } else {
                     self.sidebar.render(
                         buf,
-                        Rect::new(area.x, area.y, sidebar_w, area.height),
+                        sidebar_area,
                         &self.state.session_summaries,
                         &self.theme,
                     );
@@ -532,13 +503,12 @@ impl App {
                     // the terminal doesn't send Move events.
                     let mx = self.last_mouse_x;
                     let my = self.last_mouse_y;
-                    if mx < sidebar_w
-                        && let Some(idx) =
-                            crate::left_panel::layout::SessionListLayout::item_index_at(
-                                area,
-                                self.sidebar.selection.scroll_offset,
-                                my,
-                            )
+                    if sidebar_area.contains((mx, my).into())
+                        && let Some(idx) = SessionListLayout::item_index_at(
+                            sidebar_area,
+                            self.sidebar.selection.scroll_offset,
+                            my,
+                        )
                         && let Some(summary) = self.state.session_summaries.get(idx)
                         && summary.title_generated
                         && self.state.status == crate::types::SessionStatus::Idle
@@ -776,12 +746,8 @@ impl App {
                 AppMode::Issues => {
                     self.prompt_view.blur();
                     let route_area = self.issues_route_area(area);
-                    self.issues_view.render(
-                        buf,
-                        route_area,
-                        Rect::new(area.x, area.y, area.width, 1),
-                        &self.theme,
-                    );
+                    self.issues_view
+                        .render(buf, route_area, header, &self.theme);
                     if self.permission_dialog.visible {
                         if let Some(permission_area) = self.issues_permission_area(area) {
                             Clear.render(permission_area, buf);

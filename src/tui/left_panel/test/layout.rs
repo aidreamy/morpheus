@@ -1,6 +1,6 @@
 use super::*;
 
-/// Panel-sized area anchored at y=10: header rows 10-11, items 12..30.
+/// Panel anchored at y=10: header rows 10–12, items 13–28, footer at 29.
 const AREA: Rect = Rect::new(0, 10, 22, 20);
 
 #[test]
@@ -12,15 +12,15 @@ fn max_text_w_is_width_minus_the_full_column_budget() {
 
 #[test]
 fn content_start_y_skips_the_header_rows() {
-    assert_eq!(SessionListLayout::content_start_y(AREA), 12);
+    assert_eq!(SessionListLayout::content_start_y(AREA), 13);
 }
 
 #[test]
 fn item_index_at_maps_rows_and_respects_bounds() {
-    assert_eq!(SessionListLayout::item_index_at(AREA, 0, 11), None); // header
-    assert_eq!(SessionListLayout::item_index_at(AREA, 0, 12), Some(0));
-    assert_eq!(SessionListLayout::item_index_at(AREA, 0, 15), Some(3));
-    assert_eq!(SessionListLayout::item_index_at(AREA, 7, 12), Some(7));
+    assert_eq!(SessionListLayout::item_index_at(AREA, 0, 12), None); // separator
+    assert_eq!(SessionListLayout::item_index_at(AREA, 0, 13), Some(0));
+    assert_eq!(SessionListLayout::item_index_at(AREA, 0, 16), Some(3));
+    assert_eq!(SessionListLayout::item_index_at(AREA, 7, 13), Some(7));
     assert_eq!(SessionListLayout::item_index_at(AREA, 0, 30), None); // past bottom
 }
 
@@ -119,14 +119,14 @@ fn footer_span_is_none_when_the_label_or_row_does_not_fit() {
     let exact = Rect::new(0, 0, 10, 10);
     assert_eq!(SessionListLayout::footer_span(exact), Some(0..10));
     // Panel too short: the footer row would sit on the header - not drawn.
-    let short = Rect::new(0, 0, 22, 2);
+    let short = Rect::new(0, 0, 22, 3);
     assert_eq!(SessionListLayout::footer_span(short), None);
 }
 
 #[test]
 fn item_index_at_excludes_the_reserved_footer_row() {
-    // AREA: items 12..29 (footer row 29 is the button's). Last item row is
+    // AREA: items 13..29 (footer row 29 is the button's). Last item row is
     // 28; the footer row itself maps to no item.
-    assert_eq!(SessionListLayout::item_index_at(AREA, 0, 28), Some(16));
+    assert_eq!(SessionListLayout::item_index_at(AREA, 0, 28), Some(15));
     assert_eq!(SessionListLayout::item_index_at(AREA, 0, 29), None);
 }

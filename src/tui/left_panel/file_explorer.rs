@@ -25,7 +25,6 @@ use ratatui::style::{Modifier, Style};
 
 use super::explorer_status::{EntryStatus, GitFileStatus, LspFileStatus, StatusIndex};
 use crate::theme::{Theme, rgba_color};
-use crate::util::draw::draw_text_line;
 use crate::util::list_selection::ListSelection;
 
 /// Columns shifted per Right/Left press while scrolling horizontally
@@ -193,7 +192,8 @@ impl FileExplorerView {
         if !Self::in_list_area(mouse, area) {
             return ExplorerAction::None;
         }
-        let idx = self.selection.scroll_offset + (mouse.y - area.y - 2) as usize;
+        let idx =
+            self.selection.scroll_offset + (mouse.y - super::header_content_y(area, false)) as usize;
         let Some(entry) = self.entries.get(idx).cloned() else {
             return ExplorerAction::None;
         };
@@ -222,7 +222,7 @@ impl FileExplorerView {
     fn in_list_area(mouse: &MouseEvent, area: Rect) -> bool {
         mouse.x >= area.x
             && mouse.x < area.right()
-            && mouse.y >= area.y + 2
+            && mouse.y >= super::header_content_y(area, false)
             && mouse.y < area.bottom()
     }
 
@@ -235,7 +235,7 @@ impl FileExplorerView {
         bg_box.set_background_color(Some(theme.background_panel.into()));
         bg_box.render_self(buf, area);
 
-        let content_start_y = area.y + 2;
+        let content_start_y = super::header_content_y(area, false);
         let visible_count = area.bottom().saturating_sub(content_start_y) as usize;
         self.selection.set_visible_count(visible_count);
         self.selection.clamp(self.entries.len());
@@ -270,7 +270,6 @@ impl FileExplorerView {
         self.h_scroll = self.h_scroll.min(max_overflow);
         let shift = self.h_scroll as u16;
 
-        let header_style = Style::default().fg(rgba_color(theme.text_muted));
         // `‹›` marks a horizontally shifted view; `›` marks content still
         // hidden to the right. Nothing extra when everything fits.
         let scroll_hint = if self.h_scroll > 0 {
@@ -280,20 +279,13 @@ impl FileExplorerView {
         } else {
             ""
         };
-        draw_text_line(
+        super::draw_header(
             buf,
-            &format!(" Explorer{scroll_hint}"),
-            area.x + 1,
-            area.y,
-            area.width.saturating_sub(2),
-            header_style,
+            area,
+            &format!("Explorer{scroll_hint}"),
+            None,
+            theme,
         );
-
-        let separator_style = Style::default().fg(rgba_color(theme.border));
-        if let Some(cell) = buf.cell_mut((area.x + 1, area.y + 1)) {
-            cell.set_char('\u{2500}');
-            cell.set_style(separator_style);
-        }
 
         let primary_color = rgba_color(theme.primary);
         let warning_color = rgba_color(theme.warning);

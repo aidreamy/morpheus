@@ -73,20 +73,20 @@ fn hover_moves_the_shared_selection_without_switching() {
         summary("s2", "second"),
         summary("s3", "third"),
     ];
-    // Panel rows 0..20: header 0..2, items from row 2.
+    // Panel rows 0..20: header 0..3, items from row 3.
     let area = Rect::new(0, 0, 22, 20);
 
     // Hovering the third row moves the keyboard-shared selection there -
     // and reports a hit, but performs no action by itself.
-    assert!(view.follow_hover(&hover(5, 4), area, &summaries, &SessionStatus::Idle));
+    assert!(view.follow_hover(&hover(5, 5), area, &summaries, &SessionStatus::Idle));
     assert_eq!(view.selection.selected_index, 2);
 
     // Hovering the header misses and keeps the current selection.
     assert!(!view.follow_hover(&hover(5, 0), area, &summaries, &SessionStatus::Idle));
     assert_eq!(view.selection.selected_index, 2);
 
-    // Past the last row misses too (row 5 would be index 3: no session).
-    assert!(!view.follow_hover(&hover(5, 5), area, &summaries, &SessionStatus::Idle));
+    // Row 6 is past the last session.
+    assert!(!view.follow_hover(&hover(5, 6), area, &summaries, &SessionStatus::Idle));
     assert_eq!(view.selection.selected_index, 2);
 }
 
@@ -97,13 +97,13 @@ fn hover_is_inert_when_closed_or_busy() {
 
     let mut closed = SessionsView::new();
     closed.open = false;
-    assert!(!closed.follow_hover(&hover(5, 3), area, &summaries, &SessionStatus::Idle));
+    assert!(!closed.follow_hover(&hover(5, 4), area, &summaries, &SessionStatus::Idle));
     assert_eq!(closed.selection.selected_index, 0);
 
     // While the agent works the selection stays put, mirroring the click
     // path's idle gate.
     let mut busy = SessionsView::new();
     busy.open = true;
-    assert!(!busy.follow_hover(&hover(5, 3), area, &summaries, &SessionStatus::Working));
+    assert!(!busy.follow_hover(&hover(5, 4), area, &summaries, &SessionStatus::Working));
     assert_eq!(busy.selection.selected_index, 0);
 }

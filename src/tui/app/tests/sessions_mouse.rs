@@ -147,9 +147,9 @@ async fn sidebar_click_on_prompt_row_switches_session() {
     let prompt_area = app.compute_prompt_area().unwrap();
 
     // A row that sits inside the prompt (chat) geometry AND maps to a valid
-    // left panel session (row y -> summary index scroll_offset + (y-2)).
+    // left panel session below the header.
     let y = prompt_area.y + 1;
-    assert!(y >= 2, "row must reference a sidebar session");
+    assert!(y >= 3, "row must reference a sidebar session");
     let _ = app
         .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 5, y))
         .unwrap();
@@ -291,10 +291,10 @@ async fn trash_click_on_the_exact_glyph_opens_delete_confirm() {
     // Down+Up on the glyph's first column must open the delete confirm -
     // and must NOT switch sessions.
     let _ = app
-        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), span.start, 2))
+        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), span.start, 3))
         .unwrap();
     let _ = app
-        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), span.start, 2))
+        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), span.start, 3))
         .unwrap();
 
     assert!(
@@ -324,10 +324,10 @@ async fn click_just_after_the_trash_glyph_does_nothing() {
     // Sweep every column from the glyph's end to the panel edge.
     for x in span.end..LEFT_PANEL_WIDTH {
         let _ = app
-            .handle_mouse_event(mouse(CKind::Down(CBtn::Left), x, 2))
+            .handle_mouse_event(mouse(CKind::Down(CBtn::Left), x, 3))
             .unwrap();
         let _ = app
-            .handle_mouse_event(mouse(CKind::Up(CBtn::Left), x, 2))
+            .handle_mouse_event(mouse(CKind::Up(CBtn::Left), x, 3))
             .unwrap();
 
         assert!(
@@ -352,10 +352,10 @@ async fn click_left_of_the_title_text_does_nothing() {
     // title: a click there is on the row but not on the string.
     for x in 0..4u16 {
         let _ = app
-            .handle_mouse_event(mouse(CKind::Down(CBtn::Left), x, 2))
+            .handle_mouse_event(mouse(CKind::Down(CBtn::Left), x, 3))
             .unwrap();
         let _ = app
-            .handle_mouse_event(mouse(CKind::Up(CBtn::Left), x, 2))
+            .handle_mouse_event(mouse(CKind::Up(CBtn::Left), x, 3))
             .unwrap();
 
         assert!(
@@ -384,10 +384,10 @@ async fn truncated_title_is_clickable_only_in_its_visible_part() {
 
     // Last visible char of the truncated title: switches.
     let _ = app
-        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 15, 2))
+        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 15, 3))
         .unwrap();
     let _ = app
-        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 15, 2))
+        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 15, 3))
         .unwrap();
     assert_ne!(
         app.state.current_session_id, guard,
@@ -403,10 +403,10 @@ async fn truncated_title_is_clickable_only_in_its_visible_part() {
     render_session(&mut app);
     let guard = app.state.current_session_id.clone();
     let _ = app
-        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 16, 2))
+        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 16, 3))
         .unwrap();
     let _ = app
-        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 16, 2))
+        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 16, 3))
         .unwrap();
     assert_eq!(
         app.state.current_session_id, guard,
@@ -419,10 +419,10 @@ async fn truncated_title_is_clickable_only_in_its_visible_part() {
 
     // And the glyph itself still deletes at its shifted position 17.
     let _ = app
-        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 17, 2))
+        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 17, 3))
         .unwrap();
     let _ = app
-        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 17, 2))
+        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 17, 3))
         .unwrap();
     assert!(
         app.dialog.visible() && app.dialog.current().is_some(),
@@ -439,10 +439,10 @@ async fn click_inside_the_title_text_switches_not_deletes() {
 
     // A column inside the row's title text ("session 0" spans x=4..13).
     let _ = app
-        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 6, 2))
+        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 6, 3))
         .unwrap();
     let _ = app
-        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 6, 2))
+        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 6, 3))
         .unwrap();
 
     assert!(
@@ -476,12 +476,12 @@ async fn click_on_a_session_locked_elsewhere_shows_a_toast_that_survives_the_tit
     let foreign = crate::session::store::SessionStore::new();
     assert!(foreign.try_lock_session("history-0"));
 
-    // Click the title (row 2, x=6 - inside "session 0"'s span).
+    // Click the title in the first row, at x=6.
     let _ = app
-        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 6, 2))
+        .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 6, 3))
         .unwrap();
     let _ = app
-        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 6, 2))
+        .handle_mouse_event(mouse(CKind::Up(CBtn::Left), 6, 3))
         .unwrap();
 
     assert_eq!(
@@ -615,9 +615,9 @@ async fn hover_over_session_row_moves_the_selection() {
     let mut app = build_small();
     let before = app.state.current_session_id.clone();
 
-    // Rows: header 0..2, history-0 at 2, history-1 at 3, history-2 at 4.
+    // Rows: header 0..3, history-0 at 3, history-1 at 4, history-2 at 5.
     assert_eq!(app.sidebar.selection.selected_index, 0);
-    let _ = app.handle_mouse_event(mouse(CKind::Moved, 5, 4)).unwrap();
+    let _ = app.handle_mouse_event(mouse(CKind::Moved, 5, 5)).unwrap();
 
     assert_eq!(
         app.sidebar.selection.selected_index, 2,
@@ -647,8 +647,8 @@ async fn hover_over_session_row_moves_the_selection() {
             .map(|c| c.symbol().to_string())
             .unwrap_or_default()
     };
-    assert_eq!(glyph_at(4), "🞴", "highlight follows to row 4");
-    assert_eq!(glyph_at(2), " ", "row 2 lost the highlight");
+    assert_eq!(glyph_at(5), "🞴", "highlight follows to row 5");
+    assert_eq!(glyph_at(3), " ", "row 3 lost the highlight");
 }
 
 /// The `delete all` footer button: pinned geometry (terminal 140x40 →

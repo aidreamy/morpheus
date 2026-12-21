@@ -76,19 +76,6 @@ fn draw_text(buf: &mut Buffer, text: &str, x: u16, y: u16, max_w: u16, style: St
     }
 }
 
-/// Paint a whole row blank (keeping the given background style). The app
-/// draws its left-aligned "~$morpheus" header at the top row, and `render_background`
-/// only tints cells without clearing their glyph, so we must blank the title
-/// row or the logo would bleed through the panel.
-fn clear_row(buf: &mut Buffer, x: u16, y: u16, width: u16, style: Style) {
-    for cx in x..x.saturating_add(width) {
-        if let Some(cell) = buf.cell_mut((cx, y)) {
-            cell.set_char(' ');
-            cell.set_style(style);
-        }
-    }
-}
-
 /// Render the dashboard into `area` (the left panel rect).
 pub fn render(buf: &mut Buffer, area: Rect, data: &DashboardData, theme: &Theme) {
     let mut bg = BoxRenderable::new();
@@ -98,32 +85,16 @@ pub fn render(buf: &mut Buffer, area: Rect, data: &DashboardData, theme: &Theme)
     let text = rgba_color(theme.text);
     let muted = rgba_color(theme.text_muted);
     let primary = rgba_color(theme.primary);
-    let border = rgba_color(theme.border);
-
-    let panel_bg = Style::default().bg(rgba_color(theme.background_panel));
     let inner = area.x + 2;
     // Amounts are right-aligned in a narrow column that, on the skinny
     // panel, sits right next to the (short) provider names.
     let amt_x = area.right().saturating_sub(9);
     let name_w = amt_x.saturating_sub(inner).saturating_sub(1);
 
-    // ── Title (matches the sessions list) ──
-    clear_row(buf, area.x, area.y, area.width, panel_bg);
-    draw_text(
-        buf,
-        " Usage",
-        inner - 1,
-        area.y,
-        area.width,
-        Style::default().fg(muted),
-    );
-    if let Some(cell) = buf.cell_mut((area.x + 1, area.y + 1)) {
-        cell.set_char('\u{2500}');
-        cell.set_style(Style::default().fg(border));
-    }
+    super::draw_header(buf, area, "Usage", None, theme);
 
     // ── Current session ──
-    let mut y = area.y + 3;
+    let mut y = super::header_content_y(area, false).saturating_add(1);
     draw_text(
         buf,
         "CURRENT SESSION",

@@ -26,7 +26,6 @@ pub(super) struct NativeHistory {
     pub(super) view: SessionsView,
     pub(super) rows: Vec<SessionSummary>,
     pub(super) notice: Option<String>,
-    pub(super) diagnostics: Option<String>,
     entries: Vec<Entry>,
     workspace: PathBuf,
     listing: Option<oneshot::Receiver<HistoryResult>>,
@@ -49,7 +48,6 @@ impl Default for NativeHistory {
             entries: Vec::new(),
             rows: Vec::new(),
             notice: None,
-            diagnostics: None,
             workspace: PathBuf::new(),
             listing: None,
             diff: None,
@@ -73,7 +71,6 @@ impl App {
         self.native_history.rows.clear();
         self.native_history.view = SessionsView::native();
         self.native_history.notice = None;
-        self.native_history.diagnostics = None;
         self.refresh_native_history();
     }
 
@@ -322,11 +319,7 @@ impl App {
                 Ok(result) => {
                     self.native_history.listing = None;
                     match result {
-                        Ok(Catalog {
-                            entries,
-                            diagnostics,
-                        }) => {
-                            self.native_history.diagnostics = diagnostics;
+                        Ok(Catalog { entries, .. }) => {
                             if let Some(source) = self.native_history.source {
                                 self.native_history.rows = entries
                                     .iter()

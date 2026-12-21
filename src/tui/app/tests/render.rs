@@ -3,6 +3,92 @@ use crate::app::FramePacer;
 use crate::app::render::{PendingQueueRow, SPINNER_X_OFFSET};
 use std::time::Duration;
 
+#[tokio::test]
+async fn native_history_and_chat_headers_use_separate_columns() {
+    use crate::app::BACK_LINK_TEXT;
+    use crate::left_panel::layout::SessionListLayout;
+    use crate::left_panel::sessions::SessionsAction;
+    use crate::left_panel::{LEFT_PANEL_WIDTH, MIN_WIDTH_FOR_LEFT_PANEL};
+    use crate::session::store::SessionSummary;
+    use crate::types::SessionStatus;
+    use morpheus::session::native_history::Source;
+    use morpheus_tui::core::types::{MouseButton, MouseEvent, MouseEventType, MouseModifiers};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    let source = Source::OpenCode;
+    let brand = "OpenCode";
+    let id = "native-chat";
+    let title = "First chat";
+    app.state.add_empty_session(id.into(), title.into(), 0);
+    app.state.current_session_id = Some(id.into());
+    app.state
+        .current_session_mut()
+        .unwrap()
+        .execution
+        .primary_harness = source.harness();
+    app.native_history.source = Some(source);
+    app.native_history.rows.push(SessionSummary {
+        session_id: id.into(),
+        title: title.into(),
+        created_at: 0,
+        message_count: 0,
+        cwd: "/tmp".into(),
+        model: None,
+        title_generated: false,
+    });
+
+    for (width, sidebar_open, sidebar_width) in [
+        (MIN_WIDTH_FOR_LEFT_PANEL, true, LEFT_PANEL_WIDTH),
+        (MIN_WIDTH_FOR_LEFT_PANEL, false, 0),
+        (MIN_WIDTH_FOR_LEFT_PANEL - 1, true, 0),
+    ] {
+        let height = 30;
+        app.sidebar.open = sidebar_open;
+        app.set_test_size(width, height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.render(frame, 0.0)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text_at = |x: u16, y: u16, len: usize| -> String {
+            (x..x + len as u16)
+                .map(|column| buffer[(column, y)].symbol())
+                .collect()
+        };
+
+        let link = app.back_link_area.unwrap();
+        assert_eq!(link.x, sidebar_width + 1);
+        assert_eq!(text_at(link.x, 0, usize::from(link.width)), BACK_LINK_TEXT);
+        assert_eq!(text_at(link.right() + 2, 0, brand.len()), brand);
+
+        if sidebar_width > 0 {
+            assert_eq!(text_at(2, 0, "Sessions".len()), "Sessions");
+            assert_eq!(text_at(2, 1, brand.len()), brand);
+            assert_eq!(text_at(1, 2, 1), "─");
+            let area = Rect::new(0, 0, sidebar_width, height);
+            let title_x = SessionListLayout::title_span(area, title).unwrap().start;
+            assert_eq!(text_at(title_x, 3, title.len()), title);
+            let click = MouseEvent::new(
+                MouseEventType::Up,
+                MouseButton::Left,
+                title_x,
+                3,
+                MouseModifiers::none(),
+            );
+            assert_eq!(
+                app.native_history.view.handle_mouse(
+                    &click,
+                    area,
+                    &app.native_history.rows,
+                    &SessionStatus::Idle,
+                ),
+                SessionsAction::SwitchTo(id.into())
+            );
+        }
+    }
+}
+
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn issues_overlay_owns_an_outside_click_on_the_route_header() {

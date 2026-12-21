@@ -698,6 +698,7 @@ mod tests {
             "providers",
             "agents",
             "new",
+            "sessions",
             "rename",
             "undo",
         ] {

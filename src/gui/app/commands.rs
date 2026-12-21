@@ -49,7 +49,11 @@ fn unavailable(command: Command) -> Option<&'static str> {
                 Some("Automatic speech requires a build with voice support.")
             }
         }
-        Command::Background | Command::Wallpaper | Command::Bell | Command::Spinner => {
+        Command::Background
+        | Command::Wallpaper
+        | Command::Bell
+        | Command::Spinner
+        | Command::Sessions => {
             Some("This command controls the terminal interface.")
         }
         Command::Manager => None,

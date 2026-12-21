@@ -42,7 +42,7 @@ use crossterm::event::KeyCode;
 /// source keeps the menu's selection, so this is safe to call on every
 /// focus change and probe arrival.
 pub(super) fn sync_slash_source(app: &mut App) {
-    // These Morpheus commands are available before the focused pane's ACP
+    // These Morpheus commands are available before the external harness's
     // command discovery finishes.
     let pane_focused = app
         .agents_split
@@ -50,6 +50,12 @@ pub(super) fn sync_slash_source(app: &mut App) {
         .is_some_and(|split| split.focused.is_some());
     let mut words = app.prompt_view.input.split_whitespace();
     let local_command = match words.next() {
+        Some(name)
+            if (pane_focused || app.external_primary_focused())
+                && name.eq_ignore_ascii_case("/sessions") =>
+        {
+            Some(morpheus::commands::Command::Sessions.into())
+        }
         Some(name) if pane_focused && name.eq_ignore_ascii_case("/manager") => {
             Some(morpheus::commands::Command::Manager.into())
         }

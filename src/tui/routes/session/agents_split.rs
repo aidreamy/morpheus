@@ -1494,6 +1494,7 @@ impl AgentsSplitState {
             crate::ui::slash_menu::undo_command_entry(),
             crate::ui::slash_menu::confidence_command_entry(),
             morpheus::commands::Command::Issues.into(),
+            morpheus::commands::Command::Sessions.into(),
             morpheus::commands::Command::Skill.into(),
             morpheus::commands::Command::Manager.into(),
         ];

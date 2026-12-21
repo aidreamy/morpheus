@@ -1637,6 +1637,12 @@ impl App {
         use morpheus::commands::Command;
 
         let builtin = Command::from_name(&cmd.name.to_ascii_lowercase());
+        if builtin == Some(Command::Sessions) {
+            self.show_session_history();
+            self.slash_menu.visible = false;
+            self.prompt_view.clear_all();
+            return;
+        }
         let native_compact = builtin == Some(Command::Compact)
             && self.state.current_session().is_some_and(|session| {
                 OpenCodeCompaction::supports(&session.execution.primary_harness)

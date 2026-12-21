@@ -1215,6 +1215,7 @@ async fn slash_menu_scrolls_so_the_selection_stays_visible() {
 
 #[tokio::test]
 async fn native_harness_switch_keeps_the_local_session_and_lists_separate() {
+    use crate::left_panel::Mode;
     use morpheus::session::{execution::PrimaryHarness, native_history::Source};
 
     let _guard = HOME_LOCK.lock();
@@ -1224,37 +1225,85 @@ async fn native_harness_switch_keeps_the_local_session_and_lists_separate() {
     app.start_new_session();
     let local_id = app.state.current_session_id.clone().unwrap();
 
-    // Supply the view scope so this UI test does not start a provider process.
-    app.show_native_history(None);
-    let source = Source::OpenCode;
-    app.native_history.source = Some(source);
-    app.select_primary_harness(source.harness());
-    let native_id = app.state.current_session_id.clone().unwrap();
-    assert_ne!(native_id, local_id);
-    assert_eq!(Source::for_session_id(&native_id), Some(source));
-    assert!(app.sidebar.open);
-    assert_eq!(app.native_history.source, Some(source));
-    assert!(
-        app.state
-            .session_summaries
-            .iter()
-            .all(|row| row.session_id != native_id)
-    );
+    for (source, sidebar_open, panel) in [
+        (Source::OpenCode, false, Mode::History),
+        (Source::Kilo, true, Mode::Dashboard),
+    ] {
+        app.sidebar.open = sidebar_open;
+        app.left_panel = panel;
+        // Supply the view scope so this UI test does not start a provider process.
+        app.show_native_history(None);
+        app.native_history.source = Some(source);
+        app.select_primary_harness(source.harness());
+        let native_id = app.state.current_session_id.clone().unwrap();
+        assert_ne!(native_id, local_id);
+        assert_eq!(Source::for_session_id(&native_id), Some(source));
+        assert_eq!(app.sidebar.open, sidebar_open);
+        assert_eq!(app.left_panel, panel);
+        assert_eq!(app.native_history.source, Some(source));
+        assert!(
+            app.state
+                .session_summaries
+                .iter()
+                .all(|row| row.session_id != native_id)
+        );
 
-    app.select_primary_harness(PrimaryHarness::Morpheus);
-    assert_eq!(
-        app.state.current_session_id.as_deref(),
-        Some(local_id.as_str())
-    );
-    assert_eq!(app.native_history.source, None);
-    assert_eq!(
-        app.state
-            .current_session()
-            .unwrap()
-            .execution
-            .primary_harness,
-        PrimaryHarness::Morpheus
-    );
+        app.prompt_view.set_draft("/sessions".into());
+        app.slash_menu_refresh();
+        assert_eq!(
+            app.slash_menu.get_selected_command().unwrap().name,
+            "sessions"
+        );
+        app.prompt_view.clear_all();
+
+        app.select_primary_harness(PrimaryHarness::Morpheus);
+        assert_eq!(
+            app.state.current_session_id.as_deref(),
+            Some(local_id.as_str())
+        );
+        assert_eq!(app.native_history.source, None);
+        assert_eq!(
+            app.state
+                .current_session()
+                .unwrap()
+                .execution
+                .primary_harness,
+            PrimaryHarness::Morpheus
+        );
+    }
+}
+
+#[tokio::test]
+async fn slash_sessions_opens_the_history_with_or_without_the_menu() {
+    use crate::left_panel::Mode;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    let current_session = app.state.current_session_id.clone();
+
+    for menu_visible in [true, false] {
+        app.left_panel = Mode::Dashboard;
+        app.sidebar.open = false;
+        app.prompt_view.set_draft("/sessions".into());
+        app.slash_menu_refresh();
+        assert_eq!(
+            app.slash_menu.get_selected_command().unwrap().name,
+            "sessions"
+        );
+        app.slash_menu.visible = menu_visible;
+
+        app.process_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+
+        assert!(app.sidebar.open);
+        assert_eq!(app.left_panel, Mode::History);
+        assert!(!app.slash_menu.visible);
+        assert!(app.prompt_view.input.is_empty());
+        assert_eq!(app.state.current_session_id, current_session);
+    }
 }
 
 /// `/compact` while the agent loop is working must be refused with a toast:

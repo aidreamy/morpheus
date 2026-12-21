@@ -131,8 +131,6 @@ impl App {
             } else {
                 self.start_native_history_draft(source);
             }
-            self.left_panel = crate::left_panel::Mode::History;
-            self.sidebar.open = true;
             return;
         }
         if self

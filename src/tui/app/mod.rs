@@ -1735,8 +1735,7 @@ impl App {
         self.explorer_menu = None;
     }
 
-    /// Ctrl+S: always open the left panel showing the session history. Also
-    /// not a toggle - it just points the panel at the session list.
+    /// Ctrl+S and /sessions both open the left panel on the session history.
     fn show_session_history(&mut self) {
         self.left_panel = Mode::History;
         self.refresh_native_history();

@@ -1746,7 +1746,8 @@ impl App {
                         .and_then(|name| name.strip_prefix('/'))
                         && let Some(
                             command @ (morpheus::commands::Command::Manager
-                            | morpheus::commands::Command::Harness),
+                            | morpheus::commands::Command::Harness
+                            | morpheus::commands::Command::Sessions),
                         ) = morpheus::commands::Command::from_name(&name.to_ascii_lowercase())
                     {
                         self.run_slash_command(&command.into());

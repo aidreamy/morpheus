@@ -19,8 +19,11 @@ mod whisper;
 use super::config::{ListenConfig, ListenError};
 use super::engine::Transcript;
 
-pub(crate) use whisper::models_dir;
-pub use whisper::{DEFAULT_MODEL_DIR_NAME, MODEL_DIR_ENV, WhisperConfig, default_model_dir};
+pub use whisper::{
+    DEFAULT_MODEL_DIR_NAME, MODEL_DIR_ENV, WhisperConfig, default_model_dir, is_complete,
+    model_roots, models_dir,
+};
+pub(crate) use whisper::cache_models_dir;
 
 /// Which model family a [`Listen`](super::Listen) loads, with that family's
 /// own settings.

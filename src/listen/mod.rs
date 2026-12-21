@@ -25,9 +25,11 @@
 //!
 //! # Model
 //!
-//! Install a Whisper bundle from
-//! <https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models> and extract
-//! it to `<cache>/morpheus/models/sherpa-onnx-whisper-small`, or point
+//! Install a Whisper bundle from `/download` → **Models** →
+//! **Speech-to-text** (it lands in
+//! `<cache>/morpheus/models/sherpa-onnx-whisper-small`), or extract one
+//! manually from
+//! <https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models> and point
 //! [`MODEL_DIR_ENV`] at the extracted directory. The bundle must contain
 //! `*-encoder.onnx`, `*-decoder.onnx` and `*-tokens.txt`; when a bundle carries
 //! both precisions, the int8 checkpoints are loaded. Set
@@ -69,12 +71,14 @@ mod backend;
 mod capture;
 mod config;
 mod engine;
+pub mod install;
 mod live;
 mod quality;
 mod speech;
 
 pub use backend::{
-    Backend, DEFAULT_MODEL_DIR_NAME, MODEL_DIR_ENV, WhisperConfig, default_model_dir,
+    Backend, DEFAULT_MODEL_DIR_NAME, MODEL_DIR_ENV, WhisperConfig, default_model_dir, is_complete,
+    model_roots, models_dir,
 };
 pub use speech::{VAD_MODEL_ENV, VAD_MODEL_FILE};
 pub use capture::{Recorder, Recording};

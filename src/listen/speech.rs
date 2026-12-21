@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use sherpa_onnx::{LinearResampler, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
-use super::backend::models_dir;
+use super::backend::cache_models_dir;
 
 /// Environment variable that overrides the Silero VAD model path.
 pub const VAD_MODEL_ENV: &str = "MORPHEUS_VAD_MODEL";
@@ -47,7 +47,7 @@ impl SpeechGate {
         if vad.is_none() {
             log::warn!(
                 "listen: Silero VAD model not found at {}; using the energy gate",
-                models_dir().join(VAD_MODEL_FILE).display()
+                cache_models_dir().join(VAD_MODEL_FILE).display()
             );
         }
         Self { vad }
@@ -79,7 +79,7 @@ fn resolve_vad_model() -> Option<PathBuf> {
         );
         return None;
     }
-    let path = models_dir().join(VAD_MODEL_FILE);
+    let path = cache_models_dir().join(VAD_MODEL_FILE);
     path.is_file().then_some(path)
 }
 
@@ -183,6 +183,48 @@ fn frame_rms(frame: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listen::backend::MODEL_DIR_ENV;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn vad_lookup_ignores_the_whisper_model_override() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let whisper = tempfile::tempdir().unwrap();
+        let bundle = whisper.path().join("sherpa-onnx-whisper-small");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let stray_vad = whisper.path().join(VAD_MODEL_FILE);
+        std::fs::write(&stray_vad, b"not a real model").unwrap();
+
+        let previous_whisper = env::var_os(MODEL_DIR_ENV);
+        let previous_vad = env::var_os(VAD_MODEL_ENV);
+        // SAFETY: this module's tests hold ENV_LOCK while touching these vars.
+        unsafe {
+            env::set_var(MODEL_DIR_ENV, &bundle);
+            env::remove_var(VAD_MODEL_ENV);
+        }
+        let resolved = resolve_vad_model();
+        // SAFETY: restore the test process environment before asserting.
+        unsafe {
+            match previous_whisper {
+                Some(value) => env::set_var(MODEL_DIR_ENV, value),
+                None => env::remove_var(MODEL_DIR_ENV),
+            }
+            match previous_vad {
+                Some(value) => env::set_var(VAD_MODEL_ENV, value),
+                None => env::remove_var(VAD_MODEL_ENV),
+            }
+        }
+
+        assert_ne!(cache_models_dir(), whisper.path());
+        assert_ne!(
+            resolved,
+            Some(stray_vad),
+            "the VAD model must come from the shared cache, not the Whisper override"
+        );
+    }
 
     fn tone(seconds: f32, sample_rate: u32, amplitude: f32) -> Vec<f32> {
         let count = (sample_rate as f32 * seconds) as usize;

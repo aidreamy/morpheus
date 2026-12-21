@@ -25,6 +25,8 @@ const STATUS_WIDTH: usize = "downloading 100%".len();
 pub enum DownloadKind {
     #[cfg(feature = "speak")]
     TextToSpeech(&'static morpheus::speak::install::Bundle),
+    #[cfg(feature = "listen")]
+    SpeechToText(&'static morpheus::listen::install::Bundle),
     #[cfg(feature = "onnx")]
     Decision(morpheus::weights::WeightsTarget),
     #[cfg(feature = "embed")]
@@ -33,7 +35,10 @@ pub enum DownloadKind {
 
 pub type DownloadResult = Result<Option<(String, String)>, String>;
 
-#[cfg_attr(not(any(feature = "speak", feature = "onnx")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "speak", feature = "listen", feature = "onnx")),
+    allow(dead_code)
+)]
 pub enum DownloadEvent {
     Progress { done: u64, total: u64 },
     Finished(DownloadResult),
@@ -143,18 +148,33 @@ impl DownloadView {
         self.picker.take().is_some()
     }
 
-    #[cfg(any(feature = "speak", feature = "onnx", feature = "embed"))]
+    #[cfg(any(
+        feature = "speak",
+        feature = "listen",
+        feature = "onnx",
+        feature = "embed"
+    ))]
     pub fn selected_model(&self) -> Option<&DownloadModel> {
         let picker = self.picker.as_ref()?;
         self.matching_models(picker).nth(picker.selected)
     }
 
-    #[cfg(any(feature = "speak", feature = "onnx", feature = "embed"))]
+    #[cfg(any(
+        feature = "speak",
+        feature = "listen",
+        feature = "onnx",
+        feature = "embed"
+    ))]
     pub fn is_running(&self) -> bool {
         self.job.is_some()
     }
 
-    #[cfg(any(feature = "speak", feature = "onnx", feature = "embed"))]
+    #[cfg(any(
+        feature = "speak",
+        feature = "listen",
+        feature = "onnx",
+        feature = "embed"
+    ))]
     pub fn start(&mut self, kind: DownloadKind, label: String, events: Receiver<DownloadEvent>) {
         self.job = Some(DownloadJob {
             kind,
@@ -443,6 +463,8 @@ fn build_categories(_setup: &Setup) -> Vec<DownloadCategory> {
     let categories: [Option<DownloadCategory>; _] = [
         #[cfg(feature = "speak")]
         Some(text_to_speech_category()),
+        #[cfg(feature = "listen")]
+        Some(speech_to_text_category()),
         #[cfg(feature = "onnx")]
         decision_category(_setup),
         #[cfg(feature = "embed")]
@@ -463,6 +485,23 @@ fn text_to_speech_category() -> DownloadCategory {
                 detail: format!("{} voices, {}", bundle.voices, bundle.languages),
                 installed: bundle.is_installed_anywhere(),
                 kind: DownloadKind::TextToSpeech(bundle),
+            })
+            .collect(),
+    }
+}
+
+#[cfg(feature = "listen")]
+fn speech_to_text_category() -> DownloadCategory {
+    DownloadCategory {
+        title: "Speech-to-text",
+        description: "Whisper models for local dictation and voice input",
+        models: morpheus::listen::install::BUNDLES
+            .iter()
+            .map(|bundle| DownloadModel {
+                label: bundle.label.into(),
+                detail: bundle.detail.into(),
+                installed: bundle.is_installed_anywhere(),
+                kind: DownloadKind::SpeechToText(bundle),
             })
             .collect(),
     }
@@ -556,6 +595,29 @@ mod tests {
         assert_eq!(view.hit_test(x, y, area), MouseHit::Row(2));
         assert_eq!(view.hit_test(x, y - 1, area), MouseHit::Outside);
         assert!((area.x..area.right()).any(|x| buf[(x, area.bottom() - 1)].symbol() == "╯"));
+    }
+
+    #[cfg(feature = "listen")]
+    #[test]
+    fn speech_to_text_category_lists_whisper_bundles() {
+        let category = speech_to_text_category();
+        assert_eq!(category.title, "Speech-to-text");
+        assert_eq!(
+            category.models.len(),
+            morpheus::listen::install::BUNDLES.len()
+        );
+        assert!(
+            category
+                .models
+                .iter()
+                .all(|model| matches!(model.kind, DownloadKind::SpeechToText(_)))
+        );
+        assert!(
+            category
+                .models
+                .iter()
+                .any(|model| model.label == "Whisper Small")
+        );
     }
 
     #[test]

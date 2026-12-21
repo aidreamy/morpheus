@@ -1,3 +1,4 @@
+pub(crate) mod download;
 pub(crate) mod issues;
 pub(crate) mod preferences;
 pub(crate) mod providers;

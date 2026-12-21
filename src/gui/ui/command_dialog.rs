@@ -18,8 +18,6 @@ use crate::{
 #[derive(Clone)]
 pub(crate) enum Confirmed {
     Rename(String),
-    #[cfg(feature = "speak")]
-    DownloadVoice(&'static morpheus::speak::install::Bundle),
     Theme(String),
     ToolCall(ToolCallMode),
     RevertMessage(String),
@@ -142,21 +140,6 @@ impl CommandDialog {
         })
         .detach();
         Self::new("Rename session", Body::Rename(field), cx)
-    }
-
-    #[cfg(feature = "speak")]
-    pub(crate) fn voice_download(cx: &mut Context<Self>) -> Self {
-        use morpheus::speak::install::BUNDLES;
-
-        let items = BUNDLES
-            .iter()
-            .map(|bundle| Choice {
-                label: format!("{} · {} voices", bundle.label, bundle.voices),
-                detail: Some(bundle.languages),
-                value: Confirmed::DownloadVoice(bundle),
-            })
-            .collect();
-        Self::choices("Download a voice model", items, None, cx)
     }
 
     pub(crate) fn themes(current: &str, cx: &mut Context<Self>) -> Self {

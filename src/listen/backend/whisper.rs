@@ -25,20 +25,103 @@ pub const DEFAULT_MODEL_DIR_NAME: &str = "sherpa-onnx-whisper-small";
 /// Where the Whisper bundle is expected when no explicit directory is given:
 /// `$MORPHEUS_WHISPER_MODEL_DIR` when set, otherwise
 /// `<user cache>/morpheus/models/sherpa-onnx-whisper-small`.
+///
+/// When the recommended small bundle is not installed, another complete
+/// Whisper bundle in the model cache is used instead. This keeps a downloaded
+/// tiny or base model usable without an environment override.
 #[must_use]
 pub fn default_model_dir() -> PathBuf {
     if let Some(dir) = env::var_os(MODEL_DIR_ENV).filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
     }
-    models_dir().join(DEFAULT_MODEL_DIR_NAME)
+    let preferred = models_dir().join(DEFAULT_MODEL_DIR_NAME);
+    if is_complete(&preferred) {
+        return preferred;
+    }
+    let mut installed: Vec<PathBuf> = model_roots()
+        .into_iter()
+        .flat_map(|root| installed_bundles(&root))
+        .collect();
+    installed.sort();
+    if let Some(default) = installed.iter().find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == DEFAULT_MODEL_DIR_NAME)
+    }) {
+        return default.clone();
+    }
+    installed.into_iter().next().unwrap_or(preferred)
 }
 
-/// Root where new model bundles live.
-pub(crate) fn models_dir() -> PathBuf {
+/// Directories searched for installed Whisper bundles, preferred first.
+///
+/// An explicit [`MODEL_DIR_ENV`] contributes its parent, followed by the
+/// current cache root. Legacy locations are not relevant here because the
+/// speech-input module is newer than the rename.
+#[must_use]
+pub fn model_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = env::var_os(MODEL_DIR_ENV).filter(|value| !value.is_empty())
+        && let Some(parent) = Path::new(&dir).parent()
+    {
+        roots.push(parent.to_path_buf());
+    }
+    let current = cache_models_dir();
+    if !roots.contains(&current) {
+        roots.push(current);
+    }
+    roots
+}
+
+/// Root where new model bundles live: the parent of an explicit
+/// [`MODEL_DIR_ENV`] override, otherwise `<user cache>/morpheus/models`.
+#[must_use]
+pub fn models_dir() -> PathBuf {
+    if let Some(dir) = env::var_os(MODEL_DIR_ENV).filter(|value| !value.is_empty()) {
+        let dir = PathBuf::from(dir);
+        return dir.parent().map_or_else(|| dir.clone(), Path::to_path_buf);
+    }
+    cache_models_dir()
+}
+
+/// Shared model cache root, also used for models that are not Whisper bundles
+/// (such as the Silero VAD model). It intentionally ignores [`MODEL_DIR_ENV`].
+pub(crate) fn cache_models_dir() -> PathBuf {
     let root = directories::BaseDirs::new()
         .map(|dirs| dirs.cache_dir().to_path_buf())
         .unwrap_or_else(env::temp_dir);
     root.join("morpheus").join("models")
+}
+
+/// Complete Whisper bundles directly under `root`.
+fn installed_bundles(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("sherpa-onnx-whisper"))
+                && is_complete(path)
+        })
+        .collect()
+}
+
+/// Whether `dir` has the files the Whisper loader requires: an encoder, a
+/// decoder and a token table. Shared with the download router, which only
+/// reports a fresh bundle as installed when this passes.
+#[must_use]
+pub fn is_complete(dir: &Path) -> bool {
+    let config = WhisperConfig {
+        model_dir: dir.to_path_buf(),
+        language: None,
+    };
+    ModelFiles::resolve(&config).is_ok()
 }
 
 /// Settings for the Whisper backend.

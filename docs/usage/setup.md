@@ -14,7 +14,7 @@ screen. Type these commands in the chat input and press Enter:
 | `/settings` | All persistent settings, grouped by section |
 | `/models` | Provider, model, and reasoning selection |
 | `/router` | Model fallback and prompt-correction chains |
-| `/download` | Local text-to-speech, decision, and embedding models |
+| `/download` | Local text-to-speech, speech-to-text, decision, and embedding models |
 | `/providers` | Local provider endpoints |
 | `/tools` | Enable or disable internal tools |
 | `/themes`, `/background`, `/bell`, `/spinner`, `/toolcall`, `/wallpaper`, `/voice` | Direct toggles / appearance |

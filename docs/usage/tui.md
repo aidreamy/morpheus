@@ -33,7 +33,7 @@ Type `/` to open the command menu and keep typing to filter it.
 | `/providers` | Add a provider and enter its API key. |
 | `/router` | Fallback chain and the fallback prompt corrector. |
 | `/settings` | Every persistent setting, grouped by section. |
-| `/download` | Download local model bundles: text-to-speech, decision (ONNX builds) and embedding (embed builds). |
+| `/download` | Download local model bundles: text-to-speech (speak builds), speech-to-text (listen builds), decision (ONNX builds) and embedding (embed builds). |
 | `/issues` | Issue and review metrics dashboard for the current project. |
 | `/tools` | Enable or disable internal tools. |
 | `/toolcall` | How tool calls are sent: native structured calls, or inline JSON text. |

@@ -289,9 +289,11 @@ In builds with the `speak` feature, `/voice` toggles automatic speech and
 `Ctrl+Shift+Y` speaks the latest answer. Audio is generated on demand or in
 the background through the shared speech daemon. Playback controls live
 in the transcript, and generated clips are linked to their saved answers. The
-desktop voice download dialog opens from `/download` or **Download** in the
-application menu and downloads a speech model bundle (see
-[Voice](../voice/README.md)).
+desktop download route opens from `/download` or **Download** in the
+application menu. It groups text-to-speech (speak builds) and speech-to-text
+(listen builds) bundles, keeps the running download's spinner and progress in
+the route, and marks installed bundles in place. The voice bundle reference is
+in [Voice](../voice/README.md).
 
 Session locks stay alive while turns and writes finish. Existing pane bindings
 are preserved during lock contention, live context associations are recorded

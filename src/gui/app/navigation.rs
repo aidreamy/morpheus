@@ -5,6 +5,7 @@ pub(super) enum Page {
     Chat,
     Router,
     Providers,
+    Download,
     Settings,
     Integrations,
     Tools,

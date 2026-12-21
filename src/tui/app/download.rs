@@ -1,4 +1,9 @@
-#[cfg(any(feature = "speak", feature = "onnx", feature = "embed"))]
+#[cfg(any(
+    feature = "speak",
+    feature = "listen",
+    feature = "onnx",
+    feature = "embed"
+))]
 use std::sync::mpsc::{self, Sender};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -7,7 +12,12 @@ use morpheus_tui::core::types::{MouseButton, MouseEvent, MouseEventType};
 use super::{App, AppMode};
 use crate::component::list_dialog::MouseHit;
 use crate::routes::download::DownloadView;
-#[cfg(any(feature = "speak", feature = "onnx", feature = "embed"))]
+#[cfg(any(
+    feature = "speak",
+    feature = "listen",
+    feature = "onnx",
+    feature = "embed"
+))]
 use crate::routes::download::{DownloadEvent, DownloadKind, DownloadResult};
 use crate::ui::toast::{ToastOptions, ToastVariant};
 
@@ -123,12 +133,22 @@ impl App {
         if !self.download_view.is_picker_open() {
             self.download_view.open_picker();
         } else {
-            #[cfg(any(feature = "speak", feature = "onnx", feature = "embed"))]
+            #[cfg(any(
+                feature = "speak",
+                feature = "listen",
+                feature = "onnx",
+                feature = "embed"
+            ))]
             self.start_download();
         }
     }
 
-    #[cfg(any(feature = "speak", feature = "onnx", feature = "embed"))]
+    #[cfg(any(
+        feature = "speak",
+        feature = "listen",
+        feature = "onnx",
+        feature = "embed"
+    ))]
     fn start_download(&mut self) {
         let Some(model) = self.download_view.selected_model() else {
             return;
@@ -179,9 +199,14 @@ impl App {
     }
 }
 
-#[cfg(any(feature = "speak", feature = "onnx", feature = "embed"))]
+#[cfg(any(
+    feature = "speak",
+    feature = "listen",
+    feature = "onnx",
+    feature = "embed"
+))]
 fn install_model(kind: DownloadKind, _events: Sender<DownloadEvent>) -> DownloadResult {
-    #[cfg(any(feature = "speak", feature = "onnx"))]
+    #[cfg(any(feature = "speak", feature = "listen", feature = "onnx"))]
     let progress = move |done, total| {
         let _ = _events.send(DownloadEvent::Progress { done, total });
     };
@@ -190,6 +215,16 @@ fn install_model(kind: DownloadKind, _events: Sender<DownloadEvent>) -> Download
         #[cfg(feature = "speak")]
         DownloadKind::TextToSpeech(bundle) => {
             morpheus::speak::install::download(bundle, &morpheus::speak::models_dir(), progress)?;
+            Ok(None)
+        }
+        #[cfg(feature = "listen")]
+        DownloadKind::SpeechToText(bundle) => {
+            morpheus::listen::install::download(
+                bundle,
+                &morpheus::listen::models_dir(),
+                progress,
+            )?;
+            let _ = morpheus::daemon::stt::SttClient::new().shutdown();
             Ok(None)
         }
         #[cfg(feature = "onnx")]

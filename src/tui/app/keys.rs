@@ -1918,6 +1918,16 @@ impl App {
                         return Ok(false);
                     }
 
+                    if self.native_history.restore_pending() {
+                        use crate::ui::toast::{ToastOptions, ToastVariant};
+                        self.toast_state.show(ToastOptions {
+                            title: Some("Restore snapshot".into()),
+                            message: "Wait for the snapshot restore to finish.".into(),
+                            variant: ToastVariant::Warning,
+                            duration_ms: 4000,
+                        });
+                        return Ok(false);
+                    }
                     // Capture any images attached to the draft BEFORE send_message
                     // clears them, so they ride along with this turn.
                     let attached = self.prompt_view.take_images();

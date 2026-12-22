@@ -85,6 +85,39 @@ pub struct Catalog {
     pub diagnostics: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestoreTarget {
+    session_id: String,
+    message_ids: Vec<String>,
+}
+
+impl RestoreTarget {
+    pub fn new(session: &Session) -> Self {
+        Self {
+            session_id: session.id.clone(),
+            message_ids: session
+                .messages
+                .iter()
+                .map(|message| message.id.clone())
+                .collect(),
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn matches(&self, session: &Session) -> bool {
+        self.session_id == session.id
+            && self.message_ids.len() == session.messages.len()
+            && self
+                .message_ids
+                .iter()
+                .zip(&session.messages)
+                .all(|(id, message)| id == &message.id)
+    }
+}
+
 pub fn is_native_session(session: &Session) -> bool {
     session.execution.native_workspace().is_some() || Source::for_session_id(&session.id).is_some()
 }
@@ -132,7 +165,11 @@ fn scoped_query(
     ))
 }
 
-pub async fn list(source: Source, directory: PathBuf) -> Result<Catalog, String> {
+pub async fn list(
+    store: &SessionStore,
+    source: Source,
+    directory: PathBuf,
+) -> Result<Catalog, String> {
     let directory = workspace(&directory)?;
     let server = Server::start(&directory, source.backend())?;
     server.ensure_ready().await?;
@@ -149,12 +186,7 @@ pub async fn list(source: Source, directory: PathBuf) -> Result<Catalog, String>
     );
     let mut entries: Vec<_> = sessions?
         .into_iter()
-        .filter(|session| {
-            valid_id(&session.id)
-                && session.parent_id.is_none()
-                && session.time.archived.is_none()
-                && same_workspace(&session.directory, &directory)
-        })
+        .filter(|session| listable(store, source, &directory, session))
         .map(|session| Entry {
             id: session.id,
             title: session.title,
@@ -188,6 +220,26 @@ pub async fn list(source: Source, directory: PathBuf) -> Result<Catalog, String>
     })
 }
 
+fn listable(
+    store: &SessionStore,
+    source: Source,
+    directory: &Path,
+    session: &api::Session,
+) -> bool {
+    if !valid_id(&session.id)
+        || session.time.archived.is_some()
+        || !same_workspace(&session.directory, directory)
+    {
+        return false;
+    }
+    match session.parent_id.as_deref() {
+        None | Some("") => true,
+        Some(_) => store
+            .native_projection_id(&source.harness(), directory, &session.id)
+            .is_some(),
+    }
+}
+
 fn same_workspace(directory: &str, expected: &Path) -> bool {
     Path::new(directory)
         .canonicalize()
@@ -213,13 +265,18 @@ fn binding(session: &Session) -> Result<(Source, PathBuf, String), String> {
 }
 
 /// Map a local message to its provider message id. Projected chats already
-/// carry provider ids; live turns use local ids and align by role order.
+/// carry provider ids; live turns use local ids and align by visible content.
 fn provider_message_id(
+    source: Source,
     session: &Session,
     messages: &[api::MessageWithParts],
     local_id: &str,
 ) -> Result<String, String> {
-    if messages.iter().any(|message| message.info.id == local_id) {
+    let projected: Vec<_> = messages
+        .iter()
+        .filter_map(|message| project(source, message.clone()))
+        .collect();
+    if projected.iter().any(|message| message.id == local_id) {
         return Ok(local_id.to_string());
     }
     let index = session
@@ -228,22 +285,91 @@ fn provider_message_id(
         .position(|message| message.id == local_id)
         .ok_or("The message is not in this chat.")?;
     let local = &session.messages[index];
+    let Some(local_content) = message_content(local) else {
+        return Err("The message has no provider transcript representation.".into());
+    };
     let ordinal = session.messages[..=index]
         .iter()
-        .filter(|message| message.role == local.role)
+        .filter(|message| message.role == local.role && message_content(message).is_some())
         .count()
         .saturating_sub(1);
-    let role = match local.role {
-        crate::types::MessageRole::User => "user",
-        crate::types::MessageRole::Assistant => "assistant",
-    };
-    messages
+    let candidate = projected
         .iter()
-        .filter(|message| message.info.role == role)
+        .filter(|message| message.role == local.role)
         .nth(ordinal)
-        .map(|message| message.info.id.clone())
-        .filter(|id| !id.is_empty())
-        .ok_or("The message has no matching provider message.".into())
+        .ok_or("The message has no matching provider message.")?;
+    let candidate_content = message_content(candidate)
+        .ok_or("The matching provider message has no projectable content.")?;
+    if !same_message_content(&local_content, &candidate_content) {
+        return Err(
+            "The provider transcript no longer matches this message; reload the session before rewinding."
+                .into(),
+        );
+    }
+    Ok(candidate.id.clone())
+}
+
+#[derive(PartialEq, Eq)]
+struct MessageContent {
+    role: MessageRole,
+    texts: Vec<String>,
+    reasonings: Vec<String>,
+    tools: Vec<(String, String)>,
+    files: Vec<(String, Option<String>)>,
+}
+
+fn message_content(message: &Message) -> Option<MessageContent> {
+    let mut content = MessageContent {
+        role: message.role.clone(),
+        texts: Vec::new(),
+        reasonings: Vec::new(),
+        tools: Vec::new(),
+        files: Vec::new(),
+    };
+    for part in &message.parts {
+        match part {
+            Part::Text(part) if !part.synthetic && !part.text.is_empty() => {
+                content.texts.push(part.text.clone())
+            }
+            Part::Reasoning(part) if !part.text.is_empty() => {
+                content.reasonings.push(part.text.clone())
+            }
+            Part::Tool(tool) => content.tools.push((
+                tool.tool.clone(),
+                serde_json::to_string(&tool.input).unwrap_or_default(),
+            )),
+            Part::File(file) => content.files.push((
+                file.mime.clone(),
+                file.image_data.as_deref().map(str::to_owned),
+            )),
+            _ => {}
+        }
+    }
+    (!content.texts.is_empty()
+        || !content.reasonings.is_empty()
+        || !content.tools.is_empty()
+        || !content.files.is_empty())
+    .then_some(content)
+}
+
+fn same_message_content(local: &MessageContent, candidate: &MessageContent) -> bool {
+    if local.role != candidate.role
+        || local.reasonings != candidate.reasonings
+        || local.tools != candidate.tools
+        || local.files != candidate.files
+    {
+        return false;
+    }
+    match local.role {
+        MessageRole::User => {
+            let local_text = local.texts.join("\n");
+            let candidate_text = candidate.texts.join("\n");
+            candidate_text == local_text
+                || (candidate_text.starts_with("[conversation rewound]")
+                    && candidate_text.ends_with(&local_text))
+        }
+        MessageRole::Assistant => local.texts == candidate.texts,
+    }
 }
 
 /// Fetch the native file diff for one local message.
@@ -257,7 +383,7 @@ pub async fn message_diff(
     let http = server.http();
     let path = scoped_path(&format!("/session/{provider}/message"), &workspace)?;
     let messages = http.get::<Vec<api::MessageWithParts>>(&path).await?;
-    let message = provider_message_id(session, &messages, local_message_id)?;
+    let message = provider_message_id(source, session, &messages, local_message_id)?;
     let path = scoped_query(
         &format!("/session/{provider}/diff"),
         &workspace,
@@ -278,7 +404,7 @@ pub async fn restore_snapshot(
     let http = server.http();
     let messages_path = scoped_path(&format!("/session/{provider}/message"), &workspace)?;
     let messages = http.get::<Vec<api::MessageWithParts>>(&messages_path).await?;
-    let message = provider_message_id(session, &messages, local_message_id)?;
+    let message = provider_message_id(source, session, &messages, local_message_id)?;
     let revert_path = scoped_path(&format!("/session/{provider}/revert"), &workspace)?;
     http.post_ack(&revert_path, &serde_json::json!({ "messageID": message }))
         .await?;
@@ -550,5 +676,145 @@ mod tests {
         assert!(store.list_sessions().is_empty());
         assert!(store.last_active_session().is_none());
         assert!(store.load_session(&draft.id).is_some());
+    }
+
+    fn wire_message(
+        id: &str,
+        role: &str,
+        text: Option<&str>,
+    ) -> api::MessageWithParts {
+        let parts = text
+            .map(|text| {
+                vec![api::Part::Text(api::TextPart {
+                    id: String::new(),
+                    session_id: String::new(),
+                    message_id: id.to_string(),
+                    text: text.to_string(),
+                    synthetic: false,
+                    ignored: false,
+                })]
+            })
+            .unwrap_or_default();
+        api::MessageWithParts {
+            info: api::MessageInfo {
+                id: id.to_string(),
+                role: role.to_string(),
+                ..Default::default()
+            },
+            parts,
+        }
+    }
+
+    fn local_message(id: &str, role: MessageRole, text: &str) -> Message {
+        Message {
+            id: id.to_string(),
+            role,
+            parts: vec![Part::Text(TextPart {
+                text: text.to_string(),
+                synthetic: false,
+            })],
+            created_at: 0,
+            agent: None,
+            model: None,
+        }
+    }
+
+    fn provider_session(messages: Vec<Message>) -> Session {
+        let mut session = new_session(
+            Source::OpenCode,
+            PathBuf::from("/work"),
+            "local".into(),
+            "Local".into(),
+            0,
+        );
+        session.messages = messages;
+        session
+    }
+
+    fn api_session(id: &str, parent_id: Option<&str>, directory: &Path) -> api::Session {
+        api::Session {
+            time: api::SessionTime::default(),
+            revert: None,
+            id: id.to_string(),
+            title: id.to_string(),
+            directory: directory.to_string_lossy().into_owned(),
+            agent: None,
+            parent_id: parent_id.map(str::to_owned),
+            model: None,
+        }
+    }
+
+    #[test]
+    fn provider_message_id_skips_dropped_provider_messages() {
+        let session = provider_session(vec![
+            local_message("msg-local-1", MessageRole::User, "first"),
+            local_message("msg-local-2", MessageRole::User, "second"),
+        ]);
+        let provider = vec![
+            wire_message("msg_compaction", "user", None),
+            wire_message("msg_1", "user", Some("first")),
+            wire_message("msg_2", "user", Some("second")),
+        ];
+        assert_eq!(
+            provider_message_id(Source::OpenCode, &session, &provider, "msg-local-2"),
+            Ok("msg_2".to_string())
+        );
+    }
+
+    #[test]
+    fn provider_message_id_rejects_mismatched_local_content() {
+        let session = provider_session(vec![local_message(
+            "msg-local-1",
+            MessageRole::User,
+            "first",
+        )]);
+        let provider = vec![wire_message("msg_other", "user", Some("other"))];
+        assert!(
+            provider_message_id(Source::OpenCode, &session, &provider, "msg-local-1").is_err()
+        );
+    }
+
+    #[test]
+    fn restore_target_detects_session_changes() {
+        let session = provider_session(vec![local_message(
+            "msg-local-1",
+            MessageRole::User,
+            "first",
+        )]);
+        let target = RestoreTarget::new(&session);
+        assert!(target.matches(&session));
+
+        let mut changed = session.clone();
+        changed.messages.push(local_message(
+            "msg-local-2",
+            MessageRole::User,
+            "second",
+        ));
+        assert!(!target.matches(&changed));
+
+        let mut other = session;
+        other.id = "other".into();
+        assert!(!target.matches(&other));
+    }
+
+    #[test]
+    fn listable_includes_bound_native_forks_but_not_task_children() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_dir(directory.path().into(), "fixture".into());
+        let directory = directory.path().canonicalize().unwrap();
+        let mut draft = draft(&store, Source::OpenCode, &directory).unwrap();
+        draft.execution.bind_external(
+            Source::OpenCode.harness(),
+            directory.clone(),
+            "ses_fork".into(),
+        );
+        store.save_session(&draft);
+
+        let root = api_session("ses_parent", None, &directory);
+        let fork = api_session("ses_fork", Some("ses_parent"), &directory);
+        let task = api_session("ses_task", Some("ses_parent"), &directory);
+        assert!(listable(&store, Source::OpenCode, &directory, &root));
+        assert!(listable(&store, Source::OpenCode, &directory, &fork));
+        assert!(!listable(&store, Source::OpenCode, &directory, &task));
     }
 }

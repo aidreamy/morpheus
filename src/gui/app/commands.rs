@@ -1046,6 +1046,10 @@ impl Desktop {
                 let Some(session) = chat.read(cx).native_diff_session(message) else {
                     return;
                 };
+                let target = morpheus::session::native_history::RestoreTarget::new(&session);
+                if !chat.update(cx, |chat, cx| chat.begin_native_restore(cx)) {
+                    return;
+                }
                 let message = message.clone();
                 let chat = chat.clone();
                 let task = morpheus::assembly::agent_runtime().spawn(async move {
@@ -1056,27 +1060,52 @@ impl Desktop {
                     let _ = cx.update(|_window, cx| {
                         let _ = desktop.update(cx, |desktop, cx| match result {
                             Ok(Ok(messages)) => {
+                                let applied = chat.update(cx, |chat, cx| {
+                                    chat.apply_native_restore(&target, messages, cx)
+                                });
+                                if applied {
+                                    desktop.toast_active(
+                                        Toast::new(
+                                            "Provider snapshot restored.",
+                                            ToastVariant::Info,
+                                        )
+                                        .title("Restore snapshot"),
+                                        cx,
+                                    );
+                                } else {
+                                    desktop.toast_active(
+                                        Toast::new(
+                                            "The conversation changed while restoring; the snapshot was not applied.",
+                                            ToastVariant::Warning,
+                                        )
+                                        .title("Restore snapshot"),
+                                        cx,
+                                    );
+                                }
+                            }
+                            Ok(Err(error)) => {
                                 let _ = chat.update(cx, |chat, cx| {
-                                    chat.apply_native_restore(messages, cx);
+                                    chat.cancel_native_restore(cx);
                                 });
                                 desktop.toast_active(
-                                    Toast::new("Provider snapshot restored.", ToastVariant::Info)
+                                    Toast::new(error, ToastVariant::Warning)
                                         .title("Restore snapshot"),
                                     cx,
                                 );
                             }
-                            Ok(Err(error)) => desktop.toast_active(
-                                Toast::new(error, ToastVariant::Warning).title("Restore snapshot"),
-                                cx,
-                            ),
-                            Err(_) => desktop.toast_active(
-                                Toast::new(
-                                    "Could not restore the provider snapshot.",
-                                    ToastVariant::Warning,
-                                )
-                                .title("Restore snapshot"),
-                                cx,
-                            ),
+                            Err(_) => {
+                                let _ = chat.update(cx, |chat, cx| {
+                                    chat.cancel_native_restore(cx);
+                                });
+                                desktop.toast_active(
+                                    Toast::new(
+                                        "Could not restore the provider snapshot.",
+                                        ToastVariant::Warning,
+                                    )
+                                    .title("Restore snapshot"),
+                                    cx,
+                                );
+                            }
                         });
                     });
                 })

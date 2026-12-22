@@ -489,7 +489,7 @@ impl App {
         });
         self.external_primary_turn_start = Some(session.messages.len());
         if matches!(rewind, Some(PrimaryRewind::Summary { .. })) {
-            // Persist the one-shot summary consumption.
+            // Persist the pending handoff with the new turn.
             self.session_store.save_session(session);
         }
         if background {
@@ -800,6 +800,9 @@ impl App {
     ) -> Result<(), String> {
         use morpheus::github::issues;
 
+        if background.is_none() && self.native_history.restore_pending() {
+            return Err("Wait for the snapshot restore to finish.".into());
+        }
         // A manual `/compact` owns the session's context stream. Starting a
         // main turn (or a command turn) alongside it would interleave two
         // `ContextSnapshot`/`Error` producers the app cannot tell apart, so a

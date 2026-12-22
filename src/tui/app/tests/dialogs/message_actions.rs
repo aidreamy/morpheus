@@ -219,7 +219,7 @@ async fn external_primary_fork_replays_without_parent_bindings() {
     assert_eq!(fork.execution.primary_binding(&workspace), None);
     assert!(!fork.execution.is_pane_manager("parent-manager"));
     assert!(fork.agents_panes.is_none());
-    let mut fork = app.session_store.load_session(&fork.id).unwrap();
+    let fork = app.session_store.load_session(&fork.id).unwrap();
     let Some(PrimaryRewind::Fork { fork: native }) =
         fork.execution.primary_rewind_for_turn(&harness)
     else {
@@ -297,7 +297,7 @@ async fn external_primary_revert_truncates_and_resets_provider_context() {
     assert_eq!(ids, vec!["u1", "a1"]);
     assert_eq!(app.prompt_view.input, "second");
     assert_eq!(session.execution.primary_binding(&workspace), None);
-    let mut session = session.clone();
+    let session = session.clone();
     let Some(PrimaryRewind::Summary { summary }) =
         session.execution.primary_rewind_for_turn(&harness)
     else {

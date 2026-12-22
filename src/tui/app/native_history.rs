@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use morpheus::session::{
     execution::PrimaryHarness,
-    native_history::{self, Catalog, Entry, Source},
+    native_history::{self, Catalog, Entry, RestoreTarget, Source},
     store::SessionSummary,
 };
 use morpheus_agents::opencode::api::FileDiff;
@@ -21,6 +21,11 @@ type OpenResult = Result<Session, String>;
 type DiffResult = Result<Vec<FileDiff>, String>;
 type RestoreResult = Result<Vec<crate::types::Message>, String>;
 
+pub(super) struct RestorePending {
+    target: RestoreTarget,
+    receiver: oneshot::Receiver<RestoreResult>,
+}
+
 pub(super) struct NativeHistory {
     pub(super) source: Option<Source>,
     pub(super) view: SessionsView,
@@ -30,7 +35,7 @@ pub(super) struct NativeHistory {
     workspace: PathBuf,
     listing: Option<oneshot::Receiver<HistoryResult>>,
     diff: Option<oneshot::Receiver<DiffResult>>,
-    restore: Option<(String, oneshot::Receiver<RestoreResult>)>,
+    restore: Option<RestorePending>,
     opening: Option<(
         Option<String>,
         Source,
@@ -38,6 +43,12 @@ pub(super) struct NativeHistory {
         oneshot::Receiver<OpenResult>,
     )>,
     local_return: Option<String>,
+}
+
+impl NativeHistory {
+    pub(super) fn restore_pending(&self) -> bool {
+        self.restore.is_some()
+    }
 }
 
 impl Default for NativeHistory {
@@ -85,8 +96,9 @@ impl App {
         let workspace = self.native_history.workspace.clone();
         self.native_history.notice = Some("Loading sessions…".into());
         self.native_history.listing = Some(receive);
+        let store = self.session_store.clone();
         self.tokio_handle.spawn(async move {
-            let _ = send.send(native_history::list(source, workspace).await);
+            let _ = send.send(native_history::list(&store, source, workspace).await);
         });
     }
 
@@ -210,11 +222,22 @@ impl App {
         if !confirmed {
             return;
         }
+        if self.state.status == SessionStatus::Working || self.native_history.restore.is_some() {
+            use crate::ui::toast::{ToastOptions, ToastVariant};
+            self.toast_state.show(ToastOptions {
+                title: Some("Restore snapshot".into()),
+                message: "Wait for the current turn or restore to finish.".into(),
+                variant: ToastVariant::Warning,
+                duration_ms: 4000,
+            });
+            return;
+        }
         let Some(session) = self.state.current_session().cloned() else {
             return;
         };
+        let target = RestoreTarget::new(&session);
         let (send, receive) = oneshot::channel();
-        self.native_history.restore = Some((session.id.clone(), receive));
+        self.native_history.restore = Some(RestorePending { target, receiver: receive });
         let message_id = message_id.to_string();
         self.tokio_handle.spawn(async move {
             let _ = send.send(native_history::restore_snapshot(&session, &message_id).await);
@@ -223,7 +246,7 @@ impl App {
 
     fn poll_native_restore(&mut self) {
         let result = match self.native_history.restore.as_mut() {
-            Some((_, receiver)) => match receiver.try_recv() {
+            Some(pending) => match pending.receiver.try_recv() {
                 Ok(result) => result,
                 Err(oneshot::error::TryRecvError::Closed) => {
                     Err("Could not restore the provider snapshot.".to_string())
@@ -232,25 +255,38 @@ impl App {
             },
             None => return,
         };
-        let Some((session_id, _)) = self.native_history.restore.take() else {
+        let Some(RestorePending { target, .. }) = self.native_history.restore.take() else {
             return;
         };
         use crate::ui::toast::{ToastOptions, ToastVariant};
         match result {
             Ok(messages) => {
-                if self.state.current_session_id.as_deref() == Some(session_id.as_str())
-                    && let Some(session) = self.state.current_session_mut()
-                {
-                    session.messages = messages;
-                    let session = &*session;
-                    self.session_store.save_session_async(session);
+                let applied = self.state.status != SessionStatus::Working
+                    && self
+                        .state
+                        .current_session()
+                        .is_some_and(|session| target.matches(session));
+                if applied {
+                    if let Some(session) = self.state.current_session_mut() {
+                        session.messages = messages;
+                        let session = &*session;
+                        self.session_store.save_session_async(session);
+                    }
+                    self.toast_state.show(ToastOptions {
+                        title: Some("Restore snapshot".into()),
+                        message: "Provider snapshot restored.".into(),
+                        variant: ToastVariant::Info,
+                        duration_ms: 3000,
+                    });
+                } else if self.state.current_session_id.as_deref() == Some(target.session_id()) {
+                    self.toast_state.show(ToastOptions {
+                        title: Some("Restore snapshot".into()),
+                        message: "The conversation changed while restoring; the snapshot was not applied."
+                            .into(),
+                        variant: ToastVariant::Warning,
+                        duration_ms: 4000,
+                    });
                 }
-                self.toast_state.show(ToastOptions {
-                    title: Some("Restore snapshot".into()),
-                    message: "Provider snapshot restored.".into(),
-                    variant: ToastVariant::Info,
-                    duration_ms: 3000,
-                });
             }
             Err(error) => {
                 self.toast_state.show(ToastOptions {

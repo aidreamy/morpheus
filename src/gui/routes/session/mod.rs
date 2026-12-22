@@ -191,6 +191,7 @@ pub(crate) struct Chat {
     /// the main chat and for a pane still in the workspace directory.
     cwd_override: Option<std::path::PathBuf>,
     turn: Option<Turn>,
+    native_restore_pending: bool,
     external_primary: Option<agent_loop::PrimaryExternalConnection>,
     external_primary_snapshot: Option<agent_loop::PrimaryExternalSnapshot>,
     external_primary_snapshot_loading: Option<agent_loop::PrimarySnapshotKey>,
@@ -371,6 +372,7 @@ impl Chat {
             is_agent_pane,
             issue_origin: false,
             turn: None,
+            native_restore_pending: false,
             external_primary: None,
             external_primary_snapshot: None,
             external_primary_snapshot_loading: None,
@@ -757,6 +759,26 @@ impl Chat {
         if text.trim().is_empty() && images.is_empty() {
             return;
         }
+        if self.native_restore_pending && coworker.is_none() {
+            let prompt = self
+                .shared_prompt
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| self.prompt.clone());
+            prompt.update(cx, |prompt, cx| {
+                prompt.restore_submission(text, images, cx);
+            });
+            self.toast(
+                Toast::new(
+                    "Wait for the snapshot restore to finish.",
+                    ToastVariant::Warning,
+                )
+                .title("Restore snapshot")
+                .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
+            return;
+        }
         if coworker.is_none() && (self.can_queue() || self.queue.deferred()) {
             self.enqueue(text, images, mode, delivery, cx);
         } else if !self.is_busy() {
@@ -1112,6 +1134,20 @@ impl Chat {
 
     pub(crate) fn is_busy(&self) -> bool {
         self.turn.is_some() || self.compaction.is_some() || self.changing_worktree
+    }
+
+    pub(crate) fn begin_native_restore(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.native_restore_pending {
+            return false;
+        }
+        self.native_restore_pending = true;
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn cancel_native_restore(&mut self, cx: &mut Context<Self>) {
+        self.native_restore_pending = false;
+        cx.notify();
     }
 
     pub(crate) fn set_worktree_busy(&mut self, busy: bool, cx: &mut Context<Self>) {

@@ -103,7 +103,17 @@ impl App {
             self.request_native_diff(message_id);
             return;
         }
+        let working = self.state.status == SessionStatus::Working;
         if action == 4 {
+            if working || self.native_history.restore_pending() {
+                self.toast_state.show(ToastOptions {
+                    title: Some("Restore snapshot".into()),
+                    message: "Wait for the current turn or restore to finish.".into(),
+                    variant: ToastVariant::Warning,
+                    duration_ms: 4000,
+                });
+                return;
+            }
             self.dialog.show_confirm(
                 "Restore the provider snapshot before this message?\nFile changes made after it will be reverted.",
                 crate::ui::dialogs::ConfirmAction::NativeSnapshotRestore {
@@ -115,7 +125,6 @@ impl App {
             }
             return;
         }
-        let working = self.state.status == SessionStatus::Working;
         let session = self.state.current_session();
         let msg_idx = session.and_then(|s| s.messages.iter().position(|m| m.id == message_id));
         let Some(session) = session else {

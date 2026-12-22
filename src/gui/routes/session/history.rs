@@ -333,13 +333,23 @@ impl Chat {
     }
 
     /// Replace the transcript with the provider history after a snapshot restore.
-    pub(crate) fn apply_native_restore(&mut self, messages: Vec<Message>, cx: &mut Context<Self>) {
+    pub(crate) fn apply_native_restore(
+        &mut self,
+        target: &morpheus::session::native_history::RestoreTarget,
+        messages: Vec<Message>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.native_restore_pending = false;
+        if self.is_busy() || !target.matches(&self.session) {
+            return false;
+        }
         self.session.messages = messages;
         self.reset_transcript();
         if let Some(store) = &self.session_store {
             store.save_session_async(&self.session);
         }
         cx.notify();
+        true
     }
 
     pub(crate) fn revert_message(

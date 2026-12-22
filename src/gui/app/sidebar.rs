@@ -131,8 +131,9 @@ impl Desktop {
             diagnostics: None,
         });
         let listing_workspace = workspace.clone();
+        let store = self.session_store.clone();
         let worker = morpheus::assembly::agent_runtime()
-            .spawn(async move { native_history::list(source, listing_workspace).await });
+            .spawn(async move { native_history::list(&store, source, listing_workspace).await });
         cx.notify();
         cx.spawn(async move |desktop, cx| {
             let rows = worker

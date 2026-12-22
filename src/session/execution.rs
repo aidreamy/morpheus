@@ -69,7 +69,8 @@ pub struct NativeFork {
 }
 
 /// Pending history work for the next external turn. A native fork must be
-/// confirmed before a turn can be sent, while a summary is a one-shot handoff.
+/// confirmed before a turn can be sent, while a summary primes the next fresh
+/// provider session and stays pending until that session is bound.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum PrimaryRewind {
@@ -279,8 +280,9 @@ impl SessionExecution {
         self.external_bindings.len() != before
     }
 
-    /// Schedule the one-shot handoff block for the next fresh external
-    /// session. `None` or an empty summary clears any pending handoff.
+    /// Schedule the handoff block for the next fresh external session. It
+    /// remains pending until that provider session is bound. `None` or an
+    /// empty summary clears any pending handoff.
     pub fn set_primary_rewind(&mut self, summary: Option<String>) {
         self.set_primary_rewind_with(
             summary
@@ -299,19 +301,13 @@ impl SessionExecution {
         };
     }
 
-    /// Take a summary handoff once. Keep a native fork pending until its
-    /// provider session is bound, so a failed fork can be retried.
-    pub fn primary_rewind_for_turn(&mut self, harness: &PrimaryHarness) -> Option<PrimaryRewind> {
+    /// Return the pending handoff for the next turn. Keep both native forks
+    /// and summary handoffs pending until their provider session is bound, so
+    /// a turn that fails before opening one can be retried without losing the
+    /// retained context.
+    pub fn primary_rewind_for_turn(&self, harness: &PrimaryHarness) -> Option<PrimaryRewind> {
         let pending = self.external_rewind.as_ref()?;
-        if &pending.harness != harness {
-            return None;
-        }
-        match &pending.rewind {
-            PrimaryRewind::Summary { .. } => {
-                self.external_rewind.take().map(|pending| pending.rewind)
-            }
-            rewind => Some(rewind.clone()),
-        }
+        (&pending.harness == harness).then(|| pending.rewind.clone())
     }
 
     pub fn primary_config_picks(&self, workspace: &Path) -> Vec<(String, String)> {
@@ -366,7 +362,11 @@ impl SessionExecution {
         }
         if self.external_rewind.as_ref().is_some_and(|pending| {
             pending.harness == harness
-                && matches!(&pending.rewind, PrimaryRewind::Fork { fork } if fork.workspace == workspace)
+                && match &pending.rewind {
+                    PrimaryRewind::Summary { .. } => true,
+                    PrimaryRewind::Fork { fork } => fork.workspace == workspace,
+                    PrimaryRewind::ForkUnavailable { .. } => false,
+                }
         }) {
             self.external_rewind = None;
         }
@@ -664,6 +664,13 @@ mod tests {
                 summary: "user: keep me".into(),
             })
         );
+        assert_eq!(
+            state.primary_rewind_for_turn(&acp),
+            Some(PrimaryRewind::Summary {
+                summary: "user: keep me".into(),
+            })
+        );
+        state.bind_external(acp.clone(), workspace.into(), "acp-2".into());
         assert_eq!(state.primary_rewind_for_turn(&acp), None);
 
         state.primary_harness = native.clone();

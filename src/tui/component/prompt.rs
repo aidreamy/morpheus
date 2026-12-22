@@ -486,6 +486,7 @@ pub struct PromptView {
     /// (`char_pos_at_mouse`) can map screen rows back to content lines.
     scroll_top: usize,
     voice_active: bool,
+    voice_processing_frame: Option<char>,
     /// Painted microphone button, for mouse hit-testing.
     voice_button_rect: Option<Rect>,
 }
@@ -507,12 +508,14 @@ impl PromptView {
             history: EditHistory::new(),
             scroll_top: 0,
             voice_active: false,
+            voice_processing_frame: None,
             voice_button_rect: None,
         }
     }
 
-    pub const fn set_voice_active(&mut self, active: bool) {
+    pub const fn set_voice_state(&mut self, active: bool, processing_frame: Option<char>) {
         self.voice_active = active;
+        self.voice_processing_frame = processing_frame;
     }
 
     #[must_use]
@@ -1764,6 +1767,7 @@ impl PromptView {
         draw_text_line(buf, &agent_label, x_off, label_y, max_line_w, label_style);
 
         let voice_button_w: u16 = voice_button_width();
+        let mut voice_spinner_w = 0;
         if VOICE_AVAILABLE {
             let button_x = x_off.saturating_add(agent_label.chars().count() as u16 + 1);
             if button_x + voice_button_w <= input_area.right() {
@@ -1784,6 +1788,15 @@ impl PromptView {
                 buf.set_string(button_x + 1, label_y, VOICE_LABEL, button_style);
                 self.voice_button_rect =
                     Some(Rect::new(button_x, label_y, voice_button_w, 1));
+                let spinner_x = button_x + voice_button_w + 1;
+                if let Some(frame) = self.voice_processing_frame
+                    && spinner_x < input_area.right()
+                    && let Some(cell) = buf.cell_mut((spinner_x, label_y))
+                {
+                    cell.set_char(frame);
+                    cell.set_style(row_bg.fg(rgba_color(agent_color)));
+                    voice_spinner_w = 2;
+                }
             }
         }
 
@@ -1962,7 +1975,7 @@ impl PromptView {
             // Mirrors `max_line_w` chrome; reserve the mode label, voice
             // button and brand segment.
             let interior_w = input_area.width.saturating_sub(6) as usize;
-            let label_w = agent_label.chars().count() + 1 + voice_button_w as usize;
+            let label_w = agent_label.chars().count() + 1 + voice_button_w as usize + voice_spinner_w;
             let avail = interior_w.saturating_sub(label_w).saturating_sub(agent_w);
 
             // Fit order: drop the provider first, then shrink the model name
@@ -2745,6 +2758,41 @@ mod tests {
                 "byte {byte} (cell {x},{y}) must wear the color of its own segment"
             );
         }
+    }
+
+    #[cfg(feature = "listen")]
+    #[test]
+    fn dictation_spinner_sits_to_the_right_of_the_mic_hitbox() {
+        use crate::component::spinner::SpinnerState;
+        use crate::theme::ThemeRegistry;
+
+        let theme = ThemeRegistry::new().default_theme().clone();
+        let state = AppState::new();
+        let mut view = PromptView::new();
+        let frame = SpinnerState::new().current_char();
+        view.set_voice_state(false, Some(frame));
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buf = Buffer::empty(area);
+        view.render(
+            &mut buf,
+            area,
+            &state,
+            state.mode,
+            &theme,
+            &AgentColors::from_theme(&theme),
+            &[],
+            SystemTime::now(),
+            "provider",
+            "model",
+            None,
+            false,
+            None,
+            None,
+        );
+        let button = view.voice_button_rect.unwrap();
+        let spinner_x = button.right() + 1;
+        assert_eq!(buf[(spinner_x, button.y)].symbol(), frame.to_string());
+        assert!(!view.voice_button_at(spinner_x, button.y));
     }
 
     #[test]

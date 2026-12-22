@@ -848,14 +848,13 @@ impl App {
                         }
                     }
 
+                    self.voice.advance(animation_ticks);
                     // The correction spinner occupies this row only while the
                     // agent-loop spinner is absent.
                     if agent_spinner_active && let Some(spinner) = &mut self.agent_spinner {
                         for _ in 0..animation_ticks {
                             spinner.advance();
                         }
-                    } else if voice_spinner_active {
-                        self.voice.advance(animation_ticks);
                     } else if correction_spinner_active
                         && let Some(spinner) = &mut self.prompt_correction_spinner
                     {
@@ -1020,7 +1019,10 @@ impl App {
                         {
                             spinner.render(buf, spinner_x, spinner_area.y);
                         }
-                        self.prompt_view.set_voice_active(self.voice.is_active());
+                        self.prompt_view.set_voice_state(
+                            self.voice.is_active(),
+                            self.voice.processing_frame(),
+                        );
                         let provider = self.llm_config.provider.as_str();
                         let model_name = self.llm_config.model.as_deref().unwrap_or("");
                         let reasoning = self.llm_config.reasoning.as_deref();

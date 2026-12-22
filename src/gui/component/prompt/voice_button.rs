@@ -1,6 +1,4 @@
-use gpui::{
-    App, ClickEvent, Div, Hsla, PathBuilder, Stateful, Window, canvas, div, point, prelude::*, px,
-};
+use gpui::{App, ClickEvent, Div, Hsla, PathBuilder, Window, canvas, div, point, prelude::*, px};
 
 use crate::theme::{self, Theme};
 
@@ -11,9 +9,10 @@ use crate::theme::{self, Theme};
 pub(crate) fn render(
     theme: &Theme,
     active: bool,
+    processing: bool,
     accent: Hsla,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
+) -> Div {
     let foreground = if active {
         theme::contrast_text(accent)
     } else {
@@ -36,7 +35,7 @@ pub(crate) fn render(
     } else {
         button.hover(move |style| style.bg(hover))
     };
-    button.child(
+    let button = button.child(
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
@@ -65,5 +64,14 @@ pub(crate) fn render(
             },
         )
         .size(px(20.)),
-    )
+    );
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .flex_shrink_0()
+        .when(processing, |row| {
+            row.child(crate::component::spinner::spinner(accent, 14.))
+        })
+        .child(button)
 }

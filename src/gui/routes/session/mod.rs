@@ -1577,6 +1577,7 @@ impl Render for Chat {
                         row.child(crate::component::prompt::voice_button::render(
                             &theme,
                             self.voice.is_active(),
+                            self.voice.is_processing(),
                             theme::mode_label(mode, &theme),
                             cx.listener(|this, _, _, cx| this.toggle_voice(cx)),
                         ))

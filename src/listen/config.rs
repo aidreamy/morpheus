@@ -90,6 +90,7 @@ mod tests {
     #[test]
     fn listen_uses_persisted_preferences() {
         let stt = SttConfig {
+            correct_transcript: false,
             model_dir: "/models/whisper-medium".into(),
             language: "auto".into(),
             precision: Some(SttPrecision::Fp32),

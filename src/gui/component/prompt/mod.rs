@@ -115,6 +115,7 @@ pub(crate) struct Prompt {
     tab_lift: TabLift,
     /// Mirrors the chat's live voice session so the button shows its state.
     voice_active: bool,
+    voice_processing: bool,
 }
 
 pub(crate) struct AgentTarget {
@@ -193,6 +194,7 @@ impl Prompt {
             skills: None,
             tab_lift: TabLift::default(),
             voice_active: false,
+            voice_processing: false,
         }
     }
 
@@ -222,9 +224,10 @@ impl Prompt {
         cx.notify();
     }
 
-    pub(crate) fn set_voice_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.voice_active != active {
+    pub(crate) fn set_voice_state(&mut self, active: bool, processing: bool, cx: &mut Context<Self>) {
+        if self.voice_active != active || self.voice_processing != processing {
             self.voice_active = active;
+            self.voice_processing = processing;
             cx.notify();
         }
     }
@@ -1009,6 +1012,7 @@ impl Prompt {
                         actions.child(voice_button::render(
                             &theme,
                             self.voice_active,
+                            self.voice_processing,
                             theme::mode_label(self.mode(), &theme),
                             cx.listener(|prompt, _, window, cx| {
                                 prompt.focus(window, cx);

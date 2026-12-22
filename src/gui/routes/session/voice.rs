@@ -15,6 +15,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(33);
 #[derive(Default)]
 pub(super) struct Voice {
     enabled: bool,
+    processing: bool,
     /// Bumped on every start or teardown so a stale polling task exits.
     generation: usize,
     #[cfg(feature = "listen")]
@@ -26,6 +27,10 @@ pub(super) struct Voice {
 impl Voice {
     pub(super) const fn is_active(&self) -> bool {
         self.enabled
+    }
+
+    pub(super) const fn is_processing(&self) -> bool {
+        self.processing
     }
 }
 
@@ -45,16 +50,25 @@ impl Chat {
             self.voice.generation = self.voice.generation.wrapping_add(1);
             self.voice.enabled = true;
             self.voice.draft.reset(cursor);
-            self.voice.session = Some(morpheus::listen::VoiceSession::start());
-            self.prompt
-                .update(cx, |prompt, cx| prompt.set_voice_active(true, cx));
+            let setup = morpheus::setup::Setup::load();
+            let corrector = setup
+                .stt
+                .correct_transcript
+                .then(|| self.prompt_corrector(&setup));
+            self.voice.session = Some(morpheus::listen::VoiceSession::start_with_correction(
+                corrector,
+            ));
+            self.sync_voice_state(cx);
             let generation = self.voice.generation;
             cx.spawn(async move |chat, cx| {
                 loop {
                     cx.background_executor().timer(POLL_INTERVAL).await;
                     let keep = chat.update(cx, |chat, cx| {
+                        if chat.voice.generation != generation {
+                            return false;
+                        }
                         chat.poll_voice(cx);
-                        chat.voice.session.is_some() && chat.voice.generation == generation
+                        chat.voice.session.is_some()
                     });
                     if !matches!(keep, Ok(true)) {
                         break;
@@ -62,7 +76,6 @@ impl Chat {
                 }
             })
             .detach();
-            cx.notify();
         }
         #[cfg(not(feature = "listen"))]
         let _ = cx;
@@ -75,9 +88,7 @@ impl Chat {
             if let Some(session) = &self.voice.session {
                 session.stop();
             }
-            self.prompt
-                .update(cx, |prompt, cx| prompt.set_voice_active(false, cx));
-            cx.notify();
+            self.sync_voice_state(cx);
         }
         #[cfg(not(feature = "listen"))]
         let _ = cx;
@@ -90,10 +101,9 @@ impl Chat {
             self.voice.generation = self.voice.generation.wrapping_add(1);
             self.voice.session = None;
             self.voice.enabled = false;
+            self.voice.processing = false;
             self.voice.draft.reset(0);
-            self.prompt
-                .update(cx, |prompt, cx| prompt.set_voice_active(false, cx));
-            cx.notify();
+            self.sync_voice_state(cx);
         }
         #[cfg(not(feature = "listen"))]
         let _ = cx;
@@ -114,13 +124,19 @@ impl Chat {
             for event in events {
                 match event {
                     morpheus::listen::VoiceEvent::Levels(_) => {}
-                    morpheus::listen::VoiceEvent::Transcript(text) => {
-                        self.apply_voice(&text, false, cx);
+                    morpheus::listen::VoiceEvent::Processing(active) => {
+                        self.voice.processing = active;
                         changed = true;
                     }
-                    morpheus::listen::VoiceEvent::Commit(text) => {
-                        self.apply_voice(&text, true, cx);
-                        changed = true;
+                    morpheus::listen::VoiceEvent::Transcript(text) => {
+                        self.edit_voice(cx, |draft, value, cursor| {
+                            draft.apply_live(value, cursor, &text)
+                        });
+                    }
+                    morpheus::listen::VoiceEvent::Commit(utterance) => {
+                        self.edit_voice(cx, |draft, value, cursor| {
+                            draft.commit_utterance(value, cursor, &utterance)
+                        });
                     }
                     morpheus::listen::VoiceEvent::Finished(result) => {
                         finished = Some(result);
@@ -130,7 +146,9 @@ impl Chat {
             }
             if let Some(result) = finished {
                 match result {
-                    Ok(text) => self.apply_voice(&text, true, cx),
+                    Ok(utterance) => self.edit_voice(cx, |draft, value, cursor| {
+                        draft.commit_utterance(value, cursor, &utterance)
+                    }),
                     Err(message) => {
                         self.toast(
                             Toast::new(message, ToastVariant::Warning).title("Voice input"),
@@ -142,38 +160,45 @@ impl Chat {
                 self.voice.draft.reset(cursor);
                 self.voice.session = None;
                 self.voice.enabled = false;
-                self.prompt
-                    .update(cx, |prompt, cx| prompt.set_voice_active(false, cx));
+                self.voice.processing = false;
                 changed = true;
             }
             if changed {
-                cx.notify();
+                self.sync_voice_state(cx);
             }
         }
         #[cfg(not(feature = "listen"))]
         let _ = cx;
     }
 
-    fn apply_voice(&mut self, text: &str, commit: bool, cx: &mut Context<Self>) {
-        #[cfg(feature = "listen")]
-        {
-            let prompt = self.prompt.clone();
-            let draft = &mut self.voice.draft;
-            prompt.update(cx, |prompt, cx| {
-                let cursor = prompt.caret_pos();
-                let edit = if commit {
-                    draft.commit_live(prompt.value(), cursor, text)
-                } else {
-                    draft.apply_live(prompt.value(), cursor, text)
-                };
-                if let Some(edit) = edit {
-                    prompt.voice_replace(edit.start, edit.end, &edit.text);
-                    cx.notify();
-                }
-            });
-        }
-        #[cfg(not(feature = "listen"))]
-        let _ = (text, commit, cx);
+    #[cfg(feature = "listen")]
+    fn sync_voice_state(&mut self, cx: &mut Context<Self>) {
+        let active = self.voice.enabled;
+        let processing = self.voice.processing;
+        self.prompt.update(cx, |prompt, cx| {
+            prompt.set_voice_state(active, processing, cx)
+        });
+        cx.notify();
+    }
+
+    #[cfg(feature = "listen")]
+    fn edit_voice(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(
+            &mut morpheus::listen::VoiceDraft,
+            &str,
+            usize,
+        ) -> Option<morpheus::listen::DraftEdit>,
+    ) {
+        let draft = &mut self.voice.draft;
+        self.prompt.update(cx, |prompt, cx| {
+            if let Some(edit) = edit(draft, prompt.value(), prompt.caret_pos())
+                && prompt.voice_replace(edit.start, edit.end, &edit.text)
+            {
+                cx.notify();
+            }
+        });
     }
 }
 

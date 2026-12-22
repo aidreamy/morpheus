@@ -101,6 +101,8 @@ enum SwitchAction {
     /// Flip `setup.voice.auto_generate` (automatic generation at the end of
     /// a turn); the caller also syncs the app's `SpeechState`.
     VoiceAuto,
+    #[cfg(feature = "listen")]
+    CorrectDictation,
     /// Flip `setup.native_transport.opencode` between native (empty) and
     /// forced ACP (`"acp"`). Effective on the next launch.
     OpenCodeNativeTransport,
@@ -232,6 +234,12 @@ const VOICE: SettingsSection = SettingsSection {
 const DICTATION: SettingsSection = SettingsSection {
     title: "Dictation",
     items: &[
+        SettingsItem {
+            id: "stt_correct_transcript",
+            label: "Correct dictation",
+            description: "Use the prompt corrector for recognized speech. Keep the original on failure.",
+            kind: SettingKind::Switch(SwitchAction::CorrectDictation),
+        },
         stt_item(SttSetting::ModelDir),
         stt_item(SttSetting::Language),
         stt_item(SttSetting::Precision),
@@ -577,6 +585,8 @@ fn is_enabled(item: &SettingsItem, setup: &Setup) -> bool {
         SettingKind::Switch(SwitchAction::WhatsAppSelfChat) => setup.whatsapp.self_chat,
         SettingKind::Switch(SwitchAction::WhatsAppHumanize) => setup.whatsapp.humanize,
         SettingKind::Switch(SwitchAction::VoiceAuto) => setup.voice.auto_generate,
+        #[cfg(feature = "listen")]
+        SettingKind::Switch(SwitchAction::CorrectDictation) => setup.stt.correct_transcript,
         SettingKind::Switch(SwitchAction::OpenCodeNativeTransport) => {
             !setup.native_transport.overrides().opencode_acp
         }
@@ -1376,6 +1386,11 @@ impl SettingsView {
                     SettingKind::Switch(SwitchAction::WhatsAppHumanize) => {
                         setup.whatsapp.humanize = !setup.whatsapp.humanize;
                         self.selection.clamp(selectable_rows(setup).len());
+                        return Some(SettingsAction::ToggleSaved);
+                    }
+                    #[cfg(feature = "listen")]
+                    SettingKind::Switch(SwitchAction::CorrectDictation) => {
+                        setup.stt.correct_transcript = !setup.stt.correct_transcript;
                         return Some(SettingsAction::ToggleSaved);
                     }
                     SettingKind::Switch(SwitchAction::VoiceAuto) => {
@@ -3661,8 +3676,10 @@ mod tests {
         let mut setup = Setup::default();
         let mut view = SettingsView::new();
         for item in DICTATION.items {
-            let SettingKind::Choice(ChoiceInput::Stt(setting)) = item.kind else {
-                panic!("expected dictation editor");
+            let expected = match item.kind {
+                SettingKind::Choice(ChoiceInput::Stt(setting)) => SettingsAction::OpenSttInput(setting),
+                SettingKind::Switch(SwitchAction::CorrectDictation) => SettingsAction::ToggleSaved,
+                _ => panic!("expected dictation setting"),
             };
             view.selection.selected_index = selectable_rows(&setup)
                 .iter()
@@ -3670,9 +3687,10 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 view.activate_selected(&mut setup),
-                Some(SettingsAction::OpenSttInput(setting))
+                Some(expected)
             );
         }
+        assert!(setup.stt.correct_transcript);
     }
 
     /// Settings → Voice: the switch flips only `auto_generate` (on-demand

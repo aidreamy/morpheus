@@ -24,6 +24,8 @@ impl SttPrecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SttConfig {
+    /// Use the prompt corrector for finalized dictation.
+    pub correct_transcript: bool,
     pub model_dir: String,
     pub language: String,
     pub precision: Option<SttPrecision>,
@@ -35,6 +37,7 @@ pub struct SttConfig {
 impl Default for SttConfig {
     fn default() -> Self {
         Self {
+            correct_transcript: false,
             model_dir: String::new(),
             language: String::new(),
             precision: None,
@@ -47,6 +50,9 @@ impl Default for SttConfig {
 
 impl SttConfig {
     pub(super) fn merge_changes(&self, baseline: &Self, disk: &mut Self) {
+        if self.correct_transcript != baseline.correct_transcript {
+            disk.correct_transcript = self.correct_transcript;
+        }
         if self.model_dir != baseline.model_dir {
             disk.model_dir.clone_from(&self.model_dir);
         }
@@ -218,6 +224,8 @@ mod tests {
     fn dictation_settings_roundtrip_and_validate() {
         let mut setup: Setup = serde_json::from_str("{}").unwrap();
         assert_eq!(setup.stt, SttConfig::default());
+        assert!(!setup.stt.correct_transcript);
+        setup.stt.correct_transcript = true;
         for (setting, value) in [
             (SttSetting::ModelDir, "/models/whisper-medium"),
             (SttSetting::Language, "PT"),

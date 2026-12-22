@@ -88,5 +88,5 @@ pub use backend::{
 pub use capture::{Recorder, Recording};
 pub use config::{ListenConfig, ListenError};
 pub use engine::{Listen, Transcript};
-pub use live::{DraftEdit, LEVEL_BARS, VoiceDraft, VoiceEvent, VoiceSession};
+pub use live::{DraftEdit, LEVEL_BARS, Utterance, VoiceDraft, VoiceEvent, VoiceSession};
 pub use speech::{VAD_MODEL_ENV, VAD_MODEL_FILE};

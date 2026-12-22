@@ -32,6 +32,36 @@ pub fn request(text: &str) -> String {
     format!("{CORRECTION_INSTRUCTION}{text}")
 }
 
+/// The prompt correction route resolved for one session.
+pub struct Corrector {
+    pub fallbacks: Vec<PromptCorrectorFallback>,
+    pub session_route: Option<(String, String)>,
+    pub cwd: String,
+    pub local_base_urls: HashMap<String, String>,
+}
+
+impl Corrector {
+    pub async fn correct_text(
+        &self,
+        text: &str,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<String, String> {
+        let route = self
+            .session_route
+            .as_ref()
+            .map(|(provider, model)| (provider.as_str(), model.as_str()));
+        correct(
+            &request(text),
+            &self.fallbacks,
+            route,
+            &self.cwd,
+            &self.local_base_urls,
+            cancelled,
+        )
+        .await
+    }
+}
+
 /// Run each configured correction candidate in its persisted order. A route
 /// is successful only when it returns non-empty text; transport failures and
 /// empty answers move on to the next REST model or ACP harness. When the

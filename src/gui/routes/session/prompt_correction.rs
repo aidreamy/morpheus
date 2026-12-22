@@ -14,7 +14,7 @@ use std::time::Duration;
 use gpui::Context;
 use morpheus::assembly::agent_runtime;
 use morpheus::fallback::load_prompt_corrector_fallbacks;
-use morpheus::prompt_correction;
+use morpheus::prompt_correction::Corrector;
 use morpheus::setup::Setup;
 
 use super::Chat;
@@ -45,37 +45,11 @@ impl Chat {
             return;
         }
 
-        let request = prompt_correction::request(&original);
-        let fallbacks = load_prompt_corrector_fallbacks(&Setup::load());
-        // The session's own agent-loop selection is the default route, exactly
-        // like the TUI's; a symbolic `auto` leaves Router Settings' list as
-        // the whole contract.
-        let provider = self.config.provider.trim().to_owned();
-        let route = self
-            .config
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty() && *model != "auto")
-            .map(|model| (provider, model.to_owned()));
-        let cwd = self.config.cwd.clone();
-        let local_base_urls = self.config.local_base_urls.clone();
+        let corrector = self.prompt_corrector(&Setup::load());
         let cancelled = Arc::new(AtomicBool::new(false));
-
-        let worker = agent_runtime().spawn(async move {
-            let route = route
-                .as_ref()
-                .map(|(provider, model)| (provider.as_str(), model.as_str()));
-            prompt_correction::correct(
-                &request,
-                &fallbacks,
-                route,
-                &cwd,
-                &local_base_urls,
-                &cancelled,
-            )
-            .await
-        });
+        let text = original.clone();
+        let worker =
+            agent_runtime().spawn(async move { corrector.correct_text(&text, &cancelled).await });
 
         self.prompt_correction = Some(cx.spawn(async move |chat, cx| {
             let result = match worker.await {
@@ -120,5 +94,22 @@ impl Chat {
                 }
             });
         }));
+    }
+
+    pub(super) fn prompt_corrector(&self, setup: &Setup) -> Corrector {
+        let provider = self.config.provider.trim();
+        let session_route = self
+            .config
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !provider.is_empty() && !model.is_empty() && *model != "auto")
+            .map(|model| (provider.to_owned(), model.to_owned()));
+        Corrector {
+            fallbacks: load_prompt_corrector_fallbacks(setup),
+            session_route,
+            cwd: self.config.cwd.clone(),
+            local_base_urls: self.config.local_base_urls.clone(),
+        }
     }
 }

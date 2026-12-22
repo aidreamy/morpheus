@@ -9,12 +9,25 @@ impl App {
             return;
         }
         self.prompt_view.focus();
-        self.voice.toggle(&mut self.prompt_view);
+        #[cfg(feature = "listen")]
+        let corrector = (!self.voice.is_busy() && self.setup.stt.correct_transcript)
+            .then(|| self.prompt_corrector());
+        self.voice.toggle(
+            &mut self.prompt_view,
+            #[cfg(feature = "listen")]
+            self.state.current_session_id.as_deref(),
+            #[cfg(feature = "listen")]
+            corrector,
+        );
     }
 
     /// Drain voice-input events into the prompt and report failures.
     pub(super) fn poll_voice_input(&mut self) {
-        if let Some(error) = self.voice.tick(&mut self.prompt_view) {
+        if let Some(error) = self.voice.tick(
+            &mut self.prompt_view,
+            #[cfg(feature = "listen")]
+            self.state.current_session_id.as_deref(),
+        ) {
             self.toast_state.show(ToastOptions {
                 title: Some("Voice input".into()),
                 message: error,

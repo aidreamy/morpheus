@@ -6,9 +6,9 @@
 
 use ratatui::buffer::Buffer;
 
-#[cfg(feature = "listen")]
-use crate::component::agent_spinner_bass::AgentSpinnerBass;
 use crate::component::prompt::PromptView;
+#[cfg(feature = "listen")]
+use crate::component::{agent_spinner_bass::AgentSpinnerBass, spinner::SpinnerState};
 use crate::theme::Theme;
 use morpheus_tui::core::lib::rgba::RGBA;
 
@@ -23,11 +23,15 @@ pub struct VoiceState {
     #[cfg(feature = "listen")]
     session: Option<morpheus::listen::VoiceSession>,
     #[cfg(feature = "listen")]
+    session_id: Option<String>,
+    #[cfg(feature = "listen")]
     bass: Option<AgentSpinnerBass>,
     #[cfg(feature = "listen")]
     levels: Vec<f32>,
     #[cfg(feature = "listen")]
     draft: morpheus::listen::VoiceDraft,
+    #[cfg(feature = "listen")]
+    processing: Option<SpinnerState>,
 }
 
 impl Default for VoiceState {
@@ -37,11 +41,15 @@ impl Default for VoiceState {
             #[cfg(feature = "listen")]
             session: None,
             #[cfg(feature = "listen")]
+            session_id: None,
+            #[cfg(feature = "listen")]
             bass: None,
             #[cfg(feature = "listen")]
             levels: vec![0.0; VOICE_BARS],
             #[cfg(feature = "listen")]
             draft: morpheus::listen::VoiceDraft::default(),
+            #[cfg(feature = "listen")]
+            processing: None,
         }
     }
 }
@@ -65,7 +73,12 @@ impl VoiceState {
         }
     }
 
-    pub fn toggle(&mut self, prompt: &mut PromptView) {
+    pub fn toggle(
+        &mut self,
+        prompt: &mut PromptView,
+        #[cfg(feature = "listen")] session_id: Option<&str>,
+        #[cfg(feature = "listen")] corrector: Option<morpheus::prompt_correction::Corrector>,
+    ) {
         if !AVAILABLE {
             let _ = prompt;
             return;
@@ -80,9 +93,12 @@ impl VoiceState {
                 return;
             }
             self.enabled = true;
+            self.session_id = session_id.map(str::to_owned);
             self.draft.reset(prompt.cursor_pos);
             self.levels = vec![0.0; VOICE_BARS];
-            self.session = Some(morpheus::listen::VoiceSession::start());
+            self.session = Some(morpheus::listen::VoiceSession::start_with_correction(
+                corrector,
+            ));
         }
     }
 
@@ -95,9 +111,17 @@ impl VoiceState {
     }
 
     /// Apply worker events to the prompt; returns an error to show as a toast.
-    pub fn tick(&mut self, prompt: &mut PromptView) -> Option<String> {
+    pub fn tick(
+        &mut self,
+        prompt: &mut PromptView,
+        #[cfg(feature = "listen")] session_id: Option<&str>,
+    ) -> Option<String> {
         #[cfg(feature = "listen")]
         {
+            if self.session.is_some() && self.session_id.as_deref() != session_id {
+                *self = Self::default();
+                return None;
+            }
             let mut finished = None;
             let mut error = None;
             let events = self
@@ -108,11 +132,14 @@ impl VoiceState {
             for event in events {
                 match event {
                     morpheus::listen::VoiceEvent::Levels(levels) => self.levels = levels,
+                    morpheus::listen::VoiceEvent::Processing(active) => {
+                        self.processing = active.then(SpinnerState::new);
+                    }
                     morpheus::listen::VoiceEvent::Transcript(text) => {
                         self.apply_live(prompt, &text);
                     }
-                    morpheus::listen::VoiceEvent::Commit(text) => {
-                        self.commit_live(prompt, &text);
+                    morpheus::listen::VoiceEvent::Commit(utterance) => {
+                        self.commit_utterance(prompt, &utterance);
                     }
                     morpheus::listen::VoiceEvent::Finished(result) => {
                         finished = Some(result);
@@ -122,12 +149,14 @@ impl VoiceState {
             }
             if let Some(result) = finished {
                 match result {
-                    Ok(text) => self.commit_live(prompt, &text),
+                    Ok(utterance) => self.commit_utterance(prompt, &utterance),
                     Err(message) => error = Some(message),
                 }
                 self.draft.reset(prompt.cursor_pos);
                 self.enabled = false;
                 self.session = None;
+                self.session_id = None;
+                self.processing = None;
                 self.levels = vec![0.0; VOICE_BARS];
                 if let Some(spinner) = &mut self.bass {
                     spinner.set_bass_levels(None);
@@ -156,25 +185,45 @@ impl VoiceState {
         let _ = (prompt, text);
     }
 
-    /// Freeze the current utterance in the prompt so the next one is appended
-    /// after it.
-    fn commit_live(&mut self, prompt: &mut PromptView, text: &str) {
+    #[cfg(feature = "listen")]
+    fn commit_utterance(
+        &mut self,
+        prompt: &mut PromptView,
+        utterance: &morpheus::listen::Utterance,
+    ) {
+        if let Some(edit) = self
+            .draft
+            .commit_utterance(&prompt.input, prompt.cursor_pos, utterance)
+        {
+            prompt.replace_range(edit.start, edit.end, &edit.text);
+        }
+    }
+
+    pub fn processing_frame(&self) -> Option<char> {
         #[cfg(feature = "listen")]
+        return self.processing.as_ref().map(SpinnerState::current_char);
+        #[cfg(not(feature = "listen"))]
+        None
+    }
+
+    #[cfg(all(feature = "listen", test))]
+    fn commit_live(&mut self, prompt: &mut PromptView, text: &str) {
         if let Some(edit) = self
             .draft
             .commit_live(&prompt.input, prompt.cursor_pos, text)
         {
             prompt.replace_range(edit.start, edit.end, &edit.text);
         }
-        #[cfg(not(feature = "listen"))]
-        let _ = (prompt, text);
     }
 
-    /// Advance the equalizer animation by `ticks` 30-fps frames.
+    /// Advance the microphone animations by `ticks` 30-fps frames.
     pub fn advance(&mut self, ticks: u32) {
         #[cfg(feature = "listen")]
-        if let Some(spinner) = &mut self.bass {
-            for _ in 0..ticks {
+        for _ in 0..ticks {
+            if let Some(spinner) = &mut self.bass {
+                spinner.advance();
+            }
+            if let Some(spinner) = &mut self.processing {
                 spinner.advance();
             }
         }
@@ -183,14 +232,7 @@ impl VoiceState {
     }
 
     /// Draw the voice equalizer at the shared spinner row position.
-    pub fn render_spinner(
-        &mut self,
-        buf: &mut Buffer,
-        x: u16,
-        y: u16,
-        theme: &Theme,
-        color: RGBA,
-    ) {
+    pub fn render_spinner(&mut self, buf: &mut Buffer, x: u16, y: u16, theme: &Theme, color: RGBA) {
         #[cfg(feature = "listen")]
         {
             let levels = self.levels.clone();
@@ -207,7 +249,6 @@ impl VoiceState {
         let _ = (buf, x, y, theme, color);
     }
 }
-
 
 #[cfg(all(test, feature = "listen"))]
 mod tests {

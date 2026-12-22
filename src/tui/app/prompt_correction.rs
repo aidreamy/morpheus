@@ -5,7 +5,7 @@
 
 use super::App;
 use morpheus::harness::HarnessEvent;
-use morpheus::prompt_correction;
+use morpheus::prompt_correction::Corrector;
 
 impl App {
     /// Start a normal REST completion that improves the complete prompt draft.
@@ -18,15 +18,7 @@ impl App {
 
         let original = self.prompt_view.input.clone();
         let text = self.prompt_view.expand_pasted_text(&original);
-        let request = prompt_correction::request(&text);
-        let fallbacks = self.router_view.prompt_corrector_fallbacks.clone();
-        let session_route = self.session_correction_route();
-        let local_base_urls = self.configured_local_base_urls();
-        // The corrector runs as part of the main agent's turn, so it sees the
-        // same workspace the agent does (the worktree when pinned).
-        let cwd = super::agents_dispatch::main_agent_effective_cwd(self)
-            .to_string_lossy()
-            .into_owned();
+        let corrector = self.prompt_corrector();
         let event_tx = self.event_tx.clone();
         let cancelled = self.prompt_correction_cancel.clone();
 
@@ -39,18 +31,7 @@ impl App {
             self.setup.appearance.spinner,
         ));
         self.prompt_correction_task = Some(self.tokio_handle.spawn(async move {
-            let route = session_route
-                .as_ref()
-                .map(|(provider, model)| (provider.as_str(), model.as_str()));
-            let result = prompt_correction::correct(
-                &request,
-                &fallbacks,
-                route,
-                &cwd,
-                &local_base_urls,
-                &cancelled,
-            )
-            .await;
+            let result = corrector.correct_text(&text, &cancelled).await;
             // A cancelled correction must never surface: the flag is checked
             // right before the event is published so a response that arrived
             // in the same poll cycle as the cancel is dropped.
@@ -93,6 +74,17 @@ impl App {
 }
 
 impl App {
+    pub(super) fn prompt_corrector(&self) -> Corrector {
+        Corrector {
+            fallbacks: self.router_view.prompt_corrector_fallbacks.clone(),
+            session_route: self.session_correction_route(),
+            cwd: super::agents_dispatch::main_agent_effective_cwd(self)
+                .to_string_lossy()
+                .into_owned(),
+            local_base_urls: self.configured_local_base_urls(),
+        }
+    }
+
     /// Build the default correction route from the session's own agent-loop
     /// selection (the same `provider`/`model` the next agent turn would use).
     /// `None` when the session has no concrete model (empty provider or the

@@ -337,6 +337,7 @@ from Settings asks any running daemon to exit after its current requests.
 
 | Field | Default | Environment fallback |
 |---|---|---|
+| `correct_transcript` | `false`, keep the recognized text | |
 | `model_dir` | `""`, select an installed Whisper bundle from the cache | `MORPHEUS_WHISPER_MODEL_DIR` |
 | `language` | `""`, auto-detect | `MORPHEUS_WHISPER_LANGUAGE` |
 | `precision` | `null`, prefer INT8 | `MORPHEUS_WHISPER_PRECISION` |
@@ -349,6 +350,13 @@ default. Set `"language": "pt"` for Portuguese or `"language": "auto"`
 to explicitly use language detection. Set `"precision": "fp32"` to prefer
 full-precision checkpoints when the selected bundle provides them.
 FP32 uses more memory. The two path settings accept a leading `~/`.
+
+Turn on **Correct dictation** to run recognized speech through the prompt
+corrector configured in Router Settings. Only finalized utterances are
+corrected. The raw transcript stays available during correction and is kept
+if the corrector fails or returns empty text. The change applies to the next
+recording session.
+
 
 ```json
 { "stt": { "language": "pt", "precision": "fp32" } }

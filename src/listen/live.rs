@@ -7,10 +7,14 @@
 //! [`VoiceDraft`] holds the prompt-side state that places those transcripts
 //! into an editable draft while preserving the user's own edits.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
+
+use crate::prompt_correction::Corrector;
 
 use super::{Recorder, Recording, speech::MIN_RMS};
 
@@ -36,12 +40,49 @@ const QUIET_RATIO: f32 = 0.03;
 pub enum VoiceEvent {
     /// Low-band equalizer levels for the current audio window.
     Levels(Vec<f32>),
+    /// The recognizer or prompt corrector is processing an utterance.
+    Processing(bool),
     /// Transcript of the uncommitted audio recorded so far.
     Transcript(String),
     /// Transcript of an utterance ended by a pause.
-    Commit(String),
+    Commit(Utterance),
     /// The session ended; `Ok` carries the final uncommitted transcript.
-    Finished(Result<String, String>),
+    Finished(Result<Utterance, String>),
+}
+
+/// Final speech recognition and its optional correction.
+#[derive(Default)]
+pub struct Utterance {
+    raw: String,
+    corrected: Option<String>,
+}
+
+impl Utterance {
+    fn finish(
+        raw: String,
+        corrector: Option<&Corrector>,
+        events: &Sender<VoiceEvent>,
+        cancel: &CancellationToken,
+    ) -> Self {
+        let corrected = corrector.filter(|_| !raw.is_empty()).and_then(|corrector| {
+            // Keep a usable draft visible while the correction route runs.
+            events.send(VoiceEvent::Transcript(raw.clone())).ok()?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            crate::assembly::agent_runtime().block_on(async {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        cancelled.store(true, Ordering::Relaxed);
+                        None
+                    }
+                    result = corrector.correct_text(&raw, &cancelled) => {
+                        result.ok().map(|text| text.trim().to_owned()).filter(|text| !text.is_empty())
+                    }
+                }
+            })
+        });
+        Self { raw, corrected }
+    }
 }
 
 /// Work handed from the capture loop to the transcription thread.
@@ -61,6 +102,7 @@ enum Job {
 pub struct VoiceSession {
     stop: Arc<AtomicBool>,
     events: Receiver<VoiceEvent>,
+    cancel: CancellationToken,
 }
 
 impl VoiceSession {
@@ -70,13 +112,25 @@ impl VoiceSession {
     /// callers only need to poll events and surface the failure.
     #[must_use]
     pub fn start() -> Self {
+        Self::start_with_correction(None)
+    }
+
+    /// Start dictation with the session's optional prompt correction route.
+    #[must_use]
+    pub fn start_with_correction(corrector: Option<Corrector>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
         std::thread::spawn(move || {
-            run_worker(tx, stop_worker);
+            run_worker(tx, stop_worker, corrector, worker_cancel);
         });
-        Self { stop, events: rx }
+        Self {
+            stop,
+            events: rx,
+            cancel,
+        }
     }
 
     /// Ask the worker to stop; the final transcript arrives as
@@ -94,6 +148,7 @@ impl VoiceSession {
 
 impl Drop for VoiceSession {
     fn drop(&mut self) {
+        self.cancel.cancel();
         self.stop();
     }
 }
@@ -190,12 +245,13 @@ impl VoiceDraft {
         self.replace_live(draft, cursor, transcript)
     }
 
+    fn live_range_is_intact(&self, draft: &str) -> bool {
+        draft.get(self.anchor..self.anchor + self.live_text.len()) == Some(self.live_text.as_str())
+    }
+
     fn replace_live(&mut self, draft: &str, cursor: usize, transcript: &str) -> Option<DraftEdit> {
         let live_len = self.live_text.len();
-        let intact = self.anchor + live_len <= draft.len()
-            && draft.get(self.anchor..self.anchor + live_len)
-                == Some(self.live_text.as_str());
-        if !intact {
+        if !self.live_range_is_intact(draft) {
             // The user edited or deleted the live range, so it now belongs to
             // them. Keep its transcript out of later transcripts of this
             // segment.
@@ -228,17 +284,14 @@ impl VoiceDraft {
             to_insert.to_string()
         };
         let replace_len = self.live_text.len();
-        if insert.is_empty() && replace_len == 0 {
-            // Nothing new to write; avoid moving the cursor or recording an
-            // edit.
+        if insert == self.live_text {
+            // Unchanged text needs no edit or caret move.
             self.last_transcript.clear();
             self.last_transcript.push_str(transcript);
             return None;
         }
         let end = self.anchor + replace_len;
-        if end > draft.len()
-            || !draft.is_char_boundary(self.anchor)
-            || !draft.is_char_boundary(end)
+        if end > draft.len() || !draft.is_char_boundary(self.anchor) || !draft.is_char_boundary(end)
         {
             return None;
         }
@@ -268,6 +321,25 @@ impl VoiceDraft {
         edit
     }
 
+    /// Apply a correction only while the corresponding raw preview is still
+    /// owned by this utterance. Otherwise finalize using the raw transcript.
+    pub fn commit_utterance(
+        &mut self,
+        draft: &str,
+        cursor: usize,
+        utterance: &Utterance,
+    ) -> Option<DraftEdit> {
+        let text = if self.consumed.is_empty()
+            && self.last_transcript == utterance.raw
+            && self.live_range_is_intact(draft)
+        {
+            utterance.corrected.as_deref().unwrap_or(&utterance.raw)
+        } else {
+            &utterance.raw
+        };
+        self.commit_live(draft, cursor, text)
+    }
+
     /// Start a fresh recording session at `cursor`.
     pub fn reset(&mut self, cursor: usize) {
         self.anchor = cursor;
@@ -277,7 +349,12 @@ impl VoiceDraft {
     }
 }
 
-fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
+fn run_worker(
+    tx: Sender<VoiceEvent>,
+    stop: Arc<AtomicBool>,
+    corrector: Option<Corrector>,
+    cancel: CancellationToken,
+) {
     use super::ListenError;
     use crate::daemon::stt::SttClient;
 
@@ -289,14 +366,14 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
         }
     };
     let sample_rate = recorder.sample_rate();
-    let min_new_samples = ((u64::from(sample_rate) * MIN_NEW_AUDIO.as_millis() as u64) / 1000)
-        .max(1) as usize;
+    let min_new_samples =
+        ((u64::from(sample_rate) * MIN_NEW_AUDIO.as_millis() as u64) / 1000).max(1) as usize;
 
     // Transcription runs on its own thread: a slow Whisper pass must never
     // stall the level loop, or the equalizer freezes between requests.
     let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
-    // Whether the transcription thread is busy; live snapshots are skipped
-    // while it is, so stale requests never pile up.
+    // A queued or running recognition job reserves this slot. Capture can
+    // continue and retain the latest endpoint while a correction runs.
     let busy = Arc::new(AtomicBool::new(false));
     // Set when the transcription thread ends the session (final result or error).
     let done = Arc::new(AtomicBool::new(false));
@@ -306,69 +383,64 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
     let transcribe_tx = tx.clone();
     std::thread::spawn(move || {
         let client = SttClient::new();
-        let transcribe_slice = |slice: &[f32], sample_rate: u32| {
-            if slice.is_empty() {
-                Ok(String::new())
-            } else {
-                client
-                    .transcribe(slice, sample_rate)
-                    .map(|result| result.text)
-            }
-        };
         let mut last_text = String::new();
         let mut segment_base = 0usize;
         while let Ok(job) = job_rx.recv() {
-            // A stop request drops queued live and endpoint work: `Final`
-            // transcribes everything from the uncommitted base.
-            if !matches!(&job, Job::Final(_)) && stop_transcriber.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            // A stop leaves queued audio for the final pass.
+            let finalizing = matches!(job, Job::Final(_));
+            if !finalizing && stop_transcriber.load(Ordering::Relaxed) {
                 continue;
             }
-            let (recording, endpoint) = match job {
-                Job::Live(recording) => (recording, false),
-                Job::Endpoint(recording) => (recording, true),
-                Job::Final(recording) => {
-                    let total = recording.samples().len();
-                    let base = segment_base.min(total);
-                    let result =
-                        transcribe_slice(&recording.samples()[base..], recording.sample_rate());
-                    let _ = transcribe_tx.send(VoiceEvent::Finished(result));
-                    done_transcriber.store(true, Ordering::Relaxed);
-                    return;
+            let recording = match &job {
+                Job::Live(recording) | Job::Endpoint(recording) | Job::Final(recording) => {
+                    recording
                 }
             };
-
             let total = recording.samples().len();
-            let base = segment_base.min(total);
-            let slice = &recording.samples()[base..];
-            busy_transcriber.store(true, Ordering::Relaxed);
-            let outcome = transcribe_slice(slice, recording.sample_rate());
-            busy_transcriber.store(false, Ordering::Relaxed);
-            match outcome {
-                Ok(text) if !endpoint => {
-                    if text.trim().is_empty() || text == last_text {
-                        continue;
-                    }
-                    last_text = text.clone();
-                    if !stop_transcriber.load(Ordering::Relaxed) {
+            let slice = &recording.samples()[segment_base.min(total)..];
+            let outcome = if slice.is_empty() {
+                Ok(String::new())
+            } else {
+                let _ = transcribe_tx.send(VoiceEvent::Processing(true));
+                client
+                    .transcribe(slice, recording.sample_rate())
+                    .map(|result| result.text)
+            };
+            match (job, outcome) {
+                (Job::Live(_), Ok(text)) => {
+                    if !text.is_empty()
+                        && text != last_text
+                        && !stop_transcriber.load(Ordering::Relaxed)
+                    {
+                        last_text = text.clone();
                         let _ = transcribe_tx.send(VoiceEvent::Transcript(text));
                     }
                 }
-                Ok(text) => {
-                    // A stop request leaves the audio to `Final`, which still
-                    // starts at the uncommitted base.
-                    if stop_transcriber.load(Ordering::Relaxed) {
-                        continue;
+                (Job::Endpoint(_), Ok(text)) => {
+                    if !stop_transcriber.load(Ordering::Relaxed) {
+                        // Once committed to correcting this segment, publish
+                        // it even if Stop is pressed while the corrector runs.
+                        segment_base = total;
+                        last_text.clear();
+                        let utterance =
+                            Utterance::finish(text, corrector.as_ref(), &transcribe_tx, &cancel);
+                        let _ = transcribe_tx.send(VoiceEvent::Commit(utterance));
                     }
-                    segment_base = total;
-                    last_text.clear();
-                    let _ = transcribe_tx.send(VoiceEvent::Commit(text));
                 }
-                Err(error) => {
-                    let _ = transcribe_tx.send(VoiceEvent::Finished(Err(error)));
+                (_, result) => {
+                    let result = result.map(|text| {
+                        Utterance::finish(text, corrector.as_ref(), &transcribe_tx, &cancel)
+                    });
                     done_transcriber.store(true, Ordering::Relaxed);
+                    let _ = transcribe_tx.send(VoiceEvent::Finished(result));
                     return;
                 }
             }
+            let _ = transcribe_tx.send(VoiceEvent::Processing(false));
+            busy_transcriber.store(false, Ordering::Relaxed);
         }
     });
 
@@ -377,6 +449,7 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
         .unwrap_or_else(Instant::now);
     let mut last_samples = 0usize;
     let mut detector = EndpointDetector::new();
+    let mut pending_endpoint = None;
     let mut last_tick = Instant::now();
 
     while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
@@ -390,21 +463,23 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
         let _ = tx.send(VoiceEvent::Levels(recorder.bass_levels(LEVEL_BARS)));
         let rms = recorder.recent_rms(ACTIVITY_WINDOW);
         if detector.observe(rms, elapsed) {
-            if let Some(snapshot) = recorder.snapshot() {
-                last_samples = snapshot.samples().len();
-                last_transcribe = Instant::now()
-                    .checked_sub(LIVE_TRANSCRIBE_EVERY)
-                    .unwrap_or_else(Instant::now);
-                if job_tx.send(Job::Endpoint(snapshot)).is_err() {
-                    break;
-                }
+            pending_endpoint = recorder.snapshot();
+        }
+        if busy.load(Ordering::Relaxed) {
+            continue;
+        }
+        if let Some(snapshot) = pending_endpoint.take() {
+            last_samples = snapshot.samples().len();
+            last_transcribe = now;
+            busy.store(true, Ordering::Relaxed);
+            if job_tx.send(Job::Endpoint(snapshot)).is_err() {
+                break;
             }
             continue;
         }
         if detector.active_for < MIN_LIVE_AUDIO
             || !detector.quiet.is_zero()
             || last_transcribe.elapsed() < LIVE_TRANSCRIBE_EVERY
-            || busy.load(Ordering::Relaxed)
         {
             continue;
         }
@@ -417,6 +492,7 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
         }
         last_transcribe = Instant::now();
         last_samples = snapshot.samples().len();
+        busy.store(true, Ordering::Relaxed);
         if job_tx.send(Job::Live(snapshot)).is_err() {
             break;
         }
@@ -432,7 +508,7 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
             let _ = job_tx.send(Job::Final(recording));
         }
         Err(ListenError::NoAudio) => {
-            let _ = tx.send(VoiceEvent::Finished(Ok(String::new())));
+            let _ = tx.send(VoiceEvent::Finished(Ok(Utterance::default())));
         }
         Err(error) => {
             let _ = tx.send(VoiceEvent::Finished(Err(error.to_string())));
@@ -442,7 +518,7 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENDPOINT_SILENCE, EndpointDetector, MIN_RMS, VoiceDraft};
+    use super::{ENDPOINT_SILENCE, EndpointDetector, MIN_RMS, Utterance, VoiceDraft};
     use std::time::Duration;
 
     fn type_text(draft: &mut String, text: &str) {
@@ -595,6 +671,60 @@ mod tests {
         let cursor = draft.len();
         commit(&mut state, &mut draft, cursor, "");
         assert_eq!(draft, "!olá");
+    }
+
+    #[test]
+    fn corrected_utterance_replaces_only_its_untouched_preview() {
+        let utterance = Utterance {
+            raw: "ola mundo".into(),
+            corrected: Some("Olá, mundo.".into()),
+        };
+        let mut state = VoiceDraft::default();
+        let mut draft = "Contexto".to_owned();
+        let cursor = draft.len();
+        apply(&mut state, &mut draft, cursor, &utterance.raw);
+        let edit = state
+            .commit_utterance(&draft, draft.len(), &utterance)
+            .unwrap();
+        draft.replace_range(edit.start..edit.end, &edit.text);
+        assert_eq!(draft, "Contexto Olá, mundo.");
+
+        let mut state = VoiceDraft::default();
+        let mut draft = String::new();
+        apply(&mut state, &mut draft, 0, &utterance.raw);
+        draft.replace_range(..3, "Oi");
+        assert!(
+            state
+                .commit_utterance(&draft, draft.len(), &utterance)
+                .is_none()
+        );
+        assert_eq!(draft, "Oi mundo");
+    }
+
+    #[test]
+    fn failed_correction_leaves_the_raw_preview_in_the_draft() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let corrector = crate::prompt_correction::Corrector {
+            fallbacks: Vec::new(),
+            session_route: None,
+            cwd: String::new(),
+            local_base_urls: Default::default(),
+        };
+        let utterance = Utterance::finish(
+            "texto puro".into(),
+            Some(&corrector),
+            &tx,
+            &tokio_util::sync::CancellationToken::new(),
+        );
+        let super::VoiceEvent::Transcript(preview) = rx.try_recv().unwrap() else {
+            panic!("expected the raw transcript before correction");
+        };
+        assert!(utterance.corrected.is_none());
+        let mut state = VoiceDraft::default();
+        let mut draft = String::new();
+        apply(&mut state, &mut draft, 0, &preview);
+        assert!(state.commit_utterance(&draft, 0, &utterance).is_none());
+        assert_eq!(draft, "texto puro");
     }
 
     #[test]

@@ -299,6 +299,12 @@ impl Category {
             Self::Dictation => {
                 const {
                     &[
+                        Setting::toggle(
+                            "Correct dictation",
+                            "Use the prompt corrector for recognized speech. Keep the original on failure.",
+                            |setup| setup.stt.correct_transcript,
+                            |setup, enabled| setup.stt.correct_transcript = enabled,
+                        ),
                         Setting::stt(SttSetting::ModelDir),
                         Setting::stt(SttSetting::Language),
                         Setting::stt(SttSetting::Precision),

@@ -31,22 +31,6 @@ impl Desktop {
         };
         match command {
             Some(WorktreeCommand::List) => self.list_worktrees(cwd, window, cx),
-            Some(_)
-                if pane.is_none()
-                    && morpheus::session::native_history::Source::for_session_id(
-                        chat.read(cx).session_id(),
-                    )
-                    .is_some() =>
-            {
-                self.toast_active(
-                    Toast::new(
-                        "This native session belongs to its original workspace.",
-                        ToastVariant::Warning,
-                    )
-                    .title("Worktree"),
-                    cx,
-                );
-            }
             Some(_) if busy => {
                 chat.update(cx, |chat, cx| {
                     chat.toast(

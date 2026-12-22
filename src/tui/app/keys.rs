@@ -1781,34 +1781,24 @@ impl App {
                         return Ok(false);
                     }
                     self.prompt_view.note_activity();
-                    // `/wallpaper [...]` submitted without the slash menu
-                    // claiming the Enter is still an app command. Handling
-                    // it here keeps its image argument out of the agent
-                    // turn: the command, not the prompt, owns the draft and
-                    // every image attached to it.
-                    let trimmed = self.prompt_view.input.trim_start();
-                    if let Some(name) = trimmed
-                        .split_whitespace()
-                        .next()
-                        .and_then(|name| name.strip_prefix('/'))
-                        && let Some(
-                            command @ (morpheus::commands::Command::Manager
-                            | morpheus::commands::Command::Harness
-                            | morpheus::commands::Command::Sessions),
-                        ) = morpheus::commands::Command::from_name(&name.to_ascii_lowercase())
-                    {
-                        self.run_slash_command(&command.into());
-                        return Ok(false);
-                    }
-                    if let Some(rest) = trimmed.strip_prefix("/wallpaper")
-                        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-                    {
-                        let tail = rest.trim();
-                        let tail = (!tail.is_empty()).then(|| tail.to_string());
-                        self.apply_wallpaper_command(tail.as_deref());
-                        self.slash_menu.visible = false;
-                        self.prompt_view.clear_all();
-                        return Ok(false);
+                    // A built-in slash command submitted without the slash
+                    // menu claiming the Enter (dismissed, or carrying a
+                    // trailing argument tail) is still an app command. It
+                    // must never fall through as prose to an external
+                    // harness that does not advertise it.
+                    if let Some(name) = self.typed_slash_name() {
+                        let lower = name.to_ascii_lowercase();
+                        if let Some(command) = morpheus::commands::Command::from_name(&lower) {
+                            self.run_slash_command(&command.into());
+                            return Ok(false);
+                        }
+                        if morpheus::skill_command::name_from_command(name).is_some() {
+                            self.run_slash_command(&crate::ui::slash_menu::SlashCommand {
+                                name: name.to_string(),
+                                desc: String::new(),
+                            });
+                            return Ok(false);
+                        }
                     }
                     if let Some(command) = self.typed_external_slash() {
                         self.run_slash_command(&command);

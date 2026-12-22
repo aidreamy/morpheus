@@ -55,8 +55,10 @@ pub fn harness_catalog() -> Vec<(PrimaryHarness, String)> {
     catalog
 }
 
-/// A manual compaction scoped to the primary OpenCode session's workspace.
+/// A manual compaction scoped to the primary native provider session's
+/// workspace (OpenCode and its Kilo fork).
 pub struct OpenCodeCompaction {
+    backend: opencode::Backend,
     workspace: PathBuf,
     session_id: Option<String>,
     picks: Vec<(String, String)>,
@@ -69,17 +71,33 @@ impl OpenCodeCompaction {
             PrimaryHarness::External {
                 agent,
                 transport: AgentTransport::Native,
-            } if agent.eq_ignore_ascii_case("opencode")
+            } if agent.eq_ignore_ascii_case("opencode") || agent.eq_ignore_ascii_case("kilo")
         )
     }
 
-    /// Resolve a native OpenCode binding without starting a provider session.
+    fn backend(harness: &PrimaryHarness) -> Option<opencode::Backend> {
+        let PrimaryHarness::External {
+            agent,
+            transport: AgentTransport::Native,
+        } = harness
+        else {
+            return None;
+        };
+        if agent.eq_ignore_ascii_case("kilo") {
+            Some(opencode::Backend::Kilo)
+        } else if agent.eq_ignore_ascii_case("opencode") {
+            Some(opencode::Backend::OpenCode)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a native provider binding without starting a provider session.
     /// Other transports return `None`.
     pub fn for_session(session: &crate::types::Session, workspace: &Path) -> Option<Self> {
-        if !Self::supports(&session.execution.primary_harness) {
-            return None;
-        }
+        let backend = Self::backend(&session.execution.primary_harness)?;
         Some(Self {
+            backend,
             workspace: workspace.to_path_buf(),
             session_id: session
                 .execution
@@ -97,8 +115,14 @@ impl OpenCodeCompaction {
         let Some(session_id) = self.session_id else {
             return Ok(ManualCompactionOutcome::NothingToCompact);
         };
-        let outcome =
-            opencode::compact_session(&self.workspace, &session_id, &self.picks, cancel).await?;
+        let outcome = opencode::compact_session(
+            self.backend,
+            &self.workspace,
+            &session_id,
+            &self.picks,
+            cancel,
+        )
+        .await?;
         Ok(match outcome {
             opencode::CompactionOutcome::Compacted => ManualCompactionOutcome::Compacted,
             opencode::CompactionOutcome::NothingToCompact => {

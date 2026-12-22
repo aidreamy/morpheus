@@ -22,22 +22,19 @@ use crate::types::Session;
 /// Export the CURRENT agent-visible transcript of `session` as Markdown into
 /// `cwd`, returning the path of the written file.
 ///
-/// The agent's view lives in the persisted context records, not in the
-/// display messages: when the store has no embedded context for the session
-/// (a display-only history) the export cannot be honest about what the agent
-/// sees and fails instead of exporting a different transcript.
+/// The agent's view normally lives in the persisted context records, not in
+/// the display messages. External harnesses (ACP or a native server) do not
+/// record Morpheus context, so when the store has no embedded context the
+/// export falls back to the session's persisted display messages.
 pub fn export_session_transcript(
     store: &SessionStore,
     session: &Session,
     cwd: &Path,
 ) -> std::io::Result<PathBuf> {
-    let state = store.load_context(&session.id).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "the session has no recorded agent context yet",
-        )
-    })?;
-    morpheus::session::export::write_transcript(&state, &session.title, cwd)
+    if let Some(state) = store.load_context(&session.id) {
+        return morpheus::session::export::write_transcript(&state, &session.title, cwd);
+    }
+    morpheus::session::export::write_display_transcript(&session.messages, &session.title, cwd)
 }
 
 #[cfg(test)]
@@ -156,17 +153,17 @@ mod tests {
     }
 
     #[test]
-    fn export_refuses_a_display_only_session() {
+    fn export_falls_back_to_display_messages_without_context() {
         let dir = tempfile::tempdir().unwrap();
         let sessions_dir = dir.path().join("hash");
         std::fs::create_dir_all(&sessions_dir).unwrap();
         let store = SessionStore::with_dir(sessions_dir, "hash".into());
         let session = session("export-2", "Display Only");
-        // A display-only save: no context records at all.
+        // An external-harness save: display messages only, no context records.
         store.save_session(&session);
 
-        let result = export_session_transcript(&store, &session, dir.path());
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let path = export_session_transcript(&store, &session, dir.path()).unwrap();
+        let transcript = std::fs::read_to_string(&path).unwrap();
+        assert!(transcript.contains("## User\n\nhello"));
     }
 }

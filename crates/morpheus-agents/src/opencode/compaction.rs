@@ -48,6 +48,7 @@ pub enum CompactionOutcome {
 /// Returns the server error, a missing session or model, or an unconfirmed
 /// summary. A staged provider revert must be resolved before compaction.
 pub async fn compact_session(
+    backend: Backend,
     workspace: &Path,
     session_id: &str,
     picks: &[(String, String)],
@@ -61,7 +62,7 @@ pub async fn compact_session(
         biased;
         () = cancel => Ok(CompactionOutcome::Cancelled),
         result = async {
-            let server = Server::start(&cwd, Backend::OpenCode)?;
+            let server = Server::start(&cwd, backend)?;
             server.ensure_ready().await?;
             tokio::time::timeout(COMPACTION_TIMEOUT, compact_with(server.http(), session_id, turn::model_from_picks(picks)))
                 .await

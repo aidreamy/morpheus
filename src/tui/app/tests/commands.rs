@@ -1401,13 +1401,71 @@ async fn slash_compact_routes_only_native_opencode_to_provider_compaction() {
         });
         app.prompt_view.clear_all();
         app.run_slash_command(&slash_cmd("compact"));
-        let native_compaction = agent == "opencode" && transport == AgentTransport::Native;
+        let native_compaction = transport == AgentTransport::Native;
         assert_eq!(app.manual_compaction_active, native_compaction);
         assert_eq!(
             app.prompt_view.input == "/compact ",
             published && !native_compaction
         );
     }
+}
+
+/// A built-in slash command typed on an external primary must be handled by
+/// Morpheus even when the harness never advertised it. The old keyboard path
+/// only intercepted a few commands, so `/compact ` fell through and reached
+/// the harness as ordinary chat prose.
+#[tokio::test]
+async fn typed_unadvertised_slash_command_is_not_sent_as_prose() {
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness};
+    use morpheus::session::external::ExternalMetadata;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.state
+        .current_session_mut()
+        .unwrap()
+        .execution
+        .primary_harness = PrimaryHarness::External {
+        agent: "devin".into(),
+        transport: AgentTransport::Acp,
+    };
+    let key = app.external_primary_snapshot_key().unwrap();
+    app.external_primary_snapshot = Some(super::super::agent_loop::PrimaryExternalSnapshot {
+        key,
+        metadata: std::sync::Arc::new(ExternalMetadata::from_snapshot(Vec::new(), vec![])),
+    });
+
+    app.prompt_view.set_draft("/compact ".into());
+    app.slash_menu_refresh();
+    assert!(
+        !app.slash_menu.visible,
+        "the argument tail closes the menu: the Enter falls through to the typed path"
+    );
+    app.paste_burst = Default::default();
+    app.process_key_event(crossterm::event::KeyEvent::new(
+        KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ))
+    .unwrap();
+
+    assert!(!app.manual_compaction_active);
+    assert_eq!(app.state.status, crate::types::SessionStatus::Idle);
+    assert!(
+        app.state
+            .current_session()
+            .is_some_and(|session| session.messages.is_empty()),
+        "the command must not become a user message"
+    );
+    assert!(
+        app.toast_state
+            .current
+            .as_ref()
+            .is_some_and(|toast| toast.message.contains("external harness")),
+        "the refusal explains that the harness must compact itself: {:?}",
+        app.toast_state.current.as_ref().map(|toast| &toast.message)
+    );
 }
 
 /// Regression for the "silent summarization death" wedge: an earlier
@@ -5980,6 +6038,84 @@ async fn slash_worktree_add_pins_the_main_agent_and_persists() {
     );
     // No split was ever opened: the binding lives on the session, never a pane.
     assert!(app.agents_split.is_none());
+}
+
+/// An external primary chat moving into a worktree abandons the old provider
+/// binding and primes the fresh session with the conversation summary; exit
+/// does the same on the way back.
+#[tokio::test]
+async fn slash_worktree_hands_off_external_primary_context() {
+    use morpheus::session::execution::{AgentTransport, PrimaryHarness, PrimaryRewind};
+    use morpheus::types::{Message, MessageRole, Part, TextPart};
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let (_dir, repo) = worktree_test_repo();
+    let mut app = main_agent_worktree_app(&repo);
+    let original = app.state.main_agent_cwd();
+    let harness = PrimaryHarness::External {
+        agent: "claude".into(),
+        transport: AgentTransport::Acp,
+    };
+    let mut session = app.state.current_session().cloned().expect("session");
+    session.execution.primary_harness = harness.clone();
+    session
+        .execution
+        .bind_external(harness.clone(), original.clone(), "ses-old".into());
+    session.messages.push(Message {
+        id: "msg-0".into(),
+        role: MessageRole::User,
+        parts: vec![Part::Text(TextPart {
+            text: "remember the failing test".into(),
+            synthetic: false,
+        })],
+        created_at: 0,
+        agent: None,
+        model: None,
+    });
+    app.session_store.save_session(&session);
+    app.state.current_session_mut().unwrap().clone_from(&session);
+
+    let wt = repo.join("wt-external-handoff");
+    app.prompt_view.input = format!("/worktree add {} feat-ext", wt.display());
+    app.run_slash_command(&slash_cmd("worktree"));
+
+    let mut moved = app.state.current_session().cloned().expect("session");
+    assert!(moved.main_agent_worktree.is_some(), "the main agent pinned");
+    assert_eq!(
+        moved.execution.primary_binding(&original),
+        None,
+        "the old provider binding was abandoned"
+    );
+    let Some(PrimaryRewind::Summary { summary }) =
+        moved.execution.primary_rewind_for_turn(&harness)
+    else {
+        panic!("the next turn must carry a summary handoff");
+    };
+    assert!(
+        summary.contains("remember the failing test"),
+        "the handoff carries the conversation: {summary}"
+    );
+
+    let wt = moved
+        .main_agent_worktree
+        .as_ref()
+        .expect("pinned")
+        .path
+        .clone();
+    moved
+        .execution
+        .bind_external(harness.clone(), wt.clone(), "ses-worktree".into());
+    app.state.current_session_mut().unwrap().clone_from(&moved);
+    app.prompt_view.input = "/worktree exit".into();
+    app.run_slash_command(&slash_cmd("worktree"));
+    let after = app.state.current_session().expect("session");
+    assert!(after.main_agent_worktree.is_none());
+    assert_eq!(
+        after.execution.primary_binding(&wt),
+        None,
+        "exit abandons the worktree binding too"
+    );
 }
 
 /// (c) `/worktree exit` drops the binding and the main agent resolves back

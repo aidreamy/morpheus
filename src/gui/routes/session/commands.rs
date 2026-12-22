@@ -7,7 +7,7 @@ use gpui::Context;
 use morpheus::{
     assembly::{agent_runtime, build_manual_compaction_harness},
     github::issues,
-    harness::ManualCompactionOutcome,
+    harness::{HarnessEvent, ManualCompactionOutcome},
     session::{execution::PrimaryHarness, export::write_transcript, external::OpenCodeCompaction},
 };
 use tokio::sync::{Notify, mpsc};
@@ -114,10 +114,19 @@ impl Chat {
                 _ = cancel.notified() => None,
                 outcome = harness.compact_on_demand(&events, Arc::new(AtomicBool::new(false))) => Some(outcome),
             };
+            let mut failure = None;
             while let Ok(event) = receiver.try_recv() {
+                if let HarnessEvent::Error { message, .. } = &event {
+                    failure = Some(message.clone());
+                }
                 if let Some(record) = usage::record(&cache_key, &event) {
                     usage::append(&record);
                 }
+            }
+            if outcome == Some(ManualCompactionOutcome::Failed) {
+                return Err(failure.unwrap_or_else(|| {
+                    "The summarization call did not complete.".to_string()
+                }));
             }
             Ok::<_, String>(outcome.map(|outcome| (outcome, Some(harness.context_manager.save_state()))))
         });
@@ -148,14 +157,20 @@ impl Chat {
                             .title("Compact")
                             .duration(std::time::Duration::from_secs(4))
                     }
+                    Ok(Ok(Some((ManualCompactionOutcome::Failed, _)))) => Toast::new(
+                        "The summarization call did not complete.",
+                        ToastVariant::Error,
+                    )
+                    .title("Compact failed")
+                    .duration(std::time::Duration::from_secs(8)),
                     Ok(Err(error)) => Toast::new(
                         format!("Could not compact context: {error}"),
                         ToastVariant::Error,
                     )
                     .title("Compact failed")
                     .duration(std::time::Duration::from_secs(8)),
-                    _ => Toast::new(
-                        "The summarization call did not complete.",
+                    Err(error) => Toast::new(
+                        format!("Could not compact context: {error}"),
                         ToastVariant::Error,
                     )
                     .title("Compact failed")
@@ -170,7 +185,8 @@ impl Chat {
     }
 
     pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
-        let Some(context) = self.context.clone() else {
+        let context = self.context.clone();
+        if context.is_none() && self.session.messages.is_empty() {
             self.toast(
                 Toast::new("No active session.", ToastVariant::Warning)
                     .title("Export")
@@ -178,12 +194,15 @@ impl Chat {
                 cx,
             );
             return;
-        };
+        }
         let cwd = PathBuf::from(&self.config.cwd);
         let title = self.session.title.clone();
+        let messages = self.session.messages.clone();
         let in_progress = self.turn.is_some() || self.compaction.is_some();
-        let worker =
-            agent_runtime().spawn_blocking(move || write_transcript(&context, &title, &cwd));
+        let worker = agent_runtime().spawn_blocking(move || match context {
+            Some(context) => write_transcript(&context, &title, &cwd),
+            None => morpheus::session::export::write_display_transcript(&messages, &title, &cwd),
+        });
         cx.spawn(async move |chat, cx| {
             let result = worker.await;
             let _ = chat.update(cx, |chat, cx| {

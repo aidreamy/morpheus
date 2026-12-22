@@ -1143,8 +1143,19 @@ impl Chat {
         shared: &AgentConfig,
         cx: &mut Context<Self>,
     ) {
+        let previous = std::path::PathBuf::from(self.cwd());
         self.session.main_agent_worktree = worktree;
         self.refresh_config(setup, shared, cx);
+        if !self.is_agent_pane {
+            let target = std::path::PathBuf::from(self.cwd());
+            if morpheus::session::rewind::prepare_external_workspace_move(
+                &mut self.session,
+                &previous,
+                &target,
+            ) {
+                self.external_primary = None;
+            }
+        }
         self.persist(None);
     }
 

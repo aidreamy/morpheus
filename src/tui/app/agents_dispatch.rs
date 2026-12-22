@@ -176,9 +176,10 @@ fn slash_lists_equal(
 ///    very `llm_config` that loop reads).
 /// 4. **Agent**, on an ACP pane: a mapped group with a config target
 ///    (models / provider / mode) opens the standardized box bound to the
-///    pane's own ACP config option; everything else (compact, review, custom
-///    harness commands …) is sent to the pane VERBATIM as its next prompt
-///    (`/name`) and the harness interprets its own command.
+///    pane's own ACP config option; a command the harness advertises (compact,
+///    review, custom harness commands …) is sent to the pane VERBATIM as its
+///    next prompt (`/name`). A built-in command the harness never advertised
+///    is refused instead of leaking to it as ordinary chat prose.
 ///
 /// Unfocused, or no live split: `false` - the App handles the command, which
 /// for an Agent-scoped one means the main agent, the only agent that exists
@@ -252,6 +253,18 @@ pub(super) fn route_agent_slash_command(
             return true;
         }
         Some(ExternalAction::Command(command)) => &command.name,
+        None if morpheus::commands::Command::from_name(&cmd.name.to_ascii_lowercase()).is_some() => {
+            app.toast_state.show(ToastOptions {
+                title: Some("Command".into()),
+                message: format!(
+                    "{} has not advertised /{} - use the harness's own controls or pick a command it publishes.",
+                    pane.agent, cmd.name
+                ),
+                variant: ToastVariant::Warning,
+                duration_ms: 6000,
+            });
+            return true;
+        }
         None => &cmd.name,
     };
     let tail = crate::ui::slash_menu::SlashMenu::typed_arg_tail(&app.prompt_view.input, &cmd.name);
@@ -802,8 +815,19 @@ fn assign_main_agent_worktree(app: &mut App, path: Option<&str>, branch: &str) {
                 return;
             }
             let adopted = adoption_toast(&worktree, binding);
+            let previous = app.state.main_agent_cwd();
+            let target = worktree.path.clone();
+            let mut handed_off = false;
             if let Some(session) = app.state.current_session_mut() {
+                handed_off = morpheus::session::rewind::prepare_external_workspace_move(
+                    session,
+                    &previous,
+                    &target,
+                );
                 session.main_agent_worktree = Some(worktree);
+            }
+            if handed_off {
+                app.external_primary = None;
             }
             persist_main_agent_worktree(app);
             if let Some(message) = adopted {
@@ -834,8 +858,21 @@ fn clear_main_agent_worktree(app: &mut App) {
         .state
         .current_session()
         .is_some_and(|session| session.main_agent_worktree.is_some());
+    let previous = app.state.main_agent_cwd();
     if let Some(session) = app.state.current_session_mut() {
         session.main_agent_worktree = None;
+    }
+    let target = app.state.main_agent_cwd();
+    let mut handed_off = false;
+    if was_pinned
+        && let Some(session) = app.state.current_session_mut()
+    {
+        handed_off = morpheus::session::rewind::prepare_external_workspace_move(
+            session, &previous, &target,
+        );
+    }
+    if handed_off {
+        app.external_primary = None;
     }
     persist_main_agent_worktree(app);
     if !was_pinned {

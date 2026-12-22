@@ -135,3 +135,25 @@ pub fn prepare_external_rewind(session: &mut Session, workspace: &Path, summary:
     session.execution.set_primary_rewind(Some(summary));
     true
 }
+
+/// Move an external primary chat to another workspace without losing its
+/// context: abandon the provider bindings for both the old and the destination
+/// workspace, and prime the next fresh provider session with the conversation
+/// summary. A Morpheus primary keeps its own context and needs no handoff;
+/// returns `false` when nothing changed.
+pub fn prepare_external_workspace_move(
+    session: &mut Session,
+    from: &Path,
+    to: &Path,
+) -> bool {
+    if session.execution.primary_harness == PrimaryHarness::Morpheus
+        || crate::git::worktree::same_path(from, to)
+    {
+        return false;
+    }
+    session.execution.clear_primary_binding(from);
+    session.execution.clear_primary_binding(to);
+    let summary = conversation_summary(&session.messages);
+    session.execution.set_primary_rewind(Some(summary));
+    true
+}

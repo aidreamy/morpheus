@@ -156,6 +156,10 @@ impl SplitChat {
         self.panes.is_empty()
     }
 
+    pub(super) fn has_main(&self) -> bool {
+        self.panes.iter().any(|pane| pane.agent.is_none())
+    }
+
     pub(super) fn contains(&self, id: EntityId) -> bool {
         self.panes.iter().any(|pane| pane.agent == Some(id))
     }
@@ -169,8 +173,18 @@ impl SplitChat {
         if self.expanded == Some(id) {
             self.expanded = None;
         }
-        self.panes.retain(|pane| pane.agent != Some(id));
-        if self.panes.len() == 1 {
+        self.remove_slot(Some(id));
+    }
+
+    /// Remove the main chat slot, leaving the delegated panes in the split.
+    pub(super) fn remove_main(&mut self) {
+        self.remove_slot(None);
+    }
+
+    fn remove_slot(&mut self, agent: Option<EntityId>) {
+        self.panes.retain(|pane| pane.agent != agent);
+        // A single main slot is the standalone chat, not a split.
+        if self.panes.len() == 1 && self.panes[0].agent.is_none() {
             self.panes.clear();
             return;
         }
@@ -449,6 +463,8 @@ impl Chat {
             DragSource::ChatPane(agent) => {
                 if self.agents.chat.index(agent).is_some() {
                     self.focus_chat_pane(agent, window, cx);
+                } else if agent.is_none() {
+                    self.restore_main_pane(window, cx);
                 }
                 return;
             }
@@ -461,10 +477,17 @@ impl Chat {
     }
 
     fn return_to_sidebar(&mut self, drag: &AgentDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let DragSource::ChatPane(Some(id)) = drag.source else {
+        if drag.chat != cx.entity_id() {
+            return;
+        }
+        let DragSource::ChatPane(agent) = drag.source else {
             return;
         };
-        if drag.chat != cx.entity_id() || !self.agents.chat.contains(id) {
+        let Some(id) = agent else {
+            self.dock_main_pane(window, cx);
+            return;
+        };
+        if !self.agents.chat.contains(id) {
             return;
         }
         if self.prompt.read(cx).target() == Some(id) {
@@ -499,7 +522,7 @@ impl Chat {
         let hover = theme.selected;
         panel
             .drag_over::<AgentDrag>(move |style, drag, _, _| {
-                if matches!(drag.source, DragSource::ChatPane(Some(_))) {
+                if matches!(drag.source, DragSource::ChatPane(_)) {
                     style.bg(hover)
                 } else {
                     style
@@ -546,6 +569,8 @@ impl Chat {
         if let DragSource::ChatPane(source) = drag.source {
             if self.agents.chat.swap(source, target) {
                 self.focus_chat_pane(source, window, cx);
+            } else if source.is_none() {
+                self.restore_main_pane(window, cx);
             }
         } else {
             self.receive_agent_drop(drag, window, cx);
@@ -813,6 +838,31 @@ impl Chat {
                 )
                 .size_full(),
             )
+    }
+
+    /// Dock the main chat into the right panel, leaving its panes in the split.
+    /// The split must keep at least one delegated pane.
+    pub(super) fn dock_main_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.agents.chat.has_main() || self.agents.chat.panes.len() <= 1 {
+            return;
+        }
+        self.agents.chat.remove_main();
+        self.right_panel.view = super::PanelView::Overview;
+        self.right_panel.visibility = Some(true);
+        self.focus_chat_pane(None, window, cx);
+    }
+
+    /// Return the main chat to the split, or focus it when it is standalone.
+    pub(super) fn restore_main_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.agents.chat.is_empty() && !self.agents.chat.has_main() {
+            self.agents.chat.expanded = None;
+            self.agents.set_zoomed(false, cx);
+            self.agents
+                .chat
+                .panes
+                .insert(0, ChatPane::new(None, window, cx));
+        }
+        self.focus_chat_pane(None, window, cx);
     }
 
     /// Add an existing pane to the chat split, creating the main slot when the

@@ -11,8 +11,17 @@ use crate::{
     ui::{button, button_with_content},
 };
 
-pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Context<Chat>) -> Div {
-    let roster_height = px((chat.agents.panes.len() as f32 * 34.).min(102.));
+pub(super) fn render(
+    chat: &Chat,
+    theme: &Theme,
+    window: &Window,
+    cx: &mut Context<Chat>,
+    main_docked: Option<Div>,
+) -> Div {
+    let split_active = !chat.agents.chat.is_empty();
+    let main_in_split = chat.agents.chat.has_main();
+    let roster_rows = chat.agents.panes.len() + usize::from(split_active);
+    let roster_height = px((roster_rows as f32 * 34.).min(102.));
     let detail_height =
         (window.viewport_size().height - px(170.) - roster_height).clamp(px(155.), px(380.));
     let picker_query = chat
@@ -95,6 +104,9 @@ pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Conte
                     .flex()
                     .flex_col()
                     .gap(px(4.))
+                    .when(split_active, |roster| {
+                        roster.child(main_row(theme, chat, main_in_split, cx))
+                    })
                     .children(chat.agents.panes.iter().enumerate().map(|(index, pane)| {
                         row(
                             theme,
@@ -107,6 +119,52 @@ pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Conte
                     })),
             )
         })
+        .when_some(main_docked, |section, body| {
+            let name = chat.primary_agent_label(cx).to_owned();
+            section.child(
+                div()
+                    .id("docked-main-pane")
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .h(detail_height)
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .capture_any_mouse_down(cx.listener(
+                        |chat, event: &gpui::MouseDownEvent, _, cx| {
+                            if event.button == gpui::MouseButton::Left {
+                                chat.set_prompt_owner(None, cx);
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(draggable(
+                                div()
+                                    .id("docked-main-logo")
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(agent_logo::display(theme, &name, px(18.))),
+                                DragSource::ChatPane(None),
+                                &name,
+                                cx,
+                            ))
+                            .child(
+                                button(theme, "show-main-pane", "Show").on_click(cx.listener(
+                                    |chat, _, window, cx| chat.restore_main_pane(window, cx),
+                                )),
+                            ),
+                    )
+                    .child(body),
+            )
+        })
         .when(!chat.agents.zoomed, |section| {
             section.children(
                 chat.agents
@@ -114,6 +172,48 @@ pub(super) fn render(chat: &Chat, theme: &Theme, window: &Window, cx: &mut Conte
                     .map(|pane| details(theme, chat, pane, Some(detail_height), cx)),
             )
         })
+}
+
+fn main_row(theme: &Theme, chat: &Chat, in_split: bool, cx: &mut Context<Chat>) -> Div {
+    let name = chat.primary_agent_label(cx).to_owned();
+    let selected = chat.prompt.read(cx).target().is_none();
+    let select = button_with_content(
+        theme,
+        "select-main-agent",
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child("0 ·")
+            .child(agent_logo::display(theme, &name, px(18.))),
+    )
+    .when(selected, |button| button.bg(theme.selected));
+    let select = draggable(select, DragSource::ChatPane(None), &name, cx);
+    let toggle = if in_split {
+        button(theme, "dock-main-agent", "Dock")
+            .on_click(cx.listener(|chat, _, window, cx| chat.dock_main_pane(window, cx)))
+    } else {
+        button(theme, "show-main-agent", "Show")
+            .on_click(cx.listener(|chat, _, window, cx| chat.restore_main_pane(window, cx)))
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .min_w_0()
+        .child(
+            agent_logo::with_tooltip(&name, select)
+                .on_click(cx.listener(|chat, _, window, cx| chat.focus_chat_pane(None, window, cx))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.muted)
+                .child(chat.status_label()),
+        )
+        .child(toggle)
 }
 
 fn row(

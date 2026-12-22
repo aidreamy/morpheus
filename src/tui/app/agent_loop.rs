@@ -310,10 +310,7 @@ impl App {
             let (commands, options) = match result {
                 Ok(snapshot) => (snapshot.commands, snapshot.config_options),
                 Err(err) => {
-                    let _ = event_tx.send(HarnessEvent::Toast {
-                        message: format!("Command list for {agent} unavailable: {err}"),
-                        variant: morpheus::harness::events::ToastVariant::Info,
-                    });
+                    log::warn!("command list for {agent} unavailable: {err}");
                     (Vec::new(), Vec::new())
                 }
             };

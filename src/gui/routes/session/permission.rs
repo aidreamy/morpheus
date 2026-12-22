@@ -1,7 +1,7 @@
 use gpui::{App, ClickEvent, FocusHandle, FontWeight, Window, div, prelude::*, px};
 use morpheus::harness::PermissionAction;
 
-use super::agent_loop::Approval;
+use super::{agent_loop::Approval, tool_render};
 use crate::{theme::Theme, util::selectable::Text};
 
 pub(super) fn render<F>(
@@ -15,7 +15,7 @@ where
 {
     let mut card = div()
         .id("permission-request")
-        .on_key_down(|event, window, cx| crate::routes::handle_tab(event, window, cx))
+        .on_key_down(crate::routes::handle_tab)
         .flex()
         .flex_col()
         .min_h(px(91.))
@@ -59,7 +59,8 @@ where
             .child(Text::new(
                 &theme,
                 "permission-arguments",
-                approval.args.clone(),
+                tool_render::humanize_json(&approval.args)
+                    .unwrap_or_else(|| approval.args.clone()),
             )),
     )
     .child(

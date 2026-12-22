@@ -62,6 +62,7 @@ pub(super) fn render(
     chat: &Chat,
     window: &Window,
     cx: &mut Context<Chat>,
+    main_docked: Option<Div>,
 ) -> Stateful<Div> {
     let state = &chat.right_panel;
     let view = state.view;
@@ -77,7 +78,7 @@ pub(super) fn render(
         body = body.child(heading(
             theme,
             "Agents",
-            agents::render(chat, theme, window, cx),
+            agents::render(chat, theme, window, cx, main_docked),
         ));
     }
     if show_subagents {

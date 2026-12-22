@@ -1158,6 +1158,22 @@ impl Chat {
         cx.notify();
     }
 
+    pub(super) fn status_label(&self) -> &'static str {
+        match self.turn.as_ref() {
+            Some(turn) if turn.stopping => "Stopping…",
+            Some(turn) if turn.question.is_some() => "Needs answer",
+            Some(turn) if turn.approval.is_some() => "Needs approval",
+            Some(_) => "Running",
+            None if self.is_busy() => "Working…",
+            None => "Ready",
+        }
+    }
+
+    pub(super) fn primary_agent_label(&self, cx: &App) -> &str {
+        let mode = self.prompt.read(cx).main_mode();
+        self.primary_agent_name(mode).unwrap_or("Morpheus")
+    }
+
     pub(crate) fn set_worktree_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.changing_worktree = busy;
         self.prompt
@@ -1628,6 +1644,9 @@ impl Render for Chat {
             .flex()
             .items_center()
             .gap(px(8.))
+            .px(px(CONTENT_PADDING))
+            .pt(px(12.))
+            .pb(px(4.))
             .children(brand.map(|agent| {
                 crate::component::agent_logo::with_tooltip(
                     agent,
@@ -1642,6 +1661,9 @@ impl Render for Chat {
                     .text_color(theme.muted)
                     .child(format!("{tokens} / {limit} tokens"))
             }));
+        let split_empty = self.agents.chat.is_empty();
+        let main_docked = !split_empty && !self.agents.chat.has_main();
+        let mut docked_main = None;
         let column = div()
             .relative()
             .flex()
@@ -1653,7 +1675,7 @@ impl Render for Chat {
             .children(self.wallpaper_layer.as_ref().map(|layer| {
                 layer.clone().cached(div().absolute().inset_0().style().clone())
             }));
-        let column = if self.agents.chat.is_empty() {
+        let column = if split_empty {
             column
                 .children(
                     (brand.is_some() || managing || usage.is_some() || self.issue_origin)
@@ -1663,6 +1685,19 @@ impl Render for Chat {
                 .child(composer_frame(compact, |footer| {
                     feedback(footer).children((!attached).then_some(prompt))
                 }))
+        } else if main_docked {
+            docked_main = Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(transcript)
+                    .child(composer_frame(true, feedback)),
+            );
+            column
+                .child(self.render_chat_split(&theme, div().into_any_element(), div(), cx))
+                .child(composer_frame(false, |footer| footer.child(prompt)))
         } else {
             column
                 .child(self.render_chat_split(
@@ -1682,7 +1717,7 @@ impl Render for Chat {
         let sidebar_open = self.right_panel_open(window);
         let show_sidebar_during_drag = matches!(
             self.agents.chat.drag_source(cx),
-            Some(split_chat::DragSource::ChatPane(Some(_)))
+            Some(split_chat::DragSource::ChatPane(_))
         );
         let zoomed = self
             .agents
@@ -1812,7 +1847,7 @@ impl Render for Chat {
                 self.chat_drop_target(div().flex_1().min_w_0().flex().child(view), &theme, cx)
             }))
             .when(sidebar_open, |chat| {
-                chat.child(right_panel::render(&theme, self, window, cx))
+                chat.child(right_panel::render(&theme, self, window, cx, docked_main))
             })
             .when(!sidebar_open && show_sidebar_during_drag, |chat| {
                 chat.child(self.render_sidebar_drop_preview(&theme, cx))

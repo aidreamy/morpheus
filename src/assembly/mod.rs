@@ -356,8 +356,9 @@ pub async fn assemble(
     // extractor/native-tools view must see them.
     if let Err(err) = harness.connect_mcp().await {
         use crate::harness::events::ToastVariant;
+        log::warn!(target: "morpheus::assembly", "MCP config invalid: {err}");
         let _ = event_tx.send(HarnessEvent::Toast {
-            message: format!("MCP config invalid: {err}"),
+            message: "MCP config is invalid. Check Settings > MCP.".to_string(),
             variant: ToastVariant::Warning,
         });
     }
@@ -384,9 +385,24 @@ pub async fn assemble(
             })
             .collect::<Vec<_>>()
             .join("\n");
+        log::warn!(
+            target: "morpheus::assembly",
+            "{} MCP server(s) failed to connect:\n{detail}",
+            failed.len()
+        );
+        const SHOWN_NAMES: usize = 3;
+        let mut names = failed
+            .iter()
+            .take(SHOWN_NAMES)
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if failed.len() > SHOWN_NAMES {
+            names.push_str(&format!(" and {} more", failed.len() - SHOWN_NAMES));
+        }
         let _ = event_tx.send(HarnessEvent::Toast {
             message: format!(
-                "{} MCP server(s) failed to connect:\n{detail}",
+                "{} MCP server(s) failed to connect: {names}. Check Settings > MCP.",
                 failed.len()
             ),
             variant: ToastVariant::Error,

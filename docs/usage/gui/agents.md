@@ -9,11 +9,16 @@
 3. Press `Alt+0` to return focus to the main chat, or use `Alt+1` through
    `Alt+9` to focus an agent by roster number.
 
+When the chat is split, the main chat is a pane like any other. Drag its
+logo into the right panel, or press **Dock** in the Agents roster, to move
+it there and free the chat area for the other panes. Drag it back into the
+chat, or press **Show**, to return it to the split.
+
 ## Arrange, hide and restore panes
 
 | To… | Do this |
 | --- | --- |
-| Dock a pane | Drag its agent logo back into the sidebar. Its session and draft follow it. |
+| Dock a pane | Drag its agent logo into the right panel. Its session and draft follow it. This works for the main chat too. |
 | Swap or resize panes | Drag one pane header onto another to swap them, or drag a divider to resize. |
 | Enlarge a delegated pane | Double-click it to fill the chat area. Double-click again to restore the split. Other panes continue running while hidden by the expansion. |
 | Expand or restore an agent in the sidebar | Focus the agent and press `Ctrl+O`. |

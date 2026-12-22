@@ -22,6 +22,7 @@ use crate::{
     util::{markdown, selectable::Text},
 };
 
+#[cfg(test)]
 pub(super) const BASH: &str = "bash_run";
 pub(super) const TODO: &str = "plan_todo_write";
 pub(super) const SUBAGENT: &str = "subagent_call";
@@ -55,7 +56,15 @@ pub(super) fn record(
 }
 
 pub(super) fn is_bash(tool: &str) -> bool {
-    matches!(tool, BASH | "bash")
+    Kind::of(tool) == Kind::Bash
+}
+
+pub(super) fn bash_command(part: &ToolPart) -> Option<String> {
+    tool_details::command(&part.input)
+}
+
+pub(super) fn humanize_json(text: &str) -> Option<String> {
+    tool_details::humanize_json(text)
 }
 
 pub(super) fn append_output(part: &mut ToolPart, output: &str) {
@@ -115,7 +124,7 @@ fn details(
 ) -> Div {
     let kind = Kind::of(&part.tool);
     let subject = kind.subject(&part.input);
-    let (input, output) = cache.text(message_id, index, part);
+    let output = cache.text(message_id, index, part);
     let output = output.map(|output| output.display).unwrap_or_default();
     let show_input = kind != Kind::Question || output.body.is_none();
     let progress = part
@@ -137,9 +146,10 @@ fn details(
             .text_color(theme.text)
             .child(Text::new(theme, "tool-subject", text))
     }))
-    .when(
-        show_input && !has_subject && part.input != Value::Null,
-        |card| card.child(literal_block(theme, "tool-input", input, OUTPUT_HEIGHT)),
+    .children(
+        (show_input && !has_subject)
+            .then(|| input_block(theme, "tool-input", &part.input))
+            .flatten(),
     )
     .children(progress.map(|count| {
         let label = if count == 1 { "match" } else { "matches" };
@@ -241,13 +251,13 @@ pub(super) fn bash_card(
     output_height: Pixels,
     status: Div,
 ) -> Div {
-    let command = part.input["command"].as_str().unwrap_or_default();
+    let command = bash_command(part).unwrap_or_default();
     card(theme, Text::new(theme, "tool-name", label), status)
         .when(!command.is_empty(), |card| {
             card.child(literal_block(
                 theme,
                 "bash-command",
-                command.to_owned(),
+                command,
                 OUTPUT_HEIGHT,
             ))
         })
@@ -352,6 +362,40 @@ fn literal_block(
     height: Pixels,
 ) -> Div {
     code_panel(theme, id, height, Text::new(theme, "tool-code", text))
+}
+
+fn input_block(theme: &Theme, id: &'static str, input: &Value) -> Option<Div> {
+    let fields = tool_details::input_fields(input);
+    if fields.is_empty() {
+        return None;
+    }
+    let theme = *theme;
+    let rows = fields.into_iter().enumerate().map(move |(index, (key, value))| {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .when(!key.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(theme.muted)
+                        .child(Text::new(&theme, ("tool-input-key", index), key)),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_color(theme.text)
+                    .child(Text::new(&theme, ("tool-input-value", index), value)),
+            )
+    });
+    Some(
+        div().child(BodyPanel::new(id, theme, OUTPUT_HEIGHT, move |panel| {
+            panel.flex().flex_col().gap(px(4.)).children(rows)
+        })),
+    )
 }
 
 pub(super) fn diff_block(theme: &Theme, text: SharedString) -> Div {

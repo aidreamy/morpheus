@@ -34,7 +34,8 @@ pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div 
                             .map(|row| {
                                 let (id, part) =
                                     chat.tool_index.bash_at(row, &chat.session.messages);
-                                let command = part.input["command"].as_str().unwrap_or("Bash");
+                                let command = tool_render::bash_command(part)
+                                    .unwrap_or_else(|| "Bash".to_owned());
                                 let view = chat_view.clone();
                                 let id = id.to_owned();
                                 div().pb(px(3.)).child(
@@ -56,7 +57,7 @@ pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div 
                                                 .min_w_0()
                                                 .flex_1()
                                                 .truncate()
-                                                .child(command.to_owned()),
+                                                .child(command),
                                         )
                                         .child(tool_render::card_status(&theme, part, waiting))
                                         .on_click(move |_, _, cx| {
@@ -96,7 +97,7 @@ pub(super) fn render(theme: &Theme, chat: &Chat, cx: &mut Context<Chat>) -> Div 
         )
         .children(commands)
         .children(selected.map(|(id, part)| {
-            let command = part.input["command"].as_str().map(str::to_owned);
+            let command = tool_render::bash_command(part);
             let output = tool_render::bash_output(part);
             div()
                 .id(SharedString::from(format!("bash-details-{id}")))

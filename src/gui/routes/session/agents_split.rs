@@ -403,14 +403,7 @@ impl AgentPane {
 
     pub(super) fn status(&self, cx: &App) -> &'static str {
         match self {
-            Self::Morpheus(chat) => match chat.read(cx).turn.as_ref() {
-                Some(turn) if turn.stopping => "Stopping…",
-                Some(turn) if turn.question.is_some() => "Needs answer",
-                Some(turn) if turn.approval.is_some() => "Needs approval",
-                Some(_) => "Running",
-                None if chat.read(cx).is_busy() => "Working…",
-                None => "Ready",
-            },
+            Self::Morpheus(chat) => chat.read(cx).status_label(),
             Self::External(pane) => pane.read(cx).status(),
         }
     }

@@ -1,11 +1,14 @@
+use std::borrow::Cow;
+
 use gpui::SharedString;
 use morpheus_sdk::hashline::format::{HL_FILE_PREFIX, HL_LINE_BODY_SEP};
 use morpheus_tools::question::types::QuestionOutput;
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
+    Bash,
     Read,
     Write,
     Edit,
@@ -21,23 +24,32 @@ pub(super) enum Kind {
 
 impl Kind {
     pub(super) fn of(tool: &str) -> Self {
-        match tool {
-            "fs_read" | "read" => Self::Read,
-            "fs_write" | "write" => Self::Write,
-            "fs_edit" | "fs_edit_lines" | "fs_ast_edit" | "edit" | "apply_patch" => Self::Edit,
-            "find_glob" | "glob" => Self::Glob,
-            "find_grep" | "grep" => Self::Grep,
-            "web_fetch" | "webfetch" => Self::WebFetch,
-            "web_search" | "websearch" => Self::WebSearch,
-            "skills_read" => Self::SkillRead,
-            "ask_questions" | "question" => Self::Question,
-            "subagent_call" | "task" => Self::Subagent,
+        let name = tool.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "bash_run" | "bash" | "shell" | "run_shell_command" | "execute_bash"
+            | "execute_shell_command" | "execute_command" | "run_command" | "terminal" | "exec"
+            | "command" => Self::Bash,
+            "fs_read" | "read" | "read_file" | "readfile" | "view_file" | "open_file" | "view" => {
+                Self::Read
+            }
+            "fs_write" | "write" | "write_file" | "writefile" | "create_file" => Self::Write,
+            "fs_edit" | "fs_edit_lines" | "fs_ast_edit" | "edit" | "apply_patch" | "patch"
+            | "edit_file" | "replace" | "str_replace" | "str_replace_editor" | "multi_edit"
+            | "replace_in_file" => Self::Edit,
+            "find_glob" | "glob" | "find_files" | "list_files" => Self::Glob,
+            "find_grep" | "grep" | "search_files" | "search_file_content" | "ripgrep" => Self::Grep,
+            "web_fetch" | "webfetch" | "fetch_url" | "fetch" | "open_url" => Self::WebFetch,
+            "web_search" | "websearch" | "search_web" | "google_web_search" => Self::WebSearch,
+            "skills_read" | "skill" | "skill_read" | "read_skill" => Self::SkillRead,
+            "ask_questions" | "question" | "ask_user" | "ask_question" | "ask" => Self::Question,
+            "subagent_call" | "task" | "spawn_agent" | "delegate" | "subagent" => Self::Subagent,
             _ => Self::Generic,
         }
     }
 
     pub(super) fn label(self, tool: &str) -> &str {
         match self {
+            Self::Bash => "Bash",
             Self::Read => "Read file",
             Self::Write => "Write file",
             Self::Edit => "Edit file",
@@ -53,32 +65,43 @@ impl Kind {
     }
 
     pub(super) fn subject(self, input: &Value) -> Option<String> {
+        let parsed = parsed_input(input)?;
+        let input = parsed.as_ref();
         let subject = match self {
-            Self::Read | Self::Write | Self::Edit => field(input, "filePath")
-                .or_else(|| field(input, "path"))
-                .or_else(|| field(input.get("targets")?.get(0)?, "path"))?,
+            Self::Bash => command(input)?,
+            Self::Read | Self::Write | Self::Edit => first_field(
+                input,
+                &["filePath", "file_path", "path", "file", "filename", "target_file"],
+            )
+            .or_else(|| field(input.get("targets")?.get(0)?, "path"))?
+            .to_owned(),
             Self::Glob | Self::Grep => {
-                let pattern = field(input, "pattern")?;
-                let scope = field(input, "path").map(str::to_owned).or_else(|| {
-                    let paths = input.get("paths")?.as_array()?;
-                    Some(
-                        paths
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    )
-                });
+                let pattern = first_field(input, &["pattern", "query", "q"])?;
+                let scope = first_field(input, &["path", "file_path", "directory", "dir"])
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let paths = input.get("paths")?.as_array()?;
+                        Some(
+                            paths
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        )
+                    });
                 return Some(match scope {
                     Some(scope) if !scope.is_empty() => format!("{pattern} in {scope}"),
                     _ => pattern.to_owned(),
                 });
             }
-            Self::WebFetch => field(input, "url")?,
-            Self::WebSearch => field(input, "query")?,
-            Self::SkillRead => field(input, "name")?,
+            Self::WebFetch => first_field(input, &["url", "uri"])?.to_owned(),
+            Self::WebSearch => first_field(input, &["query", "q", "search_query"])?.to_owned(),
+            Self::SkillRead => first_field(input, &["name", "skill", "skill_name"])?.to_owned(),
             Self::Subagent => {
-                let agent = field(input, "agent").or_else(|| field(input, "subagent_type"));
+                let agent = first_field(
+                    input,
+                    &["agent", "subagent_type", "agent_type", "agent_name"],
+                );
                 let description = field(input, "description");
                 return match (agent, description) {
                     (Some(agent), Some(description)) => Some(format!("{agent} · {description}")),
@@ -86,13 +109,15 @@ impl Kind {
                 };
             }
             Self::Question => {
-                let questions = input.get("questions")?.as_array()?;
-                let text = questions
-                    .iter()
-                    .filter_map(|question| field(question, "question"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return (!text.is_empty()).then_some(text);
+                if let Some(questions) = input.get("questions").and_then(Value::as_array) {
+                    let text = questions
+                        .iter()
+                        .filter_map(|question| field(question, "question"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return (!text.is_empty()).then_some(text);
+                }
+                first_field(input, &["question", "prompt", "text"]).map(str::to_owned)?
             }
             Self::Generic => return None,
         };
@@ -147,15 +172,9 @@ impl Kind {
             }
             _ => None,
         }
-        .unwrap_or_else(|| {
-            let body = match value {
-                Value::String(text) => Body::Markdown(text.into()),
-                value => Body::Literal(
-                    serde_json::to_string_pretty(&value)
-                        .map_or_else(|_| raw.clone(), SharedString::from),
-                ),
-            };
-            Output::with_body(body)
+        .unwrap_or_else(|| match generic_body(&value) {
+            Some(body) => Output::with_body(body),
+            None => Output::default(),
         });
         if !remainder.trim().is_empty() {
             output.extra = Some(match output.extra {
@@ -209,11 +228,167 @@ pub(super) fn write_content(input: &Value) -> Option<&str> {
         .or_else(|| input.get("targets")?.get(0)?.get("text")?.as_str())
 }
 
+/// Return the input as an object or array, parsing a JSON string payload
+/// when an external harness sends its tool arguments already serialized.
+fn parsed_input(input: &Value) -> Option<Cow<'_, Value>> {
+    match input {
+        Value::Object(_) | Value::Array(_) => Some(Cow::Borrowed(input)),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return None;
+            }
+            serde_json::from_str::<Value>(trimmed).ok().map(Cow::Owned)
+        }
+        _ => None,
+    }
+}
+
+/// The shell command of a bash-shaped tool call, including the `cmd` key
+/// used by external harnesses and stringified argument payloads.
+pub(super) fn command(input: &Value) -> Option<String> {
+    let Some(parsed) = parsed_input(input) else {
+        return match input {
+            Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            _ => None,
+        };
+    };
+    let input = parsed.as_ref();
+    for key in ["command", "cmd", "script", "code"] {
+        if let Some(value) = input.get(key) {
+            let text = match value {
+                Value::String(text) => text.trim().to_owned(),
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(scalar_text)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                other => scalar_text(other).unwrap_or_default(),
+            };
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// Human-readable key/value rows for a tool call input, without JSON syntax.
+pub(super) fn input_fields(input: &Value) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    match parsed_input(input) {
+        Some(parsed) => flatten_fields("", parsed.as_ref(), &mut fields),
+        None => {
+            if let Some(text) = scalar_text(input).filter(|text| !text.trim().is_empty()) {
+                fields.push((String::new(), text));
+            }
+        }
+    }
+    fields
+}
+
+/// Flatten a JSON value into readable `key: value` lines without JSON syntax.
+pub(super) fn humanize_value(value: &Value) -> String {
+    input_fields(value)
+        .into_iter()
+        .map(|(key, value)| {
+            if key.is_empty() {
+                value
+            } else {
+                format!("{key}: {value}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Flatten a serialized JSON value into readable `key: value` lines; returns
+/// `None` when the text is not valid JSON or has no fields to show.
+pub(super) fn humanize_json(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text.trim()).ok()?;
+    let text = humanize_value(&value);
+    (!text.is_empty()).then_some(text)
+}
+
+fn flatten_fields(prefix: &str, value: &Value, fields: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_fields(&path, value, fields);
+            }
+        }
+        Value::Array(items) if items.iter().all(|item| !item.is_object() && !item.is_array()) => {
+            let text = items
+                .iter()
+                .filter_map(scalar_text)
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !text.is_empty() {
+                fields.push((prefix.to_owned(), text));
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                flatten_fields(&format!("{prefix}[{}]", index + 1), item, fields);
+            }
+        }
+        Value::Null => {}
+        Value::String(text) => {
+            if !text.trim().is_empty() {
+                fields.push((prefix.to_owned(), text.clone()));
+            }
+        }
+        other => {
+            if let Some(text) = scalar_text(other) {
+                fields.push((prefix.to_owned(), text));
+            }
+        }
+    }
+}
+
+/// Readable body for an unclassified tool result. Plain strings stay as
+/// markdown; objects, arrays, and JSON encoded strings lose the JSON syntax.
+fn generic_body(value: &Value) -> Option<Body> {
+    match value {
+        Value::String(text) => {
+            if let Some(parsed) = parsed_input(value) {
+                let humanized = humanize_value(parsed.as_ref());
+                return (!humanized.is_empty()).then(|| Body::Literal(humanized.into()));
+            }
+            Some(Body::Markdown(text.clone().into()))
+        }
+        value => {
+            let humanized = humanize_value(value);
+            (!humanized.is_empty()).then(|| Body::Literal(humanized.into()))
+        }
+    }
+}
+
+fn scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        Value::Null => None,
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
 fn field<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
     value
         .get(name)?
         .as_str()
         .filter(|text| !text.trim().is_empty())
+}
+
+fn first_field<'a>(value: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| field(value, name))
 }
 
 fn records(value: &Value) -> &[Value] {
@@ -476,6 +651,110 @@ mod tests {
         assert!(matches!(skill.body, Some(Body::Markdown(text)) if text.as_str() == "# Workflow"));
         let structured = Kind::Generic.output(r#"{"ok":true}"#.into());
         assert!(matches!(structured.body, Some(Body::Literal(text))
-            if text.as_str() == "{\n  \"ok\": true\n}"));
+            if text.as_str() == "ok: true"));
+    }
+
+    #[test]
+    fn generic_output_is_humanized_without_json_syntax() {
+        let output = Kind::Generic.output(
+            json!([
+                {"name": "nm-applet", "pid": 5703, "foreground": false},
+                {"name": "ibus-extension-gtk3", "pid": 5723, "foreground": false}
+            ])
+            .to_string()
+            .into(),
+        );
+        let Some(Body::Literal(text)) = output.body else {
+            panic!("generic output should be literal text");
+        };
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec![
+                "[1].foreground: false",
+                "[1].name: nm-applet",
+                "[1].pid: 5703",
+                "[2].foreground: false",
+                "[2].name: ibus-extension-gtk3",
+                "[2].pid: 5723",
+            ]
+        );
+        assert!(!text.contains('{') && !text.contains('}'));
+    }
+
+    #[test]
+    fn json_encoded_in_a_plain_string_output_is_also_humanized() {
+        let raw = json!(r#"{"apps":[{"name":"nm-applet","pid":5703}]}"#).to_string();
+        let output = Kind::Generic.output(raw.into());
+        let Some(Body::Literal(text)) = output.body else {
+            panic!("JSON encoded output should be literal text");
+        };
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.sort();
+        assert_eq!(lines, vec!["apps[1].name: nm-applet", "apps[1].pid: 5703"]);
+        assert!(!text.contains('{') && !text.contains('}'));
+    }
+
+    #[test]
+    fn external_tool_names_map_to_their_renderer() {
+        assert_eq!(Kind::of("Bash"), Kind::Bash);
+        assert_eq!(Kind::of("run_shell_command"), Kind::Bash);
+        assert_eq!(Kind::of("Read"), Kind::Read);
+        assert_eq!(Kind::of("write_file"), Kind::Write);
+        assert_eq!(Kind::of("Apply_Patch"), Kind::Edit);
+        assert_eq!(Kind::of("glob"), Kind::Glob);
+        assert_eq!(Kind::of("grep"), Kind::Grep);
+        assert_eq!(Kind::of("web_fetch"), Kind::WebFetch);
+        assert_eq!(Kind::of("WebSearch"), Kind::WebSearch);
+        assert_eq!(Kind::of("ask_user"), Kind::Question);
+        assert_eq!(Kind::of("task"), Kind::Subagent);
+        assert_eq!(Kind::of("custom_tool"), Kind::Generic);
+    }
+
+    #[test]
+    fn external_bash_extracts_commands_from_aliases_and_json_strings() {
+        assert_eq!(
+            command(&json!({"cmd": "cargo test"})).as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            command(&Value::String(r#"{"command":"ls -la"}"#.into())).as_deref(),
+            Some("ls -la")
+        );
+        assert_eq!(
+            command(&Value::String("ls -la".into())).as_deref(),
+            Some("ls -la")
+        );
+        assert_eq!(
+            Kind::Bash
+                .subject(&json!({"command": "cargo test"}))
+                .as_deref(),
+            Some("cargo test")
+        );
+    }
+
+    #[test]
+    fn generic_input_is_flattened_without_json_syntax() {
+        let mut fields = input_fields(&json!({
+            "path": "src/lib.rs",
+            "options": {"recursive": true, "depth": 2},
+            "paths": ["a", "b"]
+        }));
+        fields.sort();
+        assert_eq!(
+            fields,
+            vec![
+                ("options.depth".into(), "2".into()),
+                ("options.recursive".into(), "true".into()),
+                ("path".into(), "src/lib.rs".into()),
+                ("paths".into(), "a, b".into()),
+            ]
+        );
+        let rendered = humanize_json(r#"{"command":"ls","env":{"A":"1"}}"#).unwrap();
+        let mut lines: Vec<_> = rendered.lines().collect();
+        lines.sort();
+        assert_eq!(lines, vec!["command: ls", "env.A: 1"]);
+        assert!(!rendered.contains('{') && !rendered.contains('"'));
     }
 }

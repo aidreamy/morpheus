@@ -632,13 +632,7 @@ impl Chat {
                         PrimaryHarness::External { agent, .. } => agent.clone(),
                         _ => String::new(),
                     };
-                    chat.toast(
-                        Toast::new(
-                            format!("Command list for {agent} unavailable: {err}"),
-                            toast::ToastVariant::Info,
-                        ),
-                        cx,
-                    );
+                    log::warn!(target: "morpheus::gui", "command list for {agent} unavailable: {err}");
                 }
                 chat.refresh_native_commands(cx);
                 cx.notify();

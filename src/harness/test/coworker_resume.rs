@@ -274,7 +274,7 @@ async fn tool_loop_detection_recovers_a_pane_once_before_stopping() {
         other => panic!("the pane must recover from the tool-loop firing, got {other:?}"),
     }
     assert!(
-        has_toast(&events, "one recovery attempt granted"),
+        has_toast(&events, "repeating the same steps"),
         "the recovery must be visible: {events:?}"
     );
 }
@@ -304,7 +304,7 @@ async fn tool_loop_detection_recovers_once_then_stops_on_the_second_firing() {
     let (h, events) = drive(h).await;
 
     assert!(
-        has_toast(&events, "one recovery attempt granted"),
+        has_toast(&events, "repeating the same steps"),
         "the first firing must recover: {events:?}"
     );
     assert!(
@@ -365,7 +365,7 @@ async fn tool_loop_recovery_lets_the_chat_change_approach_and_finish() {
 
     let (h, events) = drive(h).await;
 
-    assert!(has_toast(&events, "one recovery attempt granted"));
+    assert!(has_toast(&events, "repeating the same steps"));
     assert!(!has_toast(
         &events,
         "Agent stopped: repeated identical tool calls"

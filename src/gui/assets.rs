@@ -8,6 +8,8 @@ impl AssetSource for Source {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes: Option<&'static [u8]> = match path {
             "tool-spinner.svg" => Some(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13"><path d="M11.5 6.5 A5 5 0 1 1 6.5 1.5" fill="none" stroke="black" stroke-width="1.5"/></svg>"#),
+            "todo-check.svg" => Some(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="M2.5 6.5 L5 9 L9.5 3.5" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#),
+            "todo-dash.svg" => Some(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="M3 6 H9" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round"/></svg>"#),
             "agent-logos/gemini.svg" => Some(include_bytes!("../../assets/agent-logos/gemini.svg")),
             "agent-logos/goose.svg" => Some(include_bytes!("../../assets/agent-logos/goose.svg")),
             "agent-logos/opencode.svg" => {

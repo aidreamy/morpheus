@@ -1352,10 +1352,7 @@ pub(super) fn ensure_pane_snapshot(app: &mut App, pane: usize) {
                 snapshot.current_mode,
             ),
             Err(err) => {
-                let _ = event_tx.send(HarnessEvent::Toast {
-                    message: format!("Command list for {agent} unavailable: {err}"),
-                    variant: morpheus::harness::events::ToastVariant::Info,
-                });
+                log::warn!("command list for {agent} unavailable: {err}");
                 (Vec::new(), Vec::new(), Vec::new(), String::new())
             }
         };

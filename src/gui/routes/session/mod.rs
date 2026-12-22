@@ -1584,6 +1584,9 @@ impl Render for Chat {
             .flex()
             .items_center()
             .gap(px(8.))
+            .px(px(CONTENT_PADDING))
+            .pt(px(12.))
+            .pb(px(4.))
             .children(brand.map(|agent| {
                 crate::component::agent_logo::with_tooltip(
                     agent,

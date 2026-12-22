@@ -147,8 +147,8 @@ impl Harness {
                     self.coworker_resumes_left -= 1;
                 }
                 let _ = tx.send(super::events::HarnessEvent::Toast {
-                    message: "Loop guard: repeated identical tool calls detected - \
-                              one recovery attempt granted before the loop stops."
+                    message: "The agent is repeating the same steps; asking it to try a \
+                              different approach."
                         .to_string(),
                     variant: super::events::ToastVariant::Info,
                 });
@@ -165,7 +165,7 @@ impl Harness {
                 message: "Agent stopped: repeated identical tool calls \
                           detected (the model appears stuck in a loop)."
                     .to_string(),
-                variant: super::events::ToastVariant::Info,
+                variant: super::events::ToastVariant::Warning,
             });
             let _ = tx.send(self.lsp_snapshot_event());
             let _ = tx.send(super::events::HarnessEvent::Done {
@@ -259,7 +259,7 @@ impl Harness {
                     "in a repetition loop)."
                 )
                 .to_string(),
-                variant: super::events::ToastVariant::Info,
+                variant: super::events::ToastVariant::Warning,
             });
             let _ = tx.send(self.lsp_snapshot_event());
             let _ = tx.send(super::events::HarnessEvent::Done {

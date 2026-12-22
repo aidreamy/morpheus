@@ -131,15 +131,14 @@ impl Harness {
         &mut self,
         tx: &tokio::sync::mpsc::UnboundedSender<super::super::events::HarnessEvent>,
     ) -> bool {
-        use super::super::events::{HarnessEvent, ToastVariant};
         if !self.context_manager.discard_unverified_compaction_staging() {
             return false;
         }
         self.emit_compaction_snapshot(tx);
-        let _ = tx.send(HarnessEvent::Toast {
-            message: "Summarization progress is being rebuilt: legacy responses have no completion verification.".into(),
-            variant: ToastVariant::Warning,
-        });
+        log::warn!(
+            target: "morpheus::harness",
+            "summarization progress rebuilt: legacy responses have no completion verification"
+        );
         true
     }
 

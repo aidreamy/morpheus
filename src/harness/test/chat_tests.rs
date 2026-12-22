@@ -379,7 +379,14 @@ async fn a_successful_native_call_does_not_replay_an_older_rejection_as_user_inp
     assert_eq!(messages[2].tool_call_id.as_deref(), Some("rejected"));
     assert_eq!(messages[4].tool_call_id.as_deref(), Some("executed"));
     assert_eq!(messages[4].content.as_deref(), Some("ok:fetch"));
-    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+    assert!(
+        messages[2]
+            .content
+            .as_deref()
+            .is_some_and(|content| content.contains("invalid arguments for tool")),
+        "the rejection belongs to the tool result, not a toast"
+    );
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
         HarnessEvent::Toast { message, .. } if message.contains("Tool call rejected before dispatch")
     )));
 }

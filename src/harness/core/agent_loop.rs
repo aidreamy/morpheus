@@ -1124,10 +1124,6 @@ impl Harness {
                              ({iteration_renewals_left} renewal(s) left)."
                         );
                         log::warn!(target: "morpheus::harness", "guard: {message}");
-                        let _ = tx.send(HarnessEvent::Toast {
-                            message,
-                            variant: ToastVariant::Warning,
-                        });
                         // Fall through: the pending calls dispatch normally.
                     } else {
                         // The stop stands. Make it VISIBLE: with no checkup
@@ -2037,12 +2033,6 @@ impl Harness {
                     "plan churn: the model rewrote the same plan {plan_churn_streak} \
                      times without acting - steering it to take the next concrete step"
                 );
-                let _ = tx.send(HarnessEvent::Toast {
-                    message: "Loop guard: the same plan was rewritten without any work - \
-                              asking the model to take the next concrete step."
-                        .to_string(),
-                    variant: ToastVariant::Info,
-                });
                 current_input = "[harness:loop-guard:plan-churn] You have rewritten the \
                      exact same plan several times without taking any action, so the plan \
                      is not what is missing. Do NOT call a plan_* tool again until the plan \
@@ -2171,20 +2161,10 @@ impl Harness {
                         break;
                     }
                     let reason = self.last_finish_reason.as_deref().unwrap_or("none");
-                    // Known non-completion dialects get a toast; `none`
-                    // (plain EOF) and `length` stay silent - the continuation
-                    // prompt below is enough for them.
-                    if matches!(
-                        reason,
-                        "content_filter" | "pause_turn" | "model_context_window_exceeded"
-                    ) {
-                        let _ = tx.send(HarnessEvent::Toast {
-                            message: format!(
-                                "Provider cut the response (finish reason: {reason}); continuing."
-                            ),
-                            variant: ToastVariant::Warning,
-                        });
-                    }
+                    // Known non-completion dialects are logged by the
+                    // continuation below; `none` (plain EOF) and `length`
+                    // stay quiet there too - the continuation prompt is
+                    // enough for them.
                     // log::debug!("run_agent_loop TRUNCATED (finish reason {reason}) - continuing");
                     log::info!(
                         target: "morpheus::harness",

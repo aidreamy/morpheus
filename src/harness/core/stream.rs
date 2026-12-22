@@ -471,12 +471,11 @@ impl Harness {
                 );
                 let reason = reason.trim_end();
                 self.record_tool_result(&tool_id, &native.name, reason);
-                if let Some(tx) = &self.reasoning_tx {
-                    let _ = tx.send(super::events::HarnessEvent::Toast {
-                        message: format!("Tool call rejected before dispatch: {reason}"),
-                        variant: super::events::ToastVariant::Warning,
-                    });
-                }
+                log::warn!(
+                    target: "morpheus::harness",
+                    "tool call rejected before dispatch: {}: {reason}",
+                    native.name
+                );
             }
         }
     }

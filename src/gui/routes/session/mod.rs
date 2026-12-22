@@ -203,7 +203,6 @@ pub(crate) struct Chat {
     pane_attention: HashMap<gpui::EntityId, Attention>,
     permission_focus: FocusHandle,
     native_question_return_focus: Option<FocusHandle>,
-    notice: Option<String>,
     #[cfg(feature = "speak")]
     speech: speech::Speech,
     voice: voice::Voice,
@@ -382,7 +381,6 @@ impl Chat {
             pane_attention: HashMap::new(),
             permission_focus: cx.focus_handle().tab_stop(true),
             native_question_return_focus: None,
-            notice: None,
             #[cfg(feature = "speak")]
             speech: speech::Speech::default(),
             voice: voice::Voice::default(),
@@ -817,7 +815,6 @@ impl Chat {
                 cx.emit(TitleChanged);
             }
         }
-        self.notice = None;
         let mut parts = Vec::new();
         if !text.trim().is_empty() {
             self.push_input_history(text, false);
@@ -1086,15 +1083,9 @@ impl Chat {
         let config = Arc::make_mut(&mut self.config);
         config.model = Some(model.model.clone());
         config.reasoning = reasoning;
-        if model.provider.is_empty() {
-            self.notice = Some("Model set to auto for this chat.".into());
-        } else {
+        if !model.provider.is_empty() {
             config.base_url = config.local_base_urls.get(&model.provider).cloned();
             config.provider.clone_from(&model.provider);
-            self.notice = Some(format!(
-                "Model set to {} / {} for this chat.",
-                model.provider, model.model
-            ));
         }
         if !self.is_busy() {
             if self.is_agent_pane {
@@ -1125,9 +1116,6 @@ impl Chat {
 
     pub(crate) fn set_worktree_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.changing_worktree = busy;
-        if busy {
-            self.notice = None;
-        }
         self.prompt
             .update(cx, |prompt, cx| prompt.set_busy(busy, cx));
         if !busy {
@@ -1514,12 +1502,6 @@ impl Render for Chat {
             .and_then(|turn| turn.question.as_mut())
             .map(|form| question::render(&theme, form, window, focus_prompt, cx));
         let approval = self.turn.as_ref().and_then(|turn| turn.approval.as_ref());
-        let notice = self.notice.clone().or_else(|| {
-            self.session
-                .main_agent_worktree
-                .as_ref()
-                .map(|worktree| format!("Worktree · {}", worktree.branch))
-        });
         let transcript = self
             .transcript_view
             .clone()
@@ -1543,15 +1525,6 @@ impl Render for Chat {
                             });
                         },
                     )
-                }))
-                .children(notice.map(|notice| {
-                    div()
-                        .flex_shrink_0()
-                        .mb(px(8.))
-                        .line_height(px(16.))
-                        .text_size(px(12.))
-                        .text_color(theme.muted)
-                        .child(notice)
                 }))
         };
         let prompt =

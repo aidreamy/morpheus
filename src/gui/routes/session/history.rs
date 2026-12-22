@@ -118,10 +118,9 @@ impl Chat {
             self.pane_instance_id = Some(id.to_owned());
         }
         if let Some(id) = reference.session_id()
-            && let Err(message) = self.open_bound_pane(id, cx)
+            && self.open_bound_pane(id, cx).is_err()
         {
             self.pending_pane_session = Some(id.to_owned());
-            self.notice = Some(message.into());
         }
         self.issue_origin = reference.issue_origin();
         self.session.execution.issue_origin = self.issue_origin;

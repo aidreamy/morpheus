@@ -77,7 +77,6 @@ impl Chat {
             stopping: false,
         });
         let session_lease = self.session_store.clone();
-        self.notice = None;
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_busy(true, cx);
             prompt.set_queueable(true, None, cx);

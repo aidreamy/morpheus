@@ -626,7 +626,15 @@ mod tests {
                 reply(stream, "200 OK", r#"{"id":"ses_1"}"#).await;
                 let (stream, _) = request(&listener, "GET /session/ses_1/message").await;
                 let mut history = vec![
-                    json!({"info":{"id":"msg_1","role":"user","model":{"providerID":"p","modelID":"m"}},"parts":[]}),
+                    json!({
+                        "info": {
+                            "id": "msg_1",
+                            "role": "user",
+                            "model": {"providerID": "p", "modelID": "m"},
+                            "summary": {"diffs": []},
+                        },
+                        "parts": []
+                    }),
                     json!({"info":{"id":"msg_2","role":"assistant"},"parts":[{"type":"text","text":"reply"}]}),
                 ];
                 reply(stream, "200 OK", &json!(history).to_string()).await;

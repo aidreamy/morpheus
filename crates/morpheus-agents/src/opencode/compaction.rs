@@ -27,8 +27,16 @@ struct CompactionMessageInfo {
     message: MessageInfo,
     #[serde(default)]
     model: Option<ModelRef>,
+    /// User messages carry a diff-summary object here; assistant compaction
+    /// messages carry `true`. Only the boolean flag marks a compaction summary.
     #[serde(default)]
-    summary: bool,
+    summary: Option<serde_json::Value>,
+}
+
+impl CompactionMessageInfo {
+    fn is_summary(&self) -> bool {
+        self.summary.as_ref().and_then(serde_json::Value::as_bool) == Some(true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,7 +98,7 @@ pub(super) async fn compact_with(
     let history = http.get::<Vec<CompactionMessage>>(&messages_path).await?;
     if !history.iter().any(|message| {
         message.info.message.is_assistant()
-            && !message.info.summary
+            && !message.info.is_summary()
             && message.info.message.error.is_none()
             && !message.parts.is_empty()
     }) {
@@ -131,7 +139,7 @@ pub(super) async fn compact_with(
     let summary = updated[previous_end + 1..]
         .iter()
         .rev()
-        .find(|message| message.info.message.is_assistant() && message.info.summary)
+        .find(|message| message.info.message.is_assistant() && message.info.is_summary())
         .ok_or("OpenCode did not record a new summary.")?;
     if let Some(error) = &summary.info.message.error {
         return Err(error.message());

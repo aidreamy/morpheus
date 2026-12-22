@@ -32,15 +32,20 @@
 //! <https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models> and point
 //! [`MODEL_DIR_ENV`] at the extracted directory. The bundle must contain
 //! `*-encoder.onnx`, `*-decoder.onnx` and `*-tokens.txt`; when a bundle carries
-//! both precisions, the int8 checkpoints are loaded. Set
-//! `MORPHEUS_WHISPER_LANGUAGE` (for example `pt`) to pin the spoken language
-//! instead of letting the model auto-detect it on every utterance.
+//! both precisions, the int8 checkpoints are loaded by default.
+//!
+//! The daemon reads the `stt` section of `setup.json`, editable in
+//! Settings → Dictation. Set `stt.language` to a code such as `pt` or to
+//! `auto`. Set `stt.precision` to `fp32` to prefer full-precision checkpoints
+//! at a higher memory cost. When these fields are unset, the daemon checks
+//! `MORPHEUS_WHISPER_LANGUAGE` and `MORPHEUS_WHISPER_PRECISION`.
 //!
 //! # Speech gating
 //!
-//! Silence and non-speech audio are removed before any backend runs, using an
+//! The start and end of the utterance are detected using an
 //! energy gate followed by Silero VAD when [`VAD_MODEL_FILE`] is installed in
-//! the model cache (or [`VAD_MODEL_ENV`] points to it). Download the model from
+//! the model cache (or configured via `stt.vad_model` or [`VAD_MODEL_ENV`]).
+//! Download the model from
 //! <https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx>.
 //! Without the VAD model the energy gate still rejects silent input.
 //!
@@ -80,8 +85,8 @@ pub use backend::{
     Backend, DEFAULT_MODEL_DIR_NAME, MODEL_DIR_ENV, WhisperConfig, default_model_dir, is_complete,
     model_roots, models_dir,
 };
-pub use speech::{VAD_MODEL_ENV, VAD_MODEL_FILE};
 pub use capture::{Recorder, Recording};
 pub use config::{ListenConfig, ListenError};
 pub use engine::{Listen, Transcript};
 pub use live::{DraftEdit, LEVEL_BARS, VoiceDraft, VoiceEvent, VoiceSession};
+pub use speech::{VAD_MODEL_ENV, VAD_MODEL_FILE};

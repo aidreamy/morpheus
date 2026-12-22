@@ -13,9 +13,19 @@ use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineWhisperMode
 use super::BackendEngine;
 use crate::listen::config::{ListenConfig, ListenError};
 use crate::listen::engine::Transcript;
+use crate::listen::{capture::rms, quality};
+use crate::setup::stt::{SttConfig, SttPrecision, configured_path, whisper_language};
+
+// sherpa-onnx drops audio after 29.5 s. Leave room for its feature padding.
+const MAX_AUDIO_SECONDS: usize = 28;
+// Fast dictation and technical terms can exceed the native default of six
+// tokens per second. Keep a limit to bound decoding of unclear audio.
+const MAX_TOKENS_PER_SECOND: &str = "12";
 
 /// Environment variable that overrides [`default_model_dir`].
 pub const MODEL_DIR_ENV: &str = "MORPHEUS_WHISPER_MODEL_DIR";
+
+const PRECISION_ENV: &str = "MORPHEUS_WHISPER_PRECISION";
 
 /// Bundle name of the default Whisper model: multilingual small, a balance
 /// between accuracy and size for dictation. The loader prefers the int8
@@ -120,6 +130,7 @@ pub fn is_complete(dir: &Path) -> bool {
     let config = WhisperConfig {
         model_dir: dir.to_path_buf(),
         language: None,
+        precision: SttPrecision::Int8,
     };
     ModelFiles::resolve(&config).is_ok()
 }
@@ -137,17 +148,35 @@ pub struct WhisperConfig {
     /// from the audio; this works only with multilingual models. The default
     /// reads `MORPHEUS_WHISPER_LANGUAGE` when set.
     pub language: Option<String>,
+    /// Preferred checkpoint precision.
+    pub precision: SttPrecision,
 }
 
 impl Default for WhisperConfig {
     fn default() -> Self {
-        let language = env::var("MORPHEUS_WHISPER_LANGUAGE")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
+        Self::from(&SttConfig::default())
+    }
+}
+
+impl From<&SttConfig> for WhisperConfig {
+    fn from(stt: &SttConfig) -> Self {
+        let language = if stt.language.trim().is_empty() {
+            env::var("MORPHEUS_WHISPER_LANGUAGE").unwrap_or_default()
+        } else {
+            stt.language.clone()
+        };
+        let language = language.trim().to_ascii_lowercase();
+        let precision = stt.precision.unwrap_or_else(|| {
+            if env::var(PRECISION_ENV).is_ok_and(|value| value.trim() == "fp32") {
+                SttPrecision::Fp32
+            } else {
+                SttPrecision::Int8
+            }
+        });
         Self {
-            model_dir: default_model_dir(),
-            language,
+            model_dir: configured_path(&stt.model_dir).unwrap_or_else(default_model_dir),
+            language: (!language.is_empty() && language != "auto").then_some(language),
+            precision,
         }
     }
 }
@@ -159,14 +188,22 @@ impl WhisperConfig {
     /// reports its own path instead of a generic engine failure.
     pub(crate) fn load(&self, config: &ListenConfig) -> Result<WhisperEngine, ListenError> {
         let files = ModelFiles::resolve(self)?;
+        if let Some(language) = &self.language
+            && !whisper_language(language)
+        {
+            return Err(ListenError::Language(language.clone()));
+        }
+        log::info!(
+            "listen: loading Whisper encoder {} and decoder {} (language: {})",
+            files.encoder,
+            files.decoder,
+            self.language.as_deref().unwrap_or("auto")
+        );
 
         let mut recognizer_config = OfflineRecognizerConfig::default();
         recognizer_config.model_config.whisper = OfflineWhisperModelConfig {
             encoder: Some(files.encoder),
             decoder: Some(files.decoder),
-            // An empty string asks a multilingual model to detect the language
-            // from the audio.
-            language: Some(self.language.clone().unwrap_or_default()),
             task: Some("transcribe".into()),
             ..Default::default()
         };
@@ -176,23 +213,68 @@ impl WhisperConfig {
         let recognizer = OfflineRecognizer::create(&recognizer_config)
             .ok_or_else(|| ListenError::Engine(self.model_dir.clone()))?;
 
-        Ok(WhisperEngine { recognizer })
+        Ok(WhisperEngine {
+            recognizer,
+            language: self.language.clone(),
+        })
     }
 }
 
 /// The loaded Whisper engine. `Listen` drives it through [`BackendEngine`].
 pub(crate) struct WhisperEngine {
     recognizer: OfflineRecognizer,
+    language: Option<String>,
 }
 
 impl BackendEngine for WhisperEngine {
     fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<Transcript, ListenError> {
-        let stream = self.recognizer.create_stream();
-        stream.accept_waveform(sample_rate as i32, samples);
-        self.recognizer.decode(&stream);
-        let result = stream.get_result().ok_or(ListenError::NoResult)?;
-        Ok(Transcript::new(result.text, result.tokens))
+        let mut text = String::new();
+        let mut tokens = Vec::new();
+        let mut remaining = samples;
+        while !remaining.is_empty() {
+            let end = chunk_end(remaining, sample_rate);
+            let (chunk, rest) = remaining.split_at(end);
+            remaining = rest;
+
+            let stream = self.recognizer.create_stream();
+            // The stream option validates the language against the loaded model.
+            if let Some(language) = &self.language {
+                stream.set_option("language", language);
+            }
+            stream.set_option("max_tokens_per_second", MAX_TOKENS_PER_SECOND);
+            stream.accept_waveform(sample_rate as i32, chunk);
+            self.recognizer.decode(&stream);
+            let result = stream.get_result().ok_or(ListenError::NoResult)?;
+            let chunk_text = quality::clean_text(&result.text);
+            if chunk_text.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&chunk_text);
+            tokens.extend(result.tokens);
+        }
+        Ok(Transcript::new(text, tokens))
     }
+}
+
+/// Prefer a quiet frame near the window limit to avoid cutting mid-word.
+fn chunk_end(samples: &[f32], sample_rate: u32) -> usize {
+    let rate = sample_rate as usize;
+    let limit = rate.saturating_mul(MAX_AUDIO_SECONDS);
+    if samples.len() <= limit {
+        return samples.len();
+    }
+    let search_start = limit - rate;
+    let frame_len = (rate / 50).max(1);
+    let (index, frame) = samples[search_start..limit]
+        .chunks(frame_len)
+        .enumerate()
+        .rev()
+        .min_by(|(_, left), (_, right)| rms(left).total_cmp(&rms(right)))
+        .expect("the search window contains audio");
+    search_start + index * frame_len + frame.len().div_ceil(2)
 }
 
 /// The bundle files, resolved and validated before the model is loaded.
@@ -205,6 +287,7 @@ struct ModelFiles {
 
 impl ModelFiles {
     fn resolve(config: &WhisperConfig) -> Result<Self, ListenError> {
+        let prefer_fp32 = config.precision == SttPrecision::Fp32;
         let dir = &config.model_dir;
         if !dir.is_dir() {
             return Err(ListenError::ModelDir {
@@ -228,8 +311,8 @@ impl ModelFiles {
         let (prefix, encoder, decoder) = prefixes
             .into_iter()
             .find_map(|prefix| {
-                let encoder = pick(&names, &prefix, "encoder")?;
-                let decoder = pick(&names, &prefix, "decoder")?;
+                let encoder = pick(&names, &prefix, "encoder", prefer_fp32)?;
+                let decoder = pick(&names, &prefix, "decoder", prefer_fp32)?;
                 Some((prefix, encoder, decoder))
             })
             .ok_or_else(|| {
@@ -263,11 +346,14 @@ fn encoder_prefixes(names: &[String]) -> Vec<String> {
     prefixes
 }
 
-/// `{prefix}-{part}.onnx`, preferring the int8 file over full precision so a
-/// downloaded bundle keeps the lighter footprint by default.
-fn pick(names: &[String], prefix: &str, part: &str) -> Option<String> {
+/// Pick the requested precision first, falling back for single-precision bundles.
+fn pick(names: &[String], prefix: &str, part: &str, prefer_fp32: bool) -> Option<String> {
     let stem = format!("{prefix}-{part}");
-    [format!("{stem}.int8.onnx"), format!("{stem}.onnx")]
+    let mut candidates = [format!("{stem}.int8.onnx"), format!("{stem}.onnx")];
+    if prefer_fp32 {
+        candidates.reverse();
+    }
+    candidates
         .into_iter()
         .find(|candidate| names.binary_search(candidate).is_ok())
 }
@@ -303,6 +389,7 @@ mod tests {
     fn resolve(dir: &Path) -> Result<ModelFiles, ListenError> {
         let config = WhisperConfig {
             model_dir: dir.to_path_buf(),
+            precision: SttPrecision::Int8,
             ..WhisperConfig::default()
         };
         ModelFiles::resolve(&config)
@@ -360,6 +447,33 @@ mod tests {
         let files = resolve(dir.path()).unwrap();
         assert!(files.encoder.ends_with("base-encoder.int8.onnx"));
         assert!(files.decoder.ends_with("base-decoder.int8.onnx"));
+    }
+
+    #[test]
+    fn fp32_preference_uses_existing_full_precision_weights() {
+        let names = [
+            "medium-encoder.int8.onnx".to_owned(),
+            "medium-encoder.onnx".to_owned(),
+        ];
+        assert_eq!(
+            pick(&names, "medium", "encoder", true).as_deref(),
+            Some("medium-encoder.onnx")
+        );
+        assert_eq!(
+            pick(&names[..1], "medium", "encoder", true).as_deref(),
+            Some("medium-encoder.int8.onnx")
+        );
+    }
+
+    #[test]
+    fn long_audio_splits_at_a_quiet_frame_without_dropping_samples() {
+        let rate = 16_000;
+        let mut audio = vec![0.3; rate * 32];
+        let pause = rate * MAX_AUDIO_SECONDS - rate / 2;
+        audio[pause..pause + rate / 5].fill(0.0);
+        let end = chunk_end(&audio, rate as u32);
+        assert!((pause..pause + rate / 5).contains(&end));
+        assert_eq!(chunk_end(&audio[end..], rate as u32), audio.len() - end);
     }
 
     #[test]

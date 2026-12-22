@@ -10,9 +10,7 @@ use crate::daemon::client::DaemonClient;
 use crate::daemon::ipc;
 use crate::daemon::ipc_error::Ipc;
 
-use super::protocol::{
-    self, ShutdownResult, TranscribeParams, TranscribeResult, code, method,
-};
+use super::protocol::{self, ShutdownResult, TranscribeParams, TranscribeResult, code, method};
 
 /// Draining is a flag flip plus a response; a short budget is enough. The
 /// server joins in-flight connections before exiting.
@@ -45,9 +43,7 @@ impl SttClient {
 
     /// Transcribe mono `samples` at `sample_rate` Hz.
     ///
-    /// A BUSY (another transcription held the engine past the queue window)
-    /// is retried once, like the voice daemon; every other failure is
-    /// returned to the caller, which decides whether to surface it.
+    /// A busy engine or a daemon draining after a settings change is retried once.
     pub fn transcribe(
         &self,
         samples: &[f32],
@@ -59,7 +55,8 @@ impl SttClient {
         };
         match self.call(method::TRANSCRIBE, &params) {
             Err(error)
-                if DaemonClient::remote_error(&error).is_some_and(|e| e.code == code::BUSY) =>
+                if DaemonClient::remote_error(&error)
+                    .is_some_and(|e| matches!(e.code, code::BUSY | code::DRAINING)) =>
             {
                 std::thread::sleep(BUSY_RETRY_BACKOFF);
                 self.call(method::TRANSCRIBE, &params)
@@ -76,19 +73,31 @@ impl SttClient {
     pub fn shutdown(&self) -> Result<ShutdownResult, String> {
         let value = self
             .client
-            .call_with_budget(
+            .call_if_running(
                 method::SHUTDOWN,
                 serde_json::Value::Object(serde_json::Map::new()),
                 SHUTDOWN_BUDGET,
             )
             .map_err(|error| error.to_string())?;
-        ipc::from_value(value).map_err(|error| error.to_string())
+        match value {
+            Some(value) => ipc::from_value(value).map_err(|error| error.to_string()),
+            None => Ok(ShutdownResult { draining: false }),
+        }
+    }
+
+    /// Apply saved settings on the next activation without blocking a settings screen.
+    pub fn settings_changed() {
+        std::thread::spawn(|| {
+            if let Err(error) = Self::new().shutdown() {
+                log::warn!("could not restart the STT daemon after saving settings: {error}");
+            }
+        });
     }
 
     fn call(&self, method: &str, params: &TranscribeParams) -> Result<TranscribeResult, Ipc> {
-        let value = self
-            .client
-            .call_with_budget(method, ipc::to_value(params)?, TRANSCRIBE_BUDGET)?;
+        let value =
+            self.client
+                .call_with_budget(method, ipc::to_value(params)?, TRANSCRIBE_BUDGET)?;
         ipc::from_value(value)
     }
 }

@@ -130,7 +130,7 @@ impl Chat {
             }
             if let Some(result) = finished {
                 match result {
-                    Ok(text) => self.apply_voice(&text, false, cx),
+                    Ok(text) => self.apply_voice(&text, true, cx),
                     Err(message) => {
                         self.toast(
                             Toast::new(message, ToastVariant::Warning).title("Voice input"),

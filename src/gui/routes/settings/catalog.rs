@@ -5,6 +5,9 @@ use morpheus::setup::{
 
 use super::{Collection, Editor};
 
+#[cfg(feature = "listen")]
+use morpheus::setup::stt::SttSetting;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Category {
     General,
@@ -15,6 +18,8 @@ pub(super) enum Category {
     WhatsApp,
     #[cfg(feature = "speak")]
     Voice,
+    #[cfg(feature = "listen")]
+    Dictation,
 }
 
 pub(super) const CATEGORIES: &[Category] = &[
@@ -26,6 +31,8 @@ pub(super) const CATEGORIES: &[Category] = &[
     Category::WhatsApp,
     #[cfg(feature = "speak")]
     Category::Voice,
+    #[cfg(feature = "listen")]
+    Category::Dictation,
 ];
 
 pub(super) struct Setting {
@@ -60,6 +67,8 @@ impl Category {
             Self::WhatsApp => "WhatsApp",
             #[cfg(feature = "speak")]
             Self::Voice => "Voice",
+            #[cfg(feature = "listen")]
+            Self::Dictation => "Dictation",
         }
     }
 
@@ -75,6 +84,8 @@ impl Category {
             Self::WhatsApp => "Control who can reach the agent and how it replies.",
             #[cfg(feature = "speak")]
             Self::Voice => "Choose how Morpheus generates speech.",
+            #[cfg(feature = "listen")]
+            Self::Dictation => "Configure local speech recognition for prompt input.",
         }
     }
 
@@ -284,6 +295,19 @@ impl Category {
                     ]
                 }
             }
+            #[cfg(feature = "listen")]
+            Self::Dictation => {
+                const {
+                    &[
+                        Setting::stt(SttSetting::ModelDir),
+                        Setting::stt(SttSetting::Language),
+                        Setting::stt(SttSetting::Precision),
+                        Setting::stt(SttSetting::VadModel),
+                        Setting::stt(SttSetting::NumThreads),
+                        Setting::stt(SttSetting::IdleTimeout),
+                    ]
+                }
+            }
             #[cfg(feature = "speak")]
             Self::Voice => {
                 const {
@@ -318,6 +342,15 @@ impl Setting {
             description,
             control,
         }
+    }
+
+    #[cfg(feature = "listen")]
+    const fn stt(setting: SttSetting) -> Self {
+        Self::new(
+            setting.label(),
+            setting.hint(),
+            Control::Edit(Editor::Stt(setting)),
+        )
     }
 
     const fn toggle(

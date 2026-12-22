@@ -13,6 +13,8 @@ use serde_json::Value;
 use super::activation;
 use super::ipc::ClientConnection;
 use super::ipc_error::Ipc;
+#[cfg(feature = "listen")]
+use super::transport;
 
 /// A handle to one daemon. Cheap to clone; no I/O happens until a call.
 pub(crate) struct DaemonClient {
@@ -54,6 +56,40 @@ impl DaemonClient {
                 )));
             }
         };
+        self.call_connected(stream, method, params, budget)
+    }
+
+    /// Send a lifecycle request only to a daemon that is already listening.
+    #[cfg(feature = "listen")]
+    pub(crate) fn call_if_running(
+        &self,
+        method: &str,
+        params: Value,
+        budget: std::time::Duration,
+    ) -> Result<Option<Value>, Ipc> {
+        let stream = match transport::connect(&activation::socket_path(self.name)) {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(Ipc::Io(error)),
+        };
+        self.call_connected(stream, method, params, budget)
+            .map(Some)
+    }
+
+    fn call_connected(
+        &self,
+        stream: super::transport::Stream,
+        method: &str,
+        params: Value,
+        budget: std::time::Duration,
+    ) -> Result<Value, Ipc> {
         let mut connection =
             ClientConnection::with_budget(stream, self.name, self.protocol_version, budget)
                 .map_err(Ipc::Io)?;
@@ -63,10 +99,7 @@ impl DaemonClient {
     /// The JSON-RPC error object of a failed call, for consumers that map
     /// remote error codes to their own policies (e.g. `-32003` busy → one
     /// retry).
-    #[cfg_attr(
-        not(any(feature = "onnx", feature = "listen")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(feature = "onnx", feature = "listen")), allow(dead_code))]
     pub(crate) fn remote_error(e: &Ipc) -> Option<&super::ipc::RpcError> {
         match e {
             Ipc::Remote(error) => Some(error),

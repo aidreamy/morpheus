@@ -421,6 +421,10 @@ impl Settings {
                 let _ = morpheus::daemon::tts::TtsClient::new().shutdown();
             });
         }
+        #[cfg(feature = "listen")]
+        if effects.restart_stt {
+            morpheus::daemon::stt::SttClient::settings_changed();
+        }
         cx.emit(Saved {
             model: effects.model,
             provider_change: effects.provider_change,

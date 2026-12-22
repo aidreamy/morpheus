@@ -13,6 +13,9 @@ use morpheus::{
     },
 };
 
+#[cfg(feature = "listen")]
+use morpheus::setup::stt::SttSetting;
+
 use super::super::ProviderChange;
 use super::{
     Collection,
@@ -37,6 +40,8 @@ pub(super) enum Editor {
     Speaker,
     #[cfg(feature = "speak")]
     SpeechPace,
+    #[cfg(feature = "listen")]
+    Stt(SttSetting),
     Record(Collection, Option<usize>),
     Remove(Collection, usize),
 }
@@ -135,6 +140,8 @@ pub(super) struct Effects {
     pub(super) cleanup: Option<super::collection::Cleanup>,
     #[cfg(feature = "speak")]
     pub(super) restart_voice: bool,
+    #[cfg(feature = "listen")]
+    pub(super) restart_stt: bool,
 }
 
 impl Editor {
@@ -181,6 +188,8 @@ impl Editor {
             Self::Speaker => voice_summary(&setup.voice),
             #[cfg(feature = "speak")]
             Self::SpeechPace => format!("{:.2}×", setup.voice.speed),
+            #[cfg(feature = "listen")]
+            Self::Stt(setting) => setting.summary(&setup.stt),
             Self::Record(..) | Self::Remove(..) => unreachable!("lists render their own controls"),
         }
     }
@@ -202,6 +211,8 @@ impl Editor {
             Self::Speaker => "Choose a speaker".into(),
             #[cfg(feature = "speak")]
             Self::SpeechPace => "Speech pace".into(),
+            #[cfg(feature = "listen")]
+            Self::Stt(setting) => setting.label().into(),
             Self::Record(Collection::Models, _) => "Choose a summarization model".into(),
             Self::Record(collection, index) => {
                 format!(
@@ -310,6 +321,12 @@ impl Editor {
                 "Pace factor",
                 "Default (1.0)",
                 setup.voice.speed.to_string(),
+            )],
+            #[cfg(feature = "listen")]
+            Self::Stt(setting) => vec![Field::new(
+                setting.label(),
+                setting.hint(),
+                setting.input(&setup.stt),
             )],
             Self::Record(Collection::GitHubAllowlist, _) => vec![Field::new(
                 "GitHub identities",
@@ -507,6 +524,12 @@ impl Editor {
                 voice.apply(&mut setup.voice);
                 effects.restart_voice = true;
             }
+            #[cfg(feature = "listen")]
+            Self::Stt(setting) => {
+                let before = setup.stt.clone();
+                setting.apply(&mut setup.stt, value())?;
+                effects.restart_stt = before != setup.stt;
+            }
             Self::Record(collection, index) => {
                 if index.is_some() {
                     collection.matches_disk(previous, setup)?;
@@ -680,6 +703,29 @@ fn voice_summary(voice: &morpheus::setup::VoiceConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "listen")]
+    #[test]
+    fn dictation_editor_applies_valid_values_and_requests_a_restart() {
+        let initial = Setup::default();
+        let mut setup = initial.clone();
+        let editor = Editor::Stt(SttSetting::Precision);
+        assert!(
+            editor.apply(&initial, &mut setup, &["fp16".into()], None).is_err()
+        );
+        assert_eq!(setup.stt, initial.stt);
+
+        let effects = editor
+            .apply(&initial, &mut setup, &["fp32".into()], None)
+            .unwrap();
+        assert!(effects.restart_stt);
+        assert_eq!(editor.value(&setup), "fp32");
+
+        let unchanged = editor
+            .apply(&initial, &mut setup, &["fp32".into()], None)
+            .unwrap();
+        assert!(!unchanged.restart_stt);
+    }
 
     #[test]
     fn issue_destination_picker_reflects_selection_and_preserves_other_issue_settings() {

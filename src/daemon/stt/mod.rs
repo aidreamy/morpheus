@@ -46,10 +46,14 @@ pub fn run() -> i32 {
         _lock,
     } = bound;
 
-    let idle_timeout = crate::daemon::server::idle_timeout("MORPHEUS_STTD_IDLE_SECS");
+    let settings = crate::setup::Setup::load().stt;
+    let idle_timeout = settings.idle_timeout_secs.map_or_else(
+        || crate::daemon::server::idle_timeout("MORPHEUS_STTD_IDLE_SECS"),
+        std::time::Duration::from_secs,
+    );
 
     log::info!("stt daemon: serving at {}", path.display());
-    let handler = server::Server::new(crate::listen::ListenConfig::default());
+    let handler = server::Server::new(crate::listen::ListenConfig::from(&settings));
     let server = std::sync::Arc::new(crate::daemon::server::DaemonServer::new(handler));
     server.serve(listener, idle_timeout);
 

@@ -122,7 +122,7 @@ impl VoiceState {
             }
             if let Some(result) = finished {
                 match result {
-                    Ok(text) => self.apply_live(prompt, &text),
+                    Ok(text) => self.commit_live(prompt, &text),
                     Err(message) => error = Some(message),
                 }
                 self.draft.reset(prompt.cursor_pos);
@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_transcript_does_not_change_the_prompt() {
+    fn empty_commit_removes_the_preview() {
         let mut state = VoiceState::default();
         let mut prompt = PromptView::new();
 
@@ -343,6 +343,6 @@ mod tests {
         assert_eq!(prompt.input, "olá");
 
         state.commit_live(&mut prompt, "");
-        assert_eq!(prompt.input, "olá");
+        assert!(prompt.input.is_empty());
     }
 }

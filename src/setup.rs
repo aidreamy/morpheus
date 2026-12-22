@@ -16,6 +16,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 pub mod settings;
+pub mod stt;
 pub mod voice;
 
 // Top-level struct
@@ -46,6 +47,8 @@ pub struct Setup {
     /// never rewrites them.
     #[serde(rename = "voice")]
     pub voice: VoiceConfig,
+    /// Local speech-to-text preferences.
+    pub stt: stt::SttConfig,
     /// Decision-model configuration (Settings screen; `setup.json` →
     /// `model_decision`). The section names what it configures - the
     /// resident decision model and its audited decisions - explicitly, for
@@ -131,6 +134,7 @@ impl Default for Setup {
             skills: SkillsConfig::default(),
             whatsapp: WhatsAppConfig::default(),
             voice: VoiceConfig::default(),
+            stt: stt::SttConfig::default(),
             decision: DecisionConfig::default(),
             lsp: true,
             mcp: McpConfig::default(),
@@ -1381,6 +1385,7 @@ impl Setup {
                 // the NEXT save compares against it - a value reverted back
                 // to a pre-session state still registers as a change.
                 self.github = merged.github;
+                self.stt = merged.stt;
                 self.disk_snapshot = Some(json);
                 true
             }
@@ -1466,6 +1471,7 @@ impl Setup {
                 );
             }
         }
+        self.stt.merge_changes(&baseline.stt, &mut merged.stt);
         if section_differs(&self.voice, &baseline.voice) {
             merged.voice = self.voice.clone();
         }

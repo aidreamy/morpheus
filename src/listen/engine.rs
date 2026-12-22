@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::backend::BackendEngine;
 use super::capture::Recorder;
 use super::config::{ListenConfig, ListenError};
-use super::{quality, speech::SpeechGate};
+use super::speech::SpeechGate;
 
 /// A speech-to-text engine bound to one model configuration.
 ///
@@ -36,7 +36,7 @@ impl Listen {
     /// generic failure.
     pub fn load(config: ListenConfig) -> Result<Self, ListenError> {
         let engine = config.backend.load(&config)?;
-        let gate = SpeechGate::load();
+        let gate = SpeechGate::load(config.vad_model.as_deref());
         Ok(Self {
             engine,
             gate,
@@ -66,13 +66,7 @@ impl Listen {
         let Some((speech, rate)) = self.gate.filter(samples, sample_rate) else {
             return Ok(Transcript::empty());
         };
-        let mut transcript = self.engine.transcribe(&speech, rate)?;
-        let cleaned = quality::clean_text(transcript.text());
-        transcript.text = cleaned;
-        if transcript.text.is_empty() {
-            transcript.tokens.clear();
-        }
-        Ok(transcript)
+        self.engine.transcribe(&speech, rate)
     }
 
     /// Record the default input device for `duration`, then transcribe it.

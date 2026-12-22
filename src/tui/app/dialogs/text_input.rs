@@ -22,6 +22,7 @@ fn text_input_parts(dialog: &mut DialogType) -> Option<(&mut String, &mut usize)
         | DialogType::GitHubRepositoryInput { input, cursor_pos }
         | DialogType::SkillsInput { input, cursor_pos }
         | DialogType::VoiceSpeedInput { input, cursor_pos }
+        | DialogType::SttInput { input, cursor_pos, .. }
         | DialogType::AllowlistInput {
             input, cursor_pos, ..
         }
@@ -48,6 +49,7 @@ impl App {
                         | DialogType::GitHubRepositoryInput { .. }
                         | DialogType::SkillsInput { .. }
                         | DialogType::VoiceSpeedInput { .. }
+                        | DialogType::SttInput { .. }
                         | DialogType::AllowlistInput { .. }
                         | DialogType::CheckupMinConfidenceInput { .. }
                         | DialogType::RenameSession { .. },
@@ -1205,6 +1207,16 @@ impl App {
         });
     }
 
+    #[cfg(feature = "listen")]
+    pub(in crate::app) fn open_stt_input(&mut self, setting: morpheus::setup::stt::SttSetting) {
+        let input = setting.input(&self.setup.stt);
+        self.dialog.show(DialogType::SttInput {
+            setting,
+            cursor_pos: input.len(),
+            input,
+        });
+    }
+
     /// Add entries to the list shown in Settings.
     pub(in crate::app) fn open_allowlist_input(&mut self, list: Allowlist) {
         self.dialog.show(DialogType::AllowlistInput {
@@ -1402,6 +1414,37 @@ impl App {
                         use crate::ui::toast::{ToastOptions, ToastVariant};
                         self.toast_state.show(ToastOptions {
                             title: Some("Confidence not saved".into()),
+                            message,
+                            variant: ToastVariant::Error,
+                            duration_ms: 6000,
+                        });
+                        false
+                    }
+                }
+            }
+            #[cfg(feature = "listen")]
+            DialogType::SttInput { setting, input, .. } => {
+                let mut next = self.setup.clone();
+                let result = setting.apply(&mut next.stt, input).and_then(|()| {
+                    if next.save() {
+                        Ok(())
+                    } else {
+                        Err("Could not write settings. Try again.".into())
+                    }
+                });
+                match result {
+                    Ok(()) => {
+                        let changed = self.setup.stt != next.stt;
+                        self.setup = next;
+                        if changed {
+                            morpheus::daemon::stt::SttClient::settings_changed();
+                        }
+                        true
+                    }
+                    Err(message) => {
+                        use crate::ui::toast::{ToastOptions, ToastVariant};
+                        self.toast_state.show(ToastOptions {
+                            title: Some("Dictation setting not saved".into()),
                             message,
                             variant: ToastVariant::Error,
                             duration_ms: 6000,

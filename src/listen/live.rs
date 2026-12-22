@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Recorder, Recording};
+use super::{Recorder, Recording, speech::MIN_RMS};
 
 /// Number of low-band levels reported with each tick.
 pub const LEVEL_BARS: usize = 8;
@@ -22,17 +22,15 @@ const LEVEL_TICK: Duration = Duration::from_millis(33);
 /// How often a live transcript is requested while recording.
 const LIVE_TRANSCRIBE_EVERY: Duration = Duration::from_millis(1_200);
 /// Minimum audio before the first live transcription.
-const MIN_LIVE_AUDIO: Duration = Duration::from_millis(600);
+const MIN_LIVE_AUDIO: Duration = LIVE_TRANSCRIBE_EVERY;
 /// New audio needed between two live transcriptions.
 const MIN_NEW_AUDIO: Duration = Duration::from_millis(500);
 /// Recent audio sampled to tell speech from silence.
 const ACTIVITY_WINDOW: Duration = Duration::from_millis(50);
 /// Silence that ends the current utterance.
-const ENDPOINT_SILENCE: Duration = Duration::from_millis(600);
-/// RMS level at which an utterance starts.
-const SPEECH_START_RMS: f32 = 0.015;
+const ENDPOINT_SILENCE: Duration = Duration::from_millis(900);
 /// Fraction of the utterance peak below which a frame counts as quiet.
-const QUIET_RATIO: f32 = 0.12;
+const QUIET_RATIO: f32 = 0.03;
 
 /// Events streamed by a [`VoiceSession`].
 pub enum VoiceEvent {
@@ -103,7 +101,7 @@ impl Drop for VoiceSession {
 /// Energy-based endpoint detector: tracks the peak of an utterance and signals
 /// when a long enough quiet period ends it.
 struct EndpointDetector {
-    active: bool,
+    active_for: Duration,
     peak: f32,
     quiet: Duration,
 }
@@ -111,7 +109,7 @@ struct EndpointDetector {
 impl EndpointDetector {
     const fn new() -> Self {
         Self {
-            active: false,
+            active_for: Duration::ZERO,
             peak: 0.0,
             quiet: Duration::ZERO,
         }
@@ -120,16 +118,17 @@ impl EndpointDetector {
     /// Feed the current level and elapsed time; returns `true` when the
     /// utterance ends.
     fn observe(&mut self, rms: f32, elapsed: Duration) -> bool {
-        if !self.active {
-            if rms >= SPEECH_START_RMS {
-                self.active = true;
+        if self.active_for.is_zero() {
+            if rms >= MIN_RMS {
+                self.active_for = elapsed;
                 self.peak = rms;
                 self.quiet = Duration::ZERO;
             }
             return false;
         }
+        self.active_for += elapsed;
         self.peak = self.peak.max(rms);
-        let threshold = (self.peak * QUIET_RATIO).max(SPEECH_START_RMS);
+        let threshold = (self.peak * QUIET_RATIO).max(MIN_RMS);
         if rms >= threshold {
             self.quiet = Duration::ZERO;
             return false;
@@ -138,7 +137,7 @@ impl EndpointDetector {
         if self.quiet < ENDPOINT_SILENCE {
             return false;
         }
-        self.active = false;
+        self.active_for = Duration::ZERO;
         self.peak = 0.0;
         self.quiet = Duration::ZERO;
         true
@@ -188,6 +187,10 @@ impl VoiceDraft {
         if transcript.is_empty() {
             return None;
         }
+        self.replace_live(draft, cursor, transcript)
+    }
+
+    fn replace_live(&mut self, draft: &str, cursor: usize, transcript: &str) -> Option<DraftEdit> {
         let live_len = self.live_text.len();
         let intact = self.anchor + live_len <= draft.len()
             && draft.get(self.anchor..self.anchor + live_len)
@@ -249,15 +252,15 @@ impl VoiceDraft {
         })
     }
 
-    /// Freeze the current utterance in the draft so the next one is appended
-    /// after it.
+    /// Finalize the current utterance so the next one is appended after it.
+    /// An empty result clears an untouched preview.
     pub fn commit_live(
         &mut self,
         draft: &str,
         cursor: usize,
         transcript: &str,
     ) -> Option<DraftEdit> {
-        let edit = self.apply_live(draft, cursor, transcript);
+        let edit = self.replace_live(draft, cursor, transcript);
         self.anchor += self.live_text.len();
         self.live_text.clear();
         self.last_transcript.clear();
@@ -271,15 +274,6 @@ impl VoiceDraft {
         self.live_text.clear();
         self.last_transcript.clear();
         self.consumed.clear();
-    }
-}
-
-/// Use the latest live transcript when a committing pass returns no text.
-fn or_previous(text: String, previous: &mut String) -> String {
-    if text.trim().is_empty() {
-        std::mem::take(previous)
-    } else {
-        text
     }
 }
 
@@ -336,8 +330,7 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
                     let total = recording.samples().len();
                     let base = segment_base.min(total);
                     let result =
-                        transcribe_slice(&recording.samples()[base..], recording.sample_rate())
-                            .map(|text| or_previous(text, &mut last_text));
+                        transcribe_slice(&recording.samples()[base..], recording.sample_rate());
                     let _ = transcribe_tx.send(VoiceEvent::Finished(result));
                     done_transcriber.store(true, Ordering::Relaxed);
                     return;
@@ -366,7 +359,6 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
                     if stop_transcriber.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let text = or_previous(text, &mut last_text);
                     segment_base = total;
                     last_text.clear();
                     let _ = transcribe_tx.send(VoiceEvent::Commit(text));
@@ -409,14 +401,18 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
             }
             continue;
         }
-        if last_transcribe.elapsed() < LIVE_TRANSCRIBE_EVERY || busy.load(Ordering::Relaxed) {
+        if detector.active_for < MIN_LIVE_AUDIO
+            || !detector.quiet.is_zero()
+            || last_transcribe.elapsed() < LIVE_TRANSCRIBE_EVERY
+            || busy.load(Ordering::Relaxed)
+        {
             continue;
         }
         let Some(snapshot) = recorder.snapshot() else {
             continue;
         };
         let new_samples = snapshot.samples().len().saturating_sub(last_samples);
-        if snapshot.duration() < MIN_LIVE_AUDIO || new_samples < min_new_samples {
+        if new_samples < min_new_samples {
             continue;
         }
         last_transcribe = Instant::now();
@@ -446,7 +442,7 @@ fn run_worker(tx: Sender<VoiceEvent>, stop: Arc<AtomicBool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{EndpointDetector, VoiceDraft};
+    use super::{ENDPOINT_SILENCE, EndpointDetector, MIN_RMS, VoiceDraft};
     use std::time::Duration;
 
     fn type_text(draft: &mut String, text: &str) {
@@ -582,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_transcript_does_not_change_the_draft() {
+    fn empty_commit_removes_only_untouched_preview() {
         let mut state = VoiceDraft::default();
         let mut draft = String::new();
 
@@ -592,7 +588,13 @@ mod tests {
 
         let cursor = draft.len();
         commit(&mut state, &mut draft, cursor, "");
-        assert_eq!(draft, "olá");
+        assert_eq!(draft, "");
+
+        apply(&mut state, &mut draft, 0, "olá");
+        draft.insert(0, '!');
+        let cursor = draft.len();
+        commit(&mut state, &mut draft, cursor, "");
+        assert_eq!(draft, "!olá");
     }
 
     #[test]
@@ -601,7 +603,18 @@ mod tests {
         let tick = Duration::from_millis(50);
 
         for _ in 0..20 {
-            assert!(!detector.observe(0.005, tick));
+            assert!(!detector.observe(MIN_RMS / 2.0, tick));
+        }
+    }
+
+    #[test]
+    fn detector_keeps_quiet_speech_after_a_louder_onset() {
+        let mut detector = EndpointDetector::new();
+        let tick = Duration::from_millis(50);
+
+        assert!(!detector.observe(0.2, tick));
+        for _ in 0..ENDPOINT_SILENCE.as_millis() / tick.as_millis() {
+            assert!(!detector.observe(0.008, tick));
         }
     }
 
@@ -618,7 +631,7 @@ mod tests {
         assert!(!detector.observe(0.05, tick));
 
         let mut ended = false;
-        for _ in 0..12 {
+        for _ in 0..ENDPOINT_SILENCE.as_millis() / tick.as_millis() {
             if detector.observe(0.001, tick) {
                 ended = true;
                 break;

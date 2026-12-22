@@ -47,6 +47,7 @@ shows progress and marks installed bundles.
 - **Dictate a prompt.** In a `listen` build, install a speech-to-text bundle
   and click the microphone beside Send to start or stop recording. The
   transcription appears in the draft. Submit it when ready.
+  Open **Dictation** in Settings to configure the [recognizer](../setup.md#stt-listen-builds-only).
 
 Build the [speech daemons](../install.md#speech-features-in-source-builds)
 with the same Cargo profile as the desktop app.

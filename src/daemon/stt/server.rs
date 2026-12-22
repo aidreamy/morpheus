@@ -223,6 +223,7 @@ mod tests {
             backend: Backend::Whisper(WhisperConfig {
                 model_dir: missing,
                 language: None,
+                ..WhisperConfig::default()
             }),
             ..ListenConfig::default()
         }

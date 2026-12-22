@@ -3,8 +3,8 @@
 //!
 //! Whisper-family models tend to invent text when fed silence or background
 //! noise. A quick energy gate rejects silent input without loading a model;
-//! when a Silero VAD model is installed, the remaining audio is segmented by
-//! voice activity and only speech reaches the backend.
+//! when a Silero VAD model is installed, voice activity marks the outer
+//! bounds of the utterance while preserving its internal pauses.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use sherpa_onnx::{LinearResampler, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
-use super::backend::cache_models_dir;
+use super::{backend::cache_models_dir, capture::rms};
 
 /// Environment variable that overrides the Silero VAD model path.
 pub const VAD_MODEL_ENV: &str = "MORPHEUS_VAD_MODEL";
@@ -25,11 +25,13 @@ const VAD_SAMPLE_RATE: u32 = 16_000;
 const VAD_WINDOW: usize = 512;
 const VAD_BUFFER_SECONDS: f32 = 30.0;
 /// Minimum frame RMS kept by the energy gate (about -56 dBFS).
-const MIN_RMS: f32 = 0.0015;
+pub(super) const MIN_RMS: f32 = 0.0015;
 /// Active audio shorter than this is treated as a click, not speech.
-const MIN_SPEECH_MS: u64 = 150;
+const MIN_SPEECH_MS: u32 = 150;
 /// Frame size for the energy gate, in milliseconds.
 const ENERGY_FRAME_MS: u32 = 20;
+/// Keep low-energy phonemes beside the detected speech.
+const SPEECH_PADDING_MS: u32 = 250;
 
 /// Filters raw microphone audio before recognition.
 pub(crate) struct SpeechGate {
@@ -39,46 +41,48 @@ pub(crate) struct SpeechGate {
 impl SpeechGate {
     /// Load the Silero VAD model when installed; otherwise keep the energy
     /// gate as the fallback path.
-    pub(crate) fn load() -> Self {
-        let vad = resolve_vad_model().as_deref().and_then(load_vad).map(|vad| {
+    pub(crate) fn load(path: Option<&Path>) -> Self {
+        let model = match path {
+            Some(path) => resolve_vad_override(path),
+            None => default_cached_vad_model(),
+        };
+        let vad = model.as_deref().and_then(load_vad).map(|vad| {
             log::info!("listen: using the Silero VAD model");
             Mutex::new(vad)
         });
         if vad.is_none() {
-            log::warn!(
-                "listen: Silero VAD model not found at {}; using the energy gate",
-                cache_models_dir().join(VAD_MODEL_FILE).display()
-            );
+            log::warn!("listen: Silero VAD unavailable; using the energy gate");
         }
         Self { vad }
     }
 
-    /// Return speech-only audio and its sample rate, or `None` when the input
-    /// has no speech.
+    /// Return the detected utterance and its sample rate, or `None` when
+    /// there is no speech.
     pub(crate) fn filter(&self, samples: &[f32], sample_rate: u32) -> Option<(Vec<f32>, u32)> {
         let active = energy_trim(samples, sample_rate)?;
         let Some(vad) = &self.vad else {
-            return Some((active, sample_rate));
+            return Some((active.to_vec(), sample_rate));
         };
-        let speech = extract_speech(vad, &active, sample_rate)?;
+        let speech = extract_speech(vad, samples, sample_rate)?;
         Some((speech, VAD_SAMPLE_RATE))
     }
 }
 
-/// Resolve the Silero VAD model: explicit environment override, then the
-/// shared model cache.
-fn resolve_vad_model() -> Option<PathBuf> {
-    if let Some(path) = env::var_os(VAD_MODEL_ENV).filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-        log::warn!(
-            "listen: {VAD_MODEL_ENV} points to a missing VAD model: {}",
-            path.display()
-        );
-        return None;
+pub(super) fn default_vad_model() -> Option<PathBuf> {
+    env::var_os(VAD_MODEL_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_vad_override(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
     }
+    log::warn!("listen: missing Silero VAD model at {}", path.display());
+    None
+}
+
+fn default_cached_vad_model() -> Option<PathBuf> {
     let path = cache_models_dir().join(VAD_MODEL_FILE);
     path.is_file().then_some(path)
 }
@@ -90,7 +94,7 @@ fn load_vad(path: &Path) -> Option<VoiceActivityDetector> {
             model: Some(path.to_owned()),
             threshold: 0.5,
             min_silence_duration: 0.25,
-            min_speech_duration: 0.25,
+            min_speech_duration: MIN_SPEECH_MS as f32 / 1000.0,
             window_size: VAD_WINDOW as i32,
             max_speech_duration: 10.0,
         },
@@ -119,7 +123,7 @@ fn extract_speech(
         resampler.resample(samples, true)
     };
 
-    let mut speech = Vec::new();
+    let mut bounds = None;
     for chunk in resampled.chunks(VAD_WINDOW) {
         if chunk.len() == VAD_WINDOW {
             detector.accept_waveform(chunk);
@@ -128,29 +132,45 @@ fn extract_speech(
             padded[..chunk.len()].copy_from_slice(chunk);
             detector.accept_waveform(&padded);
         }
-        drain_segments(&detector, &mut speech);
+        drain_segments(&detector, &mut bounds);
     }
     detector.flush();
-    drain_segments(&detector, &mut speech);
+    drain_segments(&detector, &mut bounds);
     detector.reset();
-    (!speech.is_empty()).then_some(speech)
+    let (start, end) = bounds?;
+    let padding = samples_for_ms(VAD_SAMPLE_RATE, SPEECH_PADDING_MS);
+    let start = start.saturating_sub(padding);
+    let end = end.saturating_add(padding).min(resampled.len());
+    resampled.get(start..end).map(<[f32]>::to_vec)
 }
 
-fn drain_segments(detector: &VoiceActivityDetector, speech: &mut Vec<f32>) {
+fn drain_segments(detector: &VoiceActivityDetector, bounds: &mut Option<(usize, usize)>) {
     while let Some(segment) = detector.front() {
-        speech.extend_from_slice(segment.samples());
+        let start = segment.start().max(0) as usize;
+        let end = start.saturating_add(segment.n().max(0) as usize);
+        match bounds {
+            Some((first, last)) => {
+                *first = (*first).min(start);
+                *last = (*last).max(end);
+            }
+            None => *bounds = Some((start, end)),
+        }
         detector.pop();
     }
 }
 
-/// Keep the audio between the first and last energetic frame, with one frame
-/// of padding. Input that is silent or only a short click returns `None`.
-fn energy_trim(samples: &[f32], sample_rate: u32) -> Option<Vec<f32>> {
+fn samples_for_ms(sample_rate: u32, ms: u32) -> usize {
+    (u64::from(sample_rate) * u64::from(ms) / 1000) as usize
+}
+
+/// Keep the audio between the first and last energetic frame, with padding.
+/// Input that is silent or only a short click returns `None`.
+fn energy_trim(samples: &[f32], sample_rate: u32) -> Option<&[f32]> {
     if samples.is_empty() || sample_rate == 0 {
         return None;
     }
-    let frame_len = ((u64::from(sample_rate) * u64::from(ENERGY_FRAME_MS)) / 1000).max(1) as usize;
-    let frames: Vec<f32> = samples.chunks(frame_len).map(frame_rms).collect();
+    let frame_len = samples_for_ms(sample_rate, ENERGY_FRAME_MS).max(1);
+    let frames: Vec<f32> = samples.chunks(frame_len).map(rms).collect();
     let max = frames.iter().copied().fold(0.0, f32::max);
     if !max.is_finite() || max < MIN_RMS {
         return None;
@@ -161,23 +181,18 @@ fn energy_trim(samples: &[f32], sample_rate: u32) -> Option<Vec<f32>> {
     let threshold = (floor * 2.0).max(MIN_RMS).min(max * 0.25);
     let active: Vec<bool> = frames.iter().map(|&rms| rms >= threshold).collect();
     let active_samples = active.iter().filter(|&&on| on).count() * frame_len;
-    let min_samples = (u64::from(sample_rate) * MIN_SPEECH_MS / 1000).max(1) as usize;
+    let min_samples = samples_for_ms(sample_rate, MIN_SPEECH_MS).max(1);
     if active_samples < min_samples {
         return None;
     }
     let first = active.iter().position(|&on| on)?;
     let last = active.iter().rposition(|&on| on)?;
-    let start = first.saturating_sub(1) * frame_len;
-    let end = ((last + 2) * frame_len).min(samples.len());
-    Some(samples[start..end].to_vec())
-}
-
-fn frame_rms(frame: &[f32]) -> f32 {
-    if frame.is_empty() {
-        return 0.0;
-    }
-    let sum: f32 = frame.iter().map(|&sample| sample * sample).sum();
-    (sum / frame.len() as f32).sqrt()
+    let padding = samples_for_ms(sample_rate, SPEECH_PADDING_MS);
+    let start = (first * frame_len).saturating_sub(padding);
+    let end = ((last + 1) * frame_len)
+        .saturating_add(padding)
+        .min(samples.len());
+    Some(&samples[start..end])
 }
 
 #[cfg(test)]
@@ -205,7 +220,7 @@ mod tests {
             env::set_var(MODEL_DIR_ENV, &bundle);
             env::remove_var(VAD_MODEL_ENV);
         }
-        let resolved = resolve_vad_model();
+        let resolved = default_vad_model().or_else(default_cached_vad_model);
         // SAFETY: restore the test process environment before asserting.
         unsafe {
             match previous_whisper {
@@ -264,6 +279,24 @@ mod tests {
     }
 
     #[test]
+    fn energy_trim_keeps_quiet_edges_and_internal_pauses() {
+        let rate = 16_000;
+        let mut audio = vec![0.0; rate / 2];
+        let onset = audio.len();
+        audio.extend(tone(0.18, rate as u32, 0.001));
+        audio.extend(tone(0.30, rate as u32, 0.3));
+        audio.extend(vec![0.0; rate / 5]);
+        audio.extend(tone(0.30, rate as u32, 0.3));
+        audio.extend(tone(0.18, rate as u32, 0.001));
+        let offset = audio.len();
+        audio.resize(offset + rate / 2, 0.0);
+        let trimmed = energy_trim(&audio, rate as u32).unwrap();
+        let edge_ms = SPEECH_PADDING_MS - 180;
+        let edge = samples_for_ms(rate as u32, edge_ms);
+        assert_eq!(trimmed, &audio[onset - edge..offset + edge]);
+    }
+
+    #[test]
     fn short_click_is_rejected() {
         let mut audio = vec![0.0; 16_000];
         audio[8000..8080].fill(1.0);
@@ -279,7 +312,8 @@ mod tests {
     #[test]
     #[ignore = "requires silero_vad.onnx in the model cache"]
     fn silero_vad_filters_out_non_speech() {
-        let gate = SpeechGate::load();
+        let model = default_vad_model();
+        let gate = SpeechGate::load(model.as_deref());
         assert!(gate.vad.is_some());
         let tone = tone(1.0, 16_000, 0.2);
         assert!(gate.filter(&tone, 16_000).is_none());

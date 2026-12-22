@@ -57,6 +57,7 @@ with `onnx`, and embeddings with `embed`.
 - **Dictate a prompt.** With `listen`, install a speech-to-text bundle in
   `/download`. Press `Alt+V` or click the microphone to start or stop
   transcription. Edit the transcribed draft and submit it when ready.
+  Open **Dictation** in Settings to configure the [recognizer](../setup.md#stt-listen-builds-only).
 
 If you build Morpheus from source, see
 [Speech features in source builds](../install.md#speech-features-in-source-builds)

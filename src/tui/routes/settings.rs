@@ -30,6 +30,9 @@ use crate::util::draw::{
 use crate::util::list_selection::ListSelection;
 use morpheus::setup::{HookEntry, Setup, WhatsAppEntry};
 
+#[cfg(feature = "listen")]
+use morpheus::setup::stt::SttSetting;
+
 pub(crate) use morpheus::setup::settings::{
     POST_TOOL_USE_EVENT, PRE_TOOL_USE_EVENT, hook_entries, validate_acp_agent,
     validate_custom_provider, validate_hook,
@@ -127,6 +130,8 @@ enum ChoiceInput {
     VoicePicker,
     /// Speech pace (`setup.voice.speed`), a scalar of its own.
     VoiceSpeed,
+    #[cfg(feature = "listen")]
+    Stt(SttSetting),
     /// Decision checkpoint picker for the termination checkup.
     #[cfg(feature = "onnx")]
     CheckupModel,
@@ -222,6 +227,29 @@ const VOICE: SettingsSection = SettingsSection {
         },
     ],
 };
+
+#[cfg(feature = "listen")]
+const DICTATION: SettingsSection = SettingsSection {
+    title: "Dictation",
+    items: &[
+        stt_item(SttSetting::ModelDir),
+        stt_item(SttSetting::Language),
+        stt_item(SttSetting::Precision),
+        stt_item(SttSetting::VadModel),
+        stt_item(SttSetting::NumThreads),
+        stt_item(SttSetting::IdleTimeout),
+    ],
+};
+
+#[cfg(feature = "listen")]
+const fn stt_item(setting: SttSetting) -> SettingsItem {
+    SettingsItem {
+        id: setting.key(),
+        label: setting.label(),
+        description: setting.hint(),
+        kind: SettingKind::Choice(ChoiceInput::Stt(setting)),
+    }
+}
 
 const MODELS_AND_CACHING: SettingsSection = SettingsSection {
     title: "Models & caching",
@@ -405,6 +433,8 @@ fn sections() -> &'static [SettingsSection] {
         AUTOMATION,
         #[cfg(feature = "speak")]
         VOICE,
+        #[cfg(feature = "listen")]
+        DICTATION,
         MODELS_AND_CACHING,
         ENVIRONMENT,
         INTEGRATIONS,
@@ -452,6 +482,14 @@ fn voice_summary(voice: &morpheus::setup::VoiceConfig) -> String {
 
 /// The current value of a CHOICE setting (rendered in place of the ✔/✗
 /// switch symbol), or `None` for plain switches.
+fn choice_value(item: &SettingsItem, setup: &Setup) -> Option<String> {
+    #[cfg(feature = "listen")]
+    if let SettingKind::Choice(ChoiceInput::Stt(setting)) = item.kind {
+        return Some(truncate(&setting.summary(&setup.stt), COMMAND_PREVIEW_LEN));
+    }
+    cache_choice_value(item.id, setup)
+}
+
 fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
     match id {
         "summarization_models" => Some(if setup.routing.summarization_models.is_empty() {
@@ -987,6 +1025,8 @@ pub enum SettingsAction {
     OpenVoicePicker,
     /// Open the speech-pace input box (Settings → Voice).
     OpenVoiceSpeed,
+    #[cfg(feature = "listen")]
+    OpenSttInput(SttSetting),
     /// Open the registration box: blank when `index` is `None`.
     OpenHookForm {
         event: &'static str,
@@ -1292,6 +1332,10 @@ impl SettingsView {
                     }
                     SettingKind::Choice(ChoiceInput::VoiceSpeed) => {
                         return Some(SettingsAction::OpenVoiceSpeed);
+                    }
+                    #[cfg(feature = "listen")]
+                    SettingKind::Choice(ChoiceInput::Stt(setting)) => {
+                        return Some(SettingsAction::OpenSttInput(*setting));
                     }
                     #[cfg(feature = "onnx")]
                     SettingKind::Choice(ChoiceInput::CheckupModel) => {
@@ -1678,7 +1722,7 @@ impl SettingsView {
 
                     // Choice rows render "label: value" instead of the
                     // ✔/✗ switch symbol.
-                    if let Some(value) = cache_choice_value(item.id, setup) {
+                    if let Some(value) = choice_value(item, setup) {
                         let label = format!("{}: {}", item.label, value);
                         draw_text(
                             buf,
@@ -2031,7 +2075,7 @@ fn max_row_width(setup: &Setup, width: u16) -> usize {
             // multi-byte glyphs (×, ›) that skew centering otherwise.
             let mut len = item.description.width().max(2 + item.label.width()); // "✔ PreToolUse hooks"
             // Choice rows render "label: value" at the same indent.
-            if let Some(v) = cache_choice_value(item.id, setup) {
+            if let Some(v) = choice_value(item, setup) {
                 len = len.max(2 + item.label.width() + 2 + v.width());
             }
             len.min(width_cap)
@@ -2434,6 +2478,18 @@ mod tests {
                     .enumerate()
                 {
                     rows.insert(at + offset, cat(id));
+                }
+            }
+            #[cfg(feature = "listen")]
+            {
+                let at = rows
+                    .iter()
+                    .position(|r| {
+                        matches!(r, SettingsRow::Category(x) if *x == catalog_index("anthropic_cache_ttl"))
+                    })
+                    .expect("models section follows dictation");
+                for (offset, item) in DICTATION.items.iter().enumerate() {
+                    rows.insert(at + offset, cat(item.id));
                 }
             }
             rows
@@ -3597,6 +3653,26 @@ mod tests {
         }
         // Every catalog section must have produced a closed box.
         assert_eq!(boxes_seen, sections().len());
+    }
+
+    #[cfg(feature = "listen")]
+    #[test]
+    fn dictation_rows_open_their_matching_setting() {
+        let mut setup = Setup::default();
+        let mut view = SettingsView::new();
+        for item in DICTATION.items {
+            let SettingKind::Choice(ChoiceInput::Stt(setting)) = item.kind else {
+                panic!("expected dictation editor");
+            };
+            view.selection.selected_index = selectable_rows(&setup)
+                .iter()
+                .position(|r| matches!(r, SettingsRow::Category(x) if *x == catalog_index(item.id)))
+                .unwrap();
+            assert_eq!(
+                view.activate_selected(&mut setup),
+                Some(SettingsAction::OpenSttInput(setting))
+            );
+        }
     }
 
     /// Settings → Voice: the switch flips only `auto_generate` (on-demand

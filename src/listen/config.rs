@@ -6,7 +6,10 @@
 
 use std::path::PathBuf;
 
-use super::backend::Backend;
+use crate::setup::stt::{SttConfig, configured_path};
+
+use super::backend::{Backend, WhisperConfig};
+use super::speech::default_vad_model;
 
 /// One speech-to-text engine configuration.
 ///
@@ -20,13 +23,22 @@ pub struct ListenConfig {
     pub backend: Backend,
     /// ONNX Runtime inference threads. Two is a good default on a laptop.
     pub num_threads: i32,
+    /// Explicit Silero VAD model, or automatic discovery when unset.
+    pub vad_model: Option<PathBuf>,
 }
 
 impl Default for ListenConfig {
     fn default() -> Self {
+        Self::from(&SttConfig::default())
+    }
+}
+
+impl From<&SttConfig> for ListenConfig {
+    fn from(stt: &SttConfig) -> Self {
         Self {
-            backend: Backend::default(),
-            num_threads: 2,
+            backend: Backend::Whisper(WhisperConfig::from(stt)),
+            num_threads: stt.num_threads.max(1),
+            vad_model: configured_path(&stt.vad_model).or_else(default_vad_model),
         }
     }
 }
@@ -40,7 +52,7 @@ pub enum ListenError {
     #[error(
         "model directory `{path}` does not exist. Download a {backend} bundle from \
          https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models and extract \
-         it there, or point `{env}` at an existing extracted bundle"
+         it there, or set `stt.model_dir` in Settings → Dictation (environment fallback: `{env}`)"
     )]
     ModelDir {
         backend: &'static str,
@@ -56,6 +68,8 @@ pub enum ListenError {
     NonUtf8Path(PathBuf),
     #[error("sherpa-onnx could not load the model in `{0}` (see its log above)")]
     Engine(PathBuf),
+    #[error("unsupported Whisper language `{0}`; set a Whisper language code or use auto")]
+    Language(String),
     #[error("sherpa-onnx returned no recognition result")]
     NoResult,
     #[error("nothing to recognize: the recording is empty")]
@@ -66,4 +80,36 @@ pub enum ListenError {
     Capture(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::stt::SttPrecision;
+
+    #[test]
+    fn listen_uses_persisted_preferences() {
+        let stt = SttConfig {
+            model_dir: "/models/whisper-medium".into(),
+            language: "auto".into(),
+            precision: Some(SttPrecision::Fp32),
+            vad_model: "/models/silero_vad.onnx".into(),
+            num_threads: 3,
+            idle_timeout_secs: Some(60),
+        };
+        let config = ListenConfig::from(&stt);
+        let Backend::Whisper(whisper) = config.backend;
+        assert_eq!(whisper.model_dir, PathBuf::from(&stt.model_dir));
+        assert_eq!(whisper.language, None);
+        assert_eq!(whisper.precision, SttPrecision::Fp32);
+        assert_eq!(config.vad_model, Some(PathBuf::from(&stt.vad_model)));
+        assert_eq!(config.num_threads, 3);
+
+        let stt = SttConfig {
+            language: "pt".into(),
+            ..stt
+        };
+        let Backend::Whisper(whisper) = ListenConfig::from(&stt).backend;
+        assert_eq!(whisper.language.as_deref(), Some("pt"));
+    }
 }

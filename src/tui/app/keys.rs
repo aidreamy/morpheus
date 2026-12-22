@@ -1178,6 +1178,10 @@ impl App {
                             Some(crate::routes::settings::SettingsAction::OpenVoiceSpeed) => {
                                 self.open_voice_speed_input();
                             }
+                            #[cfg(feature = "listen")]
+                            Some(crate::routes::settings::SettingsAction::OpenSttInput(setting)) => {
+                                self.open_stt_input(setting);
+                            }
                             Some(
                                 crate::routes::settings::SettingsAction::OpenAllowlistInput {
                                     list,

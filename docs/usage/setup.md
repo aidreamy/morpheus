@@ -53,6 +53,7 @@ sessions and caches; it does not change the location of `setup.json`.
 | `skills` | `/settings` → Environment | Skill discovery |
 | `model_decision` | `/settings` → Automation, ONNX builds only | Local termination decision model |
 | `voice` | `/settings` → Voice, `speak` builds only | Local text-to-speech speaker, language and pace |
+| `stt` | `/settings` → Dictation, `listen` builds only | Local speech-to-text configuration |
 | `lsp` | `/settings` → Environment | Language-server integration |
 | `mcp` | `/settings` → Integrations | External MCP servers |
 | `github` | `/settings` → Integrations | Repository, approval policy and contributor and app allowlist |
@@ -327,6 +328,32 @@ French, Hindi, Italian and Japanese need `speak-phonemize` (espeak-ng) and the
 v1.0 bundle, the only release that contains those voices. The daemon reads
 this section at startup; after a manual edit, stop `morpheus-ttsd` so the next
 synthesis reloads it.
+
+## `stt` (listen builds only)
+
+Open **Dictation** in Settings on the TUI or GUI. Changes are saved to the
+`stt` block and apply when the speech-to-text daemon next starts. Saving
+from Settings asks any running daemon to exit after its current requests.
+
+| Field | Default | Environment fallback |
+|---|---|---|
+| `model_dir` | `""`, select an installed Whisper bundle from the cache | `MORPHEUS_WHISPER_MODEL_DIR` |
+| `language` | `""`, auto-detect | `MORPHEUS_WHISPER_LANGUAGE` |
+| `precision` | `null`, prefer INT8 | `MORPHEUS_WHISPER_PRECISION` |
+| `vad_model` | `""`, use `silero_vad.onnx` from the cache if installed | `MORPHEUS_VAD_MODEL` |
+| `num_threads` | `2` inference threads | |
+| `idle_timeout_secs` | `null`, exit after 300 idle seconds | `MORPHEUS_STTD_IDLE_SECS` |
+
+Empty strings and `null` use the environment fallback, then the built-in
+default. Set `"language": "pt"` for Portuguese or `"language": "auto"`
+to explicitly use language detection. Set `"precision": "fp32"` to prefer
+full-precision checkpoints when the selected bundle provides them.
+FP32 uses more memory. The two path settings accept a leading `~/`.
+
+```json
+{ "stt": { "language": "pt", "precision": "fp32" } }
+```
+
 
 ## `lsp`, `editor`, and `telemetry`
 

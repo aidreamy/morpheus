@@ -716,6 +716,12 @@ pub enum DialogType {
         input: String,
         cursor_pos: usize,
     },
+    #[cfg_attr(not(feature = "listen"), allow(dead_code))]
+    SttInput {
+        setting: morpheus::setup::stt::SttSetting,
+        input: String,
+        cursor_pos: usize,
+    },
     /// Add entries to an existing allowlist.
     AllowlistInput {
         list: Allowlist,
@@ -1028,6 +1034,15 @@ impl std::fmt::Debug for DialogType {
             Self::VoiceSpeedInput { input, cursor_pos } => f
                 .debug_struct("VoiceSpeedInput")
                 .field("input", input)
+                .field("cursor_pos", cursor_pos)
+                .finish(),
+            Self::SttInput {
+                setting,
+                cursor_pos,
+                ..
+            } => f
+                .debug_struct("SttInput")
+                .field("setting", setting)
                 .field("cursor_pos", cursor_pos)
                 .finish(),
             Self::AllowlistInput {
@@ -1863,6 +1878,7 @@ impl DialogState {
             | DialogType::GitHubRepositoryInput { input, .. }
             | DialogType::SkillsInput { input, .. }
             | DialogType::VoiceSpeedInput { input, .. }
+            | DialogType::SttInput { input, .. }
             | DialogType::AllowlistInput { input, .. }
             | DialogType::CheckupMinConfidenceInput { input, .. } => {
                 // Click outside the dialog box → dismiss. The box grows with
@@ -2700,6 +2716,24 @@ impl DialogState {
                     &instance.cursor,
                     "Skill directories",
                     "colon-separated paths (~ = $HOME) - empty: ~/.skills",
+                    false,
+                    input,
+                    *cursor_pos,
+                );
+            }
+            DialogType::SttInput {
+                setting,
+                input,
+                cursor_pos,
+            } => {
+                render_text_input_dialog(
+                    buf,
+                    area,
+                    theme,
+                    now,
+                    &instance.cursor,
+                    setting.label(),
+                    setting.hint(),
                     false,
                     input,
                     *cursor_pos,

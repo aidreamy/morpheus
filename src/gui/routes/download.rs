@@ -30,6 +30,8 @@ enum DownloadKind {
     TextToSpeech(&'static morpheus::speak::install::Bundle),
     #[cfg(feature = "listen")]
     SpeechToText(&'static morpheus::listen::install::Bundle),
+    #[cfg(feature = "listen")]
+    SpeechVad,
 }
 
 enum DownloadEvent {
@@ -184,6 +186,12 @@ fn build_categories() -> Vec<DownloadCategory> {
                     installed: bundle.is_installed_anywhere(),
                     kind: DownloadKind::SpeechToText(bundle),
                 })
+                .chain(std::iter::once(DownloadModel {
+                    label: morpheus::listen::install::VAD_LABEL.into(),
+                    detail: morpheus::listen::install::VAD_DETAIL.into(),
+                    installed: morpheus::listen::install::is_vad_installed_anywhere(),
+                    kind: DownloadKind::SpeechVad,
+                }))
                 .collect(),
         }),
     ];
@@ -206,6 +214,15 @@ fn install_model(kind: DownloadKind, events: mpsc::Sender<DownloadEvent>) -> Res
             morpheus::listen::install::download(
                 bundle,
                 &morpheus::listen::models_dir(),
+                progress,
+            )?;
+            let _ = morpheus::daemon::stt::SttClient::new().shutdown();
+            Ok(())
+        }
+        #[cfg(feature = "listen")]
+        DownloadKind::SpeechVad => {
+            morpheus::listen::install::download_vad(
+                &morpheus::listen::install::vad_models_dir(),
                 progress,
             )?;
             let _ = morpheus::daemon::stt::SttClient::new().shutdown();

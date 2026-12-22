@@ -754,7 +754,7 @@ impl App {
         setup.native_transport.apply();
         // Captured before `setup` moves into the App: voice auto-generation is
         // enabled by config, and the state seeds its toggle from it.
-        let voice_auto_generate = setup.voice.auto_generate;
+        let voice_auto_generate = setup.tts.auto_generate;
 
         // Publish the user-registered ACP harnesses into the sub-agent
         // registry BEFORE any harness (or its tool description) is built:
@@ -1907,7 +1907,7 @@ impl App {
     pub(crate) fn toggle_voice_auto(&mut self) {
         let auto_generate = !self.speech.auto_generate();
         self.speech.set_auto_generate(auto_generate);
-        self.setup.voice.auto_generate = auto_generate;
+        self.setup.tts.auto_generate = auto_generate;
         self.setup.save();
         self.toast_state.show(crate::ui::toast::ToastOptions {
             title: Some("Voice".into()),
@@ -1918,15 +1918,6 @@ impl App {
             },
             variant: crate::ui::toast::ToastVariant::Info,
             duration_ms: 4000,
-        });
-    }
-
-    /// Drain the resident voice daemon so the next synthesis re-reads the
-    /// voice settings it loaded at startup (`setup.json` → `voice`).
-    fn restart_tts_daemon(&self) {
-        #[cfg(feature = "speak")]
-        std::thread::spawn(|| {
-            let _ = morpheus::daemon::tts::TtsClient::new().shutdown();
         });
     }
 

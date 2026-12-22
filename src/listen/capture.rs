@@ -138,6 +138,18 @@ impl Recorder {
         Some(Recording::new(samples, self.sample_rate))
     }
 
+    /// A copy of the samples captured since `start`, for incremental
+    /// analysis such as a streaming voice-activity detector. Returns an empty
+    /// vector when no newer samples exist.
+    #[must_use]
+    pub fn samples_from(&self, start: usize) -> Vec<f32> {
+        let samples = lock(&self.samples);
+        samples
+            .get(start..)
+            .map(<[f32]>::to_vec)
+            .unwrap_or_default()
+    }
+
     /// Root-mean-square level of the trailing audio in the last `window`.
     /// Returns `0.0` when no samples have arrived.
     #[must_use]

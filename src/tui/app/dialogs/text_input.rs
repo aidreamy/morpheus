@@ -21,8 +21,9 @@ fn text_input_parts(dialog: &mut DialogType) -> Option<(&mut String, &mut usize)
         | DialogType::EditorInput { input, cursor_pos }
         | DialogType::GitHubRepositoryInput { input, cursor_pos }
         | DialogType::SkillsInput { input, cursor_pos }
-        | DialogType::VoiceSpeedInput { input, cursor_pos }
-        | DialogType::SttInput { input, cursor_pos, .. }
+        | DialogType::SpeechInput {
+            input, cursor_pos, ..
+        }
         | DialogType::AllowlistInput {
             input, cursor_pos, ..
         }
@@ -48,8 +49,7 @@ impl App {
                         | DialogType::EditorInput { .. }
                         | DialogType::GitHubRepositoryInput { .. }
                         | DialogType::SkillsInput { .. }
-                        | DialogType::VoiceSpeedInput { .. }
-                        | DialogType::SttInput { .. }
+                        | DialogType::SpeechInput { .. }
                         | DialogType::AllowlistInput { .. }
                         | DialogType::CheckupMinConfidenceInput { .. }
                         | DialogType::RenameSession { .. },
@@ -1197,20 +1197,12 @@ impl App {
         });
     }
 
-    /// Open the speech-pace input box (Settings → Voice), prefilled with the
-    /// configured value (blank = 1.0).
-    pub(in crate::app) fn open_voice_speed_input(&mut self) {
-        let input = format!("{}", self.setup.voice.speed());
-        self.dialog.show(DialogType::VoiceSpeedInput {
-            cursor_pos: input.len(),
-            input,
-        });
-    }
-
-    #[cfg(feature = "listen")]
-    pub(in crate::app) fn open_stt_input(&mut self, setting: morpheus::setup::stt::SttSetting) {
-        let input = setting.input(&self.setup.stt);
-        self.dialog.show(DialogType::SttInput {
+    pub(in crate::app) fn open_speech_input(
+        &mut self,
+        setting: morpheus::setup::speech::SpeechSetting,
+    ) {
+        let input = setting.input(&self.setup);
+        self.dialog.show(DialogType::SpeechInput {
             setting,
             cursor_pos: input.len(),
             input,
@@ -1422,10 +1414,9 @@ impl App {
                     }
                 }
             }
-            #[cfg(feature = "listen")]
-            DialogType::SttInput { setting, input, .. } => {
+            DialogType::SpeechInput { setting, input, .. } => {
                 let mut next = self.setup.clone();
-                let result = setting.apply(&mut next.stt, input).and_then(|()| {
+                let result = setting.apply(&mut next, input).and_then(|()| {
                     if next.save() {
                         Ok(())
                     } else {
@@ -1434,17 +1425,23 @@ impl App {
                 });
                 match result {
                     Ok(()) => {
-                        let changed = self.setup.stt != next.stt;
+                        let changed = setting.input(&self.setup) != setting.input(&next);
                         self.setup = next;
                         if changed {
-                            morpheus::daemon::stt::SttClient::settings_changed();
+                            if setting.is_tts() {
+                                #[cfg(feature = "speak")]
+                                morpheus::daemon::tts::TtsClient::settings_changed();
+                            } else {
+                                #[cfg(feature = "listen")]
+                                morpheus::daemon::stt::SttClient::settings_changed();
+                            }
                         }
                         true
                     }
                     Err(message) => {
                         use crate::ui::toast::{ToastOptions, ToastVariant};
                         self.toast_state.show(ToastOptions {
-                            title: Some("Dictation setting not saved".into()),
+                            title: Some("Speech setting not saved".into()),
                             message,
                             variant: ToastVariant::Error,
                             duration_ms: 6000,
@@ -1453,47 +1450,12 @@ impl App {
                     }
                 }
             }
-            DialogType::VoiceSpeedInput { input, .. } => {
-                // The dialog borrow ends before the save (which borrows the
-                // whole App to persist and drain the daemon).
-                let input = input.clone();
-                self.save_voice_speed(&input)
-            }
             DialogType::HookInput { .. } => self.save_hook_input_dialog(),
             DialogType::McpForm { .. } => self.save_mcp_form_dialog(),
             DialogType::AcpForm { .. } => self.save_acp_form_dialog(),
             DialogType::ProviderForm { .. } => self.save_provider_form_dialog(),
             _ => false,
         }
-    }
-
-    /// Save Settings → Voice's speech pace. Blank restores `1.0`; numeric
-    /// garbage keeps the box open with an error toast. The daemon reads
-    /// `setup.json` only at startup, so every save drains it and lets the
-    /// next synthesis activate a fresh one with the new pace.
-    fn save_voice_speed(&mut self, input: &str) -> bool {
-        let trimmed = input.trim();
-        let speed = if trimmed.is_empty() {
-            1.0
-        } else {
-            match trimmed.parse::<f32>() {
-                Ok(speed) if speed > 0.0 && speed.is_finite() => speed,
-                _ => {
-                    use crate::ui::toast::{ToastOptions, ToastVariant};
-                    self.toast_state.show(ToastOptions {
-                        title: Some("Voice not saved".into()),
-                        message: "Pace must be a number greater than zero (1.0 is natural).".into(),
-                        variant: ToastVariant::Error,
-                        duration_ms: 6000,
-                    });
-                    return false;
-                }
-            }
-        };
-        self.setup.voice.speed = speed;
-        self.setup.save();
-        self.restart_tts_daemon();
-        true
     }
 }
 

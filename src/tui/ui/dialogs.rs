@@ -614,7 +614,7 @@ pub enum DialogType {
         search: bool,
         filter: FilterState,
     },
-    /// Searchable voice picker (Settings → Voice): one row per speaker of the
+    /// Searchable voice picker (Settings → TTS): one row per speaker of the
     /// configured Kokoro bundle and of every other complete bundle installed
     /// beside it, grouped by language and model. Uses the SAME shared list
     /// component as `/models` - search by voice name, id, language or model,
@@ -711,14 +711,8 @@ pub enum DialogType {
         input: String,
         cursor_pos: usize,
     },
-    /// Speech pace entry (Settings → Voice). Blank restores `1.0`.
-    VoiceSpeedInput {
-        input: String,
-        cursor_pos: usize,
-    },
-    #[cfg_attr(not(feature = "listen"), allow(dead_code))]
-    SttInput {
-        setting: morpheus::setup::stt::SttSetting,
+    SpeechInput {
+        setting: morpheus::setup::speech::SpeechSetting,
         input: String,
         cursor_pos: usize,
     },
@@ -1031,17 +1025,12 @@ impl std::fmt::Debug for DialogType {
                 .field("input", input)
                 .field("cursor_pos", cursor_pos)
                 .finish(),
-            Self::VoiceSpeedInput { input, cursor_pos } => f
-                .debug_struct("VoiceSpeedInput")
-                .field("input", input)
-                .field("cursor_pos", cursor_pos)
-                .finish(),
-            Self::SttInput {
+            Self::SpeechInput {
                 setting,
                 cursor_pos,
                 ..
             } => f
-                .debug_struct("SttInput")
+                .debug_struct("SpeechInput")
                 .field("setting", setting)
                 .field("cursor_pos", cursor_pos)
                 .finish(),
@@ -1877,8 +1866,7 @@ impl DialogState {
             | DialogType::EditorInput { input, .. }
             | DialogType::GitHubRepositoryInput { input, .. }
             | DialogType::SkillsInput { input, .. }
-            | DialogType::VoiceSpeedInput { input, .. }
-            | DialogType::SttInput { input, .. }
+            | DialogType::SpeechInput { input, .. }
             | DialogType::AllowlistInput { input, .. }
             | DialogType::CheckupMinConfidenceInput { input, .. } => {
                 // Click outside the dialog box → dismiss. The box grows with
@@ -2721,7 +2709,7 @@ impl DialogState {
                     *cursor_pos,
                 );
             }
-            DialogType::SttInput {
+            DialogType::SpeechInput {
                 setting,
                 input,
                 cursor_pos,
@@ -2734,20 +2722,6 @@ impl DialogState {
                     &instance.cursor,
                     setting.label(),
                     setting.hint(),
-                    false,
-                    input,
-                    *cursor_pos,
-                );
-            }
-            DialogType::VoiceSpeedInput { input, cursor_pos } => {
-                render_text_input_dialog(
-                    buf,
-                    area,
-                    theme,
-                    now,
-                    &instance.cursor,
-                    "Speech pace",
-                    "pace factor, 1.0 is natural - empty: 1.0",
                     false,
                     input,
                     *cursor_pos,

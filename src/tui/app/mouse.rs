@@ -2311,12 +2311,17 @@ impl App {
                     Some(crate::routes::settings::SettingsAction::ToggleSaved) => {
                         self.setup.save();
                     }
+                    #[cfg(feature = "listen")]
+                    Some(crate::routes::settings::SettingsAction::SttConfigChanged) => {
+                        if self.setup.save() {
+                            morpheus::daemon::stt::SttClient::settings_changed();
+                        }
+                    }
                     Some(crate::routes::settings::SettingsAction::VoiceAutoToggled) => {
                         // The switch has an in-memory mirror: without this
                         // the turn-end hook keeps the old mode until a
                         // restart.
-                        self.speech
-                            .set_auto_generate(self.setup.voice.auto_generate);
+                        self.speech.set_auto_generate(self.setup.tts.auto_generate);
                         self.setup.save();
                     }
                     Some(crate::routes::settings::SettingsAction::LspToggled) => {
@@ -2363,12 +2368,8 @@ impl App {
                     }
                     #[cfg(not(feature = "speak"))]
                     Some(crate::routes::settings::SettingsAction::OpenVoicePicker) => {}
-                    Some(crate::routes::settings::SettingsAction::OpenVoiceSpeed) => {
-                        self.open_voice_speed_input();
-                    }
-                    #[cfg(feature = "listen")]
-                    Some(crate::routes::settings::SettingsAction::OpenSttInput(setting)) => {
-                        self.open_stt_input(setting);
+                    Some(crate::routes::settings::SettingsAction::OpenSpeechInput(setting)) => {
+                        self.open_speech_input(setting);
                     }
                     Some(crate::routes::settings::SettingsAction::OpenAllowlistInput { list }) => {
                         self.open_allowlist_input(list);

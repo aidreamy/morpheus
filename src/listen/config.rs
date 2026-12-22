@@ -6,10 +6,10 @@
 
 use std::path::PathBuf;
 
-use crate::setup::stt::{SttConfig, configured_path};
+use crate::setup::stt::SttConfig;
 
 use super::backend::{Backend, WhisperConfig};
-use super::speech::default_vad_model;
+use super::speech::vad_model_override;
 
 /// One speech-to-text engine configuration.
 ///
@@ -25,6 +25,9 @@ pub struct ListenConfig {
     pub num_threads: i32,
     /// Explicit Silero VAD model, or automatic discovery when unset.
     pub vad_model: Option<PathBuf>,
+    /// Filter background noise before recognition. When false, raw audio is
+    /// sent to the STT model without the energy/VAD gate.
+    pub noise_filter: bool,
 }
 
 impl Default for ListenConfig {
@@ -38,7 +41,8 @@ impl From<&SttConfig> for ListenConfig {
         Self {
             backend: Backend::Whisper(WhisperConfig::from(stt)),
             num_threads: stt.num_threads.max(1),
-            vad_model: configured_path(&stt.vad_model).or_else(default_vad_model),
+            vad_model: vad_model_override(stt),
+            noise_filter: stt.noise_filter,
         }
     }
 }
@@ -52,7 +56,7 @@ pub enum ListenError {
     #[error(
         "model directory `{path}` does not exist. Download a {backend} bundle from \
          https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models and extract \
-         it there, or set `stt.model_dir` in Settings → Dictation (environment fallback: `{env}`)"
+         it there, or set `stt.model_dir` in Settings → STT (environment fallback: `{env}`)"
     )]
     ModelDir {
         backend: &'static str,
@@ -91,6 +95,7 @@ mod tests {
     fn listen_uses_persisted_preferences() {
         let stt = SttConfig {
             correct_transcript: false,
+            noise_filter: false,
             model_dir: "/models/whisper-medium".into(),
             language: "auto".into(),
             precision: Some(SttPrecision::Fp32),
@@ -105,6 +110,7 @@ mod tests {
         assert_eq!(whisper.precision, SttPrecision::Fp32);
         assert_eq!(config.vad_model, Some(PathBuf::from(&stt.vad_model)));
         assert_eq!(config.num_threads, 3);
+        assert!(!config.noise_filter);
 
         let stt = SttConfig {
             language: "pt".into(),

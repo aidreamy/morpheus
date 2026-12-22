@@ -2,6 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::speech;
+
+/// Settings copy shared by the graphical and terminal routes.
+#[cfg(feature = "listen")]
+pub const NOISE_FILTER_HINT: &str =
+    "Use Silero VAD when available to detect speech. Turn off to send raw audio to the recognizer.";
+
 /// Whisper checkpoint precision. Each choice falls back to the other
 /// precision when a bundle only provides one version of a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +33,8 @@ impl SttPrecision {
 pub struct SttConfig {
     /// Use the prompt corrector for finalized dictation.
     pub correct_transcript: bool,
+    /// Gate recognition input with energy and, when available, Silero VAD.
+    pub noise_filter: bool,
     pub model_dir: String,
     pub language: String,
     pub precision: Option<SttPrecision>,
@@ -38,11 +47,12 @@ impl Default for SttConfig {
     fn default() -> Self {
         Self {
             correct_transcript: false,
+            noise_filter: true,
             model_dir: String::new(),
             language: String::new(),
             precision: None,
             vad_model: String::new(),
-            num_threads: 2,
+            num_threads: speech::DEFAULT_INFERENCE_THREADS,
             idle_timeout_secs: None,
         }
     }
@@ -52,6 +62,9 @@ impl SttConfig {
     pub(super) fn merge_changes(&self, baseline: &Self, disk: &mut Self) {
         if self.correct_transcript != baseline.correct_transcript {
             disk.correct_transcript = self.correct_transcript;
+        }
+        if self.noise_filter != baseline.noise_filter {
+            disk.noise_filter = self.noise_filter;
         }
         if self.model_dir != baseline.model_dir {
             disk.model_dir.clone_from(&self.model_dir);
@@ -102,8 +115,8 @@ impl SttSetting {
             Self::Language => "Spoken language",
             Self::Precision => "Checkpoint precision",
             Self::VadModel => "Silero VAD model file",
-            Self::NumThreads => "Inference threads",
-            Self::IdleTimeout => "Daemon idle timeout",
+            Self::NumThreads => speech::THREADS_LABEL,
+            Self::IdleTimeout => speech::IDLE_LABEL,
         }
     }
 
@@ -113,8 +126,8 @@ impl SttSetting {
             Self::Language => "Whisper code (pt, en, es) or auto. Blank uses the default.",
             Self::Precision => "int8 uses less RAM. fp32 prefers full precision.",
             Self::VadModel => "Silero ONNX file. Blank uses the default.",
-            Self::NumThreads => "Positive whole number. Blank restores the default.",
-            Self::IdleTimeout => "Seconds before unloading the daemon. Blank uses the default.",
+            Self::NumThreads => speech::THREADS_HINT,
+            Self::IdleTimeout => speech::IDLE_HINT,
         }
     }
 
@@ -133,12 +146,12 @@ impl SttSetting {
     }
 
     pub fn summary(self, stt: &SttConfig) -> String {
+        if self == Self::IdleTimeout {
+            return speech::idle_timeout_summary(stt.idle_timeout_secs);
+        }
         let input = self.input(stt);
         if input.trim().is_empty() {
             return "Default".into();
-        }
-        if self == Self::IdleTimeout {
-            return format!("{input} s");
         }
         input
     }
@@ -165,28 +178,8 @@ impl SttSetting {
                 };
             }
             Self::VadModel => stt.vad_model = input.into(),
-            Self::NumThreads => {
-                stt.num_threads = if input.is_empty() {
-                    SttConfig::default().num_threads
-                } else {
-                    input
-                        .parse::<i32>()
-                        .ok()
-                        .filter(|threads| *threads > 0)
-                        .ok_or("Enter a positive whole number of threads.")?
-                };
-            }
-            Self::IdleTimeout => {
-                stt.idle_timeout_secs = if input.is_empty() {
-                    None
-                } else {
-                    Some(
-                        input
-                            .parse()
-                            .map_err(|_| "Enter a non-negative whole number of seconds.")?,
-                    )
-                };
-            }
+            Self::NumThreads => stt.num_threads = speech::parse_threads(input)?,
+            Self::IdleTimeout => stt.idle_timeout_secs = speech::parse_idle_timeout(input)?,
         }
         Ok(())
     }
@@ -257,8 +250,10 @@ mod tests {
         let mut disk = baseline.clone();
         local.stt.language = "pt".into();
         disk.stt.precision = Some(SttPrecision::Fp32);
+        disk.stt.noise_filter = false;
         let merged = local.merged_over(&baseline, disk);
         assert_eq!(merged.stt.language, "pt");
         assert_eq!(merged.stt.precision, Some(SttPrecision::Fp32));
+        assert!(!merged.stt.noise_filter);
     }
 }

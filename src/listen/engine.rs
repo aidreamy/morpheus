@@ -24,7 +24,7 @@ use super::speech::SpeechGate;
 /// loaded engine.
 pub struct Listen {
     engine: Box<dyn BackendEngine>,
-    gate: SpeechGate,
+    gate: Option<SpeechGate>,
     config: ListenConfig,
 }
 
@@ -36,7 +36,9 @@ impl Listen {
     /// generic failure.
     pub fn load(config: ListenConfig) -> Result<Self, ListenError> {
         let engine = config.backend.load(&config)?;
-        let gate = SpeechGate::load(config.vad_model.as_deref());
+        let gate = config
+            .noise_filter
+            .then(|| SpeechGate::load(config.vad_model.as_deref()));
         Ok(Self {
             engine,
             gate,
@@ -63,7 +65,10 @@ impl Listen {
         if sample_rate == 0 || sample_rate > i32::MAX as u32 {
             return Err(ListenError::BadSampleRate);
         }
-        let Some((speech, rate)) = self.gate.filter(samples, sample_rate) else {
+        let Some(gate) = &self.gate else {
+            return self.engine.transcribe(samples, sample_rate);
+        };
+        let Some((speech, rate)) = gate.filter(samples, sample_rate) else {
             return Ok(Transcript::empty());
         };
         self.engine.transcribe(&speech, rate)

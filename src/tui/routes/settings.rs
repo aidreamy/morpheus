@@ -30,6 +30,7 @@ use crate::util::draw::{
 use crate::util::list_selection::ListSelection;
 use morpheus::setup::{HookEntry, Setup, WhatsAppEntry};
 
+use morpheus::setup::speech::SpeechSetting;
 #[cfg(feature = "listen")]
 use morpheus::setup::stt::SttSetting;
 
@@ -98,11 +99,13 @@ enum SwitchAction {
     /// Flip `setup.whatsapp.humanize`, the simulated-typing default for
     /// chats that have not chosen with `/human`.
     WhatsAppHumanize,
-    /// Flip `setup.voice.auto_generate` (automatic generation at the end of
+    /// Flip `setup.tts.auto_generate` (automatic generation at the end of
     /// a turn); the caller also syncs the app's `SpeechState`.
     VoiceAuto,
     #[cfg(feature = "listen")]
     CorrectDictation,
+    #[cfg(feature = "listen")]
+    NoiseFilter,
     /// Flip `setup.native_transport.opencode` between native (empty) and
     /// forced ACP (`"acp"`). Effective on the next launch.
     OpenCodeNativeTransport,
@@ -127,13 +130,11 @@ enum ChoiceInput {
     /// `setup.whatsapp.groups`).
     Allowlist(Allowlist),
     /// Searchable voice picker: language + model + speaker in one list
-    /// (`setup.voice.speaker` and `setup.voice.language` are applied
+    /// (`setup.tts.speaker` and `setup.tts.language` are applied
     /// together).
     VoicePicker,
-    /// Speech pace (`setup.voice.speed`), a scalar of its own.
-    VoiceSpeed,
-    #[cfg(feature = "listen")]
-    Stt(SttSetting),
+    /// Editable speech engine setting.
+    Speech(SpeechSetting),
     /// Decision checkpoint picker for the termination checkup.
     #[cfg(feature = "onnx")]
     CheckupModel,
@@ -202,43 +203,46 @@ const AUTOMATION: SettingsSection = SettingsSection {
     ],
 };
 
-// Voice output (`setup.json` → `voice`). Gated like the ONNX checkup items:
+// Text-to-speech (`setup.json` → `tts`). Gated like the ONNX checkup items:
 // without the `speak` feature there is no engine behind these values, so the
 // rows do not exist in that build.
 #[cfg(feature = "speak")]
-const VOICE: SettingsSection = SettingsSection {
-    title: "Voice",
+const TTS: SettingsSection = SettingsSection {
+    title: "TTS",
     items: &[
         SettingsItem {
-            id: "voice_auto_generate",
+            id: "tts_auto_generate",
             label: "Auto-generate",
             description: "Generate audio for every final answer automatically (off: only on demand)",
             kind: SettingKind::Switch(SwitchAction::VoiceAuto),
         },
         SettingsItem {
-            id: "voice_picker",
+            id: "tts_speaker",
             label: "Speaker",
             description: "Search by language, model or voice name; selects the speaker too",
             kind: SettingKind::Choice(ChoiceInput::VoicePicker),
         },
-        SettingsItem {
-            id: "voice_speed",
-            label: "Speech pace",
-            description: "Pace factor, 1.0 is natural",
-            kind: SettingKind::Choice(ChoiceInput::VoiceSpeed),
-        },
+        speech_item(SpeechSetting::TtsPace),
+        speech_item(SpeechSetting::TtsThreads),
+        speech_item(SpeechSetting::TtsIdleTimeout),
     ],
 };
 
 #[cfg(feature = "listen")]
-const DICTATION: SettingsSection = SettingsSection {
-    title: "Dictation",
+const STT: SettingsSection = SettingsSection {
+    title: "STT",
     items: &[
         SettingsItem {
             id: "stt_correct_transcript",
             label: "Correct dictation",
             description: "Use the prompt corrector for recognized speech. Keep the original on failure.",
             kind: SettingKind::Switch(SwitchAction::CorrectDictation),
+        },
+        SettingsItem {
+            id: "stt_noise_filter",
+            label: "Noise filter",
+            description: morpheus::setup::stt::NOISE_FILTER_HINT,
+            kind: SettingKind::Switch(SwitchAction::NoiseFilter),
         },
         stt_item(SttSetting::ModelDir),
         stt_item(SttSetting::Language),
@@ -251,11 +255,16 @@ const DICTATION: SettingsSection = SettingsSection {
 
 #[cfg(feature = "listen")]
 const fn stt_item(setting: SttSetting) -> SettingsItem {
+    speech_item(SpeechSetting::Stt(setting))
+}
+
+#[cfg(any(feature = "speak", feature = "listen"))]
+const fn speech_item(setting: SpeechSetting) -> SettingsItem {
     SettingsItem {
         id: setting.key(),
         label: setting.label(),
         description: setting.hint(),
-        kind: SettingKind::Choice(ChoiceInput::Stt(setting)),
+        kind: SettingKind::Choice(ChoiceInput::Speech(setting)),
     }
 }
 
@@ -440,9 +449,9 @@ fn sections() -> &'static [SettingsSection] {
     &[
         AUTOMATION,
         #[cfg(feature = "speak")]
-        VOICE,
+        TTS,
         #[cfg(feature = "listen")]
-        DICTATION,
+        STT,
         MODELS_AND_CACHING,
         ENVIRONMENT,
         INTEGRATIONS,
@@ -472,12 +481,8 @@ fn item_at(index: usize) -> &'static SettingsItem {
 /// (Brazil) · Kokoro v1.0`); the raw id when the bundle is not one of the
 /// published catalogs.
 #[cfg(feature = "speak")]
-fn voice_summary(voice: &morpheus::setup::VoiceConfig) -> String {
-    let dir = if voice.model_dir.trim().is_empty() {
-        morpheus::speak::default_model_dir()
-    } else {
-        std::path::PathBuf::from(voice.model_dir.trim())
-    };
+fn voice_summary(voice: &morpheus::setup::TtsConfig) -> String {
+    let dir = morpheus::setup::voice::model_dir_path(&voice.model_dir);
     morpheus::speak::voice_entry(&dir, voice.speaker)
         .map(|entry| {
             format!(
@@ -491,9 +496,8 @@ fn voice_summary(voice: &morpheus::setup::VoiceConfig) -> String {
 /// The current value of a CHOICE setting (rendered in place of the ✔/✗
 /// switch symbol), or `None` for plain switches.
 fn choice_value(item: &SettingsItem, setup: &Setup) -> Option<String> {
-    #[cfg(feature = "listen")]
-    if let SettingKind::Choice(ChoiceInput::Stt(setting)) = item.kind {
-        return Some(truncate(&setting.summary(&setup.stt), COMMAND_PREVIEW_LEN));
+    if let SettingKind::Choice(ChoiceInput::Speech(setting)) = item.kind {
+        return Some(truncate(&setting.summary(setup), COMMAND_PREVIEW_LEN));
     }
     cache_choice_value(item.id, setup)
 }
@@ -561,8 +565,7 @@ fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
             setup.decision.termination.min_confidence * 100.0
         )),
         #[cfg(feature = "speak")]
-        "voice_picker" => Some(voice_summary(&setup.voice)),
-        "voice_speed" => Some(format!("{:.2}×", setup.voice.speed())),
+        "tts_speaker" => Some(voice_summary(&setup.tts)),
         _ => None,
     }
 }
@@ -584,9 +587,11 @@ fn is_enabled(item: &SettingsItem, setup: &Setup) -> bool {
         SettingKind::Switch(SwitchAction::EffectiveContext) => setup.effective_context,
         SettingKind::Switch(SwitchAction::WhatsAppSelfChat) => setup.whatsapp.self_chat,
         SettingKind::Switch(SwitchAction::WhatsAppHumanize) => setup.whatsapp.humanize,
-        SettingKind::Switch(SwitchAction::VoiceAuto) => setup.voice.auto_generate,
+        SettingKind::Switch(SwitchAction::VoiceAuto) => setup.tts.auto_generate,
         #[cfg(feature = "listen")]
         SettingKind::Switch(SwitchAction::CorrectDictation) => setup.stt.correct_transcript,
+        #[cfg(feature = "listen")]
+        SettingKind::Switch(SwitchAction::NoiseFilter) => setup.stt.noise_filter,
         SettingKind::Switch(SwitchAction::OpenCodeNativeTransport) => {
             !setup.native_transport.overrides().opencode_acp
         }
@@ -1031,12 +1036,12 @@ pub enum SettingsAction {
     /// sync the app's `SpeechState` (the other persisted switches have no
     /// in-memory mirror).
     VoiceAutoToggled,
-    /// Open the searchable voice picker (Settings → Voice).
-    OpenVoicePicker,
-    /// Open the speech-pace input box (Settings → Voice).
-    OpenVoiceSpeed,
+    /// Persist the STT change, then ask the daemon to reload on next activation.
     #[cfg(feature = "listen")]
-    OpenSttInput(SttSetting),
+    SttConfigChanged,
+    /// Open the searchable voice picker (Settings → TTS).
+    OpenVoicePicker,
+    OpenSpeechInput(SpeechSetting),
     /// Open the registration box: blank when `index` is `None`.
     OpenHookForm {
         event: &'static str,
@@ -1340,12 +1345,8 @@ impl SettingsView {
                     SettingKind::Choice(ChoiceInput::VoicePicker) => {
                         return Some(SettingsAction::OpenVoicePicker);
                     }
-                    SettingKind::Choice(ChoiceInput::VoiceSpeed) => {
-                        return Some(SettingsAction::OpenVoiceSpeed);
-                    }
-                    #[cfg(feature = "listen")]
-                    SettingKind::Choice(ChoiceInput::Stt(setting)) => {
-                        return Some(SettingsAction::OpenSttInput(*setting));
+                    SettingKind::Choice(ChoiceInput::Speech(setting)) => {
+                        return Some(SettingsAction::OpenSpeechInput(*setting));
                     }
                     #[cfg(feature = "onnx")]
                     SettingKind::Choice(ChoiceInput::CheckupModel) => {
@@ -1393,8 +1394,13 @@ impl SettingsView {
                         setup.stt.correct_transcript = !setup.stt.correct_transcript;
                         return Some(SettingsAction::ToggleSaved);
                     }
+                    #[cfg(feature = "listen")]
+                    SettingKind::Switch(SwitchAction::NoiseFilter) => {
+                        setup.stt.noise_filter = !setup.stt.noise_filter;
+                        return Some(SettingsAction::SttConfigChanged);
+                    }
                     SettingKind::Switch(SwitchAction::VoiceAuto) => {
-                        setup.voice.auto_generate = !setup.voice.auto_generate;
+                        setup.tts.toggle_auto_generate();
                         self.selection.clamp(selectable_rows(setup).len());
                         return Some(SettingsAction::VoiceAutoToggled);
                     }
@@ -2476,7 +2482,7 @@ mod tests {
                 rows.insert(after_post, cat("checkup_model"));
                 rows.insert(after_post, cat("checkup_termination"));
             }
-            // The Voice box sits between Automation and Models & caching;
+            // The TTS box sits between Automation and Models & caching;
             // without the `speak` feature it does not exist. Insert its
             // rows right before the first Models item so the expected list
             // stays independent of the onnx/hook combinations above.
@@ -2487,12 +2493,9 @@ mod tests {
                     .position(|r| {
                         matches!(r, SettingsRow::Category(x) if *x == catalog_index("anthropic_cache_ttl"))
                     })
-                    .expect("models section follows voice");
-                for (offset, id) in ["voice_auto_generate", "voice_picker", "voice_speed"]
-                    .iter()
-                    .enumerate()
-                {
-                    rows.insert(at + offset, cat(id));
+                    .expect("models section follows TTS");
+                for (offset, item) in TTS.items.iter().enumerate() {
+                    rows.insert(at + offset, cat(item.id));
                 }
             }
             #[cfg(feature = "listen")]
@@ -2502,8 +2505,8 @@ mod tests {
                     .position(|r| {
                         matches!(r, SettingsRow::Category(x) if *x == catalog_index("anthropic_cache_ttl"))
                     })
-                    .expect("models section follows dictation");
-                for (offset, item) in DICTATION.items.iter().enumerate() {
+                    .expect("models section follows STT");
+                for (offset, item) in STT.items.iter().enumerate() {
                     rows.insert(at + offset, cat(item.id));
                 }
             }
@@ -2533,6 +2536,8 @@ mod tests {
                 cat("github_account"),
                 cat("github_approval"),
                 cat("issues_destination"),
+                cat("issues_harness"),
+                cat("issues_mode"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
                 cat("acp_agents"),
@@ -2587,6 +2592,8 @@ mod tests {
                 cat("github_account"),
                 cat("github_approval"),
                 cat("issues_destination"),
+                cat("issues_harness"),
+                cat("issues_mode"),
                 cat("mcp"),
                 SettingsRow::AddMcpServer,
                 cat("acp_agents"),
@@ -3675,25 +3682,26 @@ mod tests {
     fn dictation_rows_open_their_matching_setting() {
         let mut setup = Setup::default();
         let mut view = SettingsView::new();
-        for item in DICTATION.items {
+        for item in STT.items {
             let expected = match item.kind {
-                SettingKind::Choice(ChoiceInput::Stt(setting)) => SettingsAction::OpenSttInput(setting),
+                SettingKind::Choice(ChoiceInput::Speech(setting)) => {
+                    SettingsAction::OpenSpeechInput(setting)
+                }
                 SettingKind::Switch(SwitchAction::CorrectDictation) => SettingsAction::ToggleSaved,
+                SettingKind::Switch(SwitchAction::NoiseFilter) => SettingsAction::SttConfigChanged,
                 _ => panic!("expected dictation setting"),
             };
             view.selection.selected_index = selectable_rows(&setup)
                 .iter()
                 .position(|r| matches!(r, SettingsRow::Category(x) if *x == catalog_index(item.id)))
                 .unwrap();
-            assert_eq!(
-                view.activate_selected(&mut setup),
-                Some(expected)
-            );
+            assert_eq!(view.activate_selected(&mut setup), Some(expected));
         }
         assert!(setup.stt.correct_transcript);
+        assert!(!setup.stt.noise_filter);
     }
 
-    /// Settings → Voice: the switch flips only `auto_generate` (on-demand
+    /// Settings → TTS: the switch flips only `auto_generate` (on-demand
     /// speech stays available) and reports the dedicated action so the app
     /// can sync its in-memory `SpeechState`. The voice rows are a single
     /// searchable picker (language + model + speaker) plus the pace, and the
@@ -3702,16 +3710,16 @@ mod tests {
     #[test]
     fn voice_section_toggles_auto_and_opens_picker_and_pace() {
         let mut setup = Setup::default();
-        setup.voice.model_dir = "/models/kokoro-multi-lang-v1_0".into();
-        setup.voice.speaker = 42;
-        setup.voice.language = "pt-br".into();
-        assert!(setup.voice.auto_generate);
+        setup.tts.model_dir = "/models/kokoro-multi-lang-v1_0".into();
+        setup.tts.speaker = 42;
+        setup.tts.language = "pt-br".into();
+        assert!(setup.tts.auto_generate);
         assert_eq!(
-            cache_choice_value("voice_picker", &setup).as_deref(),
+            cache_choice_value("tts_speaker", &setup).as_deref(),
             Some("pf_dora · Portuguese (Brazil) · Kokoro v1.0")
         );
         assert_eq!(
-            cache_choice_value("voice_speed", &setup).as_deref(),
+            choice_value(item_at(catalog_index("tts_speed")), &setup).as_deref(),
             Some("1.00×")
         );
         // The old per-field rows are gone: speaker/language/model dir are
@@ -3724,20 +3732,31 @@ mod tests {
         view.selection.selected_index = selectable_rows(&setup)
             .iter()
             .position(
-                |r| matches!(r, SettingsRow::Category(x) if *x == catalog_index("voice_auto_generate")),
+                |r| matches!(r, SettingsRow::Category(x) if *x == catalog_index("tts_auto_generate")),
             )
             .unwrap();
         assert_eq!(
             view.activate_selected(&mut setup),
             Some(SettingsAction::VoiceAutoToggled)
         );
-        assert!(!setup.voice.auto_generate);
+        assert!(!setup.tts.auto_generate);
         // The activation only flips the persisted flag; persistence and the
         // SpeechState mirror are the caller's job.
 
         for (id, action) in [
-            ("voice_picker", SettingsAction::OpenVoicePicker),
-            ("voice_speed", SettingsAction::OpenVoiceSpeed),
+            ("tts_speaker", SettingsAction::OpenVoicePicker),
+            (
+                "tts_speed",
+                SettingsAction::OpenSpeechInput(SpeechSetting::TtsPace),
+            ),
+            (
+                "tts_num_threads",
+                SettingsAction::OpenSpeechInput(SpeechSetting::TtsThreads),
+            ),
+            (
+                "tts_idle_timeout_secs",
+                SettingsAction::OpenSpeechInput(SpeechSetting::TtsIdleTimeout),
+            ),
         ] {
             view.selection.selected_index = selectable_rows(&setup)
                 .iter()
@@ -3746,18 +3765,18 @@ mod tests {
             assert_eq!(view.activate_selected(&mut setup), Some(action));
         }
 
-        setup.voice.speed = 1.25;
+        setup.tts.speed = 1.25;
         assert_eq!(
-            cache_choice_value("voice_speed", &setup).as_deref(),
+            choice_value(item_at(catalog_index("tts_speed")), &setup).as_deref(),
             Some("1.25×")
         );
 
         // A bundle outside the published catalogs still names the id rather
         // than pretending a voice it cannot resolve.
-        setup.voice.model_dir = "/models/renamed-bundle".into();
-        setup.voice.speaker = 7;
+        setup.tts.model_dir = "/models/renamed-bundle".into();
+        setup.tts.speaker = 7;
         assert_eq!(
-            cache_choice_value("voice_picker", &setup).as_deref(),
+            cache_choice_value("tts_speaker", &setup).as_deref(),
             Some("speaker 7")
         );
     }

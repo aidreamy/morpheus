@@ -16,7 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::prompt_correction::Corrector;
 
-use super::{Recorder, Recording, speech::MIN_RMS};
+use super::{
+    Recorder, Recording,
+    speech::{MIN_RMS, SpeechActivity, vad_model_override},
+};
 
 /// Number of low-band levels reported with each tick.
 pub const LEVEL_BARS: usize = 8;
@@ -153,8 +156,7 @@ impl Drop for VoiceSession {
     }
 }
 
-/// Energy-based endpoint detector: tracks the peak of an utterance and signals
-/// when a long enough quiet period ends it.
+/// Tracks speech and silence to detect the end of an utterance.
 struct EndpointDetector {
     active_for: Duration,
     peak: f32,
@@ -173,18 +175,30 @@ impl EndpointDetector {
     /// Feed the current level and elapsed time; returns `true` when the
     /// utterance ends.
     fn observe(&mut self, rms: f32, elapsed: Duration) -> bool {
-        if self.active_for.is_zero() {
+        let threshold = if self.active_for.is_zero() {
             if rms >= MIN_RMS {
-                self.active_for = elapsed;
                 self.peak = rms;
+            }
+            MIN_RMS
+        } else {
+            self.peak = self.peak.max(rms);
+            (self.peak * QUIET_RATIO).max(MIN_RMS)
+        };
+        self.observe_speech(rms >= threshold, elapsed)
+    }
+
+    /// Feed a frame-level speech decision from Silero VAD; returns `true`
+    /// when the utterance ends after enough non-speech audio.
+    fn observe_speech(&mut self, speech: bool, elapsed: Duration) -> bool {
+        if self.active_for.is_zero() {
+            if speech {
+                self.active_for = elapsed;
                 self.quiet = Duration::ZERO;
             }
             return false;
         }
         self.active_for += elapsed;
-        self.peak = self.peak.max(rms);
-        let threshold = (self.peak * QUIET_RATIO).max(MIN_RMS);
-        if rms >= threshold {
+        if speech {
             self.quiet = Duration::ZERO;
             return false;
         }
@@ -192,9 +206,7 @@ impl EndpointDetector {
         if self.quiet < ENDPOINT_SILENCE {
             return false;
         }
-        self.active_for = Duration::ZERO;
-        self.peak = 0.0;
-        self.quiet = Duration::ZERO;
+        *self = Self::new();
         true
     }
 }
@@ -368,6 +380,13 @@ fn run_worker(
     let sample_rate = recorder.sample_rate();
     let min_new_samples =
         ((u64::from(sample_rate) * MIN_NEW_AUDIO.as_millis() as u64) / 1000).max(1) as usize;
+    let stt = crate::setup::Setup::load().stt;
+    let mut speech_activity = if stt.noise_filter {
+        SpeechActivity::load(vad_model_override(&stt).as_deref(), sample_rate)
+    } else {
+        None
+    };
+    let mut vad_cursor = 0usize;
 
     // Transcription runs on its own thread: a slow Whisper pass must never
     // stall the level loop, or the equalizer freezes between requests.
@@ -461,9 +480,19 @@ fn run_worker(
         let elapsed = now.duration_since(last_tick);
         last_tick = now;
         let _ = tx.send(VoiceEvent::Levels(recorder.bass_levels(LEVEL_BARS)));
-        let rms = recorder.recent_rms(ACTIVITY_WINDOW);
-        if detector.observe(rms, elapsed) {
+        let ended = if let Some(activity) = speech_activity.as_mut() {
+            let samples = recorder.samples_from(vad_cursor);
+            vad_cursor += samples.len();
+            detector.observe_speech(activity.observe(&samples), elapsed)
+        } else {
+            let rms = recorder.recent_rms(ACTIVITY_WINDOW);
+            detector.observe(rms, elapsed)
+        };
+        if ended {
             pending_endpoint = recorder.snapshot();
+            if let Some(activity) = speech_activity.as_mut() {
+                activity.reset();
+            }
         }
         if busy.load(Ordering::Relaxed) {
             continue;
@@ -746,6 +775,42 @@ mod tests {
         for _ in 0..ENDPOINT_SILENCE.as_millis() / tick.as_millis() {
             assert!(!detector.observe(0.008, tick));
         }
+    }
+
+    #[test]
+    fn speech_detector_ignores_non_speech_and_ends_after_silence() {
+        let mut detector = EndpointDetector::new();
+        let tick = Duration::from_millis(50);
+
+        for _ in 0..20 {
+            assert!(!detector.observe_speech(false, tick));
+        }
+        assert!(detector.active_for.is_zero());
+
+        assert!(!detector.observe_speech(true, tick));
+        let mut ended = false;
+        for _ in 0..ENDPOINT_SILENCE.as_millis() / tick.as_millis() {
+            if detector.observe_speech(false, tick) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        assert!(detector.active_for.is_zero());
+    }
+
+    #[test]
+    fn speech_detector_keeps_short_pauses_inside_an_utterance() {
+        let mut detector = EndpointDetector::new();
+        let tick = Duration::from_millis(50);
+
+        assert!(!detector.observe_speech(true, tick));
+        for _ in 0..3 {
+            assert!(!detector.observe_speech(false, tick));
+        }
+        assert!(!detector.quiet.is_zero());
+        assert!(!detector.observe_speech(true, tick));
+        assert!(detector.quiet.is_zero());
     }
 
     #[test]

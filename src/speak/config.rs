@@ -72,7 +72,7 @@ impl Default for SpeakConfig {
             backend: Backend::default(),
             voice: 0,
             speed: 1.0,
-            num_threads: 2,
+            num_threads: crate::setup::speech::DEFAULT_INFERENCE_THREADS,
             phonemizer: Phonemizer::Lexicon,
         }
     }

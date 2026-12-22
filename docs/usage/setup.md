@@ -52,8 +52,8 @@ sessions and caches; it does not change the location of `setup.json`.
 | `cache` | `/settings` → Models & caching | Prompt-cache retention |
 | `skills` | `/settings` → Environment | Skill discovery |
 | `model_decision` | `/settings` → Automation, ONNX builds only | Local termination decision model |
-| `voice` | `/settings` → Voice, `speak` builds only | Local text-to-speech speaker, language and pace |
-| `stt` | `/settings` → Dictation, `listen` builds only | Local speech-to-text configuration |
+| `tts` | `/settings` → TTS, `speak` builds only | Local text-to-speech speaker, language and pace |
+| `stt` | `/settings` → STT, `listen` builds only | Local speech-to-text configuration |
 | `lsp` | `/settings` → Environment | Language-server integration |
 | `mcp` | `/settings` → Integrations | External MCP servers |
 | `github` | `/settings` → Integrations | Repository, approval policy and contributor and app allowlist |
@@ -293,7 +293,7 @@ ONNX builds spawn the resident `morpheus-decisiond` daemon on demand. One
 daemon serves every Morpheus process on the machine and exits after an idle
 timeout (default 300 seconds; set `MORPHEUS_DECISIOND_IDLE_SECS`).
 
-## `voice` (speak builds only)
+## `tts` (speak builds only)
 
 Only binaries built with the `speak` feature use this section; the shipped
 `slim-speak` variant is the one that has it. The keys are kept in the file even
@@ -305,10 +305,11 @@ and language reference is in [`docs/voice/README.md`](../voice/README.md).
 
 ```json
 {
-  "voice": {
+  "tts": {
     "auto_generate": true,
     "speaker": 42,
     "speed": 1.0,
+    "num_threads": 2,
     "language": "pt-br",
     "model_dir": "/home/me/.cache/morpheus/models/kokoro-multi-lang-v1_0"
   }
@@ -322,6 +323,13 @@ and language reference is in [`docs/voice/README.md`](../voice/README.md).
 | `speed` | `1.0` | Pace: `1.0` natural, larger faster, smaller slower. Invalid values fall back to `1.0`. |
 | `language` | `""` | Voice language (`pt-br`, `es`, `ja`, …). Empty derives it from `speaker`; English and Chinese voices then use the bundle lexicon. A non-empty value wins, except when it is the voice's own language and the bundle has a lexicon for it (`en-us`, `en-gb`, `zh`): those always keep the lexicon. Non-lexicon languages are phonemized outside the engine: `ja` by the built-in Japanese frontend, the rest by espeak-ng. |
 | `model_dir` | `""` | Kokoro bundle. Empty uses `MORPHEUS_KOKORO_MODEL_DIR` or the cache default, and falls back to another installed bundle. `~` is not expanded. |
+| `num_threads` | `2` | ONNX Runtime inference threads for the Kokoro model. |
+| `idle_timeout_secs` | `null` | Seconds before the TTS daemon exits while idle. Empty uses `MORPHEUS_TTSD_IDLE_SECS` and then the 300-second default. |
+
+Open **TTS** in Settings on the TUI or GUI to set **Inference threads** and
+**Daemon idle timeout**. Leave either field blank to restore its default.
+After saving a change, the running daemon finishes its current requests and
+exits. The next synthesis starts it with the saved settings.
 
 English and Chinese voices need only the `speak` feature. Portuguese, Spanish,
 French, Hindi, Italian and Japanese need `speak-phonemize` (espeak-ng) and the
@@ -329,19 +337,25 @@ v1.0 bundle, the only release that contains those voices. The daemon reads
 this section at startup; after a manual edit, stop `morpheus-ttsd` so the next
 synthesis reloads it.
 
+Existing files with a `voice` section are loaded automatically and saved as
+`tts` on the next settings write. The old `voice.noise_filter` value moves to
+`stt.noise_filter`. Explicit `tts` and `stt.noise_filter` values take precedence.
+
 ## `stt` (listen builds only)
 
-Open **Dictation** in Settings on the TUI or GUI. Changes are saved to the
-`stt` block and apply when the speech-to-text daemon next starts. Saving
-from Settings asks any running daemon to exit after its current requests.
+Open **STT** in Settings on the TUI or GUI. Settings that affect the recognizer
+ask the running speech-to-text daemon to exit after its current requests. The
+next daemon starts with the saved settings. Live dictation reads its settings
+at the start of each recording.
 
 | Field | Default | Environment fallback |
 |---|---|---|
 | `correct_transcript` | `false`, keep the recognized text | |
+| `noise_filter` | `true`, gate the audio sent for recognition | |
 | `model_dir` | `""`, select an installed Whisper bundle from the cache | `MORPHEUS_WHISPER_MODEL_DIR` |
 | `language` | `""`, auto-detect | `MORPHEUS_WHISPER_LANGUAGE` |
 | `precision` | `null`, prefer INT8 | `MORPHEUS_WHISPER_PRECISION` |
-| `vad_model` | `""`, use `silero_vad.onnx` from the cache if installed | `MORPHEUS_VAD_MODEL` |
+| `vad_model` | `""`, use `silero_vad.onnx` from the shared model cache | `MORPHEUS_VAD_MODEL` |
 | `num_threads` | `2` inference threads | |
 | `idle_timeout_secs` | `null`, exit after 300 idle seconds | `MORPHEUS_STTD_IDLE_SECS` |
 
@@ -350,6 +364,15 @@ default. Set `"language": "pt"` for Portuguese or `"language": "auto"`
 to explicitly use language detection. Set `"precision": "fp32"` to prefer
 full-precision checkpoints when the selected bundle provides them.
 FP32 uses more memory. The two path settings accept a leading `~/`.
+
+**Noise filter** uses Silero VAD to detect speech for live dictation and filter
+audio before recognition. When Silero is unavailable, the filter uses audio
+energy. Turning the filter off sends raw recorded audio to the recognizer
+and uses audio energy to detect pauses during live dictation.
+
+`/download` attempts to install Silero VAD alongside Whisper. If the Silero
+download fails, Whisper is still available and you can retry **Silero VAD**
+from the same screen.
 
 Turn on **Correct dictation** to run recognized speech through the prompt
 corrector configured in Router Settings. Only finalized utterances are
@@ -574,8 +597,8 @@ These are convenience inputs, not additional JSON fields:
 | `MORPHEUS_LSP` | Runtime LSP override. |
 | `MORPHEUS_TELEMETRY` | Runtime telemetry override. |
 | `MORPHEUS_ONNX_HUB_REPO` | ONNX mirror override in ONNX builds. |
-| `MORPHEUS_KOKORO_MODEL_DIR` | Kokoro bundle used when `voice.model_dir` is empty. |
-| `MORPHEUS_TTSD_IDLE_SECS` | Idle seconds before the voice daemon exits (default `300`). |
+| `MORPHEUS_KOKORO_MODEL_DIR` | Kokoro bundle used when `tts.model_dir` is empty. |
+| `MORPHEUS_TTSD_IDLE_SECS` | Idle seconds before the TTS daemon exits when `tts.idle_timeout_secs` is unset (default `300`). |
 | `MORPHEUS_DECISIOND_IDLE_SECS` | Idle seconds before the decision daemon exits in ONNX builds (default `300`). |
 
 For normal use, configure through the TUI and let Morpheus write the file. Edit

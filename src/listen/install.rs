@@ -1,4 +1,5 @@
-//! Install published Whisper bundles into the local model cache.
+//! Install published Whisper bundles and the Silero VAD model into the local
+//! model cache.
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -7,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use bzip2::read::BzDecoder;
 
-use super::backend::{MODEL_DIR_ENV, is_complete, model_roots};
+use super::backend::{MODEL_DIR_ENV, cache_models_dir, is_complete, model_roots};
+use super::speech::VAD_MODEL_FILE;
 
 /// One published Whisper bundle the router can fetch.
 #[derive(PartialEq, Eq)]
@@ -18,6 +20,14 @@ pub struct Bundle {
     /// Short copy shown beside the model in the download router.
     pub detail: &'static str,
 }
+
+/// Label shown for the shared Silero VAD model in the download router.
+pub const VAD_LABEL: &str = "Silero VAD";
+/// Short copy shown beside the VAD model in the download router.
+pub const VAD_DETAIL: &str = "speech gate, rejects noise before recognition";
+/// Release asset for Silero VAD.
+pub const VAD_URL: &str =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx";
 
 /// The bundles the download router offers, recommended first.
 pub const BUNDLES: &[Bundle] = &[
@@ -87,16 +97,90 @@ impl Bundle {
 }
 
 /// Fetch `bundle` into `models` and return the installed directory.
+/// Attempt to install the optional Silero model in the shared cache as well.
 ///
 /// `progress` receives `(downloaded_bytes, total_bytes)`, with zero for an unknown total.
 pub fn download(
     bundle: &Bundle,
     models: &Path,
+    progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    download_with_vad(bundle, models, &vad_models_dir(), progress)
+}
+
+fn download_with_vad(
+    bundle: &Bundle,
+    models: &Path,
+    vad_models: &Path,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
-    install_bundle(bundle, models, |archive| {
+    let installed = install_bundle(bundle, models, |archive| {
         fetch(bundle, archive, &mut progress)
-    })
+    })?;
+    if let Err(error) = download_vad(vad_models, &mut progress) {
+        log::warn!("Whisper installed, but Silero VAD could not be installed: {error}");
+    }
+    Ok(installed)
+}
+
+/// Shared cache root for models that are not Whisper bundles, such as the
+/// Silero VAD model. It intentionally ignores `MORPHEUS_WHISPER_MODEL_DIR`.
+#[must_use]
+pub fn vad_models_dir() -> PathBuf {
+    cache_models_dir()
+}
+
+/// Whether the Silero VAD model is installed in `models`.
+#[must_use]
+pub fn is_vad_installed(models: &Path) -> bool {
+    fs::metadata(models.join(VAD_MODEL_FILE)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// Whether the Silero VAD model is installed in the shared cache.
+#[must_use]
+pub fn is_vad_installed_anywhere() -> bool {
+    is_vad_installed(&vad_models_dir())
+}
+
+/// Fetch Silero VAD into `models` and return its path.
+///
+/// The download is staged in a temporary directory and renamed into place so
+/// an interrupted transfer never leaves a half-written model in the cache.
+pub fn download_vad(models: &Path, mut progress: impl FnMut(u64, u64)) -> Result<PathBuf, String> {
+    fs::create_dir_all(models).map_err(|e| format!("could not create the model cache: {e}"))?;
+
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(models.join(format!(".{VAD_MODEL_FILE}.lock")))
+        .map_err(|e| format!("could not open the VAD lock: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("could not lock the VAD model: {e}"))?;
+
+    let dest = models.join(VAD_MODEL_FILE);
+    if is_vad_installed(models) {
+        return Ok(dest);
+    }
+
+    let staging =
+        tempfile::tempdir_in(models).map_err(|e| format!("could not stage the VAD model: {e}"))?;
+    let staged = staging.path().join(VAD_MODEL_FILE);
+    fetch_url(VAD_URL, VAD_LABEL, &staged, &mut progress)?;
+    if !fs::metadata(&staged).is_ok_and(|meta| meta.len() > 0) {
+        return Err("the downloaded VAD model is empty".into());
+    }
+
+    if let Err(error) = fs::remove_file(&dest)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!(
+            "could not replace the incomplete VAD model: {error}"
+        ));
+    }
+    fs::rename(&staged, &dest).map_err(|e| format!("could not install the VAD model: {e}"))?;
+    Ok(dest)
 }
 
 fn install_bundle(
@@ -149,17 +233,27 @@ fn fetch(
     archive: &Path,
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), String> {
+    fetch_url(&bundle.url(), bundle.label, archive, progress)
+}
+
+/// Stream one release asset into `dest`, reporting progress about once per
+/// mebibyte instead of on every socket read.
+fn fetch_url(
+    url: &str,
+    label: &str,
+    dest: &Path,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<(), String> {
     let mut response = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("could not create the HTTP client: {e}"))?
-        .get(bundle.url())
+        .get(url)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|e| format!("could not download {}: {e}", bundle.label))?;
+        .map_err(|e| format!("could not download {label}: {e}"))?;
     let total = response.content_length().unwrap_or(0);
-    let mut file =
-        File::create(archive).map_err(|e| format!("could not write the download: {e}"))?;
+    let mut file = File::create(dest).map_err(|e| format!("could not write the download: {e}"))?;
     let mut buffer = [0u8; 64 * 1024];
     let mut done = 0u64;
     let mut reported = 0u64;
@@ -228,6 +322,33 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn vad_asset_uses_the_release_url_and_requires_a_nonempty_file() {
+        assert_eq!(
+            VAD_URL,
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+        );
+        let models = tempfile::tempdir().unwrap();
+        assert!(!is_vad_installed(models.path()));
+        fs::write(models.path().join(VAD_MODEL_FILE), b"").unwrap();
+        assert!(!is_vad_installed(models.path()));
+        fs::write(models.path().join(VAD_MODEL_FILE), b"model").unwrap();
+        assert!(is_vad_installed(models.path()));
+    }
+
+    #[test]
+    fn unavailable_vad_cache_keeps_a_complete_whisper_install_usable() {
+        let models = tempfile::tempdir().unwrap();
+        let bundle = &BUNDLES[0];
+        bundle_tree(models.path(), bundle.dir);
+        let unavailable = models.path().join("vad-cache");
+        fs::write(&unavailable, b"blocks directory creation").unwrap();
+
+        let installed = download_with_vad(bundle, models.path(), &unavailable, |_, _| {});
+        assert!(bundle.is_installed(models.path()));
+        assert_eq!(installed, Ok(models.path().join(bundle.dir)));
     }
 
     #[test]

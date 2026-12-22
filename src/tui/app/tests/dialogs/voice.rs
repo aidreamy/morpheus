@@ -27,9 +27,9 @@ async fn voice_picker_follows_the_pointer_and_the_wheel_through_app_dispatch() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".to_string());
-    app.setup.voice.model_dir = "/models/kokoro-multi-lang_v1_0".into();
-    app.setup.voice.speaker = 42;
-    app.setup.voice.language = "pt-br".into();
+    app.setup.tts.model_dir = "/models/kokoro-multi-lang_v1_0".into();
+    app.setup.tts.speaker = 42;
+    app.setup.tts.language = "pt-br".into();
     app.set_test_size(100, 40);
     app.open_voice_dialog();
 
@@ -98,7 +98,7 @@ async fn voice_picker_follows_the_pointer_and_the_wheel_through_app_dispatch() {
     assert!(app.dialog.visible());
 }
 
-/// Settings → Voice's picker: search by voice name/language, then Enter
+/// Settings → TTS's picker: search by voice name/language, then Enter
 /// applies speaker AND language from the same row. Esc cancels without
 /// touching setup, and the pick persists to `setup.json`.
 #[cfg(feature = "speak")]
@@ -107,9 +107,9 @@ async fn voice_picker_applies_speaker_and_language_together() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".to_string());
-    app.setup.voice.model_dir = "/models/kokoro-multi-lang-v1_0".into();
-    app.setup.voice.speaker = 42;
-    app.setup.voice.language = "pt-br".into();
+    app.setup.tts.model_dir = "/models/kokoro-multi-lang-v1_0".into();
+    app.setup.tts.speaker = 42;
+    app.setup.tts.language = "pt-br".into();
 
     // Filter by the full voice name and confirm pm_alex: the language comes
     // along. (A bare "alex" also matches the Spanish `em_alex`, so the
@@ -120,14 +120,14 @@ async fn voice_picker_applies_speaker_and_language_together() {
     }
     assert!(app.handle_voice_dialog_key(KeyCode::Enter));
     assert!(!app.dialog.visible());
-    assert_eq!(app.setup.voice.speaker, 43);
-    assert_eq!(app.setup.voice.language, "pt-br");
+    assert_eq!(app.setup.tts.speaker, 43);
+    assert_eq!(app.setup.tts.language, "pt-br");
 
     // Reopening preselects the configured voice: Enter without typing is a
     // no-op, never a switch to the first catalog row.
     app.open_voice_dialog();
     assert!(app.handle_voice_dialog_key(KeyCode::Enter));
-    assert_eq!(app.setup.voice.speaker, 43);
+    assert_eq!(app.setup.tts.speaker, 43);
 
     // A filter that matches every Portuguese voice starts at the first row
     // (the filter resets the selection); Esc leaves setup untouched.
@@ -137,7 +137,7 @@ async fn voice_picker_applies_speaker_and_language_together() {
     }
     app.handle_voice_dialog_key(KeyCode::Down);
     app.handle_voice_dialog_key(KeyCode::Esc);
-    assert_eq!(app.setup.voice.speaker, 43);
+    assert_eq!(app.setup.tts.speaker, 43);
 
     // Down twice from the first Portuguese row lands on pm_santa (44).
     app.open_voice_dialog();
@@ -147,10 +147,10 @@ async fn voice_picker_applies_speaker_and_language_together() {
     app.handle_voice_dialog_key(KeyCode::Down);
     app.handle_voice_dialog_key(KeyCode::Down);
     assert!(app.handle_voice_dialog_key(KeyCode::Enter));
-    assert_eq!(app.setup.voice.speaker, 44);
-    assert_eq!(app.setup.voice.language, "pt-br");
+    assert_eq!(app.setup.tts.speaker, 44);
+    assert_eq!(app.setup.tts.language, "pt-br");
     let persisted = morpheus::setup::Setup::load();
-    assert_eq!(persisted.voice.speaker, 44);
+    assert_eq!(persisted.tts.speaker, 44);
 
     // An English voice clears the language instead: the bundle's lexicon is
     // the frontend that voice was built around, and an explicit `en-us`
@@ -160,9 +160,37 @@ async fn voice_picker_applies_speaker_and_language_together() {
         app.handle_voice_dialog_key(KeyCode::Char(ch));
     }
     assert!(app.handle_voice_dialog_key(KeyCode::Enter));
-    assert_eq!(app.setup.voice.speaker, 3);
-    assert_eq!(app.setup.voice.language, "");
-    assert_eq!(app.setup.voice.model_dir, "/models/kokoro-multi-lang-v1_0");
+    assert_eq!(app.setup.tts.speaker, 3);
+    assert_eq!(app.setup.tts.language, "");
+    assert_eq!(app.setup.tts.model_dir, "/models/kokoro-multi-lang-v1_0");
+}
+
+#[cfg(feature = "speak")]
+#[tokio::test]
+async fn voice_picker_keeps_the_current_speaker_when_saving_fails() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.setup.tts.model_dir = "/models/kokoro-multi-lang-v1_0".into();
+    app.setup.tts.speaker = 42;
+    assert!(app.setup.save());
+    let blocked_tempfile = morpheus::setup::config_dir_override().join("setup.json.tmp");
+    std::fs::create_dir(&blocked_tempfile).unwrap();
+
+    app.open_voice_dialog();
+    for ch in "pm_alex".chars() {
+        app.handle_voice_dialog_key(KeyCode::Char(ch));
+    }
+    assert!(app.handle_voice_dialog_key(KeyCode::Enter));
+    assert_eq!(app.setup.tts.speaker, 42);
+    assert_eq!(morpheus::setup::Setup::load().tts.speaker, 42);
+    assert!(app.is_voice_dialog_visible());
+
+    std::fs::remove_dir(blocked_tempfile).unwrap();
+    assert!(app.handle_voice_dialog_key(KeyCode::Enter));
+    assert_eq!(app.setup.tts.speaker, 43);
+    assert_eq!(morpheus::setup::Setup::load().tts.speaker, 43);
+    assert!(!app.is_voice_dialog_visible());
 }
 
 /// A v1.1 installation has no Portuguese voice. The picker still lists the
@@ -192,28 +220,28 @@ async fn picking_a_voice_from_another_installed_bundle_switches_the_bundle() {
     let second = bundle("kokoro-multi-lang-v1_1");
 
     let mut app = App::new("/tmp".to_string());
-    app.setup.voice.model_dir = second.to_string_lossy().into_owned();
-    app.setup.voice.speaker = 0;
-    app.setup.voice.language = "en-us".into();
+    app.setup.tts.model_dir = second.to_string_lossy().into_owned();
+    app.setup.tts.speaker = 0;
+    app.setup.tts.language = "en-us".into();
 
     app.open_voice_dialog();
     for ch in "pf_dora".chars() {
         app.handle_voice_dialog_key(KeyCode::Char(ch));
     }
     assert!(app.handle_voice_dialog_key(KeyCode::Enter));
-    assert_eq!(app.setup.voice.speaker, 42);
-    assert_eq!(app.setup.voice.language, "pt-br");
+    assert_eq!(app.setup.tts.speaker, 42);
+    assert_eq!(app.setup.tts.language, "pt-br");
     assert_eq!(
-        app.setup.voice.model_dir,
+        app.setup.tts.model_dir,
         first.to_string_lossy().into_owned()
     );
 
     // Reopening preselects the voice in its now-configured bundle.
     app.open_voice_dialog();
     assert!(app.handle_voice_dialog_key(KeyCode::Enter));
-    assert_eq!(app.setup.voice.speaker, 42);
+    assert_eq!(app.setup.tts.speaker, 42);
     assert_eq!(
-        app.setup.voice.model_dir,
+        app.setup.tts.model_dir,
         first.to_string_lossy().into_owned()
     );
 }

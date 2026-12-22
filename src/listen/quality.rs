@@ -25,10 +25,28 @@ pub(crate) fn clean_text(text: &str) -> String {
     if text.is_empty() || !text.chars().any(char::is_alphanumeric) {
         return String::new();
     }
-    if is_repetition_loop(&text) {
+    if is_annotation_only(&text) || is_repetition_loop(&text) {
         return String::new();
     }
     text
+}
+
+/// Reject outputs made only of bracketed annotations or music markers, such
+/// as `[BLANK_AUDIO]`, `(music)` or `♪ music ♪`. Real speech alongside an
+/// annotation keeps the text because it has letters outside those markers.
+fn is_annotation_only(text: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_music = false;
+    for ch in text.chars() {
+        match ch {
+            '[' | '(' | '{' | '<' | '（' | '［' | '｛' => depth += 1,
+            ']' | ')' | '}' | '>' | '）' | '］' | '｝' => depth = depth.saturating_sub(1),
+            '♪' | '♫' | '♬' | '♩' | '♭' | '♯' => in_music = !in_music,
+            _ if depth == 0 && !in_music && ch.is_alphanumeric() => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Detect a long output that cycles through the same few adjacent word pairs,
@@ -61,6 +79,26 @@ mod tests {
     fn rejects_punctuation_only_output() {
         assert_eq!(clean_text("... ♪ ..."), "");
         assert_eq!(clean_text("   "), "");
+    }
+
+    #[test]
+    fn rejects_annotation_only_output() {
+        for text in [
+            "[BLANK_AUDIO]",
+            "(music)",
+            "[Music] ♪",
+            "(inaudible)",
+            "[silence] [BLANK_AUDIO]",
+            "♪ music ♪",
+        ] {
+            assert_eq!(clean_text(text), "", "should reject {text:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_speech_next_to_annotations() {
+        let text = "Hello (laughs) [Music]";
+        assert_eq!(clean_text(text), text);
     }
 
     #[test]

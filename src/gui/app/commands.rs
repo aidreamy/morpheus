@@ -391,11 +391,11 @@ impl Desktop {
             (Command::Download, _) => self.open_page(Page::Download, window, cx),
             (Command::Voice, _) => {
                 let mut setup = Setup::load();
-                setup.voice.auto_generate = !setup.voice.auto_generate;
+                setup.tts.toggle_auto_generate();
                 let toast = if setup.save() {
                     self.reload_configuration(&setup, cx);
                     Toast::new(
-                        if setup.voice.auto_generate {
+                        if setup.tts.auto_generate {
                             "Automatic speech enabled."
                         } else {
                             "Automatic speech disabled."

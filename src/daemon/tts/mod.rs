@@ -48,19 +48,16 @@ pub fn run() -> i32 {
         _lock,
     } = bound;
 
-    // The voice settings are read once at startup: they describe how the
+    // The TTS settings are read once at startup: they describe how the
     // model loads, and the client sends per-request voice/speed overrides.
     // A broken setup.json must not take the daemon down - it starts with the
     // defaults and the first synthesis reports the model error.
-    let voice = crate::setup::Setup::load().voice;
-    let settings = server::Settings {
-        voice: voice.speaker,
-        speed: voice.speed(),
-        language: voice.language,
-        model_dir: voice.model_dir,
-    };
-
-    let idle_timeout = crate::daemon::server::idle_timeout("MORPHEUS_TTSD_IDLE_SECS");
+    let tts = crate::setup::Setup::load().tts;
+    let settings = server::Settings::from(&tts);
+    let idle_timeout = tts.idle_timeout_secs.map_or_else(
+        || crate::daemon::server::idle_timeout("MORPHEUS_TTSD_IDLE_SECS"),
+        std::time::Duration::from_secs,
+    );
 
     log::info!("tts daemon: serving at {}", path.display());
     let server = std::sync::Arc::new(crate::daemon::server::DaemonServer::new(

@@ -1,4 +1,4 @@
-//! Data model of the voice picker (`Settings` → `Voice`).
+//! Data model of the voice picker (`Settings` → `TTS`).
 //!
 //! One entry per speaker of the installed Kokoro bundle, carrying the
 //! metadata the list renders and searches: the voice name, its language

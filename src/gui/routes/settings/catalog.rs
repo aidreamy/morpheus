@@ -5,6 +5,8 @@ use morpheus::setup::{
 
 use super::{Collection, Editor};
 
+#[cfg(any(feature = "speak", feature = "listen"))]
+use morpheus::setup::speech::SpeechSetting;
 #[cfg(feature = "listen")]
 use morpheus::setup::stt::SttSetting;
 
@@ -17,9 +19,9 @@ pub(super) enum Category {
     Integrations,
     WhatsApp,
     #[cfg(feature = "speak")]
-    Voice,
+    Tts,
     #[cfg(feature = "listen")]
-    Dictation,
+    Stt,
 }
 
 pub(super) const CATEGORIES: &[Category] = &[
@@ -30,9 +32,9 @@ pub(super) const CATEGORIES: &[Category] = &[
     Category::Integrations,
     Category::WhatsApp,
     #[cfg(feature = "speak")]
-    Category::Voice,
+    Category::Tts,
     #[cfg(feature = "listen")]
-    Category::Dictation,
+    Category::Stt,
 ];
 
 pub(super) struct Setting {
@@ -66,9 +68,9 @@ impl Category {
             Self::Integrations => "Integrations",
             Self::WhatsApp => "WhatsApp",
             #[cfg(feature = "speak")]
-            Self::Voice => "Voice",
+            Self::Tts => "TTS",
             #[cfg(feature = "listen")]
-            Self::Dictation => "Dictation",
+            Self::Stt => "STT",
         }
     }
 
@@ -83,9 +85,9 @@ impl Category {
             }
             Self::WhatsApp => "Control who can reach the agent and how it replies.",
             #[cfg(feature = "speak")]
-            Self::Voice => "Choose how Morpheus generates speech.",
+            Self::Tts => "Choose how Morpheus generates speech.",
             #[cfg(feature = "listen")]
-            Self::Dictation => "Configure local speech recognition for prompt input.",
+            Self::Stt => "Configure local speech recognition for prompt input.",
         }
     }
 
@@ -296,7 +298,7 @@ impl Category {
                 }
             }
             #[cfg(feature = "listen")]
-            Self::Dictation => {
+            Self::Stt => {
                 const {
                     &[
                         Setting::toggle(
@@ -304,6 +306,12 @@ impl Category {
                             "Use the prompt corrector for recognized speech. Keep the original on failure.",
                             |setup| setup.stt.correct_transcript,
                             |setup, enabled| setup.stt.correct_transcript = enabled,
+                        ),
+                        Setting::toggle(
+                            "Noise filter",
+                            morpheus::setup::stt::NOISE_FILTER_HINT,
+                            |setup| setup.stt.noise_filter,
+                            |setup, enabled| setup.stt.noise_filter = enabled,
                         ),
                         Setting::stt(SttSetting::ModelDir),
                         Setting::stt(SttSetting::Language),
@@ -315,25 +323,23 @@ impl Category {
                 }
             }
             #[cfg(feature = "speak")]
-            Self::Voice => {
+            Self::Tts => {
                 const {
                     &[
                         Setting::toggle(
                             "Auto-generate",
                             "Generate an audio version of each final answer.",
-                            |setup| setup.voice.auto_generate,
-                            |setup, enabled| setup.voice.auto_generate = enabled,
+                            |setup| setup.tts.auto_generate,
+                            |setup, enabled| setup.tts.auto_generate = enabled,
                         ),
                         Setting::new(
                             "Speaker",
                             "Choose a voice by name, language or model bundle.",
                             Edit(Editor::Speaker),
                         ),
-                        Setting::new(
-                            "Speech pace",
-                            "Set the playback pace. A factor of 1.0 is natural.",
-                            Edit(Editor::SpeechPace),
-                        ),
+                        Setting::speech(SpeechSetting::TtsPace),
+                        Setting::speech(SpeechSetting::TtsThreads),
+                        Setting::speech(SpeechSetting::TtsIdleTimeout),
                     ]
                 }
             }
@@ -352,10 +358,15 @@ impl Setting {
 
     #[cfg(feature = "listen")]
     const fn stt(setting: SttSetting) -> Self {
+        Self::speech(SpeechSetting::Stt(setting))
+    }
+
+    #[cfg(any(feature = "speak", feature = "listen"))]
+    const fn speech(setting: SpeechSetting) -> Self {
         Self::new(
             setting.label(),
             setting.hint(),
-            Control::Edit(Editor::Stt(setting)),
+            Control::Edit(Editor::Speech(setting)),
         )
     }
 

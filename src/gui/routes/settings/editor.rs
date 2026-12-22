@@ -13,8 +13,8 @@ use morpheus::{
     },
 };
 
-#[cfg(feature = "listen")]
-use morpheus::setup::stt::SttSetting;
+#[cfg(any(feature = "speak", feature = "listen"))]
+use morpheus::setup::speech::SpeechSetting;
 
 use super::super::ProviderChange;
 use super::{
@@ -38,10 +38,8 @@ pub(super) enum Editor {
     Confidence,
     #[cfg(feature = "speak")]
     Speaker,
-    #[cfg(feature = "speak")]
-    SpeechPace,
-    #[cfg(feature = "listen")]
-    Stt(SttSetting),
+    #[cfg(any(feature = "speak", feature = "listen"))]
+    Speech(SpeechSetting),
     Record(Collection, Option<usize>),
     Remove(Collection, usize),
 }
@@ -139,7 +137,7 @@ pub(super) struct Effects {
     pub(super) credential: Option<Update>,
     pub(super) cleanup: Option<super::collection::Cleanup>,
     #[cfg(feature = "speak")]
-    pub(super) restart_voice: bool,
+    pub(super) restart_tts: bool,
     #[cfg(feature = "listen")]
     pub(super) restart_stt: bool,
 }
@@ -185,11 +183,9 @@ impl Editor {
                 format!("{:.0}%", setup.decision.termination.min_confidence * 100.0)
             }
             #[cfg(feature = "speak")]
-            Self::Speaker => voice_summary(&setup.voice),
-            #[cfg(feature = "speak")]
-            Self::SpeechPace => format!("{:.2}×", setup.voice.speed),
-            #[cfg(feature = "listen")]
-            Self::Stt(setting) => setting.summary(&setup.stt),
+            Self::Speaker => voice_summary(&setup.tts),
+            #[cfg(any(feature = "speak", feature = "listen"))]
+            Self::Speech(setting) => setting.summary(setup),
             Self::Record(..) | Self::Remove(..) => unreachable!("lists render their own controls"),
         }
     }
@@ -209,10 +205,8 @@ impl Editor {
             Self::Confidence => "Checkup minimum confidence".into(),
             #[cfg(feature = "speak")]
             Self::Speaker => "Choose a speaker".into(),
-            #[cfg(feature = "speak")]
-            Self::SpeechPace => "Speech pace".into(),
-            #[cfg(feature = "listen")]
-            Self::Stt(setting) => setting.label().into(),
+            #[cfg(any(feature = "speak", feature = "listen"))]
+            Self::Speech(setting) => setting.label().into(),
             Self::Record(Collection::Models, _) => "Choose a summarization model".into(),
             Self::Record(collection, index) => {
                 format!(
@@ -246,7 +240,7 @@ impl Editor {
             }
             #[cfg(feature = "speak")]
             (Self::Speaker, Choice::Voice(voice)) => {
-                voice.model_dir.is_none() && voice.speaker == setup.voice.speaker
+                voice.model_dir.is_none() && voice.speaker == setup.tts.speaker
             }
             _ => false,
         }
@@ -310,23 +304,17 @@ impl Editor {
             Self::Speaker => {
                 return EditBody::Picker {
                     placeholder: "Search voices or languages",
-                    choices: morpheus::setup::voice::voice_choices(&setup.voice.model_dir)
+                    choices: morpheus::setup::voice::voice_choices(&setup.tts.model_dir)
                         .into_iter()
                         .map(Choice::Voice)
                         .collect(),
                 };
             }
-            #[cfg(feature = "speak")]
-            Self::SpeechPace => vec![Field::new(
-                "Pace factor",
-                "Default (1.0)",
-                setup.voice.speed.to_string(),
-            )],
-            #[cfg(feature = "listen")]
-            Self::Stt(setting) => vec![Field::new(
+            #[cfg(any(feature = "speak", feature = "listen"))]
+            Self::Speech(setting) => vec![Field::new(
                 setting.label(),
                 setting.hint(),
-                setting.input(&setup.stt),
+                setting.input(setup),
             )],
             Self::Record(Collection::GitHubAllowlist, _) => vec![Field::new(
                 "GitHub identities",
@@ -504,31 +492,26 @@ impl Editor {
                 setup.decision.model = model;
             }
             #[cfg(feature = "speak")]
-            Self::SpeechPace => {
-                setup.voice.speed = if value().is_empty() {
-                    1.0
-                } else {
-                    value()
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|pace| pace.is_finite() && *pace > 0.)
-                        .ok_or("Enter a pace greater than zero.")?
-                };
-                effects.restart_voice = true;
-            }
-            #[cfg(feature = "speak")]
             Self::Speaker => {
                 let Some(Choice::Voice(voice)) = choice else {
                     return Err("Choose a speaker.".into());
                 };
-                voice.apply(&mut setup.voice);
-                effects.restart_voice = true;
+                voice.apply(&mut setup.tts);
+                effects.restart_tts = true;
             }
-            #[cfg(feature = "listen")]
-            Self::Stt(setting) => {
-                let before = setup.stt.clone();
-                setting.apply(&mut setup.stt, value())?;
-                effects.restart_stt = before != setup.stt;
+            #[cfg(any(feature = "speak", feature = "listen"))]
+            Self::Speech(setting) => {
+                let before = setting.input(setup);
+                setting.apply(setup, value())?;
+                let changed = before != setting.input(setup);
+                #[cfg(feature = "speak")]
+                {
+                    effects.restart_tts = changed && setting.is_tts();
+                }
+                #[cfg(feature = "listen")]
+                {
+                    effects.restart_stt = changed && !setting.is_tts();
+                }
             }
             Self::Record(collection, index) => {
                 if index.is_some() {
@@ -692,7 +675,7 @@ fn upsert<T>(entries: &mut Vec<T>, index: Option<usize>, entry: T) {
 }
 
 #[cfg(feature = "speak")]
-fn voice_summary(voice: &morpheus::setup::VoiceConfig) -> String {
+fn voice_summary(voice: &morpheus::setup::TtsConfig) -> String {
     let dir = morpheus::setup::voice::model_dir_path(&voice.model_dir);
     morpheus::speak::voice_entry(&dir, voice.speaker).map_or_else(
         || format!("Speaker {}", voice.speaker),
@@ -709,9 +692,13 @@ mod tests {
     fn dictation_editor_applies_valid_values_and_requests_a_restart() {
         let initial = Setup::default();
         let mut setup = initial.clone();
-        let editor = Editor::Stt(SttSetting::Precision);
+        let editor = Editor::Speech(SpeechSetting::Stt(
+            morpheus::setup::stt::SttSetting::Precision,
+        ));
         assert!(
-            editor.apply(&initial, &mut setup, &["fp16".into()], None).is_err()
+            editor
+                .apply(&initial, &mut setup, &["fp16".into()], None)
+                .is_err()
         );
         assert_eq!(setup.stt, initial.stt);
 
@@ -725,6 +712,31 @@ mod tests {
             .apply(&initial, &mut setup, &["fp32".into()], None)
             .unwrap();
         assert!(!unchanged.restart_stt);
+    }
+
+    #[cfg(feature = "speak")]
+    #[test]
+    fn tts_threads_editor_requests_a_restart_for_a_valid_change() {
+        let initial = Setup::default();
+        let mut setup = initial.clone();
+        let editor = Editor::Speech(SpeechSetting::TtsThreads);
+        assert!(
+            editor
+                .apply(&initial, &mut setup, &["0".into()], None)
+                .is_err()
+        );
+        assert_eq!(setup.tts.num_threads, initial.tts.num_threads);
+        let effects = editor
+            .apply(&initial, &mut setup, &["4".into()], None)
+            .unwrap();
+        assert!(effects.restart_tts);
+        #[cfg(feature = "listen")]
+        assert!(!effects.restart_stt);
+        assert_eq!(editor.value(&setup), "4");
+        let unchanged = editor
+            .apply(&initial, &mut setup, &["4".into()], None)
+            .unwrap();
+        assert!(!unchanged.restart_tts);
     }
 
     #[test]

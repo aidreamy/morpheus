@@ -232,8 +232,14 @@ impl Settings {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.save(
                             |setup| {
+                                #[cfg(feature = "listen")]
+                                let before_noise = setup.stt.noise_filter;
                                 set(setup, !enabled);
-                                Ok(Effects::default())
+                                Ok(Effects {
+                                    #[cfg(feature = "listen")]
+                                    restart_stt: before_noise != setup.stt.noise_filter,
+                                    ..Effects::default()
+                                })
                             },
                             cx,
                         );

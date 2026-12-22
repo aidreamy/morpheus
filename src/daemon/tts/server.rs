@@ -19,9 +19,7 @@ use crate::daemon::ipc::{self, Message, RpcError};
 use crate::daemon::server::{DaemonService, acquire_lock};
 use crate::speak::{BassEnvelope, KokoroConfig, Phonemizer, Speak, SpeakConfig};
 
-use super::protocol::{
-    self, HealthResult, SynthesizeParams, SynthesizeResult, code, method,
-};
+use super::protocol::{self, HealthResult, SynthesizeParams, SynthesizeResult, code, method};
 
 /// How long a synthesis waits for the engine before BUSY.
 const SYNTH_QUEUE_WINDOW: Duration = Duration::from_secs(30);
@@ -34,6 +32,7 @@ const REQUEST_BUDGET: Duration = Duration::from_secs(180);
 pub(crate) struct Settings {
     pub voice: i32,
     pub speed: f32,
+    pub num_threads: i32,
     #[cfg_attr(not(feature = "speak-phonemize"), allow(dead_code))]
     pub language: String,
     pub model_dir: String,
@@ -41,18 +40,25 @@ pub(crate) struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
+        Self::from(&crate::setup::TtsConfig::default())
+    }
+}
+
+impl From<&crate::setup::TtsConfig> for Settings {
+    fn from(tts: &crate::setup::TtsConfig) -> Self {
         Self {
-            voice: 0,
-            speed: 1.0,
-            language: String::new(),
-            model_dir: String::new(),
+            voice: tts.speaker,
+            speed: tts.speed(),
+            num_threads: tts.num_threads,
+            language: tts.language.clone(),
+            model_dir: tts.model_dir.clone(),
         }
     }
 }
 
 impl Settings {
     /// The bundle directory the engine loads (the configured one, or the
-    /// `speak` default when `setup.json` leaves `voice.model_dir` empty).
+    /// `speak` default when `setup.json` leaves `tts.model_dir` empty).
     fn model_dir(&self) -> PathBuf {
         if self.model_dir.trim().is_empty() {
             crate::speak::default_model_dir()
@@ -62,7 +68,7 @@ impl Settings {
     }
 
     /// The language the text frontend should use, without having to repeat it
-    /// in `setup.json`: an explicit `voice.language` wins, otherwise the
+    /// in `setup.json`: an explicit `tts.language` wins, otherwise the
     /// language is the one the selected speaker was trained for. English and
     /// Chinese voices keep the bundle's lexicon (`None`).
     fn phonemizer_language(&self, model_dir: &Path) -> Option<String> {
@@ -93,8 +99,8 @@ impl Settings {
         };
         if entry.language != language {
             log::warn!(
-                "tts daemon: voice.speaker {} is `{}` ({}), but voice.language is `{}`; \
-                 the voice will sound wrong. Set voice.language to `{}` or empty to derive it",
+                "tts daemon: tts.speaker {} is `{}` ({}), but tts.language is `{}`; \
+                 the voice will sound wrong. Set tts.language to `{}` or empty to derive it",
                 self.voice,
                 entry.name,
                 entry.language_label,
@@ -133,7 +139,7 @@ impl Settings {
             voice: self.voice,
             speed: self.speed,
             phonemizer,
-            ..SpeakConfig::default()
+            num_threads: self.num_threads,
         }
     }
 }
@@ -320,7 +326,6 @@ impl Server {
             .unwrap_or(Value::Null),
         )
     }
-
 }
 
 impl DaemonService for Server {
@@ -362,21 +367,22 @@ mod tests {
     use super::*;
     use crate::speak::Backend;
 
-    /// `setup.json`'s `voice` block is the daemon's only input: the speaker,
-    /// the pace, the espeak language and the bundle directory must all land in
-    /// the engine configuration. A field dropped here speaks the wrong voice
-    /// or the wrong language without any error.
     #[test]
-    fn the_setup_voice_block_reaches_the_engine() {
-        let settings = Settings {
-            voice: 42,
-            speed: 0.9,
-            language: "pt-br".to_string(),
-            model_dir: r"C:\models\kokoro-multi-lang-v1_0".to_string(),
-        };
-        let config = settings.speak_config();
+    fn persisted_tts_settings_reach_the_engine() {
+        let setup: crate::setup::Setup = serde_json::from_value(serde_json::json!({
+            "tts": {
+                "speaker": 42,
+                "speed": 0.9,
+                "num_threads": 4,
+                "language": "pt-br",
+                "model_dir": r"C:\models\kokoro-multi-lang-v1_0"
+            }
+        }))
+        .unwrap();
+        let config = Settings::from(&setup.tts).speak_config();
         assert_eq!(config.voice, 42);
         assert_eq!(config.speed, 0.9);
+        assert_eq!(config.num_threads, 4);
         let Backend::Kokoro(kokoro) = config.backend;
         assert_eq!(
             kokoro.model_dir,
@@ -523,5 +529,4 @@ mod tests {
             }
         }
     }
-
 }

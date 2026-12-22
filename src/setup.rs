@@ -16,6 +16,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 pub mod settings;
+pub mod speech;
 pub mod stt;
 pub mod voice;
 
@@ -23,7 +24,7 @@ pub mod voice;
 
 /// Root object persisted as `~/.config/morpheus/setup.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct Setup {
     pub appearance: Appearance,
     pub tools: Tools,
@@ -41,12 +42,8 @@ pub struct Setup {
     /// the owner's own self-chat only; contacts and groups must be listed
     /// explicitly.
     pub whatsapp: WhatsAppConfig,
-    /// Voice output configuration (`setup.json` → `voice`). Only meaningful
-    /// when the binary was built with the `speak` cargo feature; the section
-    /// keeps the user's choices either way so a build without the feature
-    /// never rewrites them.
-    #[serde(rename = "voice")]
-    pub voice: VoiceConfig,
+    /// Text-to-speech preferences, persisted even in builds without `speak`.
+    pub tts: TtsConfig,
     /// Local speech-to-text preferences.
     pub stt: stt::SttConfig,
     /// Decision-model configuration (Settings screen; `setup.json` →
@@ -120,6 +117,34 @@ pub struct Setup {
     pub(crate) lock_wait: Duration,
 }
 
+impl Serialize for Setup {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Setup::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Setup {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(root) = value.as_object_mut()
+            && let Some(mut voice) = root.remove("voice")
+        {
+            // A canonical section or field takes precedence over legacy data.
+            if let Some(noise_filter) = voice
+                .as_object_mut()
+                .and_then(|voice| voice.remove("noise_filter"))
+            {
+                let stt = root.entry("stt").or_insert_with(|| serde_json::json!({}));
+                if let Some(stt) = stt.as_object_mut() {
+                    stt.entry("noise_filter").or_insert(noise_filter);
+                }
+            }
+            root.entry("tts").or_insert(voice);
+        }
+        Setup::deserialize(value).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Default for Setup {
     fn default() -> Self {
         Self {
@@ -133,7 +158,7 @@ impl Default for Setup {
             cache: Cache::default(),
             skills: SkillsConfig::default(),
             whatsapp: WhatsAppConfig::default(),
-            voice: VoiceConfig::default(),
+            tts: TtsConfig::default(),
             stt: stt::SttConfig::default(),
             decision: DecisionConfig::default(),
             lsp: true,
@@ -200,7 +225,7 @@ impl GitHubSettings {
 ///   voice documentation in `docs/voice/README.md`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct VoiceConfig {
+pub struct TtsConfig {
     /// Generate the final answer automatically at the end of every turn.
     /// On-demand synthesis (Speak / Ctrl+Y) stays available either way.
     #[serde(alias = "enabled")]
@@ -211,7 +236,7 @@ pub struct VoiceConfig {
     pub speaker: i32,
     /// Speech pace (`1.0` is natural, larger is faster, smaller is slower).
     /// Invalid persisted values (zero/NaN) fall back to `1.0` via
-    /// [`VoiceConfig::speed`].
+    /// [`TtsConfig::speed`].
     pub speed: f32,
     /// espeak-ng language for the external phonemizer (`"pt-br"`, `"en-us"`, …).
     ///
@@ -232,9 +257,13 @@ pub struct VoiceConfig {
     /// unless you need a specific bundle; when the recommended v1.1 bundle is
     /// not installed, the v1.0 bundle beside it is used automatically.
     pub model_dir: String,
+    /// ONNX Runtime inference threads.
+    pub num_threads: i32,
+    /// Idle timeout in seconds, or the daemon default when unset.
+    pub idle_timeout_secs: Option<u64>,
 }
 
-impl Default for VoiceConfig {
+impl Default for TtsConfig {
     fn default() -> Self {
         Self {
             auto_generate: true,
@@ -242,11 +271,36 @@ impl Default for VoiceConfig {
             speed: 1.0,
             language: String::new(),
             model_dir: String::new(),
+            num_threads: speech::DEFAULT_INFERENCE_THREADS,
+            idle_timeout_secs: None,
         }
     }
 }
 
-impl VoiceConfig {
+impl TtsConfig {
+    fn merge_changes(&self, baseline: &Self, disk: &mut Self) {
+        if self.auto_generate != baseline.auto_generate {
+            disk.auto_generate = self.auto_generate;
+        }
+        if self.speaker != baseline.speaker
+            || self.language != baseline.language
+            || self.model_dir != baseline.model_dir
+        {
+            disk.speaker = self.speaker;
+            disk.language.clone_from(&self.language);
+            disk.model_dir.clone_from(&self.model_dir);
+        }
+        if self.speed != baseline.speed {
+            disk.speed = self.speed;
+        }
+        if self.num_threads != baseline.num_threads {
+            disk.num_threads = self.num_threads;
+        }
+        if self.idle_timeout_secs != baseline.idle_timeout_secs {
+            disk.idle_timeout_secs = self.idle_timeout_secs;
+        }
+    }
+
     /// Speed clamped to a value the engine accepts (a persisted zero/NaN must
     /// not make every turn fail).
     #[must_use]
@@ -1471,6 +1525,7 @@ impl Setup {
                 self.appearance = merged.appearance;
                 self.github = merged.github;
                 self.stt = merged.stt;
+                self.tts = merged.tts;
                 self.disk_snapshot = Some(json);
                 true
             }
@@ -1556,9 +1611,7 @@ impl Setup {
             }
         }
         self.stt.merge_changes(&baseline.stt, &mut merged.stt);
-        if section_differs(&self.voice, &baseline.voice) {
-            merged.voice = self.voice.clone();
-        }
+        self.tts.merge_changes(&baseline.tts, &mut merged.tts);
         if section_differs(&self.decision, &baseline.decision) {
             merged.decision = self.decision.clone();
         }
@@ -1845,27 +1898,66 @@ mod tests {
         assert!(!legacy.effective_context);
     }
 
-    /// `voice.auto_generate` replaced the ambiguous `voice.enabled`: the
-    /// alias keeps pre-rename setups loading, and the saved value round-trips
-    /// under the new key. The flag only controls automatic generation at the
-    /// end of a turn - on-demand synthesis is independent of it.
     #[test]
-    fn voice_auto_generate_roundtrips_and_accepts_legacy_enabled() {
-        let mut setup = Setup::default();
-        assert!(setup.voice.auto_generate, "default is on");
-        setup.voice.auto_generate = false;
-        setup.voice.speaker = 43;
-        let json = serde_json::to_string(&setup).unwrap();
-        assert!(json.contains("auto_generate"));
-        assert!(json.contains("speaker"));
-        let loaded: Setup = serde_json::from_str(&json).unwrap();
-        assert!(!loaded.voice.auto_generate);
-        assert_eq!(loaded.voice.speaker, 43);
-        // The pre-rename keys still load instead of falling back to default.
-        let legacy: Setup =
-            serde_json::from_str(r#"{"voice": {"enabled": false, "voice": 42}}"#).unwrap();
-        assert!(!legacy.voice.auto_generate);
-        assert_eq!(legacy.voice.speaker, 42);
+    fn legacy_voice_migrates_to_tts_and_stt() {
+        let _env_guard = ENV_LOCK.lock();
+        let _isolated = IsolatedConfig::new();
+        let defaults = Setup::default();
+        assert!(defaults.tts.auto_generate);
+        assert!(defaults.stt.noise_filter);
+        let path = setup_path();
+        std::fs::write(
+            &path,
+            r#"{
+                "voice": {"enabled": false, "voice": 42, "speed": 1.25, "noise_filter": false},
+                "stt": {"model_dir": "/models/whisper"}
+            }"#,
+        )
+        .unwrap();
+        let mut setup = Setup::load();
+        assert!(setup.save());
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(json.get("voice").is_none());
+        assert!(json["tts"].get("noise_filter").is_none());
+        assert_eq!(json["tts"]["auto_generate"], false);
+        assert_eq!(json["tts"]["speaker"], 42);
+        assert_eq!(json["tts"]["speed"], 1.25);
+        assert_eq!(json["stt"]["noise_filter"], false);
+        assert_eq!(json["stt"]["model_dir"], "/models/whisper");
+
+        assert_eq!(serde_json::to_value(Setup::load()).unwrap(), json);
+    }
+
+    #[test]
+    fn tts_runtime_edit_keeps_a_concurrent_speaker_change() {
+        let baseline = Setup::default();
+        let mut local = baseline.clone();
+        let mut disk = baseline.clone();
+        local.tts.num_threads = 4;
+        local.tts.idle_timeout_secs = Some(90);
+        disk.tts.speaker = 42;
+        disk.tts.language = "pt-br".into();
+
+        let merged = local.merged_over(&baseline, disk);
+        assert_eq!(merged.tts.num_threads, 4);
+        assert_eq!(merged.tts.idle_timeout_secs, Some(90));
+        assert_eq!(merged.tts.speaker, 42);
+        assert_eq!(merged.tts.language, "pt-br");
+    }
+
+    #[test]
+    fn canonical_audio_settings_take_precedence_over_legacy_voice() {
+        let setup: Setup = serde_json::from_str(
+            r#"{
+                "voice": {"speaker": 42, "noise_filter": false},
+                "tts": {"speaker": 7},
+                "stt": {"noise_filter": true}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(setup.tts.speaker, 7);
+        assert!(setup.stt.noise_filter);
     }
 
     /// The telemetry consent flag round-trips and stays default-on: a legacy

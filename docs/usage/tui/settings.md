@@ -39,7 +39,8 @@ Open `/router` and use the tab for the task you want to configure.
 | Integrations | GitHub and Issues delegation, MCP servers, ACP agents, custom providers, and OpenCode and Kilo transport switches. |
 | General | Telemetry controls. |
 | WhatsApp | Self-chat, allowlists and reply pacing. |
-| Voice | Speech settings in builds with voice output. |
+| TTS | Automatic generation, speaker and pace in builds with `speak`. |
+| STT | Whisper, Silero VAD and dictation correction in builds with `listen`. |
 
 ## Change appearance, download models or use voice
 
@@ -53,11 +54,11 @@ with `onnx`, and embeddings with `embed`.
 
 - **Speak responses.** With `speak`, use `/voice` to toggle automatic speech
   or **Speak** on a finished answer for playback on demand. Set the speaker
-  and pace under **Voice**. See the [voice guide](../../voice/README.md).
+  and pace under **TTS**. See the [voice guide](../../voice/README.md).
 - **Dictate a prompt.** With `listen`, install a speech-to-text bundle in
   `/download`. Press `Alt+V` or click the microphone to start or stop
   transcription. Edit the transcribed draft and submit it when ready.
-  Open **Dictation** in Settings to configure the [recognizer](../setup.md#stt-listen-builds-only).
+  Open **STT** in Settings to configure the [recognizer](../setup.md#stt-listen-builds-only).
 
 If you build Morpheus from source, see
 [Speech features in source builds](../install.md#speech-features-in-source-builds)

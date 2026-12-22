@@ -923,7 +923,7 @@ async fn registration_form_copy_toast_paints_above_the_panel() {
         );
     }
 }
-/// Settings → Voice's pace box: numeric garbage keeps the box open without
+/// Settings → TTS's pace box: numeric garbage keeps the box open without
 /// touching setup, blank restores 1.0, and a valid value persists to
 /// `setup.json` (the daemon re-reads it only at startup, so the save also
 /// drains the resident daemon).
@@ -933,30 +933,88 @@ async fn voice_speed_input_validates_and_persists() {
     isolate_home();
     let mut app = App::new("/tmp".to_string());
 
-    app.dialog.show(DialogType::VoiceSpeedInput {
+    app.dialog.show(DialogType::SpeechInput {
+        setting: morpheus::setup::speech::SpeechSetting::TtsPace,
         input: "0".into(),
         cursor_pos: 1,
     });
     assert!(app.handle_text_input_dialog_key(KeyCode::Enter));
     assert!(app.dialog.visible(), "zero pace is rejected");
-    assert_eq!(app.setup.voice.speed, 1.0);
+    assert_eq!(app.setup.tts.speed, 1.0);
     app.handle_text_input_dialog_key(KeyCode::Esc);
 
-    app.dialog.show(DialogType::VoiceSpeedInput {
+    app.dialog.show(DialogType::SpeechInput {
+        setting: morpheus::setup::speech::SpeechSetting::TtsPace,
         input: "1.25".into(),
         cursor_pos: 4,
     });
     assert!(app.handle_text_input_dialog_key(KeyCode::Enter));
     assert!(!app.dialog.visible());
-    assert_eq!(app.setup.voice.speed, 1.25);
+    assert_eq!(app.setup.tts.speed, 1.25);
 
-    app.dialog.show(DialogType::VoiceSpeedInput {
+    app.dialog.show(DialogType::SpeechInput {
+        setting: morpheus::setup::speech::SpeechSetting::TtsPace,
         input: String::new(),
         cursor_pos: 0,
     });
     assert!(app.handle_text_input_dialog_key(KeyCode::Enter));
-    assert_eq!(app.setup.voice.speed, 1.0);
+    assert_eq!(app.setup.tts.speed, 1.0);
 
     let persisted = morpheus::setup::Setup::load();
-    assert_eq!(persisted.voice.speed, 1.0);
+    assert_eq!(persisted.tts.speed, 1.0);
+}
+
+#[cfg(feature = "speak")]
+#[tokio::test]
+async fn tts_runtime_settings_validate_and_persist() {
+    use morpheus::setup::speech::SpeechSetting;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    for (setting, input) in [
+        (SpeechSetting::TtsThreads, "0"),
+        (SpeechSetting::TtsIdleTimeout, "-1"),
+    ] {
+        app.dialog.show(DialogType::SpeechInput {
+            setting,
+            input: input.into(),
+            cursor_pos: input.len(),
+        });
+        assert!(app.handle_text_input_dialog_key(KeyCode::Enter));
+        assert!(app.dialog.visible());
+        app.handle_text_input_dialog_key(KeyCode::Esc);
+    }
+
+    for (setting, input) in [
+        (SpeechSetting::TtsThreads, "4"),
+        (SpeechSetting::TtsIdleTimeout, "90"),
+    ] {
+        app.dialog.show(DialogType::SpeechInput {
+            setting,
+            input: input.into(),
+            cursor_pos: input.len(),
+        });
+        assert!(app.handle_text_input_dialog_key(KeyCode::Enter));
+        assert!(!app.dialog.visible());
+    }
+    let persisted = morpheus::setup::Setup::load();
+    assert_eq!(persisted.tts.num_threads, 4);
+    assert_eq!(persisted.tts.idle_timeout_secs, Some(90));
+    assert_eq!(persisted.stt, morpheus::setup::stt::SttConfig::default());
+
+    for setting in [SpeechSetting::TtsThreads, SpeechSetting::TtsIdleTimeout] {
+        app.dialog.show(DialogType::SpeechInput {
+            setting,
+            input: String::new(),
+            cursor_pos: 0,
+        });
+        assert!(app.handle_text_input_dialog_key(KeyCode::Enter));
+    }
+    let persisted = morpheus::setup::Setup::load();
+    assert_eq!(
+        persisted.tts.num_threads,
+        morpheus::setup::TtsConfig::default().num_threads
+    );
+    assert_eq!(persisted.tts.idle_timeout_secs, None);
 }

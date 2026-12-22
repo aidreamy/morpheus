@@ -27,6 +27,8 @@ pub enum DownloadKind {
     TextToSpeech(&'static morpheus::speak::install::Bundle),
     #[cfg(feature = "listen")]
     SpeechToText(&'static morpheus::listen::install::Bundle),
+    #[cfg(feature = "listen")]
+    SpeechVad,
     #[cfg(feature = "onnx")]
     Decision(morpheus::weights::WeightsTarget),
     #[cfg(feature = "embed")]
@@ -492,18 +494,25 @@ fn text_to_speech_category() -> DownloadCategory {
 
 #[cfg(feature = "listen")]
 fn speech_to_text_category() -> DownloadCategory {
+    let mut models: Vec<DownloadModel> = morpheus::listen::install::BUNDLES
+        .iter()
+        .map(|bundle| DownloadModel {
+            label: bundle.label.into(),
+            detail: bundle.detail.into(),
+            installed: bundle.is_installed_anywhere(),
+            kind: DownloadKind::SpeechToText(bundle),
+        })
+        .collect();
+    models.push(DownloadModel {
+        label: morpheus::listen::install::VAD_LABEL.into(),
+        detail: morpheus::listen::install::VAD_DETAIL.into(),
+        installed: morpheus::listen::install::is_vad_installed_anywhere(),
+        kind: DownloadKind::SpeechVad,
+    });
     DownloadCategory {
         title: "Speech-to-text",
         description: "Whisper models for local dictation and voice input",
-        models: morpheus::listen::install::BUNDLES
-            .iter()
-            .map(|bundle| DownloadModel {
-                label: bundle.label.into(),
-                detail: bundle.detail.into(),
-                installed: bundle.is_installed_anywhere(),
-                kind: DownloadKind::SpeechToText(bundle),
-            })
-            .collect(),
+        models,
     }
 }
 
@@ -604,19 +613,21 @@ mod tests {
         assert_eq!(category.title, "Speech-to-text");
         assert_eq!(
             category.models.len(),
-            morpheus::listen::install::BUNDLES.len()
+            morpheus::listen::install::BUNDLES.len() + 1
         );
         assert!(
             category
                 .models
                 .iter()
-                .all(|model| matches!(model.kind, DownloadKind::SpeechToText(_)))
+                .any(|model| model.label == "Whisper Small"
+                    && matches!(model.kind, DownloadKind::SpeechToText(_)))
         );
         assert!(
             category
                 .models
                 .iter()
-                .any(|model| model.label == "Whisper Small")
+                .any(|model| model.label == morpheus::listen::install::VAD_LABEL
+                    && matches!(model.kind, DownloadKind::SpeechVad))
         );
     }
 

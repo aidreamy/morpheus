@@ -42,12 +42,12 @@ shows progress and marks installed bundles.
 
 - **Speak responses.** In a `speak` build, use `/voice` to toggle automatic
   speech or `Ctrl+Shift+Y` to play the latest answer. Playback controls live
-  in the transcript. Set the speaker and speed in **Voice**. See the
+  in the transcript. Set the speaker and speed in **TTS**. See the
   [voice guide](../../voice/README.md).
 - **Dictate a prompt.** In a `listen` build, install a speech-to-text bundle
   and click the microphone beside Send to start or stop recording. The
   transcription appears in the draft. Submit it when ready.
-  Open **Dictation** in Settings to configure the [recognizer](../setup.md#stt-listen-builds-only).
+  Open **STT** in Settings to configure the [recognizer](../setup.md#stt-listen-builds-only).
 
 Build the [speech daemons](../install.md#speech-features-in-source-builds)
 with the same Cargo profile as the desktop app.

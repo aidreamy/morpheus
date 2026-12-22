@@ -227,6 +227,15 @@ fn install_model(kind: DownloadKind, _events: Sender<DownloadEvent>) -> Download
             let _ = morpheus::daemon::stt::SttClient::new().shutdown();
             Ok(None)
         }
+        #[cfg(feature = "listen")]
+        DownloadKind::SpeechVad => {
+            morpheus::listen::install::download_vad(
+                &morpheus::listen::install::vad_models_dir(),
+                progress,
+            )?;
+            let _ = morpheus::daemon::stt::SttClient::new().shutdown();
+            Ok(None)
+        }
         #[cfg(feature = "onnx")]
         DownloadKind::Decision(target) => {
             let revision = morpheus::weights::install(&target, progress)?;

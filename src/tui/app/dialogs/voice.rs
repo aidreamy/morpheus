@@ -1,4 +1,4 @@
-//! Settings → Voice: the searchable voice picker.
+//! Settings → TTS: the searchable voice picker.
 //!
 //! The picker lists the installed Kokoro bundle's published voices (name,
 //! language, gender and model) through the SAME shared list component as
@@ -18,8 +18,8 @@ impl App {
     /// speaker preselected so an immediate Enter is a no-op instead of a
     /// silent switch to the first catalog row.
     pub(in crate::app) fn open_voice_dialog(&mut self) {
-        let voices = voice_choices(self.setup.voice.model_dir.trim());
-        let current = self.setup.voice.speaker;
+        let voices = voice_choices(self.setup.tts.model_dir.trim());
+        let current = self.setup.tts.speaker;
         // Rows of the configured bundle have `model_dir: None`; preferring
         // them keeps the preselection stable when the same id also exists in
         // another installed bundle.
@@ -112,13 +112,24 @@ impl App {
             }
             _ => None,
         });
-        self.dialog.pop();
         let Some(voice) = selected else {
+            self.dialog.pop();
             return;
         };
-        voice.apply(&mut self.setup.voice);
-        self.setup.save();
-        self.restart_tts_daemon();
+        let mut next = self.setup.clone();
+        voice.apply(&mut next.tts);
+        if !next.save() {
+            self.toast_state.show(crate::ui::toast::ToastOptions {
+                title: Some("Speaker not saved".into()),
+                message: "Could not write settings. Try again.".into(),
+                variant: crate::ui::toast::ToastVariant::Error,
+                duration_ms: 6000,
+            });
+            return;
+        }
+        self.setup = next;
+        self.dialog.pop();
+        morpheus::daemon::tts::TtsClient::settings_changed();
         // The language comes from a catalog entry, but a build without the
         // external frontend cannot honor it. Say so instead of letting the
         // first synthesis fail to the lexicon without an explanation.

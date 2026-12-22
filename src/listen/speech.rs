@@ -12,6 +12,8 @@ use std::sync::Mutex;
 
 use sherpa_onnx::{LinearResampler, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
+use crate::setup::stt::{SttConfig, configured_path};
+
 use super::{backend::cache_models_dir, capture::rms};
 
 /// Environment variable that overrides the Silero VAD model path.
@@ -42,14 +44,13 @@ impl SpeechGate {
     /// Load the Silero VAD model when installed; otherwise keep the energy
     /// gate as the fallback path.
     pub(crate) fn load(path: Option<&Path>) -> Self {
-        let model = match path {
-            Some(path) => resolve_vad_override(path),
-            None => default_cached_vad_model(),
-        };
-        let vad = model.as_deref().and_then(load_vad).map(|vad| {
-            log::info!("listen: using the Silero VAD model");
-            Mutex::new(vad)
-        });
+        let vad = resolve_vad_model(path)
+            .as_deref()
+            .and_then(load_vad)
+            .map(|vad| {
+                log::info!("listen: using the Silero VAD model");
+                Mutex::new(vad)
+            });
         if vad.is_none() {
             log::warn!("listen: Silero VAD unavailable; using the energy gate");
         }
@@ -68,10 +69,21 @@ impl SpeechGate {
     }
 }
 
-pub(super) fn default_vad_model() -> Option<PathBuf> {
+pub(super) fn vad_model_override(stt: &SttConfig) -> Option<PathBuf> {
+    configured_path(&stt.vad_model).or_else(vad_model_from_env)
+}
+
+fn vad_model_from_env() -> Option<PathBuf> {
     env::var_os(VAD_MODEL_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+fn resolve_vad_model(path: Option<&Path>) -> Option<PathBuf> {
+    match path {
+        Some(path) => resolve_vad_override(path),
+        None => default_cached_vad_model(),
+    }
 }
 
 fn resolve_vad_override(path: &Path) -> Option<PathBuf> {
@@ -107,6 +119,65 @@ fn load_vad(path: &Path) -> Option<VoiceActivityDetector> {
         log::warn!("listen: could not load the VAD model at {path}");
     }
     vad
+}
+
+/// Incremental Silero voice-activity detection for one live recording.
+pub(super) struct SpeechActivity {
+    detector: VoiceActivityDetector,
+    resampler: Option<LinearResampler>,
+    pending: Vec<f32>,
+}
+
+impl SpeechActivity {
+    /// Return a streaming detector when the model is available.
+    pub(super) fn load(path: Option<&Path>, sample_rate: u32) -> Option<Self> {
+        let detector = load_vad(&resolve_vad_model(path)?)?;
+        let resampler = if sample_rate == VAD_SAMPLE_RATE {
+            None
+        } else {
+            Some(LinearResampler::create(
+                sample_rate as i32,
+                VAD_SAMPLE_RATE as i32,
+            )?)
+        };
+        log::info!("listen: using the Silero VAD model for live activity");
+        Some(Self {
+            detector,
+            resampler,
+            pending: Vec::new(),
+        })
+    }
+
+    /// Forget buffered audio and detector state at an utterance boundary.
+    pub(super) fn reset(&mut self) {
+        self.detector.reset();
+        if let Some(resampler) = &self.resampler {
+            resampler.reset();
+        }
+        self.pending.clear();
+    }
+
+    /// Feed new microphone samples and report whether speech is detected.
+    pub(super) fn observe(&mut self, samples: &[f32]) -> bool {
+        match &self.resampler {
+            Some(resampler) => self.pending.extend(resampler.resample(samples, false)),
+            None => self.pending.extend_from_slice(samples),
+        }
+        for window in self.pending.chunks_exact(VAD_WINDOW) {
+            self.detector.accept_waveform(window);
+        }
+        let consumed = self.pending.len() / VAD_WINDOW * VAD_WINDOW;
+        if consumed > 0 {
+            self.pending.drain(..consumed);
+        }
+        // One batch can contain both speech and the silence that ends it.
+        let mut speech = self.detector.detected();
+        while !self.detector.is_empty() {
+            speech = true;
+            self.detector.pop();
+        }
+        speech
+    }
 }
 
 fn extract_speech(
@@ -220,7 +291,7 @@ mod tests {
             env::set_var(MODEL_DIR_ENV, &bundle);
             env::remove_var(VAD_MODEL_ENV);
         }
-        let resolved = default_vad_model().or_else(default_cached_vad_model);
+        let resolved = resolve_vad_model(vad_model_override(&SttConfig::default()).as_deref());
         // SAFETY: restore the test process environment before asserting.
         unsafe {
             match previous_whisper {
@@ -312,10 +383,35 @@ mod tests {
     #[test]
     #[ignore = "requires silero_vad.onnx in the model cache"]
     fn silero_vad_filters_out_non_speech() {
-        let model = default_vad_model();
+        let model = vad_model_from_env();
         let gate = SpeechGate::load(model.as_deref());
         assert!(gate.vad.is_some());
         let tone = tone(1.0, 16_000, 0.2);
         assert!(gate.filter(&tone, 16_000).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires silero_vad.onnx in the model cache"]
+    fn streaming_vad_does_not_flag_a_tone_as_speech() {
+        let model = vad_model_from_env();
+        let mut activity = SpeechActivity::load(model.as_deref(), 16_000).unwrap();
+        let tone = tone(1.0, 16_000, 0.2);
+        for chunk in tone.chunks(1_600) {
+            assert!(!activity.observe(chunk));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Silero VAD and a Whisper bundle with test_wavs/0.wav"]
+    fn streaming_vad_keeps_speech_that_ends_within_one_batch() {
+        let wav = crate::listen::default_model_dir().join("test_wavs/0.wav");
+        let wav = sherpa_onnx::Wave::read(wav.to_str().unwrap()).unwrap();
+        let sample_rate = wav.sample_rate() as u32;
+        let mut samples = wav.samples().to_vec();
+        samples.resize(samples.len() + 2 * sample_rate as usize, 0.0);
+
+        let model = vad_model_from_env();
+        let mut activity = SpeechActivity::load(model.as_deref(), sample_rate).unwrap();
+        assert!(activity.observe(&samples));
     }
 }

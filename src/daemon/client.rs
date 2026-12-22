@@ -13,7 +13,6 @@ use serde_json::Value;
 use super::activation;
 use super::ipc::ClientConnection;
 use super::ipc_error::Ipc;
-#[cfg(feature = "listen")]
 use super::transport;
 
 /// A handle to one daemon. Cheap to clone; no I/O happens until a call.
@@ -60,7 +59,7 @@ impl DaemonClient {
     }
 
     /// Send a lifecycle request only to a daemon that is already listening.
-    #[cfg(feature = "listen")]
+    #[cfg(any(feature = "speak", feature = "listen"))]
     pub(crate) fn call_if_running(
         &self,
         method: &str,
@@ -85,7 +84,7 @@ impl DaemonClient {
 
     fn call_connected(
         &self,
-        stream: super::transport::Stream,
+        stream: transport::Stream,
         method: &str,
         params: Value,
         budget: std::time::Duration,

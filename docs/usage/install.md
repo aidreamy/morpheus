@@ -88,8 +88,8 @@ Kokoro bundle from the
 and point `MORPHEUS_KOKORO_MODEL_DIR` at the extracted directory. Use v1.1
 for the default voices and v1.0 for the Brazilian Portuguese voice.
 
-Voice is configured in `/settings` → Voice (auto-generate, speaker, speech
-pace), or in `setup.json` → `voice`. `/voice` toggles automatic generation of
+Text-to-speech is configured in `/settings` → **TTS** (auto-generate, speaker, speech
+pace), or in `setup.json` → `tts`. `/voice` toggles automatic generation of
 the final answer; a finished answer can also be spoken on demand with its
 **Speak** button.
 

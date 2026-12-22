@@ -416,10 +416,8 @@ impl Settings {
             self.feedback = Some(error);
         }
         #[cfg(feature = "speak")]
-        if effects.restart_voice {
-            std::thread::spawn(|| {
-                let _ = morpheus::daemon::tts::TtsClient::new().shutdown();
-            });
+        if effects.restart_tts {
+            morpheus::daemon::tts::TtsClient::settings_changed();
         }
         #[cfg(feature = "listen")]
         if effects.restart_stt {

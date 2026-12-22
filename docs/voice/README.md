@@ -14,9 +14,9 @@ how to configure everything through `setup.json` without the TUI.
 1. Build with the voice feature (see [Build features](#build-features)).
 2. Install a Kokoro bundle from `/download` → **Models** → **Text-to-speech**
    (see [Model bundles](#model-bundles)).
-3. Pick a voice in `/settings` → **Voice** → **Speaker**.
+3. Pick a voice in `/settings` → **TTS** → **Speaker**.
 
-The TUI writes `voice.speaker` and `voice.language` together, so you never have
+The TUI writes `tts.speaker` and `tts.language` together, so you never have
 to know a numeric id or an espeak-ng code. Manual users can do the same in
 `setup.json`; a speaker is enough, because the language is derived from it.
 
@@ -72,7 +72,7 @@ The directory must contain `model.onnx` (or `model.int8.onnx`), `tokens.txt`,
 
 **Which bundle does Morpheus load?**
 
-1. `voice.model_dir`, when it is not empty - used verbatim (an absolute path is
+1. `tts.model_dir`, when it is not empty - used verbatim (an absolute path is
    safest; `~` is *not* expanded);
 2. otherwise `$MORPHEUS_KOKORO_MODEL_DIR`, when set;
 3. otherwise `<cache>/morpheus/models/kokoro-multi-lang-v1_1`. If that
@@ -83,16 +83,16 @@ The directory must contain `model.onnx` (or `model.int8.onnx`), `tokens.txt`,
 
 The TUI's voice picker lists the configured bundle **and every other complete
 bundle beside it or in another known model root**, so picking a v1.0 Portuguese
-voice automatically points `voice.model_dir` at the v1.0 directory. Known roots
+voice automatically points `tts.model_dir` at the v1.0 directory. Known roots
 are `<cache>/morpheus/models`, `<cache>/cosh/models` and
 `<data>/cosh/speak/models`; `/download` installs new bundles only into the
 first.
 
-Only the *automatic* path falls back. An explicit `voice.model_dir` (or
+Only the *automatic* path falls back. An explicit `tts.model_dir` (or
 `MORPHEUS_KOKORO_MODEL_DIR`) that points at a deleted directory fails with
 `model directory ... does not exist` instead of quietly loading another
 bundle; the picker handles this case by listing the bundles that are really
-installed, and confirming one rewrites `voice.model_dir`.
+installed, and confirming one rewrites `tts.model_dir`.
 
 ## Languages and frontends
 
@@ -119,12 +119,12 @@ Japanese never goes through espeak-ng.
 
 How the frontend is chosen at load time:
 
-- `voice.language` non-empty - that espeak-ng language is used, except when
+- `tts.language` non-empty - that espeak-ng language is used, except when
   it is the selected voice's own language **and** the bundle has a lexicon for
   it (`en-us`, `en-gb`, `zh`): those stay on the lexicon, the frontend the
   voices were built around. A mismatch is still honored (with a log warning),
   which is the manual escape hatch.
-- `voice.language` empty - English/Chinese speakers keep the bundle lexicon;
+- `tts.language` empty - English/Chinese speakers keep the bundle lexicon;
   any other speaker is phonemized with the language its voice was trained for.
   This is why `"speaker": 42` alone is enough for `pf_dora` (`pt-br`), and why
   the picker stores an empty language when you choose an English or Chinese
@@ -349,15 +349,16 @@ still accepts raw ids - only the names become unavailable.
 
 ## Configuring `setup.json`
 
-Voice settings live in the `voice` section. All fields are optional; missing
+Voice settings live in the `tts` section. All fields are optional; missing
 fields use the defaults below.
 
 ```json
 {
-  "voice": {
+  "tts": {
     "auto_generate": true,
     "speaker": 42,
     "speed": 1.0,
+    "num_threads": 2,
     "language": "pt-br",
     "model_dir": "/home/me/.cache/morpheus/models/kokoro-multi-lang-v1_0"
   }
@@ -371,25 +372,27 @@ fields use the defaults below.
 | `speed` | `1.0` | Pace factor. `1.0` is natural, **larger is faster**, smaller is slower. Values must be `> 0`; zero/NaN fall back to `1.0`. |
 | `language` | `""` | espeak-ng language (`pt-br`, `en-us`, `es`, …). Empty derives it from `speaker` (non-English/Chinese voices) or uses the bundle lexicon (English/Chinese). A non-empty value wins, except when it is the voice's own language and the bundle has a lexicon for it (`en-us`, `en-gb`, `zh`): those keep the lexicon. |
 | `model_dir` | `""` | Kokoro bundle directory. Empty resolves as described in [Model bundles](#model-bundles). An absolute path is safest; `~` is not expanded. |
+| `num_threads` | `2` | ONNX Runtime inference threads for Kokoro. |
+| `idle_timeout_secs` | `null` | Idle seconds before the TTS daemon exits. Empty uses `MORPHEUS_TTSD_IDLE_SECS`, with a default of 300 seconds. |
 
 Portuguese (Brazil), female voice. Needs the v1.0 bundle and
 `speak-phonemize`; the language is derived from the speaker:
 
 ```json
-{ "voice": { "speaker": 42, "model_dir": "/home/me/.cache/morpheus/models/kokoro-multi-lang-v1_0" } }
+{ "tts": { "speaker": 42, "model_dir": "/home/me/.cache/morpheus/models/kokoro-multi-lang-v1_0" } }
 ```
 
 The same with an explicit language and a slower pace:
 
 ```json
-{ "voice": { "speaker": 42, "language": "pt-br", "speed": 0.9,
+{ "tts": { "speaker": 42, "language": "pt-br", "speed": 0.9,
              "model_dir": "/home/me/.cache/morpheus/models/kokoro-multi-lang-v1_0" } }
 ```
 
 English (US), female (`af_heart`, v1.0), bundle lexicon, faster:
 
 ```json
-{ "voice": { "speaker": 3, "speed": 1.15,
+{ "tts": { "speaker": 3, "speed": 1.15,
              "model_dir": "/home/me/.cache/morpheus/models/kokoro-multi-lang-v1_0" } }
 ```
 
@@ -397,16 +400,16 @@ Spanish, male (`em_alex`). The v1.1 bundle has no Spanish voice, so the v1.0
 bundle must be selected:
 
 ```json
-{ "voice": { "speaker": 29,
+{ "tts": { "speaker": 29,
              "model_dir": "/home/me/.cache/morpheus/models/kokoro-multi-lang-v1_0" } }
 ```
 
 ### Applying changes
 
-The daemon snapshots the `voice` section when it starts, because the model and
-frontend are load-time settings. The TUI drains the daemon automatically after
-a picker change or `/voice`. If you edit `setup.json` by hand, stop the running
-daemon so the next synthesis starts a new one with the new settings:
+The daemon snapshots the `tts` section when it starts, because the model and
+frontend are load-time settings. The TUI and GUI ask the daemon to drain
+after a speaker, pace, or runtime setting change. After editing `setup.json`
+by hand, stop the running daemon so the next synthesis reloads the settings:
 
 ```bash
 pkill -f morpheus-ttsd        # Unix
@@ -416,18 +419,20 @@ pkill -f morpheus-ttsd        # Unix
 The daemon exits on its own shortly after the last `morpheus` process that
 used it closes, so a closed session never leaves a resident `morpheus-ttsd`
 (which would keep the `.exe` locked against a rebuild on Windows). The idle
-timer remains the fallback: five minutes with no client activity, overridable
-with `MORPHEUS_TTSD_IDLE_SECS`.
+timer remains the fallback. Configure it with **Daemon idle timeout** or
+`MORPHEUS_TTSD_IDLE_SECS`. The default is five minutes.
 
 ## What the TUI provides
 
-`/settings` → **Voice** (`speak` builds only):
+`/settings` → **TTS** (`speak` builds only):
 
 | Row | Writes |
 | --- | --- |
-| Auto-generate | `voice.auto_generate` |
-| Speaker | `voice.speaker`, `voice.language`, and `voice.model_dir` when the voice belongs to another installed bundle |
-| Speech pace | `voice.speed` |
+| Auto-generate | `tts.auto_generate` |
+| Speaker | `tts.speaker`, `tts.language`, and `tts.model_dir` when the voice belongs to another installed bundle |
+| Speech pace | `tts.speed` |
+| Inference threads | `tts.num_threads` |
+| Daemon idle timeout | `tts.idle_timeout_secs` |
 
 The **Speaker** row lists the configured bundle plus every other complete
 bundle found beside it or in another known model root, grouped by language and
@@ -450,11 +455,11 @@ section of `setup.json` is preserved either way.
 | Symptom | Cause and fix |
 | --- | --- |
 | `cannot spawn the tts daemon` / `morpheus-ttsd is missing next to the app` | The daemon binary is not beside the running `morpheus`. The app builds on its own (`cargo run --bin morpheus`), so a voice build needs the daemon too: `cargo build --features speak --bin morpheus-ttsd`, with `speak-phonemize` added when the app has it (`--features speak,speak-phonemize`) - a daemon without the phonemizer cannot speak pt-br, es or fr. Release builds take the same `--release --features ...` set; the error message names the exact command when the app itself was built with voice support. A release install must be the `slim-speak` archive, which carries `morpheus-ttsd`. |
-| `model directory ... does not exist` | No bundle found (see [Model bundles](#model-bundles)). Download one into `<cache>/morpheus/models/`, or set `voice.model_dir`/`MORPHEUS_KOKORO_MODEL_DIR`. |
+| `model directory ... does not exist` | No bundle found (see [Model bundles](#model-bundles)). Download one into `<cache>/morpheus/models/`, or set `tts.model_dir`/`MORPHEUS_KOKORO_MODEL_DIR`. |
 | `contains no lexicon-*.txt and the lexicon frontend needs one` | The bundle is incomplete (its `lexicon-*.txt` files are missing) or the model has no lexicon frontend. Use a complete official bundle, or build with `speak-phonemize`. |
 | `voice id N is out of range` | `speaker` was copied from the other bundle. Check the id against the table of the bundle actually loaded. |
-| Voice speaks with a foreign accent / wrong phonemes | `voice.language` does not match the speaker (see [Languages and frontends](#languages-and-frontends)). Set it to the speaker's language or leave it empty. |
-| `piper-phonemize ... could not phonemize ... for language` | The build has no external frontend, the language code is invalid, or espeak-ng does not cover that text/language. Rebuild with `--features speak-phonemize`; check `voice.language`. Japanese uses its own frontend, so a Japanese failure means the text was empty or the IPADIC dictionary could not load, not an espeak-ng problem. |
+| Voice speaks with a foreign accent / wrong phonemes | `tts.language` does not match the speaker (see [Languages and frontends](#languages-and-frontends)). Set it to the speaker's language or leave it empty. |
+| `piper-phonemize ... could not phonemize ... for language` | The build has no external frontend, the language code is invalid, or espeak-ng does not cover that text/language. Rebuild with `--features speak-phonemize`; check `tts.language`. Japanese uses its own frontend, so a Japanese failure means the text was empty or the IPADIC dictionary could not load, not an espeak-ng problem. |
 | Japanese audio spells words or speaks “chinese letter” | The binary was built without `speak-phonemize`, so the Japanese voice fell back to the English lexicon. Rebuild with the feature; the Japanese frontend needs no model-side lexicon. |
 | Audio is generated but nothing is heard | The output device could not be opened, or the error is shown in the toast. The message names the cause (`no output audio device is available`, permission, busy). Check that the system has an output device and that the app may use it. |
 | The WAV file exists in the session audio directory but no controls appear | The controls are tied to a finalized answer; the transcript entry must still be visible and the build must include `speak`. |
@@ -463,7 +468,7 @@ section of `setup.json` is preserved either way.
 
 | Variable | Effect |
 | --- | --- |
-| `MORPHEUS_KOKORO_MODEL_DIR` | Bundle directory when `voice.model_dir` is empty (overrides the cache default and the automatic fallback). |
+| `MORPHEUS_KOKORO_MODEL_DIR` | Bundle directory when `tts.model_dir` is empty (overrides the cache default and the automatic fallback). |
 | `MORPHEUS_TTSD_IDLE_SECS` | Idle seconds before the voice daemon exits (default `300`). |
 | `MORPHEUS_CONFIG_DIR` | Location of `setup.json`. |
 | `MORPHEUS_DATA_DIR` | Location of sessions and their audio files (`session-<id>.audio/closure-<id>.wav`). |
@@ -473,7 +478,7 @@ section of `setup.json` is preserved either way.
 ```text
 final answer ──> TUI (SpeechState) ──tts/synthesize──> morpheus-ttsd
                                                         │
-                             setup.json voice section ──┤ load once
+                             setup.json tts section ──┤ load once
                                                         ▼
                                           Kokoro + lexicon or espeak-ng
                                                         │
@@ -486,7 +491,7 @@ final answer ──> TUI (SpeechState) ──tts/synthesize──> morpheus-ttsd
   the language metadata; `backend/kokoro.rs` resolves the bundle files and the
   frontend; `config.rs`/`engine.rs` expose `SpeakConfig`/`Speak`.
 - `src/daemon/tts` - the resident model, the wire protocol and the client.
-  The daemon reads the `voice` section once; per-request overrides exist only
+  The daemon reads the `tts` section once; per-request overrides exist only
   for `voice` and `speed`.
 - `src/tui` - the controls, the picker and playback. Playback lives in the TUI
   process so `pause`/`rewind` can pause the output stream.

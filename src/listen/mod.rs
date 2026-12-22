@@ -35,19 +35,26 @@
 //! both precisions, the int8 checkpoints are loaded by default.
 //!
 //! The daemon reads the `stt` section of `setup.json`, editable in
-//! Settings → Dictation. Set `stt.language` to a code such as `pt` or to
+//! Settings → STT. Set `stt.language` to a code such as `pt` or to
 //! `auto`. Set `stt.precision` to `fp32` to prefer full-precision checkpoints
 //! at a higher memory cost. When these fields are unset, the daemon checks
 //! `MORPHEUS_WHISPER_LANGUAGE` and `MORPHEUS_WHISPER_PRECISION`.
 //!
 //! # Speech gating
 //!
-//! The start and end of the utterance are detected using an
-//! energy gate followed by Silero VAD when [`VAD_MODEL_FILE`] is installed in
-//! the model cache (or configured via `stt.vad_model` or [`VAD_MODEL_ENV`]).
-//! Download the model from
-//! <https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx>.
-//! Without the VAD model the energy gate still rejects silent input.
+//! Whisper-family models hallucinate on silence and background noise, so audio
+//! is filtered before recognition: an energy gate trims silent input and
+//! Silero VAD marks real voice activity. The live session also uses Silero VAD
+//! to decide when an utterance starts and ends, instead of treating every
+//! loud sound as speech.
+//!
+//! The `stt.noise_filter` setting controls whether audio is gated before
+//! recognition. When enabled, Morpheus uses [`VAD_MODEL_FILE`] from the shared
+//! cache or an override from `stt.vad_model` or [`VAD_MODEL_ENV`]. The energy
+//! gate is the fallback when Silero is unavailable.
+//!
+//! `/download` attempts to install Silero with each Whisper bundle and offers
+//! **Silero VAD** separately for existing installations or failed downloads.
 //!
 //! # Example
 //!

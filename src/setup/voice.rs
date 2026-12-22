@@ -5,11 +5,11 @@ use std::path::PathBuf;
 /// One selectable voice in the picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceChoice {
-    /// Speaker id persisted in `setup.json` → `voice.speaker`.
+    /// Speaker id persisted in `setup.json` → `tts.speaker`.
     pub speaker: i32,
     /// Published voice name (`pf_dora`).
     pub name: String,
-    /// espeak-ng language code (`pt-br`) written to `voice.language`.
+    /// espeak-ng language code (`pt-br`) written to `tts.language`.
     pub language: String,
     /// Human-readable language (`Portuguese (Brazil)`), shown in the header.
     pub language_label: String,
@@ -18,7 +18,7 @@ pub struct VoiceChoice {
     /// Bundle label (`Kokoro v1.0`), shown in the header and searchable.
     pub model: String,
     /// The bundle directory this row belongs to when it is NOT the configured
-    /// one; confirming the row switches `voice.model_dir` to it so a
+    /// one; confirming the row switches `tts.model_dir` to it so a
     /// Portuguese voice of the v1.0 bundle can be picked from a list that was
     /// built around the v1.1 default.
     pub model_dir: Option<PathBuf>,
@@ -28,7 +28,7 @@ pub struct VoiceChoice {
 }
 
 impl VoiceChoice {
-    pub fn apply(&self, config: &mut super::VoiceConfig) {
+    pub fn apply(&self, config: &mut super::TtsConfig) {
         config.speaker = self.speaker;
         // English and Chinese already have a lexicon inside the bundle.
         config.language = if self.needs_phonemize {
@@ -50,7 +50,7 @@ impl VoiceChoice {
 /// the recommended v1.1 bundle only has Chinese and English voices, so
 /// Portuguese, Spanish, French, Hindi, Italian and Japanese live exclusively
 /// in the v1.0 bundle. A row from another bundle carries that bundle's
-/// directory, and confirming it switches `voice.model_dir` - the user never
+/// directory, and confirming it switches `tts.model_dir` - the user never
 /// has to edit `setup.json` to reach those voices. Bundles reached through two
 /// directories (the configured path and the discovered one) are listed once,
 /// and the configured path wins. A configured bundle that no longer exists is

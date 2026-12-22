@@ -79,19 +79,29 @@ impl TtsClient {
 
     /// Ask the resident daemon to drain and exit.
     ///
-    /// The daemon reads `setup.json` (voice, speed, language, model dir) only
-    /// at startup, so a settings change takes effect on the next synthesis
-    /// only after this. The next request activates a fresh daemon.
+    /// The next synthesis starts a fresh daemon with the saved TTS settings.
     pub fn shutdown(&self) -> Result<ShutdownResult, String> {
         let value = self
             .client
-            .call_with_budget(
+            .call_if_running(
                 method::SHUTDOWN,
                 serde_json::Value::Object(serde_json::Map::new()),
                 SHUTDOWN_BUDGET,
             )
             .map_err(|error| error.to_string())?;
-        ipc::from_value(value).map_err(|error| error.to_string())
+        match value {
+            Some(value) => ipc::from_value(value).map_err(|error| error.to_string()),
+            None => Ok(ShutdownResult { draining: false }),
+        }
+    }
+
+    /// Apply saved settings on the next activation without blocking the UI.
+    pub fn settings_changed() {
+        std::thread::spawn(|| {
+            if let Err(error) = Self::new().shutdown() {
+                log::warn!("could not restart the TTS daemon after saving settings: {error}");
+            }
+        });
     }
 
     fn call(&self, method: &str, params: &SynthesizeParams) -> Result<SynthesizeResult, Ipc> {

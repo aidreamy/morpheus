@@ -127,7 +127,7 @@ impl AgentConfig {
             #[cfg(feature = "gui")]
             hooks: setup.hooks.clone(),
             #[cfg(all(feature = "gui", feature = "speak"))]
-            voice_auto_generate: setup.voice.auto_generate,
+            voice_auto_generate: setup.tts.auto_generate,
             effective_context: setup.effective_context,
             anthropic_ttl_1h: setup.anthropic_cache_ttl_1h(),
             openai_cache_retention: setup.openai_cache_retention().map(String::from),

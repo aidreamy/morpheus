@@ -51,7 +51,6 @@ fn unavailable(command: Command) -> Option<&'static str> {
             }
         }
         Command::Background
-        | Command::Wallpaper
         | Command::Bell
         | Command::Spinner
         | Command::Sessions => Some("This command controls the terminal interface."),
@@ -59,6 +58,7 @@ fn unavailable(command: Command) -> Option<&'static str> {
         Command::Harness => None,
         Command::Skill => None,
         Command::Themes
+        | Command::Wallpaper
         | Command::New
         | Command::Agents
         | Command::Models
@@ -332,6 +332,14 @@ impl Desktop {
             }
             (Command::Agents, args) => {
                 chat.update(cx, |chat, cx| chat.open_agents(args, window, cx))
+            }
+            (Command::Wallpaper, args) => {
+                let chat = chat.read(cx);
+                let base = chat
+                    .worktree_target(pane, cx)
+                    .map(|(cwd, _, _)| cwd)
+                    .unwrap_or_else(|| chat.cwd().into());
+                self.run_wallpaper(args, base, window, cx);
             }
             (_, args) if !args.is_empty() => {
                 let name = command.metadata().0;
@@ -663,6 +671,7 @@ impl Desktop {
     }
 
     fn display_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_wallpaper(window, cx);
         if page != Page::Issues {
             self.leave_issues(cx);
         }
@@ -863,6 +872,7 @@ impl Desktop {
         cx: &mut Context<Self>,
         create: impl FnOnce(&mut Context<CommandDialog>) -> CommandDialog,
     ) -> Entity<CommandDialog> {
+        self.close_wallpaper(window, cx);
         self.explorer_menu = None;
         let view = cx.new(create);
         let confirmed = cx.subscribe_in(&view, window, |desktop, view, event, window, cx| {

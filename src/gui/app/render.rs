@@ -136,7 +136,7 @@ impl Render for Desktop {
             .flex_col()
             .bg(theme.canvas)
             .text_color(theme.text)
-            .key_context(if self.dialog.is_some() {
+            .key_context(if self.dialog.is_some() || self.wallpaper_editor.is_some() {
                 "CommandDialog"
             } else if self.menu.is_open() {
                 "ApplicationMenu"
@@ -233,6 +233,7 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 if !this.close_explorer_menu(window, cx)
                     && !this.close_menu(window, cx)
+                    && !this.close_wallpaper(window, cx)
                     && !this.close_dialog(window, cx)
                     && !this.close_route(window, cx)
                 {
@@ -280,6 +281,7 @@ impl Render for Desktop {
                         .child(dialog.view.clone()),
                 )
             }))
+            .children(self.wallpaper_overlay(theme, cx))
             .children(toast_overlay)
     }
 }

@@ -42,6 +42,7 @@ pub mod uninstall;
 pub mod update;
 pub mod usage;
 pub mod util;
+pub mod wallpaper;
 /// The weights installer's application side (config → install → events).
 /// Only meaningful with the ONNX engine: without the feature the decision
 /// model cannot load, so the module compiles empty.

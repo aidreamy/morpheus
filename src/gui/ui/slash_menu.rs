@@ -23,6 +23,25 @@ fn parsed(text: &str) -> Option<(&str, &str)> {
     Some((name, args.trim_start()))
 }
 
+fn command_name(command: Command) -> &'static str {
+    match command {
+        Command::Wallpaper => "wallpapers",
+        _ => command.metadata().0,
+    }
+}
+
+fn builtin(name: &str) -> Option<Command> {
+    if name.eq_ignore_ascii_case(command_name(Command::Wallpaper)) {
+        return Some(Command::Wallpaper);
+    }
+    Command::from_name(&name.to_ascii_lowercase())
+}
+
+pub(crate) fn wallpaper_argument(text: &str) -> Option<&str> {
+    let (name, args) = parsed(text)?;
+    (builtin(name) == Some(Command::Wallpaper)).then_some(args)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
     Builtin(Command),
@@ -35,7 +54,12 @@ impl Entry {
     fn label(&self) -> (String, &str) {
         match self {
             Self::Builtin(command) => {
-                let (name, description, _) = command.metadata();
+                let name = command_name(*command);
+                let description = if *command == Command::Wallpaper {
+                    "Change the chat wallpaper"
+                } else {
+                    command.metadata().1
+                };
                 (format!("/{name}"), description)
             }
             Self::Config(group) => (format!("/{}", group.id), group.desc),
@@ -104,7 +128,7 @@ impl Menu {
                 || parsed(text).is_some_and(|(name, _)| {
                     skill_command::menu_query(text).is_none()
                         && skill_command::name_from_command(name).is_none()
-                        && match Command::from_name(&name.to_ascii_lowercase()) {
+                        && match builtin(name) {
                             Some(Command::Compact) => !self.native_compaction,
                             None | Some(Command::Models) => true,
                             _ => false,
@@ -141,6 +165,9 @@ impl Menu {
             .filter(|command| self.offers(*command))
             .map(|command| command.metadata().0.to_string())
             .collect();
+        if self.offers(Command::Wallpaper) {
+            names.push(command_name(Command::Wallpaper).into());
+        }
         names.push("manager".to_string());
         names.push("harness".to_string());
         names
@@ -249,7 +276,7 @@ impl Menu {
         let mut entries: Vec<Entry> = Command::ALL
             .iter()
             .copied()
-            .filter(|command| self.offers(*command) && command.metadata().0.contains(&query))
+            .filter(|command| self.offers(*command) && command_name(*command).contains(&query))
             .map(Entry::Builtin)
             .collect();
         entries.extend(
@@ -273,11 +300,11 @@ impl Menu {
 
     fn exact(&self, name: &str) -> Option<Entry> {
         if matches!(name.to_ascii_lowercase().as_str(), "manager" | "harness") {
-            return Command::from_name(&name.to_ascii_lowercase())
+            return builtin(name)
                 .filter(|command| self.offers(*command))
                 .map(Entry::Builtin);
         }
-        Command::from_name(&name.to_ascii_lowercase())
+        builtin(name)
             .filter(|command| self.offers(*command))
             .map(Entry::Builtin)
             .or_else(|| {
@@ -328,7 +355,7 @@ impl Menu {
     fn typed_submission<'a>(&self, text: &'a str) -> Option<(Entry, &'a str)> {
         let (name, args) = parsed(text)?;
         let entry = self.exact(name).or_else(|| {
-            Command::from_name(&name.to_ascii_lowercase())
+            builtin(name)
                 .filter(|command| {
                     !self.pane || matches!(command, Command::Manager | Command::Harness)
                 })
@@ -589,7 +616,11 @@ mod tests {
             [Entry::Builtin(Command::Worktree)]
         );
         assert_eq!(menu.options("/agents"), [Entry::Builtin(Command::Agents)]);
-        for text in ["/close", "/stop", "/sidebar", "/right-panel", "/wallpaper"] {
+        assert_eq!(
+            menu.options("/wallpapers"),
+            [Entry::Builtin(Command::Wallpaper)]
+        );
+        for text in ["/close", "/stop", "/sidebar", "/right-panel"] {
             assert!(menu.options(text).is_empty());
         }
     }
@@ -614,8 +645,15 @@ mod tests {
             )),
         );
         assert_eq!(
-            menu.submit("/wallpaper off"),
+            menu.submit("/wallpapers off"),
             Some((Entry::Builtin(Command::Wallpaper), "off"))
+        );
+        assert_eq!(
+            menu.submit(r#"/wallpaper "wall art.png" -20,10"#),
+            Some((
+                Entry::Builtin(Command::Wallpaper),
+                r#""wall art.png" -20,10"#
+            ))
         );
         assert_eq!(menu.submit("/tmp/my-tree"), None);
         assert_eq!(menu.submit("/models\nDocument these commands."), None);

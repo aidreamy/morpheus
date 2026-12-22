@@ -38,6 +38,31 @@ impl Prompt {
     /// A pasted text that is an image location becomes an attachment instead
     /// of draft text. Everything else takes the normal paste path.
     pub(super) fn paste_text(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if let Some(args) = crate::ui::slash_menu::wallpaper_argument(&self.text)
+            && self.model_draft.is_none()
+        {
+            if args.is_empty() && range.start == self.text.len() {
+                // Keep a pasted image path in the command instead of attaching it to the draft.
+                let text = text.trim();
+                let separator = if self.text.ends_with(char::is_whitespace) {
+                    ""
+                } else {
+                    " "
+                };
+                let is_path = image::ImageFormat::from_path(text)
+                    .is_ok_and(|format| format.reading_enabled());
+                let argument =
+                    if is_path && text.contains(char::is_whitespace) && !text.contains('"') {
+                        format!("{separator}\"{text}\"")
+                    } else {
+                        format!("{separator}{text}")
+                    };
+                self.replace(range, &argument);
+            } else {
+                self.replace(range, text);
+            }
+            return;
+        }
         if self.accepts_images()
             && self.marked.is_none()
             && morpheus::util::image_attach::try_load_image(text)

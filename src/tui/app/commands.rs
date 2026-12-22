@@ -1426,6 +1426,7 @@ impl App {
                 Ok(wallpaper) => {
                     self.wallpaper = Some(wallpaper);
                     self.setup.appearance.wallpaper = String::new();
+                    self.setup.appearance.wallpaper_position = None;
                     self.setup.save();
                     (
                         "Default wallpaper restored.".to_string(),
@@ -1437,6 +1438,7 @@ impl App {
             Ok(Request::Off) => {
                 self.wallpaper = None;
                 self.setup.appearance.wallpaper = "off".to_string();
+                self.setup.appearance.wallpaper_position = None;
                 self.setup.save();
                 ("Wallpaper removed.".to_string(), ToastVariant::Info)
             }
@@ -1445,6 +1447,7 @@ impl App {
                     let offset = offset.unwrap_or((0, 0));
                     self.wallpaper = Some(wallpaper.with_offset(offset));
                     self.setup.appearance.wallpaper = path.display().to_string();
+                    self.setup.appearance.wallpaper_position = None;
                     self.setup.save();
                     let placement = if offset == (0, 0) {
                         "centered".to_string()
@@ -1482,6 +1485,7 @@ impl App {
                 match crate::wallpaper::store_image(bytes) {
                     Ok(path) => {
                         self.setup.appearance.wallpaper = path.display().to_string();
+                        self.setup.appearance.wallpaper_position = None;
                         self.setup.save();
                         (format!("Wallpaper set from {name}."), ToastVariant::Info)
                     }

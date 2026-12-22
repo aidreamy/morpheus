@@ -4,7 +4,10 @@ mod menu;
 mod navigation;
 mod render;
 mod sidebar;
+mod wallpaper;
 mod worktrees;
+
+pub(crate) use wallpaper::WallpaperLayer;
 
 use std::{sync::Arc, time::Duration};
 
@@ -43,6 +46,8 @@ pub(crate) struct Desktop {
     #[cfg(debug_assertions)]
     mock_issues: bool,
     dialog: Option<commands::ActiveDialog>,
+    wallpapers: Vec<wallpaper::Wallpaper>,
+    wallpaper_editor: Option<wallpaper::Editor>,
     explorer_menu: Option<crate::left_panel::explorer_menu::ExplorerMenu>,
     explorer_menu_focus: FocusHandle,
     toasts: toast::State,
@@ -53,6 +58,8 @@ impl Desktop {
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
         let setup = Setup::load();
         setup.native_transport.apply();
+        let wallpapers = wallpaper::restore_wallpapers(&setup.appearance);
+        wallpaper::show_wallpapers(&wallpapers, cx);
         let config = Arc::new(AgentConfig::initialize(&setup, &cwd.to_string_lossy()));
         let chat = cx.new(|cx| Chat::new(config.clone(), cx));
         chat.read(cx).prompt_focus_handle(cx).focus(window, cx);
@@ -91,6 +98,8 @@ impl Desktop {
             #[cfg(debug_assertions)]
             mock_issues: false,
             dialog: None,
+            wallpapers,
+            wallpaper_editor: None,
             explorer_menu: None,
             explorer_menu_focus: cx.focus_handle(),
             toasts: toast::State::default(),
@@ -208,6 +217,7 @@ impl Desktop {
             chat.update(cx, Chat::leave_speech);
             chat.update(cx, Chat::leave_voice);
         }
+        self.close_wallpaper(window, cx);
         self.active = index;
         self.sidebar.history.source = morpheus::session::native_history::Source::for_session_id(
             self.chats[index].read(cx).session_id(),

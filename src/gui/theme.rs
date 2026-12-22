@@ -303,6 +303,26 @@ fn composite(foreground: RGBA, background: RGBA) -> RGBA {
     RGBA::from_ints(mix(r, br), mix(g, bg), mix(b, bb), 255)
 }
 
+/// Keep arbitrary image pixels quiet enough for the chat's foreground colors.
+pub(crate) fn wallpaper_opacity(theme: &Theme) -> f32 {
+    let canvas = rgba_of(theme.canvas);
+    let inks = [(rgba_of(theme.text), 4.5), (rgba_of(theme.muted), 3.)];
+    (0_u16..=20)
+        .rev()
+        .find(|&alpha| {
+            [0, 255].iter().all(|&edge| {
+                let background = composite(
+                    RGBA::from_ints(edge, edge, edge, (alpha * 255 / 100) as u8),
+                    canvas,
+                );
+                inks.iter()
+                    .all(|&(ink, minimum)| contrast(ink, background) >= minimum)
+            })
+        })
+        .unwrap_or(0) as f32
+        / 100.
+}
+
 fn readable_ink(preferred: RGBA, backgrounds: &[RGBA]) -> RGBA {
     if backgrounds.iter().all(|bg| contrast(preferred, *bg) >= 4.5) {
         return preferred;

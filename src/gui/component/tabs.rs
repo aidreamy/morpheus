@@ -7,6 +7,7 @@ use gpui::{
 
 use crate::{left_panel::tooltip, routes::session::Attention, theme::Theme, ui::header_divider};
 
+pub(crate) const HEADER_HEIGHT: gpui::Pixels = px(50.);
 pub(crate) const HEADER_BUTTON_SIZE: gpui::Pixels = px(32.);
 
 pub(crate) fn bar(theme: &Theme) -> Div {
@@ -15,7 +16,7 @@ pub(crate) fn bar(theme: &Theme) -> Div {
         .flex()
         .items_center()
         .gap(px(6.))
-        .h(px(50.))
+        .h(HEADER_HEIGHT)
         .px(px(8.))
         .flex_shrink_0()
         .bg(theme.panel)

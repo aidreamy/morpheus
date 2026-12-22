@@ -7,12 +7,42 @@ use morpheus::commands::Command;
 use super::{Desktop, offers_command};
 use crate::{component::tabs, theme::Theme};
 
-const ITEMS: [(Command, &str); 5] = [
-    (Command::Tools, "Tools"),
-    (Command::Providers, "Providers"),
-    (Command::Issues, "Issues"),
-    (Command::Download, "Download"),
-    (Command::Settings, "Settings"),
+#[derive(Clone, Copy)]
+enum Item {
+    Command(Command, &'static str),
+    Appearance,
+    Back,
+}
+
+impl Item {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Command(_, label) => label,
+            Self::Appearance => "Appearance",
+            Self::Back => "‹  Appearance",
+        }
+    }
+
+    fn enabled(self) -> bool {
+        match self {
+            Self::Command(command, _) => offers_command(command),
+            Self::Appearance | Self::Back => true,
+        }
+    }
+}
+
+const ITEMS: &[Item] = &[
+    Item::Appearance,
+    Item::Command(Command::Tools, "Tools"),
+    Item::Command(Command::Providers, "Providers"),
+    Item::Command(Command::Issues, "Issues"),
+    Item::Command(Command::Download, "Download"),
+    Item::Command(Command::Settings, "Settings"),
+];
+const APPEARANCE_ITEMS: &[Item] = &[
+    Item::Back,
+    Item::Command(Command::Themes, "Themes"),
+    Item::Command(Command::Wallpaper, "Wallpaper"),
 ];
 
 pub(super) struct ApplicationMenu {
@@ -22,7 +52,18 @@ pub(super) struct ApplicationMenu {
 
 struct OpenMenu {
     selected: usize,
+    appearance: bool,
     previous_focus: Option<FocusHandle>,
+}
+
+impl OpenMenu {
+    fn items(&self) -> &'static [Item] {
+        if self.appearance {
+            APPEARANCE_ITEMS
+        } else {
+            ITEMS
+        }
+    }
 }
 
 impl ApplicationMenu {
@@ -40,12 +81,14 @@ impl ApplicationMenu {
 
 impl Desktop {
     pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_wallpaper(window, cx);
         self.explorer_menu = None;
         if self.close_menu(window, cx) {
             return;
         }
         self.menu.open = Some(OpenMenu {
             selected: 0,
+            appearance: false,
             previous_focus: window.focused(cx),
         });
         self.menu.focus.focus(window, cx);
@@ -66,8 +109,23 @@ impl Desktop {
     }
 
     fn choose_menu_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_menu(window, cx) {
-            self.run_command(ITEMS[index].0, "", window, cx);
+        let Some(menu) = &mut self.menu.open else {
+            return;
+        };
+        let Some(&item) = menu.items().get(index) else {
+            return;
+        };
+        match item {
+            Item::Appearance | Item::Back => {
+                menu.appearance = !menu.appearance;
+                menu.selected = usize::from(menu.appearance);
+                cx.notify();
+            }
+            Item::Command(command, _) if offers_command(command) => {
+                self.close_menu(window, cx);
+                self.run_command(command, "", window, cx);
+            }
+            Item::Command(..) => {}
         }
     }
 
@@ -97,7 +155,7 @@ impl Desktop {
                         .relative()
                         .size_full()
                         .child(button.bg(theme.selected).occlude())
-                        .child(self.menu_popup(menu.selected, theme, cx)),
+                        .child(self.menu_popup(menu, theme, cx)),
                 )
                 .with_priority(1),
             )
@@ -108,10 +166,12 @@ impl Desktop {
 
     fn menu_popup(
         &self,
-        selected: usize,
+        menu: &OpenMenu,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let selected = menu.selected;
+        let appearance = menu.appearance;
         div()
             .id("application-menu")
             .track_focus(&self.menu.focus)
@@ -129,17 +189,37 @@ impl Desktop {
             .occlude()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let keys = &event.keystroke;
-                let len = ITEMS.len();
+                let Some(menu) = &mut this.menu.open else {
+                    return;
+                };
+                let items = menu.items();
+                let len = items.len();
                 let step = match keys.key.as_str() {
+                    "right"
+                        if keys.modifiers == Modifiers::none()
+                            && matches!(items.get(menu.selected), Some(Item::Appearance)) =>
+                    {
+                        menu.appearance = true;
+                        menu.selected = 1;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "left" if keys.modifiers == Modifiers::none() && menu.appearance => {
+                        menu.appearance = false;
+                        menu.selected = 0;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     "down" | "tab" if keys.modifiers == Modifiers::none() => 1,
                     "up" if keys.modifiers == Modifiers::none() => len - 1,
                     "tab" if keys.modifiers == Modifiers::shift() => len - 1,
                     _ => return,
                 };
-                if let Some(menu) = &mut this.menu.open
-                    && let Some(next) = (1..=len)
-                        .map(|offset| (menu.selected + step * offset) % len)
-                        .find(|&index| offers_command(ITEMS[index].0))
+                if let Some(next) = (1..=len)
+                    .map(|offset| (menu.selected + step * offset) % len)
+                    .find(|&index| items[index].enabled())
                 {
                     menu.selected = next;
                     cx.notify();
@@ -157,10 +237,11 @@ impl Desktop {
                 }
             }))
             .children(
-                ITEMS
-                    .into_iter()
+                menu.items()
+                    .iter()
+                    .copied()
                     .enumerate()
-                    .map(|(index, (command, label))| {
+                    .map(|(index, item)| {
                         let row = div()
                             .id(("application-menu-item", index))
                             .flex()
@@ -170,12 +251,14 @@ impl Desktop {
                             .px(px(8.))
                             .rounded(px(5.))
                             .text_size(px(13.))
-                            .child(label);
-                        if offers_command(command) {
+                            .child(item.label())
+                            .children(matches!(item, Item::Appearance).then_some("›"));
+                        if item.enabled() {
                             row.cursor_pointer()
                                 .when(index == selected, |row| row.bg(theme.selected))
                                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                                     if let Some(menu) = &mut this.menu.open
+                                        && menu.appearance == appearance
                                         && menu.selected != index
                                     {
                                         menu.selected = index;
@@ -183,7 +266,14 @@ impl Desktop {
                                     }
                                 }))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.choose_menu_item(index, window, cx);
+                                    if this
+                                        .menu
+                                        .open
+                                        .as_ref()
+                                        .is_some_and(|menu| menu.appearance == appearance)
+                                    {
+                                        this.choose_menu_item(index, window, cx);
+                                    }
                                 }))
                         } else {
                             row.text_color(theme.muted)

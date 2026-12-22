@@ -23,8 +23,8 @@ use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
 
 use aiface::connector::{ImageBlock, ToolCallMode};
 use gpui::{
-    App, Div, Entity, EntityId, EventEmitter, FocusHandle, Subscription, Window, deferred, div,
-    prelude::*, px, relative,
+    App, Div, Entity, EntityId, EventEmitter, FocusHandle, Pixels, Size, Subscription, Window,
+    deferred, div, prelude::*, px, relative,
 };
 use morpheus::types::{FilePart, Message, MessageRole, Part, Session, TextPart, now_ms};
 use morpheus::{
@@ -174,6 +174,7 @@ pub(crate) struct Chat {
     context: Option<Arc<ContextManagerState>>,
     transcript: std::cell::RefCell<transcript::Transcript>,
     transcript_view: Entity<transcript::View>,
+    wallpaper_layer: Option<Entity<crate::app::WallpaperLayer>>,
     tool_index: tool_index::ToolIndex,
     stream_redraw: StreamRedraw,
     right_panel: right_panel::RightPanelState,
@@ -362,6 +363,7 @@ impl Chat {
             context: None,
             transcript: std::cell::RefCell::default(),
             transcript_view,
+            wallpaper_layer: (!is_agent_pane).then(|| cx.new(crate::app::WallpaperLayer::new)),
             tool_index: tool_index::ToolIndex::default(),
             stream_redraw: StreamRedraw::default(),
             right_panel: right_panel::RightPanelState::new(cx),
@@ -387,6 +389,12 @@ impl Chat {
             speech: speech::Speech::default(),
             voice: voice::Voice::default(),
         }
+    }
+
+    pub(crate) fn wallpaper_viewport(&self, cx: &App) -> Option<Rc<Cell<Size<Pixels>>>> {
+        self.wallpaper_layer
+            .as_ref()
+            .map(|layer| layer.read(cx).viewport())
     }
 
     pub(crate) fn prompt_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -1634,7 +1642,17 @@ impl Render for Chat {
                     .text_color(theme.muted)
                     .child(format!("{tokens} / {limit} tokens"))
             }));
-        let column = div().flex().flex_col().flex_1().min_w_0().min_h_0();
+        let column = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            // Paint the clipped backdrop first and keep it outside the scrollable transcript.
+            .children(self.wallpaper_layer.as_ref().map(|layer| {
+                layer.clone().cached(div().absolute().inset_0().style().clone())
+            }));
         let column = if self.agents.chat.is_empty() {
             column
                 .children(

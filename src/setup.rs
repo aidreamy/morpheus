@@ -360,11 +360,20 @@ pub struct Appearance {
     /// `/spinner` pick: which agent-loop spinner animation plays above the
     /// prompt. Decorative only - see [`SpinnerStyle`].
     pub spinner: SpinnerStyle,
-    /// `/wallpaper` choice persisted across sessions. Empty or `"default"`
+    /// Terminal wallpaper choice. Empty or `"default"`
     /// uses the embedded artwork; `"off"` removes the wallpaper; any other
     /// value is a path to an image file.
     #[serde(default)]
     pub wallpaper: String,
+    /// Legacy desktop alignment, when the desktop also used the terminal image path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallpaper_position: Option<[f32; 2]>,
+    /// Legacy desktop setting for a single image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_wallpaper: Option<DesktopWallpaper>,
+    /// Desktop wallpaper images in paint order, from back to front.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_wallpapers: Option<Vec<DesktopWallpaper>>,
     /// Width (in columns) of the right panel, when the user has dragged its
     /// left edge. `0` (the default) keeps the built-in width.
     #[serde(default)]
@@ -379,7 +388,82 @@ impl Default for Appearance {
             transparent_background: false,
             spinner: SpinnerStyle::default(),
             wallpaper: String::new(),
+            wallpaper_position: None,
+            desktop_wallpaper: None,
+            desktop_wallpapers: None,
             right_panel_width: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopWallpaper {
+    pub path: PathBuf,
+    /// Alignment from the top-left to the bottom-right of the available space.
+    pub position: [f32; 2],
+    /// Width and height as fractions of the chat viewport after manual resizing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<[f32; 2]>,
+    /// Signed base-10 integer stored as text so layer order retains its precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_index: Option<String>,
+}
+
+impl Appearance {
+    pub fn desktop_wallpapers(&self) -> Vec<DesktopWallpaper> {
+        if let Some(wallpapers) = &self.desktop_wallpapers {
+            return wallpapers.clone();
+        }
+        if let Some(wallpaper) = &self.desktop_wallpaper {
+            return vec![wallpaper.clone()];
+        }
+
+        // A saved desktop alignment identifies a choice made by the old GUI.
+        match (self.wallpaper.as_str(), self.wallpaper_position) {
+            ("" | "default" | "off", _) | (_, None) => Vec::new(),
+            (path, Some(position)) => vec![DesktopWallpaper {
+                path: path.into(),
+                position,
+                dimensions: None,
+                z_index: None,
+            }],
+        }
+    }
+
+    pub fn set_desktop_wallpapers(&mut self, wallpapers: Vec<DesktopWallpaper>) {
+        self.desktop_wallpapers = Some(wallpapers);
+        self.desktop_wallpaper = None;
+        self.wallpaper_position = None;
+    }
+
+    fn merge_changes(&self, baseline: &Self, disk: &mut Self) {
+        if self.theme != baseline.theme {
+            disk.theme.clone_from(&self.theme);
+        }
+        if self.bell_enabled != baseline.bell_enabled {
+            disk.bell_enabled = self.bell_enabled;
+        }
+        if self.transparent_background != baseline.transparent_background {
+            disk.transparent_background = self.transparent_background;
+        }
+        if self.spinner != baseline.spinner {
+            disk.spinner = self.spinner;
+        }
+        if self.wallpaper != baseline.wallpaper {
+            disk.wallpaper.clone_from(&self.wallpaper);
+            disk.wallpaper_position = None;
+        }
+        if self.desktop_wallpaper != baseline.desktop_wallpaper {
+            disk.desktop_wallpaper.clone_from(&self.desktop_wallpaper);
+        }
+        if self.desktop_wallpapers != baseline.desktop_wallpapers {
+            disk.desktop_wallpapers.clone_from(&self.desktop_wallpapers);
+        }
+        if self.wallpaper_position != baseline.wallpaper_position {
+            disk.wallpaper_position = self.wallpaper_position;
+        }
+        if self.right_panel_width != baseline.right_panel_width {
+            disk.right_panel_width = self.right_panel_width;
         }
     }
 }
@@ -1384,6 +1468,7 @@ impl Setup {
                 // The baseline moves to exactly what this write produced, so
                 // the NEXT save compares against it - a value reverted back
                 // to a pre-session state still registers as a change.
+                self.appearance = merged.appearance;
                 self.github = merged.github;
                 self.stt = merged.stt;
                 self.disk_snapshot = Some(json);
@@ -1408,9 +1493,8 @@ impl Setup {
     /// local user's intent is the one they can see and react to.
     fn merged_over(&self, baseline: &Self, disk: Self) -> Self {
         let mut merged = disk;
-        if section_differs(&self.appearance, &baseline.appearance) {
-            merged.appearance = self.appearance.clone();
-        }
+        self.appearance
+            .merge_changes(&baseline.appearance, &mut merged.appearance);
         if section_differs(&self.tools, &baseline.tools) {
             merged.tools = self.tools.clone();
         }
@@ -2483,6 +2567,34 @@ mod tests {
         let merged = local.merged_over(&baseline, disk);
         assert!(merged.native_transport.overrides().opencode_acp);
         assert!(merged.native_transport.overrides().kilo_acp);
+    }
+
+    #[test]
+    fn merging_appearance_preserves_wallpaper_and_theme_edits() {
+        let mut baseline = Setup::default();
+        baseline.appearance.wallpaper = "/tmp/legacy.png".into();
+        baseline.appearance.wallpaper_position = Some([0.5, 0.5]);
+        let mut themed = baseline.clone();
+        themed.appearance.theme = "dracula".into();
+        themed.appearance.wallpaper = "/tmp/terminal.png".into();
+        themed.appearance.wallpaper_position = None;
+        let mut decorated = baseline.clone();
+        let desktop = DesktopWallpaper {
+            path: "/tmp/desktop.png".into(),
+            position: [0.25, 0.75],
+            dimensions: Some([0.8, 0.6]),
+            z_index: Some("999999999999999999999999999999999999999".into()),
+        };
+        decorated.appearance.set_desktop_wallpapers(vec![desktop.clone()]);
+
+        for merged in [
+            themed.merged_over(&baseline, decorated.clone()),
+            decorated.merged_over(&baseline, themed.clone()),
+        ] {
+            assert_eq!(merged.appearance.theme, "dracula");
+            assert_eq!(merged.appearance.wallpaper, "/tmp/terminal.png");
+            assert_eq!(merged.appearance.desktop_wallpapers(), [desktop.clone()]);
+        }
     }
 
     /// SCHEMA TRIPWIRE for the save-time merge: every serialized top-level

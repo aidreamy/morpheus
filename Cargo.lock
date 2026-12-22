@@ -7191,6 +7191,7 @@ dependencies = [
  "morpheus-tui",
  "morpheus-whatsapp",
  "notify-rust",
+ "num-bigint",
  "open",
  "parking_lot 0.12.5",
  "piper-phonemize",

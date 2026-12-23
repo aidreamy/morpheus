@@ -1,7 +1,7 @@
 # morpheus-tools
 
 [![Crates.io](https://img.shields.io/crates/v/morpheus-tools.svg)](https://crates.io/crates/morpheus-tools)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/aidreamy/morpheus/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 Tools crate for [Morpheus](https://github.com/aidreamy/morpheus), a coding agent for the terminal.
 
@@ -74,4 +74,4 @@ More examples in [`examples/`](https://github.com/aidreamy/morpheus/tree/main/cr
 
 ## License
 
-Apache-2.0. See [LICENSE](https://github.com/aidreamy/morpheus/blob/main/LICENSE).
+Apache-2.0. See [LICENSE](./LICENSE).

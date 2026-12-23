@@ -37,7 +37,7 @@ speak-and-listen = ["speak", "listen"]
 [package]
 description = "Morpheus - coding agent for the terminal"
 edition = "2024"
-license = "GPL-3.0-only"
+license = "AGPL-3.0-only"
 name = "morpheus"
 readme = "README.md"
 repository = "https://github.com/aidreamy/morpheus"

@@ -1,7 +1,7 @@
 # morpheus-onnx
 
 [![Crates.io](https://img.shields.io/crates/v/morpheus-onnx.svg)](https://crates.io/crates/morpheus-onnx)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/aidreamy/morpheus/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 ONNX decision-engine crate for [Morpheus](https://github.com/aidreamy/morpheus), a coding agent for the terminal. A Rust port of the laya "System 1" decision engine core.
 
@@ -55,4 +55,4 @@ Standalone use is supported: the hub installer is repo-agnostic and `ModelKind::
 
 ## License
 
-Apache-2.0. See [LICENSE](https://github.com/aidreamy/morpheus/blob/main/LICENSE).
+Apache-2.0. See [LICENSE](./LICENSE).

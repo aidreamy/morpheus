@@ -90,4 +90,4 @@ curl -fsSL https://raw.githubusercontent.com/aidreamy/morpheus/main/download.sh 
 
 ## 许可证
 
-GPL-3.0。参见 [LICENSE](../../LICENSE)。
+AGPL-3.0-only。参见 [LICENSE](../../LICENSE)。

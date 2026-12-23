@@ -18,8 +18,8 @@
 //! static ONNX Runtime (`~100 MB`), which the default build deliberately
 //! avoids. The optional `speak-phonemize` feature adds `piper-phonemize`
 //! (espeak-ng; **GPL-3.0-or-later**) and `sabiyomi` (the embedded Japanese
-//! dictionary), so it is off by default and only the build that enables it
-//! takes on the GPL obligations.
+//! dictionary). The feature is off by default. When enabled, the linked
+//! components remain subject to their own licenses. See the project NOTICE.
 //!
 //! ```toml
 //! morpheus = { version = "1", features = ["speak"] }

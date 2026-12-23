@@ -90,4 +90,4 @@ curl -fsSL https://raw.githubusercontent.com/aidreamy/morpheus/main/download.sh 
 
 ## ライセンス
 
-GPL-3.0。[LICENSE](../../LICENSE) を参照してください。
+AGPL-3.0-only。[LICENSE](../../LICENSE) を参照してください。

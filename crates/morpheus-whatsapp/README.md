@@ -1,7 +1,7 @@
 # morpheus-whatsapp
 
 [![Crates.io](https://img.shields.io/crates/v/morpheus-whatsapp.svg)](https://crates.io/crates/morpheus-whatsapp)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/DiegoZaluski/morpheus/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 WhatsApp for agents: a small, typed Rust surface over the WhatsApp Web multi-device protocol.
 
@@ -117,4 +117,4 @@ The engine is confined to `client.rs`, `event.rs`, `message.rs` and the `HttpCli
 
 ## License
 
-Apache-2.0. See [LICENSE](https://github.com/DiegoZaluski/morpheus/blob/main/LICENSE).
+Apache-2.0. See [LICENSE](./LICENSE).

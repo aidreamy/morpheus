@@ -1,7 +1,7 @@
 # morpheus-tui
 
 [![Crates.io](https://img.shields.io/crates/v/morpheus-tui.svg)](https://crates.io/crates/morpheus-tui)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/aidreamy/morpheus/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 TUI crate for [Morpheus](https://github.com/aidreamy/morpheus), a coding agent for the terminal.
 
@@ -49,4 +49,4 @@ Note: this crate depends on its sibling `morpheus-sdk` via a path dependency, so
 
 ## License
 
-Apache-2.0. See [LICENSE](https://github.com/aidreamy/morpheus/blob/main/LICENSE).
+Apache-2.0. See [LICENSE](./LICENSE).

@@ -1,11 +1,15 @@
 morpheus
 Copyright (c) 2026 Diego Zaluski
 
-This software is licensed under the GPL, Version 3
-See the LICENSE file for the full license text.
+The Morpheus application is licensed under version 3 of the GNU Affero
+General Public License as published by the Free Software Foundation
+(SPDX: AGPL-3.0-only). See LICENSE for the full license text.
 
-If you fork or redistribute this project, you must preserve the
-copyright and attribution notices contained in this NOTICE file.
+The library crates under crates/ are licensed separately under the Apache
+License, Version 2.0 (SPDX: Apache-2.0). See each crate's LICENSE file.
+
+When redistributing this software, preserve the copyright and attribution
+notices required by the applicable licenses.
 
 Original project:
 https://github.com/aidreamy/morpheus
@@ -18,6 +22,6 @@ Note: the older rhasspy/piper-phonemize repository is archived and deprecated;
 the Rust crate used here (piper-phonemize-sys 1.5.9) pulls its prebuilt
 libraries and espeak-ng-data from the csukuangfj/piper-phonemize releases.
 
-These components are only linked into builds produced with
-`--features speak-phonemize`. Their respective copyright and license terms
-apply to those builds.
+These components are linked into builds that enable `speak-phonemize` and
+are governed by their own licenses. See section 13 of LICENSE for the
+terms for combining AGPLv3 and GPLv3 code.

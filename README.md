@@ -105,4 +105,4 @@ See the [project roadmap](./ROADMAP.md) for planned features and the
 
 ## License
 
-GPL-3.0.
+AGPL-3.0-only. See [LICENSE](./LICENSE).

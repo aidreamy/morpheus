@@ -1,7 +1,7 @@
 # morpheus-sdk
 
 [![Crates.io](https://img.shields.io/crates/v/morpheus-sdk.svg)](https://crates.io/crates/morpheus-sdk)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/aidreamy/morpheus/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 SDK crate for [Morpheus](https://github.com/aidreamy/morpheus), a coding agent for the terminal.
 
@@ -46,4 +46,4 @@ Note: the tree-sitter grammar dependencies (56 crates) are the most significant 
 
 ## License
 
-Apache-2.0. See [LICENSE](https://github.com/aidreamy/morpheus/blob/main/LICENSE).
+Apache-2.0. See [LICENSE](./LICENSE).

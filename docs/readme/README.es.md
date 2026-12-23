@@ -90,4 +90,4 @@ Después de instalar, ejecuta `morpheus` en la terminal. Si el directorio de ins
 
 ## Licencia
 
-GPL-3.0. Consulta [LICENSE](../../LICENSE).
+AGPL-3.0-only. Consulta [LICENSE](../../LICENSE).

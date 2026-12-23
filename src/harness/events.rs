@@ -118,6 +118,13 @@ pub enum HarnessEvent {
         model: Option<String>,
     },
     ExternalPrimaryMetadata,
+    /// Display changes to an existing external call, keyed by its routing ref.
+    ExternalToolUpdate {
+        call_ref: String,
+        tool: String,
+        input: Option<Value>,
+        output: Option<String>,
+    },
     ExternalPrimarySnapshot {
         session_id: String,
         harness: crate::session::execution::PrimaryHarness,

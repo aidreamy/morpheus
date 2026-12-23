@@ -4442,6 +4442,7 @@ pub(in crate::app) fn morpheus_context_replay_events(
                     status: ToolCallStatus::InProgress,
                     raw_input: Some(input),
                     tool: Some(name.clone()),
+                    result: None,
                 });
                 announced.insert(call_id.clone(), name.clone());
             }
@@ -4459,11 +4460,14 @@ pub(in crate::app) fn morpheus_context_replay_events(
                     status: Some(ToolCallStatus::Completed),
                     title: None,
                     raw_output: None,
-                    content: ToolOutputBlock {
+                    content: Some(ToolOutputBlock {
                         text: morpheus_agents::internal::output_tail(content),
                         skipped: 0,
                         diff: morpheus_agents::internal::diff_summary_from_result(tool, content),
-                    },
+                        additional_diffs: Vec::new(),
+                    }),
+                    properties: None,
+                    output_delta: None,
                 });
             }
             ContextItem::Error { content, .. } => {
@@ -4680,6 +4684,7 @@ mod tests {
                 kind: morpheus_agents::events::ToolKind::Read,
                 tool: None,
                 status: morpheus_agents::events::ToolCallStatus::Completed,
+                terminal_stream: false,
                 output_tail: None,
                 diff: None,
                 detail: detail.map(str::to_string),

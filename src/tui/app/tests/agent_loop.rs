@@ -1772,3 +1772,67 @@ async fn mid_stream_reset_keeps_the_thought_bubble_instead_of_blinking() {
         "the earlier reused bubble (with the retried content) survives"
     );
 }
+
+#[tokio::test]
+async fn external_tool_results_complete_the_matching_transcript_row() {
+    use crate::types::{Part, ToolStatus};
+    use morpheus::harness::HarnessEvent;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    let id = generate_session_id();
+    app.state
+        .add_empty_session(id.clone(), "External tools".into(), 0);
+    app.state.current_session_id = Some(id);
+
+    for (reference, tool) in [("external:first", "edit"), ("external:second", "tool")] {
+        app.event_tx
+            .send(HarnessEvent::ToolCall {
+                tool: tool.into(),
+                input: serde_json::Value::Null,
+                call_ref: Some(reference.into()),
+            })
+            .unwrap();
+    }
+    app.event_tx
+        .send(HarnessEvent::ExternalToolUpdate {
+            call_ref: "external:second".into(),
+            tool: "bash".into(),
+            input: Some(serde_json::json!({ "command": "printf second" })),
+            output: Some("second".into()),
+        })
+        .unwrap();
+    app.event_tx
+        .send(HarnessEvent::ToolResult {
+            call_ref: Some("external:first".into()),
+            output: "--- old\n+++ new\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        })
+        .unwrap();
+    app.poll_events();
+
+    let tools: Vec<_> = app
+        .state
+        .current_session()
+        .unwrap()
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| {
+            if let Part::Tool(tool) = part {
+                Some(tool)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let [edit, shell] = tools.as_slice() else {
+        panic!("expected two tools")
+    };
+    assert_eq!(edit.status, ToolStatus::Completed);
+    assert!(crate::routes::session::tool_render::edit_diff_content(edit).is_some());
+    assert_eq!(shell.status, ToolStatus::Running);
+    assert_eq!(shell.tool, "bash");
+    assert_eq!(shell.input["command"], "printf second");
+    assert_eq!(shell.output.as_deref(), Some("second"));
+}

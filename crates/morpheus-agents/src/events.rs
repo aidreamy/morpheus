@@ -166,11 +166,23 @@ pub struct ToolOutputBlock {
     pub text: String,
     /// How many blocks were skipped because they carried no text.
     pub skipped: u32,
-    /// Compact summary of the LAST diff block (`ToolCallContent::Diff`):
-    /// the modified path plus added/removed line counts derived from
-    /// `new_text`/`old_text`. CLI support varies (gemini confirmed sending
-    /// diffs); `None` when the update carried no diff.
+    /// First diff block, also used by compact tool summaries.
     pub diff: Option<ToolDiffSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_diffs: Vec<ToolDiffSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallResult {
+    pub content: ToolOutputBlock,
+    pub raw_output: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ToolCallProperties {
+    pub kind: Option<ToolKind>,
+    pub tool: Option<String>,
+    pub raw_input: Option<serde_json::Value>,
 }
 
 /// Compact summary of one tool-call diff block: what changed and by how
@@ -399,6 +411,8 @@ pub enum SubagentEvent {
         /// harness never sees a `tool: null` it does not understand).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Box<ToolCallResult>>,
     },
     /// An update to a previously announced tool call.
     ToolCallUpdate {
@@ -412,7 +426,13 @@ pub enum SubagentEvent {
         raw_output: Option<serde_json::Value>,
         /// Text extracted from the update's content blocks (replaces, not
         /// extends - mirroring the ACP "collections are overwritten" rule).
-        content: ToolOutputBlock,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<ToolOutputBlock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        properties: Option<Box<ToolCallProperties>>,
+        /// Output appended through a transport's command streaming extension.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_delta: Option<String>,
     },
     /// The agent's execution plan (complete replacement, per the ACP spec).
     Plan {
@@ -724,6 +744,12 @@ impl SubagentEvent {
     }
 
     fn from_tool_call(call: schema::ToolCall) -> Self {
+        let result = (!call.content.is_empty() || call.raw_output.is_some()).then(|| {
+            Box::new(ToolCallResult {
+                content: extract_content_text(call.content),
+                raw_output: call.raw_output,
+            })
+        });
         Self::ToolCall {
             id: call.tool_call_id.0.to_string(),
             title: call.title,
@@ -731,17 +757,38 @@ impl SubagentEvent {
             status: ToolCallStatus::from_acp(call.status),
             raw_input: call.raw_input,
             tool: call.name.filter(|name| crate::inventory::identifier(name)),
+            result,
         }
     }
 
     fn from_tool_call_update(update: schema::ToolCallUpdate) -> Self {
         let fields = update.fields;
+        let properties = ToolCallProperties {
+            kind: fields.kind.map(ToolKind::from_acp),
+            tool: fields
+                .name
+                .filter(|name| crate::inventory::identifier(name)),
+            raw_input: fields.raw_input,
+        };
+        let output_delta = update.meta.as_ref().and_then(|meta| {
+            ["terminal_output_delta", "terminal_output"]
+                .iter()
+                .find_map(|key| {
+                    let chunk = meta.get(*key)?;
+                    let terminal_id = chunk.get("terminal_id")?.as_str()?;
+                    (terminal_id == update.tool_call_id.0.as_ref())
+                        .then(|| chunk.get("data")?.as_str().map(str::to_owned))
+                        .flatten()
+                })
+        });
         Self::ToolCallUpdate {
             id: update.tool_call_id.0.to_string(),
             status: fields.status.map(ToolCallStatus::from_acp),
             title: fields.title,
             raw_output: fields.raw_output,
-            content: extract_content_text(fields.content.unwrap_or_default()),
+            content: fields.content.map(extract_content_text),
+            properties: (properties != ToolCallProperties::default()).then(|| Box::new(properties)),
+            output_delta,
         }
     }
 
@@ -803,7 +850,7 @@ fn session_info_title(update: &schema::SessionInfoUpdate) -> Option<String> {
 pub(crate) fn extract_content_text(content: Vec<schema::ToolCallContent>) -> ToolOutputBlock {
     let mut text = String::new();
     let mut skipped = 0_u32;
-    let mut diff = None;
+    let mut diffs = Vec::new();
     for block in content {
         match block {
             schema::ToolCallContent::Content(inner) => match inner.content {
@@ -816,9 +863,7 @@ pub(crate) fn extract_content_text(content: Vec<schema::ToolCallContent>) -> Too
                 _ => skipped += 1,
             },
             schema::ToolCallContent::Diff(d) => {
-                // The LAST diff block wins - one file edit per tool call is
-                // the norm, and a follow-up diff supersedes the previous.
-                diff = Some(diff_summary(
+                diffs.push(diff_summary(
                     &d.path.to_string_lossy(),
                     d.old_text.as_deref(),
                     &d.new_text,
@@ -828,10 +873,12 @@ pub(crate) fn extract_content_text(content: Vec<schema::ToolCallContent>) -> Too
             _ => skipped += 1,
         }
     }
+    let mut diffs = diffs.into_iter();
     ToolOutputBlock {
         text,
         skipped,
-        diff,
+        diff: diffs.next(),
+        additional_diffs: diffs.collect(),
     }
 }
 
@@ -878,9 +925,20 @@ pub(crate) fn diff_summary(path: &str, old_text: Option<&str>, new_text: &str) -
         path: path.to_string(),
         added: u32::try_from(added).unwrap_or(u32::MAX),
         removed: u32::try_from(removed).unwrap_or(u32::MAX),
-        unified: old_text.map(|old| {
-            morpheus_sdk::hashline::diff::structured_patch(old, new_text, UNIFIED_DIFF_CONTEXT)
-                .to_unified_diff(path, path)
-        }),
+        unified: Some(
+            morpheus_sdk::hashline::diff::structured_patch(
+                old_text.unwrap_or_default(),
+                new_text,
+                UNIFIED_DIFF_CONTEXT,
+            )
+            .to_unified_diff(
+                if old_text.is_some() {
+                    path
+                } else {
+                    "/dev/null"
+                },
+                path,
+            ),
+        ),
     }
 }

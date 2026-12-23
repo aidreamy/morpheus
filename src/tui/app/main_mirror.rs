@@ -50,6 +50,7 @@ impl MirrorBridge {
             status: ToolCallStatus::InProgress,
             raw_input: Some(input.clone()),
             tool: Some(tool.to_string()),
+            result: None,
         }
     }
 
@@ -60,11 +61,14 @@ impl MirrorBridge {
             status: Some(status),
             title: None,
             raw_output: None,
-            content: morpheus_agents::events::ToolOutputBlock {
+            content: Some(morpheus_agents::events::ToolOutputBlock {
                 text: morpheus_agents::internal::output_tail(&tail),
                 skipped: 0,
                 diff: morpheus_agents::internal::diff_summary_from_result(tool, &tail),
-            },
+                additional_diffs: Vec::new(),
+            }),
+            properties: None,
+            output_delta: None,
         })
     }
 }
@@ -155,6 +159,7 @@ fn backfill_from_transcript(session: &crate::types::Session) -> Vec<SubagentEven
                                     tool.tool.clone(),
                                     tail,
                                 ),
+                                additional_diffs: Vec::new(),
                             });
                             // ONE id for the call AND its update: a fallback
                             // id computed per-event would drift (events.len()
@@ -171,6 +176,7 @@ fn backfill_from_transcript(session: &crate::types::Session) -> Vec<SubagentEven
                                 status,
                                 raw_input: Some(tool.input.clone()),
                                 tool: Some(tool.tool.clone()),
+                                result: None,
                             });
                             if let Some(block) = output_block {
                                 events.push(SubagentEvent::ToolCallUpdate {
@@ -178,7 +184,9 @@ fn backfill_from_transcript(session: &crate::types::Session) -> Vec<SubagentEven
                                     status: Some(status),
                                     title: None,
                                     raw_output: None,
-                                    content: block,
+                                    content: Some(block),
+                                    properties: None,
+                                    output_delta: None,
                                 });
                             }
                         }

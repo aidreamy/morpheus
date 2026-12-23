@@ -683,9 +683,14 @@ pub(crate) fn looks_like_unified_diff(output: &str) -> bool {
 /// Try to extract a unified diff string from a JSON tool output.
 /// Handles morpheus-style `[{..., "diff": "..."}, ...]`.
 pub(crate) fn extract_diff_from_json(output: &str) -> Option<String> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(output) else {
+    let mut values = serde_json::Deserializer::from_str(output).into_iter::<serde_json::Value>();
+    let Some(Ok(val)) = values.next() else {
         return None;
     };
+    let remainder = &output[values.byte_offset()..];
+    if !remainder.trim().is_empty() && !remainder.starts_with("\n\n") {
+        return None;
+    }
     match val {
         serde_json::Value::Array(ref arr) => {
             let diffs: Vec<&str> = arr

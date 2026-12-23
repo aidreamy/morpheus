@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use morpheus_agents::opencode::{Backend, api, server::Server};
+use morpheus_agents::opencode::{Backend, api, event::tool_content, server::Server};
 use reqwest::Url;
 use xxhash_rust::xxh3::xxh3_128;
 
@@ -589,10 +589,20 @@ fn project_part(part: api::Part) -> Option<Part> {
                 "error" => ToolStatus::Failed(tool.state.output().unwrap_or("Tool failed").into()),
                 _ => ToolStatus::Failed("Interrupted".into()),
             };
+            let content = tool_content(&tool);
+            let name = if content
+                .as_ref()
+                .is_some_and(|content| content.diff.is_some())
+            {
+                "edit".to_owned()
+            } else {
+                tool.tool
+            };
             Part::Tool(ToolPart {
-                tool: tool.tool,
+                tool: name,
                 input: tool.state.input().cloned().unwrap_or_default(),
-                output: tool.state.output().map(str::to_owned),
+                output: content
+                    .map(|content| super::external::tool_output(content, None, String::new())),
                 status,
                 tool_call_id: Some(format!("external:{}", tool.call_id)),
                 is_start: false,
@@ -617,6 +627,29 @@ fn project_part(part: api::Part) -> Option<Part> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopened_native_patch_restores_diffs_for_every_file() {
+        let part = serde_json::from_value(serde_json::json!({
+            "type": "tool", "id": "part", "sessionID": "session", "messageID": "message",
+            "callID": "call", "tool": "apply_patch",
+            "state": {
+                "status": "completed", "title": "Patch", "output": "Applied patch",
+                "metadata": { "files": [
+                    { "filePath": "/tmp/a", "patch": "--- /tmp/a\n+++ /tmp/a\n@@ -1 +1 @@\n-old\n+new\n" },
+                    { "filePath": "/tmp/b", "patch": "--- /tmp/b\n+++ /tmp/b\n@@ -1 +1 @@\n-before\n+after\n" }
+                ]}
+            }
+        })).unwrap();
+        let Some(Part::Tool(tool)) = project_part(part) else {
+            panic!("missing tool")
+        };
+        assert_eq!(tool.tool, "edit");
+        let output = tool.output.unwrap();
+        assert!(output.contains("+new"));
+        assert!(output.contains("+after"));
+        assert!(output.ends_with("Applied patch"));
+    }
 
     #[test]
     fn history_keys_include_the_transport_and_workspace() {

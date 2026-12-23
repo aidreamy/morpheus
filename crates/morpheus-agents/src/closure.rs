@@ -99,6 +99,7 @@ mod tests {
             status: crate::events::ToolCallStatus::InProgress,
             raw_input: None,
             tool: None,
+            result: None,
         }
     }
 

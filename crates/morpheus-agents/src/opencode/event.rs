@@ -31,7 +31,7 @@ use serde_json::Value;
 use super::api::{self, Part, ToolState};
 use crate::events::{
     AgentPermissionOption, PlanEntry, PlanEntryPriority, PlanEntryStatus, SubagentEvent,
-    ToolCallStatus, ToolDiffSummary, ToolKind, ToolOutputBlock,
+    ToolCallProperties, ToolCallResult, ToolCallStatus, ToolDiffSummary, ToolKind, ToolOutputBlock,
 };
 
 /// A permission request the turn must answer before the agent continues.
@@ -423,6 +423,8 @@ impl Mapper {
                     tool.call_id.clone()
                 };
                 let status = tool_status(state);
+                let content = tool_content(tool);
+                let raw_input = state.input().filter(|input| !input.is_null()).cloned();
                 if self.announced_tools.insert(id.clone()) {
                     let title = state
                         .title()
@@ -433,8 +435,14 @@ impl Mapper {
                         title,
                         kind: kind_from_tool(&tool.tool),
                         status,
-                        raw_input: state.input().filter(|input| !input.is_null()).cloned(),
+                        raw_input,
                         tool: Some(tool.tool.clone()).filter(|tool| !tool.is_empty()),
+                        result: content.map(|content| {
+                            Box::new(ToolCallResult {
+                                content,
+                                raw_output: None,
+                            })
+                        }),
                     }];
                 }
                 vec![SubagentEvent::ToolCallUpdate {
@@ -444,11 +452,14 @@ impl Mapper {
                     raw_output: state
                         .output()
                         .map(|output| Value::String(output.to_string())),
-                    content: ToolOutputBlock {
-                        text: state.output().unwrap_or_default().to_string(),
-                        skipped: 0,
-                        diff: tool_diff(tool, state),
-                    },
+                    content,
+                    properties: raw_input.map(|raw_input| {
+                        Box::new(ToolCallProperties {
+                            raw_input: Some(raw_input),
+                            ..ToolCallProperties::default()
+                        })
+                    }),
+                    output_delta: None,
                 }]
             }
             Part::File(file)
@@ -626,56 +637,65 @@ pub fn plan_entries(properties: &Value) -> Vec<PlanEntry> {
 /// additions, deletions) plus `metadata.diff` with the same patch wrapped in
 /// a `git diff`-style header. The panel only renders a diff that starts at
 /// `--- ` (or `diff --git `), so the header is normalized here.
-fn tool_diff(tool: &api::ToolPart, state: &ToolState) -> Option<ToolDiffSummary> {
-    let metadata = state.metadata()?;
-    let filediff = metadata
-        .get("filediff")
-        .or_else(|| metadata.get("fileDiff"));
-    let path = filediff
-        .and_then(|filediff| filediff.get("file"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            state
-                .input()
-                .and_then(|input| input.get("filePath"))
-                .and_then(Value::as_str)
-        })?;
-    let raw = metadata
-        .get("diff")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            filediff
-                .and_then(|filediff| filediff.get("patch"))
-                .and_then(Value::as_str)
-        })
-        .map(normalize_unified)
-        .filter(|diff| !diff.is_empty());
-    let (counted_added, counted_removed) = raw.as_deref().map_or((0, 0), diff_counts);
-    let added = filediff
-        .and_then(|filediff| filediff.get("additions"))
-        .and_then(Value::as_u64)
-        .map_or(counted_added, |value| {
-            u32::try_from(value).unwrap_or(u32::MAX)
-        });
-    let removed = filediff
-        .and_then(|filediff| filediff.get("deletions"))
-        .and_then(Value::as_u64)
-        .map_or(counted_removed, |value| {
-            u32::try_from(value).unwrap_or(u32::MAX)
-        });
-    if raw.is_none() && added == 0 && removed == 0 {
+pub fn tool_content(tool: &api::ToolPart) -> Option<ToolOutputBlock> {
+    let state = &tool.state;
+    let mut diffs = Vec::new();
+    if let Some(metadata) = state.metadata() {
+        if let Some(files) = metadata.get("files").and_then(Value::as_array) {
+            diffs.extend(files.iter().filter_map(|file| {
+                let path = file.get("filePath").and_then(Value::as_str)?;
+                native_diff(path, file.get("patch").and_then(Value::as_str), Some(file))
+            }));
+        }
+        if diffs.is_empty() {
+            let filediff = metadata
+                .get("filediff")
+                .or_else(|| metadata.get("fileDiff"));
+            let path = filediff
+                .and_then(|file| file.get("file"))
+                .or_else(|| state.input().and_then(|input| input.get("filePath")))
+                .and_then(Value::as_str);
+            let patch = metadata.get("diff").and_then(Value::as_str).or_else(|| {
+                filediff
+                    .and_then(|file| file.get("patch"))
+                    .and_then(Value::as_str)
+            });
+            if let Some(path) = path
+                && let Some(diff) = native_diff(path, patch, filediff)
+            {
+                diffs.push(diff);
+            }
+        }
+    }
+    let mut diffs = diffs.into_iter();
+    let content = ToolOutputBlock {
+        text: state.output().unwrap_or_default().to_owned(),
+        diff: diffs.next(),
+        additional_diffs: diffs.collect(),
+        ..ToolOutputBlock::default()
+    };
+    (!content.text.is_empty() || content.diff.is_some()).then_some(content)
+}
+
+fn native_diff(path: &str, patch: Option<&str>, counts: Option<&Value>) -> Option<ToolDiffSummary> {
+    let unified = patch.map(normalize_unified).filter(|diff| !diff.is_empty());
+    let (counted_added, counted_removed) = unified.as_deref().map_or((0, 0), diff_counts);
+    let count = |key, fallback| {
+        counts
+            .and_then(|file| file.get(key))
+            .and_then(Value::as_u64)
+            .map_or(fallback, |value| u32::try_from(value).unwrap_or(u32::MAX))
+    };
+    let added = count("additions", counted_added);
+    let removed = count("deletions", counted_removed);
+    if unified.is_none() && added == 0 && removed == 0 {
         return None;
     }
-    log::trace!(
-        "opencode: diff for tool '{}' -> {} (+{added} -{removed})",
-        tool.tool,
-        path
-    );
     Some(ToolDiffSummary {
-        path: path.to_string(),
+        path: path.to_owned(),
         added,
         removed,
-        unified: raw,
+        unified,
     })
 }
 
@@ -1159,6 +1179,7 @@ mod tests {
             panic!("expected a tool update");
         };
         assert_eq!(*status, Some(ToolCallStatus::Completed));
+        let content = content.as_ref().unwrap();
         assert_eq!(content.text, "a.txt");
         assert!(content.diff.is_none());
     }
@@ -1189,10 +1210,19 @@ mod tests {
             }
         });
         let (events, _) = mapper.map(&update(part), "ses_1");
-        let SubagentEvent::ToolCall { kind, .. } = &events[0] else {
+        let SubagentEvent::ToolCall {
+            kind,
+            status,
+            result: Some(result),
+            ..
+        } = &events[0]
+        else {
             panic!("expected a tool call");
         };
         assert_eq!(*kind, ToolKind::Edit);
+        assert_eq!(*status, ToolCallStatus::Completed);
+        assert_eq!(result.content.text, "Edit applied successfully.");
+        assert!(result.content.diff.is_some());
 
         let part = json!({
             "type": "tool", "id": "prt_e", "sessionID": "ses_1", "messageID": "msg_a",
@@ -1217,7 +1247,10 @@ mod tests {
         let SubagentEvent::ToolCallUpdate { content, .. } = &events[0] else {
             panic!("expected a tool update");
         };
-        let diff = content.diff.as_ref().expect("a diff summary");
+        let diff = content
+            .as_ref()
+            .and_then(|content| content.diff.as_ref())
+            .expect("a diff summary");
         assert_eq!(diff.path, "/w/hello.txt");
         assert_eq!(diff.added, 1);
         assert_eq!(diff.removed, 1);

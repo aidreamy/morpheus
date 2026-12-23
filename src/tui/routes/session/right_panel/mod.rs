@@ -2345,6 +2345,7 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
                 tool: Some("fs_edit".to_string()),
+                result: None,
             },
             None,
         );
@@ -2354,7 +2355,7 @@ mod tests {
                 status: Some(ToolCallStatus::Completed),
                 title: None,
                 raw_output: None,
-                content: morpheus_agents::events::ToolOutputBlock {
+                content: Some(morpheus_agents::events::ToolOutputBlock {
                     text: "edited".to_string(),
                     skipped: 0,
                     diff: Some(morpheus_agents::events::ToolDiffSummary {
@@ -2363,7 +2364,10 @@ mod tests {
                         removed: 1,
                         unified: Some(DIFF.to_string()),
                     }),
-                },
+                    additional_diffs: Vec::new(),
+                }),
+                properties: None,
+                output_delta: None,
             },
             None,
         );
@@ -2990,6 +2994,7 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: Some(serde_json::json!({ "path": format!("src/f{i}.rs") })),
                 tool: None,
+                result: None,
             });
             events.push(SubagentEvent::Message {
                 text: format!("passo {i} concluído. "),
@@ -3082,13 +3087,16 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: Some(serde_json::json!({ "path": format!("src/f{i}.rs") })),
                 tool: None,
+                result: None,
             });
             events.push(SubagentEvent::ToolCallUpdate {
                 id: format!("c{i}"),
                 status: Some(ToolCallStatus::Completed),
                 title: None,
                 raw_output: None,
-                content: morpheus_agents::events::ToolOutputBlock::default(),
+                content: None,
+                properties: None,
+                output_delta: None,
             });
             events.push(SubagentEvent::Plan {
                 entries: (0..=i)
@@ -3183,6 +3191,7 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: None,
                 tool: None,
+                result: None,
             },
             None,
         );
@@ -3410,13 +3419,16 @@ mod tests {
                         "path": format!("T{i}start src/f{i}.rs T{i}end")
                     })),
                     tool: None,
+                    result: None,
                 });
                 events.push(SubagentEvent::ToolCallUpdate {
                     id: format!("t{i}"),
                     status: Some(ToolCallStatus::Completed),
                     title: None,
                     raw_output: None,
-                    content: morpheus_agents::events::ToolOutputBlock::default(),
+                    content: None,
+                    properties: None,
+                    output_delta: None,
                 });
                 if next() % 2 == 0 {
                     events.push(SubagentEvent::Plan {
@@ -3586,6 +3598,7 @@ mod tests {
                             .as_object()
                             .map(|o| serde_json::Value::Object(o.clone())),
                         tool: None,
+                        result: None,
                     },
                     "ToolCallUpdate" => SubagentEvent::ToolCallUpdate {
                         id: ev["id"].as_str().expect("id").to_string(),
@@ -3597,6 +3610,8 @@ mod tests {
                             .as_object()
                             .map(|o| serde_json::Value::Object(o.clone())),
                         content: serde_json::from_value(ev["content"].clone()).unwrap(),
+                        properties: None,
+                        output_delta: None,
                     },
                     "Usage" => SubagentEvent::Usage {
                         context_window: ev["context_window"].as_u64().unwrap_or(0),
@@ -3727,6 +3742,7 @@ mod tests {
                             .as_object()
                             .map(|o| serde_json::Value::Object(o.clone())),
                         tool: None,
+                        result: None,
                     },
                     "ToolCallUpdate" => SubagentEvent::ToolCallUpdate {
                         id: ev["id"].as_str().expect("id").to_string(),
@@ -3738,6 +3754,8 @@ mod tests {
                             .as_object()
                             .map(|o| serde_json::Value::Object(o.clone())),
                         content: serde_json::from_value(ev["content"].clone()).unwrap(),
+                        properties: None,
+                        output_delta: None,
                     },
                     "Usage" => SubagentEvent::Usage {
                         context_window: ev["context_window"].as_u64().unwrap_or(0),

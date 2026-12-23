@@ -763,6 +763,32 @@ impl Chat {
                 self.tool_index
                     .add_message(index, &self.session.messages[index]);
             }
+            HarnessEvent::ExternalToolUpdate {
+                call_ref,
+                tool,
+                input,
+                output,
+            } => {
+                if let Some(location) =
+                    self.tool_index
+                        .find_running(&self.session.messages, Some(&call_ref), None)
+                {
+                    let part = location.get_mut(&mut self.session.messages);
+                    let changed_kind =
+                        tool_render::is_bash(&part.tool) != tool_render::is_bash(&tool);
+                    part.tool = tool;
+                    if let Some(input) = input {
+                        part.input = input;
+                    }
+                    if let Some(output) = output {
+                        part.output = Some(output);
+                    }
+                    if changed_kind {
+                        self.tool_index = super::tool_index::ToolIndex::new(&self.session.messages);
+                    }
+                    self.transcript.get_mut().invalidate(location.0);
+                }
+            }
             HarnessEvent::ToolResult { output, call_ref } => {
                 turn.activity = AgentActivity::Working;
                 self.complete_tool(call_ref.as_deref(), Ok(output));

@@ -5465,6 +5465,7 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
                 tool: Some("fs_edit".to_string()),
+                result: None,
             },
         );
         state.apply_event(
@@ -5474,7 +5475,7 @@ mod tests {
                 status: Some(ToolCallStatus::Completed),
                 title: None,
                 raw_output: None,
-                content: morpheus_agents::events::ToolOutputBlock {
+                content: Some(morpheus_agents::events::ToolOutputBlock {
                     text: "edited".to_string(),
                     skipped: 0,
                     diff: Some(morpheus_agents::events::ToolDiffSummary {
@@ -5483,7 +5484,10 @@ mod tests {
                         removed: 1,
                         unified: Some(DIFF.to_string()),
                     }),
-                },
+                    additional_diffs: Vec::new(),
+                }),
+                properties: None,
+                output_delta: None,
             },
         );
         let area = Rect::new(0, 0, 80, 24);
@@ -5558,6 +5562,7 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: None,
                 tool: Some("find_grep".to_string()),
+                result: None,
             },
         );
         let area = Rect::new(0, 0, 80, 24);
@@ -5594,11 +5599,14 @@ mod tests {
                 status: Some(ToolCallStatus::Completed),
                 title: None,
                 raw_output: None,
-                content: morpheus_agents::events::ToolOutputBlock {
+                content: Some(morpheus_agents::events::ToolOutputBlock {
                     text: "ok".to_string(),
                     skipped: 0,
                     diff: None,
-                },
+                    additional_diffs: Vec::new(),
+                }),
+                properties: None,
+                output_delta: None,
             },
         );
         let mut buf = Buffer::empty(area);
@@ -5646,6 +5654,7 @@ mod tests {
                     status: ToolCallStatus::InProgress,
                     raw_input: None,
                     tool: Some("find_grep".to_string()),
+                    result: None,
                 },
             );
             let area = Rect::new(0, 0, 80, 24);

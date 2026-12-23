@@ -12,7 +12,7 @@ use crate::notification;
 use crate::routes::session::delete::terminated_loop_save_target;
 use crate::routes::session::queue_choice::QueueTarget;
 use crate::session::store::is_valid_session;
-use crate::types::{Part, Session, SessionStatus};
+use crate::types::{Part, Session, SessionStatus, ToolPart, ToolStatus};
 use crate::ui::dialogs::DialogType;
 use morpheus::harness::HarnessEvent;
 use morpheus::harness::context::ContextManagerState;
@@ -36,6 +36,29 @@ use morpheus_agents::events::SubagentEvent;
 pub(crate) static TOOL_CALL_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Display IDs keep their local sequence for persisted UI state. The suffix
+/// correlates an external update with the running call, even out of order.
+fn external_tool_part<'a>(session: &'a mut Session, reference: &str) -> Option<&'a mut ToolPart> {
+    session
+        .messages
+        .iter_mut()
+        .rev()
+        .flat_map(|message| message.parts.iter_mut().rev())
+        .find_map(|part| match part {
+            Part::Tool(tool)
+                if tool.status == ToolStatus::Running
+                    && tool
+                        .tool_call_id
+                        .as_deref()
+                        .and_then(|id| id.split_once(':'))
+                        .is_some_and(|(_, id)| id == reference) =>
+            {
+                Some(tool)
+            }
+            _ => None,
+        })
+}
+
 /// Advance [`TOOL_CALL_SEQ`] past every `call-N` id carried by the given
 /// session's tool parts. Called when a persisted session becomes current
 /// (and again whenever any session is loaded), so the next live `call-N`
@@ -48,7 +71,7 @@ pub fn seed_tool_call_seq_beyond_session(session: &Session) {
             if let Part::Tool(t) = part
                 && let Some(id) = &t.tool_call_id
                 && let Some(digits) = id.strip_prefix("call-")
-                && let Ok(n) = digits.parse::<u64>()
+                && let Ok(n) = digits.split(':').next().unwrap_or_default().parse::<u64>()
             {
                 max_seen = max_seen.max(n);
             }
@@ -1014,7 +1037,8 @@ impl App {
                         self.replies.entry(sid).or_default().tool_call(session);
                     }
                     // Start PTY tracking for bash calls
-                    if tool == "bash_run" {
+                    let external_ref = call_ref.as_deref().filter(|id| id.starts_with("external:"));
+                    if tool == "bash_run" && external_ref.is_none() {
                         let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
                         self.state.right_panel.start_pty(command.to_string(), None);
                         self.state.right_panel.scroll_to_bottom();
@@ -1073,10 +1097,14 @@ impl App {
                     let Some(session) = self.state.session_cache.get_mut(&owner) else {
                         continue;
                     };
-                    let tool_call_id = format!(
+                    let mut tool_call_id = format!(
                         "call-{}",
                         TOOL_CALL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     );
+                    if let Some(reference) = external_ref {
+                        tool_call_id.push(':');
+                        tool_call_id.push_str(reference);
+                    }
                     let part = Part::Tool(ToolPart {
                         tool: tool.clone(),
                         input,
@@ -1171,12 +1199,43 @@ impl App {
                     }
                 }
 
+                HarnessEvent::ExternalToolUpdate {
+                    call_ref,
+                    tool,
+                    input,
+                    output,
+                } => {
+                    if let Some(owner) = self.reply_owner()
+                        && let Some(session) = self.state.session_cache.get_mut(&owner)
+                        && let Some(part) = external_tool_part(session, &call_ref)
+                    {
+                        part.tool = tool;
+                        if let Some(input) = input {
+                            part.input = input;
+                        }
+                        if let Some(output) = output {
+                            part.output = Some(output);
+                        }
+                    }
+                }
                 HarnessEvent::ToolResult { output, call_ref } => {
                     // The tool is done - back to the default working state
                     // (the model's next response or tool call re-narrows it).
                     // Before the session borrow: the cache lookup below holds
                     // `self.state` for the rest of the block.
                     self.set_agent_activity(crate::types::AgentActivity::Working);
+                    if let Some(call_ref) =
+                        call_ref.as_deref().filter(|id| id.starts_with("external:"))
+                    {
+                        if let Some(owner) = self.reply_owner()
+                            && let Some(session) = self.state.session_cache.get_mut(&owner)
+                            && let Some(part) = external_tool_part(session, call_ref)
+                        {
+                            part.status = ToolStatus::Completed;
+                            part.output = Some(output);
+                        }
+                        continue;
+                    }
                     let Some(owner) = self.reply_owner() else {
                         // The owning loop is gone (its session was deleted):
                         // settle the bash PTY anyway so the panel cannot keep
@@ -1329,6 +1388,20 @@ impl App {
                     // (cache lookup → None) - a deleted session must not
                     // leave the label stuck on the failed tool's state.
                     self.set_agent_activity(crate::types::AgentActivity::Working);
+                    if let Some(call_ref) =
+                        call_ref.as_deref().filter(|id| id.starts_with("external:"))
+                    {
+                        if let Some(owner) = self.reply_owner()
+                            && let Some(session) = self.state.session_cache.get_mut(&owner)
+                            && let Some(part) = external_tool_part(session, call_ref)
+                        {
+                            part.status = ToolStatus::Failed(error.clone());
+                            if part.output.is_none() {
+                                part.output = Some(error);
+                            }
+                        }
+                        continue;
+                    }
                     let Some(owner) = self.reply_owner() else {
                         // The owning loop is gone (its session was deleted):
                         // fail the bash PTY anyway so the panel cannot keep a

@@ -4946,6 +4946,7 @@ mod tests {
             status: ToolCallStatus::InProgress,
             tool: None,
             raw_input: Some(serde_json::json!({"path": "a.txt"})),
+            result: None,
         }
     }
 
@@ -4964,11 +4965,14 @@ mod tests {
                 status: Some(ToolCallStatus::Completed),
                 title: None,
                 raw_output: None,
-                content: ToolOutputBlock {
+                content: Some(ToolOutputBlock {
                     text: "file contents".to_string(),
                     skipped: 0,
                     diff: None,
-                },
+                    additional_diffs: Vec::new(),
+                }),
+                properties: None,
+                output_delta: None,
             },
             None,
         );
@@ -5523,6 +5527,7 @@ mod tests {
                     status: ToolCallStatus::InProgress,
                     raw_input: None,
                     tool: None,
+                    result: None,
                 },
                 None,
             );
@@ -5635,13 +5640,14 @@ mod tests {
             status: ToolCallStatus::InProgress,
             raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
             tool: None,
+            result: None,
         });
         activity.apply(&SubagentEvent::ToolCallUpdate {
             id: "c1".to_string(),
             status: Some(ToolCallStatus::Completed),
             title: None,
             raw_output: None,
-            content: morpheus_agents::events::ToolOutputBlock {
+            content: Some(morpheus_agents::events::ToolOutputBlock {
                 text: "contents".to_string(),
                 skipped: 0,
                 diff: Some(morpheus_agents::events::ToolDiffSummary {
@@ -5650,7 +5656,10 @@ mod tests {
                     removed: 3,
                     unified: None,
                 }),
-            },
+                additional_diffs: Vec::new(),
+            }),
+            properties: None,
+            output_delta: None,
         });
 
         let lines = activity_lines(&activity, 60);
@@ -5690,13 +5699,14 @@ mod tests {
             status: ToolCallStatus::InProgress,
             raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
             tool: Some("fs_edit".to_string()),
+            result: None,
         });
         activity.apply(&SubagentEvent::ToolCallUpdate {
             id: "c1".to_string(),
             status: Some(ToolCallStatus::Completed),
             title: None,
             raw_output: None,
-            content: morpheus_agents::events::ToolOutputBlock {
+            content: Some(morpheus_agents::events::ToolOutputBlock {
                 text: "edited".to_string(),
                 skipped: 0,
                 diff: Some(morpheus_agents::events::ToolDiffSummary {
@@ -5705,7 +5715,10 @@ mod tests {
                     removed: 1,
                     unified: Some(DIFF.to_string()),
                 }),
-            },
+                additional_diffs: Vec::new(),
+            }),
+            properties: None,
+            output_delta: None,
         });
 
         let lines = activity_lines(&activity, 60);
@@ -5753,13 +5766,14 @@ mod tests {
             status: ToolCallStatus::InProgress,
             raw_input: None,
             tool: None,
+            result: None,
         });
         summary_only.apply(&SubagentEvent::ToolCallUpdate {
             id: "c2".to_string(),
             status: Some(ToolCallStatus::Completed),
             title: None,
             raw_output: None,
-            content: morpheus_agents::events::ToolOutputBlock {
+            content: Some(morpheus_agents::events::ToolOutputBlock {
                 text: String::new(),
                 skipped: 0,
                 diff: Some(morpheus_agents::events::ToolDiffSummary {
@@ -5768,7 +5782,10 @@ mod tests {
                     removed: 0,
                     unified: None,
                 }),
-            },
+                additional_diffs: Vec::new(),
+            }),
+            properties: None,
+            output_delta: None,
         });
         assert!(
             !activity_lines(&summary_only, 60)
@@ -5801,6 +5818,7 @@ mod tests {
             status: ToolCallStatus::InProgress,
             raw_input: Some(serde_json::json!({"unknown_key": 42})),
             tool: None,
+            result: None,
         });
         let lines = activity_lines(&activity, 60);
         assert_eq!(
@@ -5837,6 +5855,7 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: input,
                 tool: Some(tool.into()),
+                result: None,
             });
         }
         let labels: Vec<_> = activity_lines(&activity, 60)
@@ -5914,6 +5933,7 @@ mod tests {
             status: ToolCallStatus::InProgress,
             raw_input: Some(serde_json::json!({"path": "f.rs"})),
             tool: None,
+            result: None,
         });
         assert_eq!(activity_visual_rows(&activity, 60), 1);
     }
@@ -5964,6 +5984,7 @@ mod tests {
             status: ToolCallStatus::Completed,
             raw_input: Some(serde_json::json!({"path": "f.rs"})),
             tool: None,
+            result: None,
         });
         activity.apply(&SubagentEvent::Message {
             text: "reply".to_string(),
@@ -7906,6 +7927,7 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: None,
                 tool: Some("bash_run".into()),
+                result: None,
             },
             true,
         );

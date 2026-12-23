@@ -5270,13 +5270,14 @@ async fn agents_worktree_assign_reports_busy_pane_progress_without_rebinding() {
         status: ToolCallStatus::InProgress,
         raw_input: None,
         tool: None,
+        result: None,
     });
     pane.activity.apply(&SubagentEvent::ToolCallUpdate {
         id: "edit-1".into(),
         title: None,
         status: Some(ToolCallStatus::Completed),
         raw_output: None,
-        content: ToolOutputBlock {
+        content: Some(ToolOutputBlock {
             diff: Some(ToolDiffSummary {
                 path: "pane-owned.txt".into(),
                 added: 1,
@@ -5284,7 +5285,9 @@ async fn agents_worktree_assign_reports_busy_pane_progress_without_rebinding() {
                 unified: None,
             }),
             ..Default::default()
-        },
+        }),
+        properties: None,
+        output_delta: None,
     });
     pane.activity.apply(&SubagentEvent::Plan {
         entries: [

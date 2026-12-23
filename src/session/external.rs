@@ -1,6 +1,6 @@
 //! Adapt external agent sessions to the primary chat's turn and permission stream.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
@@ -458,7 +458,7 @@ impl ExternalPrimary {
 /// transport.
 #[derive(Default)]
 struct ExternalTurn {
-    open_tools: HashSet<String>,
+    open_tools: HashMap<String, ExternalTool>,
     pending_permission: Option<Vec<AgentPermissionOption>>,
     plan_revision: usize,
 }
@@ -479,76 +479,94 @@ impl ExternalTurn {
             SubagentEvent::ToolCall {
                 id,
                 title,
+                kind,
                 tool,
                 raw_input,
                 status,
+                result,
                 ..
             } => {
-                if !self.open_tools.insert(id.clone()) {
+                if self.open_tools.contains_key(&id) {
                     return None;
                 }
-                let call_ref = Some(format!("external:{id}"));
-                // A blank name renders as an unlabeled row. Fall back to the
-                // title, then to a generic label, so the call is never shown
-                // as nothing.
-                let tool = tool
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if title.trim().is_empty() {
-                            "tool".to_string()
-                        } else {
-                            title
-                        }
-                    });
-                let _ = events.send(HarnessEvent::ToolCall {
-                    tool,
+                let (content, raw_output) = result.map_or_else(
+                    || (ToolOutputBlock::default(), None),
+                    |result| (result.content, result.raw_output),
+                );
+                let call = ExternalTool {
+                    kind,
+                    title,
+                    name: tool,
                     input: raw_input.unwrap_or(serde_json::Value::Null),
-                    call_ref: call_ref.clone(),
+                    content,
+                    raw_output,
+                    terminal_output: String::new(),
+                };
+                let call_ref = format!("external:{id}");
+                let _ = events.send(HarnessEvent::ToolCall {
+                    tool: call.display_tool(),
+                    input: call.input.clone(),
+                    call_ref: Some(call_ref.clone()),
                 });
-                // A call can already be terminal when it is first observed:
-                // the native transport announces the part it found, including
-                // one that finished before the first snapshot. Leaving it open
-                // would spin forever because no later update is coming.
-                match status {
-                    ToolCallStatus::Completed => {
-                        self.open_tools.remove(&id);
-                        HarnessEvent::ToolResult {
-                            output: NO_OUTPUT.to_string(),
-                            call_ref,
-                        }
-                    }
-                    ToolCallStatus::Failed => {
-                        self.open_tools.remove(&id);
-                        HarnessEvent::ToolError {
-                            error: "The harness reported a failed tool call without details."
-                                .to_string(),
-                            call_ref,
-                        }
-                    }
-                    ToolCallStatus::Pending
-                    | ToolCallStatus::InProgress
-                    | ToolCallStatus::Unknown => return None,
+                if is_terminal(status) {
+                    call.finish(call_ref, status)
+                } else {
+                    self.open_tools.insert(id, call);
+                    return None;
                 }
             }
             SubagentEvent::ToolCallUpdate {
                 id,
-                status: Some(status @ (ToolCallStatus::Completed | ToolCallStatus::Failed)),
+                status,
+                title,
                 content,
                 raw_output,
+                properties,
+                output_delta,
                 ..
             } => {
-                if !self.open_tools.remove(&id) {
-                    return None;
+                let call = self.open_tools.get_mut(&id)?;
+                let previous_tool = call.display_tool();
+                if let Some(title) = title {
+                    call.title = title;
                 }
-                let call_ref = Some(format!("external:{id}"));
-                let output = tool_output(content, raw_output);
-                match status {
-                    ToolCallStatus::Completed => HarnessEvent::ToolResult { output, call_ref },
-                    _ => HarnessEvent::ToolError {
-                        error: output,
-                        call_ref,
-                    },
+                let mut updated_input = false;
+                if let Some(properties) = properties {
+                    if let Some(kind) = properties.kind {
+                        call.kind = kind;
+                    }
+                    if let Some(tool) = properties.tool {
+                        call.name = Some(tool);
+                    }
+                    if let Some(input) = properties.raw_input
+                        && input != call.input
+                    {
+                        call.input = input;
+                        updated_input = true;
+                    }
                 }
+                if let Some(content) = content {
+                    call.content = content;
+                }
+                if raw_output.is_some() {
+                    call.raw_output = raw_output;
+                }
+                if let Some(delta) = &output_delta {
+                    call.append_output(delta);
+                }
+
+                let call_ref = format!("external:{id}");
+                let tool = call.display_tool();
+                if updated_input || tool != previous_tool || output_delta.is_some() {
+                    let _ = events.send(HarnessEvent::ExternalToolUpdate {
+                        call_ref: call_ref.clone(),
+                        tool,
+                        input: updated_input.then(|| call.input.clone()),
+                        output: output_delta.map(|_| call.terminal_output.clone()),
+                    });
+                }
+                let status = status.filter(|status| is_terminal(*status))?;
+                self.open_tools.remove(&id)?.finish(call_ref, status)
             }
             SubagentEvent::PermissionRequest {
                 title,
@@ -606,8 +624,7 @@ impl ExternalTurn {
             | SubagentEvent::AgentMessage { .. }
             | SubagentEvent::SessionInfo { .. }
             | SubagentEvent::Mode { .. }
-            | SubagentEvent::Modes { .. }
-            | SubagentEvent::ToolCallUpdate { .. } => return None,
+            | SubagentEvent::Modes { .. } => return None,
             _ => {
                 log::debug!("Ignoring an unsupported external primary event");
                 return None;
@@ -622,7 +639,7 @@ impl ExternalTurn {
     /// (and its spinner) after a cancelled or unreported turn.
     fn finish(&mut self, events: &mpsc::UnboundedSender<HarnessEvent>) {
         self.pending_permission = None;
-        for id in self.open_tools.drain() {
+        for (id, _) in self.open_tools.drain() {
             let _ = events.send(HarnessEvent::ToolError {
                 error: UNREPORTED_RESULT.to_string(),
                 call_ref: Some(format!("external:{id}")),
@@ -631,37 +648,118 @@ impl ExternalTurn {
     }
 }
 
-fn tool_output(content: ToolOutputBlock, raw_output: Option<serde_json::Value>) -> String {
-    let mut text = content.text;
-    if text.is_empty()
-        && let Some(raw) = raw_output
-    {
-        text = match raw {
-            serde_json::Value::String(text) => text,
-            value => value.to_string(),
-        };
+struct ExternalTool {
+    kind: morpheus_agents::events::ToolKind,
+    title: String,
+    name: Option<String>,
+    input: serde_json::Value,
+    content: ToolOutputBlock,
+    raw_output: Option<serde_json::Value>,
+    terminal_output: String,
+}
+
+impl ExternalTool {
+    fn display_tool(&self) -> String {
+        use morpheus_agents::events::ToolKind;
+
+        if self.content.diff.is_some() {
+            return "edit".into();
+        }
+        match (self.kind, self.name.as_deref()) {
+            (ToolKind::Edit, Some("write" | "fs_write" | "write_file" | "create_file")) => {}
+            (ToolKind::Edit, _) => return "edit".into(),
+            (ToolKind::Execute, _)
+                if self.input["command"].is_string()
+                    || matches!(self.name.as_deref(), Some("exec_command" | "bash_run")) =>
+            {
+                return "bash".into();
+            }
+            _ => {}
+        }
+        self.name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| (!self.title.trim().is_empty()).then_some(self.title.as_str()))
+            .unwrap_or("tool")
+            .to_owned()
     }
-    let Some(diff) = content.diff else {
-        return if text.trim().is_empty() {
-            NO_OUTPUT.to_string()
+
+    fn append_output(&mut self, delta: &str) {
+        // The terminal output can be unbounded. Keep the same tail size as
+        // the desktop shell card so the turn does not retain unlimited logs.
+        const MAX_OUTPUT: usize = 32 * 1024;
+        self.terminal_output.push_str(delta);
+        let excess = self.terminal_output.len().saturating_sub(MAX_OUTPUT);
+        if excess > 0 {
+            let start = self.terminal_output.ceil_char_boundary(excess);
+            self.terminal_output.drain(..start);
+        }
+    }
+
+    fn finish(self, call_ref: String, status: ToolCallStatus) -> HarnessEvent {
+        let call_ref = Some(call_ref);
+        let output = tool_output(self.content, self.raw_output, self.terminal_output);
+        if status == ToolCallStatus::Completed {
+            HarnessEvent::ToolResult { output, call_ref }
+        } else {
+            let error = if output == NO_OUTPUT {
+                "The harness reported a failed tool call without details.".to_owned()
+            } else {
+                output
+            };
+            HarnessEvent::ToolError { error, call_ref }
+        }
+    }
+}
+
+fn is_terminal(status: ToolCallStatus) -> bool {
+    matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed)
+}
+
+pub(super) fn tool_output(
+    content: ToolOutputBlock,
+    raw_output: Option<serde_json::Value>,
+    terminal_output: String,
+) -> String {
+    let mut text = if !content.text.trim().is_empty() {
+        content.text
+    } else if !terminal_output.is_empty() {
+        terminal_output
+    } else {
+        match raw_output {
+            Some(serde_json::Value::String(text)) => text,
+            Some(value) => value.to_string(),
+            None => String::new(),
+        }
+    };
+
+    let mut patches = Vec::new();
+    for diff in content.diff.into_iter().chain(content.additional_diffs) {
+        if let Some(unified) = diff.unified {
+            patches.push(unified);
+        } else {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            use std::fmt::Write as _;
+            let _ = write!(text, "{}  +{}  −{}", diff.path, diff.added, diff.removed);
+        }
+    }
+    if patches.is_empty() {
+        if text.trim().is_empty() {
+            NO_OUTPUT.to_owned()
         } else {
             text
-        };
-    };
-    if let Some(unified) = diff.unified {
-        if text.is_empty() {
-            return unified;
         }
-        // Use the edit tool's existing JSON shape. Keep the additional
-        // output after the same paragraph boundary used by post-tool hooks.
-        let result = serde_json::json!({"diff": unified});
-        return format!("{result}\n\n{text}");
-    }
-    let summary = format!("{}  +{}  −{}", diff.path, diff.added, diff.removed);
-    if text.is_empty() {
-        summary
     } else {
-        format!("{text}\n\n{summary}")
+        let diff = patches.join("\n");
+        if text.is_empty() {
+            diff
+        } else {
+            // Both edit renderers accept the edit result's JSON shape.
+            let result = serde_json::json!({ "diff": diff });
+            format!("{result}\n\n{text}")
+        }
     }
 }
 
@@ -854,6 +952,7 @@ mod tests {
             status,
             raw_input: None,
             tool: Some("bash_run".into()),
+            result: None,
         }
     }
 
@@ -863,11 +962,14 @@ mod tests {
             status: Some(status),
             title: None,
             raw_output: None,
-            content: ToolOutputBlock {
+            content: Some(ToolOutputBlock {
                 text: text.into(),
                 skipped: 0,
                 diff: None,
-            },
+                additional_diffs: Vec::new(),
+            }),
+            properties: None,
+            output_delta: None,
         }
     }
 
@@ -959,6 +1061,85 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_initial_edit_when_completion_only_updates_status() {
+        use morpheus_agents::events::{ToolCallResult, ToolDiffSummary};
+
+        let diff = "--- /dev/null\n+++ /tmp/example.txt\n@@ -0,0 +1 @@\n+example\n";
+        let mut turn = ExternalTurn::default();
+        let (events, _) = translate(
+            &mut turn,
+            SubagentEvent::ToolCall {
+                id: "edit".into(),
+                title: "Editing files".into(),
+                kind: ToolKind::Edit,
+                status: ToolCallStatus::InProgress,
+                raw_input: None,
+                tool: None,
+                result: Some(Box::new(ToolCallResult {
+                    content: ToolOutputBlock {
+                        diff: Some(ToolDiffSummary {
+                            path: "/tmp/example.txt".into(),
+                            added: 1,
+                            removed: 0,
+                            unified: Some(diff.into()),
+                        }),
+                        ..ToolOutputBlock::default()
+                    },
+                    raw_output: None,
+                })),
+            },
+        );
+        assert!(
+            matches!(events.as_slice(), [HarnessEvent::ToolCall { tool, .. }] if tool == "edit")
+        );
+        let mut complete = completion("edit", ToolCallStatus::Completed, "");
+        if let SubagentEvent::ToolCallUpdate { content, .. } = &mut complete {
+            *content = None;
+        }
+        let (events, _) = translate(&mut turn, complete);
+        assert!(
+            matches!(events.as_slice(), [HarnessEvent::ToolResult { output, .. }] if output == diff)
+        );
+    }
+
+    #[test]
+    fn shell_output_and_late_inputs_are_kept_by_call_id() {
+        use morpheus_agents::events::ToolCallProperties;
+
+        let mut turn = ExternalTurn::default();
+        translate(&mut turn, tool_call("cmd", ToolCallStatus::Pending));
+        translate(&mut turn, tool_call("other", ToolCallStatus::InProgress));
+        let (events, _) = translate(
+            &mut turn,
+            SubagentEvent::ToolCallUpdate {
+                id: "cmd".into(),
+                status: None,
+                title: None,
+                raw_output: None,
+                content: None,
+                properties: Some(Box::new(ToolCallProperties {
+                    raw_input: Some(serde_json::json!({"command": "printf example"})),
+                    ..ToolCallProperties::default()
+                })),
+                output_delta: Some("example".into()),
+            },
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::ExternalToolUpdate { call_ref, tool, input: Some(input), output: Some(output) }]
+                if call_ref == "external:cmd" && tool == "bash"
+                    && input["command"] == "printf example" && output == "example"
+        ));
+        let (events, _) = translate(&mut turn, completion("cmd", ToolCallStatus::Completed, ""));
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::ToolResult { call_ref: Some(call_ref), output }]
+                if call_ref == "external:cmd" && output == "example"
+        ));
+        assert!(turn.open_tools.contains_key("other"));
+    }
+
+    #[test]
     fn a_blank_tool_name_falls_back_to_the_title() {
         let mut turn = ExternalTurn::default();
         let (events, _) = translate(
@@ -970,6 +1151,7 @@ mod tests {
                 status: ToolCallStatus::InProgress,
                 raw_input: None,
                 tool: Some("   ".into()),
+                result: None,
             },
         );
         assert!(matches!(

@@ -78,6 +78,7 @@ impl InternalEventBridge {
             status: ToolCallStatus::InProgress,
             raw_input: Some(input.clone()),
             tool: Some(tool.to_string()),
+            result: None,
         }
     }
 
@@ -96,11 +97,14 @@ impl InternalEventBridge {
             status: Some(ToolCallStatus::Completed),
             title: None,
             raw_output: None,
-            content: ToolOutputBlock {
+            content: Some(ToolOutputBlock {
                 text: output_tail(output),
                 skipped: 0,
                 diff: diff_summary_from_result(tool, output),
-            },
+                additional_diffs: Vec::new(),
+            }),
+            properties: None,
+            output_delta: None,
         })
     }
 
@@ -115,11 +119,14 @@ impl InternalEventBridge {
             status: Some(ToolCallStatus::Failed),
             title: None,
             raw_output: None,
-            content: ToolOutputBlock {
+            content: Some(ToolOutputBlock {
                 text: output_tail(error),
                 skipped: 0,
                 diff: None,
-            },
+                additional_diffs: Vec::new(),
+            }),
+            properties: None,
+            output_delta: None,
         })
     }
 
@@ -302,6 +309,7 @@ mod tests {
                 status,
                 raw_input,
                 tool,
+                ..
             } => {
                 assert_eq!(id, "internal-0");
                 assert_eq!(title, "fs_read");
@@ -343,7 +351,7 @@ mod tests {
             } => {
                 assert_eq!(id, "internal-0");
                 assert_eq!(status, Some(ToolCallStatus::Completed));
-                assert_eq!(content.text, "ok");
+                assert_eq!(content.as_ref().unwrap().text, "ok");
             }
             other => panic!("expected ToolCallUpdate, got {other:?}"),
         }
@@ -383,8 +391,8 @@ mod tests {
         let update = bridge.tool_result(&long).expect("pairs");
         match update {
             SubagentEvent::ToolCallUpdate { content, .. } => {
-                assert!(content.text.len() <= RESULT_TAIL_BYTES + 2);
-                assert!(content.text.ends_with('é'));
+                assert!(content.as_ref().unwrap().text.len() <= RESULT_TAIL_BYTES + 2);
+                assert!(content.as_ref().unwrap().text.ends_with('é'));
             }
             other => panic!("expected ToolCallUpdate, got {other:?}"),
         }
@@ -402,7 +410,7 @@ mod tests {
         let update = bridge.tool_result(&output).expect("pairs");
         match update {
             SubagentEvent::ToolCallUpdate { content, .. } => {
-                let diff = content.diff.expect("edit carries a diff summary");
+                let diff = content.unwrap().diff.expect("edit carries a diff summary");
                 assert_eq!(diff.path, "b.rs");
                 assert_eq!(diff.added, 1);
                 assert_eq!(diff.removed, 0);
@@ -419,7 +427,9 @@ mod tests {
             .tool_result("[{\"path\": \"a.rs\", \"diff\": \"+x\"}]")
             .expect("pairs");
         match update {
-            SubagentEvent::ToolCallUpdate { content, .. } => assert!(content.diff.is_none()),
+            SubagentEvent::ToolCallUpdate { content, .. } => {
+                assert!(content.as_ref().unwrap().diff.is_none())
+            }
             other => panic!("expected ToolCallUpdate, got {other:?}"),
         }
     }
@@ -430,7 +440,9 @@ mod tests {
         bridge.tool_call("fs_edit", &serde_json::json!({}));
         let update = bridge.tool_result("not json").expect("pairs");
         match update {
-            SubagentEvent::ToolCallUpdate { content, .. } => assert!(content.diff.is_none()),
+            SubagentEvent::ToolCallUpdate { content, .. } => {
+                assert!(content.as_ref().unwrap().diff.is_none())
+            }
             other => panic!("expected ToolCallUpdate, got {other:?}"),
         }
     }

@@ -867,17 +867,21 @@ async fn run_session_maps_session_updates_into_typed_events() {
                 status: ToolCallStatus::InProgress,
                 raw_input: Some(serde_json::json!({"path": "config.toml"})),
                 tool: None,
+                result: None,
             },
             SubagentEvent::ToolCallUpdate {
                 id: "call-1".to_string(),
                 status: Some(ToolCallStatus::Completed),
                 title: None,
                 raw_output: None,
-                content: super::events::ToolOutputBlock {
+                content: Some(super::events::ToolOutputBlock {
                     text: "port=8080".to_string(),
                     skipped: 0,
                     diff: None,
-                },
+                    additional_diffs: Vec::new(),
+                }),
+                properties: None,
+                output_delta: None,
             },
             SubagentEvent::Plan {
                 entries: vec![
@@ -922,6 +926,7 @@ fn subagent_events_round_trip_through_json() {
         status: ToolCallStatus::InProgress,
         raw_input: Some(serde_json::json!({"cmd": "cargo test"})),
         tool: None,
+        result: None,
     };
     let json = serde_json::to_value(&event).unwrap();
     assert_eq!(
@@ -960,6 +965,7 @@ fn subagent_events_round_trip_through_json() {
             status: ToolCallStatus::Unknown,
             raw_input: None,
             tool: None,
+            result: None,
         }
     );
 
@@ -998,11 +1004,14 @@ fn subagent_events_round_trip_through_json() {
         status: Some(ToolCallStatus::Completed),
         title: Some("Renamed".to_string()),
         raw_output: Some(serde_json::json!({"exit": 0})),
-        content: super::events::ToolOutputBlock {
+        content: Some(super::events::ToolOutputBlock {
             text: "done".to_string(),
             skipped: 2,
             diff: None,
-        },
+            additional_diffs: Vec::new(),
+        }),
+        properties: None,
+        output_delta: None,
     };
     assert_eq!(
         serde_json::to_value(&update).unwrap(),
@@ -1569,7 +1578,7 @@ fn diff_summary_degrades_to_length_delta_past_the_cap() {
 }
 
 #[test]
-fn extract_content_text_joins_texts_and_keeps_the_last_diff() {
+fn extract_content_text_joins_texts_and_preserves_all_diffs() {
     use super::events::extract_content_text;
     use agent_client_protocol::schema::v1::{
         Content, ContentBlock, Diff as AcpDiff, ImageContent, TextContent, ToolCallContent,
@@ -1583,8 +1592,6 @@ fn extract_content_text_joins_texts_and_keeps_the_last_diff() {
             "image/png",
         )))),
         ToolCallContent::Diff(AcpDiff::new("a.rs", "one\ntwo\n").old_text("one\n")),
-        // The LAST diff block wins - a follow-up edit supersedes the
-        // previous summary (documented contract).
         ToolCallContent::Diff(AcpDiff::new("b.rs", "new file, all added\nlines\n")),
         ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new("second")))),
     ];
@@ -1594,12 +1601,57 @@ fn extract_content_text_joins_texts_and_keeps_the_last_diff() {
     assert_eq!(block.text, "first\nsecond");
     // Exactly one skipped block (the image); terminals also count here.
     assert_eq!(block.skipped, 1);
-    // The second diff replaced the first, and its new-file semantics
-    // (old_text = None) count every line as added.
-    let diff = block.diff.expect("last diff survives");
+    assert_eq!(block.diff.as_ref().unwrap().path, "a.rs");
+    let [diff] = block.additional_diffs.as_slice() else {
+        panic!("missing second diff")
+    };
     assert_eq!(diff.path, "b.rs");
+    assert!(
+        diff.unified
+            .as_deref()
+            .unwrap()
+            .starts_with("--- /dev/null")
+    );
     assert_eq!(diff.added, 2);
     assert_eq!(diff.removed, 0);
+}
+
+#[test]
+fn acp_tool_events_keep_initial_diffs_and_terminal_metadata() {
+    use super::events::ToolCallStatus;
+
+    let map =
+        |json| SubagentEvent::from_session_update(serde_json::from_value(json).unwrap()).unwrap();
+    let start = map(serde_json::json!({
+        "sessionUpdate": "tool_call", "toolCallId": "file", "kind": "edit",
+        "title": "Editing files", "status": "in_progress",
+        "content": [{ "type": "diff", "path": "/tmp/example.txt", "newText": "example\n" }]
+    }));
+    assert!(matches!(
+        start,
+        SubagentEvent::ToolCall { result: Some(result), .. }
+            if result.content.diff.as_ref().is_some_and(|diff| diff.path == "/tmp/example.txt")
+    ));
+    let update = map(serde_json::json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "shell",
+        "_meta": { "terminal_output_delta": { "terminal_id": "shell", "data": "example" } }
+    }));
+    assert!(matches!(
+        update,
+        SubagentEvent::ToolCallUpdate { content: None, status: None, output_delta: Some(text), .. }
+            if text == "example"
+    ));
+    let complete = map(serde_json::json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "file", "status": "completed"
+    }));
+    assert!(matches!(
+        complete,
+        SubagentEvent::ToolCallUpdate {
+            content: None,
+            status: Some(ToolCallStatus::Completed),
+            ..
+        }
+    ));
 }
 
 // ── Session-load replay (cold restore) ────────────────────────────────
@@ -1794,15 +1846,20 @@ async fn replay_loads_the_session_and_streams_the_history_without_prompting() {
                 status: ToolCallStatus::Pending,
                 raw_input: None,
                 tool: None,
+                result: None,
             },
             SubagentEvent::ToolCallUpdate {
                 id: "call-1".to_string(),
                 status: Some(ToolCallStatus::Completed),
                 title: None,
                 raw_output: None,
-                content: super::events::extract_content_text(vec![ToolCallContent::Content(
-                    Content::new(ContentBlock::Text(TextContent::new("port=8080"),))
-                ),]),
+                content: Some(super::events::extract_content_text(vec![
+                    ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
+                        "port=8080"
+                    ),))),
+                ])),
+                properties: None,
+                output_delta: None,
             },
             SubagentEvent::Message {
                 text: "all done".to_string(),
@@ -2834,6 +2891,7 @@ async fn capture_real_opencode_stream_multi_tool() {
                 status,
                 raw_input,
                 tool,
+                ..
             } => serde_json::json!({
                 "kind": "ToolCall", "id": id, "title": title,
                 "tool_kind": format!("{kind:?}"), "status": format!("{status:?}"),
@@ -2845,6 +2903,7 @@ async fn capture_real_opencode_stream_multi_tool() {
                 title,
                 raw_output,
                 content,
+                ..
             } => serde_json::json!({
                 "kind": "ToolCallUpdate", "id": id, "status": status.map(|s| format!("{s:?}")),
                 "title": title, "raw_output": raw_output, "content": content,
@@ -3012,6 +3071,7 @@ async fn capture_real_opencode_stream() {
                 status,
                 raw_input,
                 tool,
+                ..
             } => serde_json::json!({
                 "kind": "ToolCall", "id": id, "title": title,
                 "tool_kind": format!("{kind:?}"), "status": format!("{status:?}"),
@@ -3023,6 +3083,7 @@ async fn capture_real_opencode_stream() {
                 title,
                 raw_output,
                 content,
+                ..
             } => serde_json::json!({
                 "kind": "ToolCallUpdate", "id": id, "status": status.map(|s| format!("{s:?}")),
                 "title": title, "raw_output": raw_output, "content": content,

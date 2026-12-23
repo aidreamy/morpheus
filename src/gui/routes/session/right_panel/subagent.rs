@@ -678,6 +678,7 @@ mod tests {
             tool: Some("fs_read".into()),
             raw_input: None,
             status: ToolCallStatus::InProgress,
+            result: None,
         });
         let report = "long reply\n".repeat(1500);
         let _ = activity.push_text(&report);
@@ -711,6 +712,7 @@ mod tests {
             status,
             raw_input: None,
             tool: None,
+            result: None,
         };
         let limit = SUBAGENT_TIMELINE_MAX_ENTRIES;
         for index in 0..limit {

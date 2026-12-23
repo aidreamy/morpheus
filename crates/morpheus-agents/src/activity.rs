@@ -107,13 +107,13 @@ pub struct SubagentToolCall {
     /// Tail of the latest output text (content text, or a compact rendering
     /// of `raw_output` when no text block was sent).
     pub output_tail: Option<String>,
+    /// Tracks whether the tail has been replaced by command output chunks.
+    pub terminal_stream: bool,
     /// Compact diff summary when the update carried a `ToolCallContent::Diff`
     /// (file edits): rendered as one `path +N −M` line under the call.
     pub diff: Option<ToolDiffSummary>,
     /// The one input detail worth showing under the tool line (path, query,
-    /// URL, command) - extracted from the announcement's raw input and NOT
-    /// replaced by updates. Generic over CLIs; `None` when no common key
-    /// matched.
+    /// URL, command), extracted from the latest raw input when a key matches.
     pub detail: Option<String>,
 }
 
@@ -134,6 +134,17 @@ pub fn bounded_tail(text: &str, max: usize) -> String {
 
 /// Maximum bytes kept of one tool call's output tail.
 const SUBAGENT_TOOL_TAIL_BYTES: usize = 4_000;
+
+fn tool_tail(
+    content: Option<&crate::events::ToolOutputBlock>,
+    raw_output: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(content) = content.filter(|content| !content.text.is_empty()) {
+        return Some(bounded_tail(&content.text, SUBAGENT_TOOL_TAIL_BYTES));
+    }
+    raw_output.map(|value| bounded_tail(&value.to_string(), SUBAGENT_TOOL_TAIL_BYTES))
+}
+
 /// Maximum bytes kept of one timeline text entry (message or thought) in
 /// its ARCHIVAL phase. Chunks coalesce into one growing LIVE entry that is
 /// deliberately NOT bounded here - the growing block must grow in HEIGHT
@@ -248,6 +259,7 @@ impl SubagentActivity {
                 status,
                 raw_input,
                 tool,
+                result,
             } => {
                 let call = SubagentToolCall {
                     id: id.clone(),
@@ -258,10 +270,20 @@ impl SubagentActivity {
                     // The raw input is usually a JSON object of parameters;
                     // keep its compact JSON form as the initial tail (a
                     // plain string renders as-is).
-                    output_tail: raw_input
+                    output_tail: result
                         .as_ref()
-                        .map(|v| bounded_tail(&v.to_string(), SUBAGENT_TOOL_TAIL_BYTES)),
-                    diff: None,
+                        .and_then(|result| {
+                            tool_tail(Some(&result.content), result.raw_output.as_ref())
+                        })
+                        .or_else(|| {
+                            raw_input
+                                .as_ref()
+                                .map(|v| bounded_tail(&v.to_string(), SUBAGENT_TOOL_TAIL_BYTES))
+                        }),
+                    terminal_stream: false,
+                    diff: result
+                        .as_ref()
+                        .and_then(|result| result.content.diff.clone()),
                     detail: raw_input.as_ref().and_then(tool_input_detail),
                 };
                 // A re-announcement of a known id patches in place; a new id
@@ -292,6 +314,9 @@ impl SubagentActivity {
                     if existing.output_tail.is_none() {
                         existing.output_tail = call.output_tail;
                     }
+                    if let Some(diff) = call.diff {
+                        existing.diff = Some(diff);
+                    }
                     if existing.detail.is_none() {
                         existing.detail = call.detail;
                     }
@@ -308,6 +333,8 @@ impl SubagentActivity {
                 title,
                 raw_output,
                 content,
+                properties,
+                output_delta,
             } => {
                 // Only a patch that actually changed the visible call counts
                 // as an update (a no-op update must not yank the viewport).
@@ -333,29 +360,53 @@ impl SubagentActivity {
                     call.title = title.clone();
                     changed = true;
                 }
-                // Content text replaces the tail (the ACP rule:
-                // collections are overwritten, not extended). When the
-                // update carries no text but a JSON raw output, keep a
-                // compact rendering of it.
-                if !content.text.is_empty() {
-                    let tail = bounded_tail(&content.text, SUBAGENT_TOOL_TAIL_BYTES);
-                    if call.output_tail.as_deref() != Some(tail.as_str()) {
-                        call.output_tail = Some(tail);
+                if let Some(properties) = properties {
+                    if let Some(kind) = properties.kind
+                        && call.kind != kind
+                    {
+                        call.kind = kind;
                         changed = true;
                     }
-                } else if let Some(out) = raw_output {
-                    let tail = bounded_tail(&out.to_string(), SUBAGENT_TOOL_TAIL_BYTES);
-                    if call.output_tail.as_deref() != Some(tail.as_str()) {
-                        call.output_tail = Some(tail);
+                    if let Some(tool) = &properties.tool
+                        && call.tool.as_ref() != Some(tool)
+                    {
+                        call.tool = Some(tool.clone());
                         changed = true;
+                    }
+                    if let Some(input) = &properties.raw_input {
+                        let detail = tool_input_detail(input);
+                        if call.detail != detail {
+                            call.detail = detail;
+                            changed = true;
+                        }
                     }
                 }
-                // A diff block (file edit) replaces any previous summary:
-                // the LAST diff wins, same rule as the content text.
-                if let Some(diff) = &content.diff
-                    && call.diff.as_ref() != Some(diff)
+                if let Some(tail) = tool_tail(
+                    content.as_ref(),
+                    if call.terminal_stream {
+                        None
+                    } else {
+                        raw_output.as_ref()
+                    },
+                ) && call.output_tail.as_ref() != Some(&tail)
                 {
-                    call.diff = Some(diff.clone());
+                    call.output_tail = Some(tail);
+                    changed = true;
+                }
+                if let Some(delta) = output_delta.as_ref().filter(|delta| !delta.is_empty()) {
+                    if !call.terminal_stream {
+                        call.output_tail = None;
+                        call.terminal_stream = true;
+                    }
+                    let tail = call.output_tail.get_or_insert_with(String::new);
+                    tail.push_str(delta);
+                    *tail = bounded_tail(tail, SUBAGENT_TOOL_TAIL_BYTES);
+                    changed = true;
+                }
+                if let Some(content) = content
+                    && call.diff != content.diff
+                {
+                    call.diff = content.diff.clone();
                     changed = true;
                 }
                 changed.then_some(ActivityChange::Updated(index))
@@ -750,6 +801,7 @@ mod tests {
             status: ToolCallStatus::InProgress,
             tool: None,
             raw_input: Some(serde_json::json!({"path": "a.txt"})),
+            result: None,
         }
     }
 

@@ -24,13 +24,15 @@ pub struct Hunk {
 impl Patch {
     /// Format this patch as a standard unified-diff string.
     ///
-    /// `old_path` and `new_path` are rendered in the `--- a/` and `+++ b/`
-    /// header lines respectively.
+    /// File paths use `a/` and `b/` prefixes. The missing side of a file
+    /// creation or deletion uses the standard `/dev/null` header.
     #[must_use]
     pub fn to_unified_diff(&self, old_path: &str, new_path: &str) -> String {
         let mut result = String::new();
-        let _ = writeln!(result, "--- a/{old_path}");
-        let _ = writeln!(result, "+++ b/{new_path}");
+        let old_prefix = if old_path == "/dev/null" { "" } else { "a/" };
+        let new_prefix = if new_path == "/dev/null" { "" } else { "b/" };
+        let _ = writeln!(result, "--- {old_prefix}{old_path}");
+        let _ = writeln!(result, "+++ {new_prefix}{new_path}");
         for hunk in &self.hunks {
             let _ = writeln!(
                 result,

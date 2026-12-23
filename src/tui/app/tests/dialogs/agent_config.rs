@@ -140,6 +140,7 @@ async fn non_model_picks_and_defaults_never_persist() {
                 status: ToolCallStatus::Completed,
                 raw_input: None,
                 tool: Some("find_grep".into()),
+                result: None,
             },
         })
         .ok();

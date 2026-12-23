@@ -877,6 +877,8 @@ impl Chat {
                 // finish it, or the prompt stays busy forever.
                 let start = turn.external_start;
                 let turn_mode = turn.mode;
+                #[cfg(feature = "speak")]
+                let stopping = turn.stopping;
                 let coworker = turn.coworker.take();
                 self.finish_reply();
                 if let (Some(start), PrimaryHarness::External { agent, .. }) = (start, &harness) {
@@ -897,6 +899,10 @@ impl Chat {
                             message.agent = Some(agent.clone());
                             message.model.clone_from(&model);
                         }
+                    }
+                    #[cfg(feature = "speak")]
+                    if !stopping && !matches!(stop_reason.as_str(), "error" | "cancelled") {
+                        self.prepare_audio(start, None, cx);
                     }
                 }
                 if let Some(binding) = binding {
@@ -994,7 +1000,11 @@ impl Chat {
                 if !stopping && mode != Mode::Command {
                     self.generate_title(&context, config, mode, cx);
                     #[cfg(feature = "speak")]
-                    self.prepare_audio(&context, cx);
+                    self.prepare_audio(
+                        self.session.messages.len().saturating_sub(1),
+                        Some(&context),
+                        cx,
+                    );
                 }
                 self.finish_turn(Some(context), None, true, cx);
                 return true;

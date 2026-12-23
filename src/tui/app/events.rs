@@ -1789,6 +1789,20 @@ impl App {
                                     message.model.clone_from(&model);
                                 }
                             }
+                            if !failed
+                                && !cancelled
+                                && self.state.current_session_id.as_deref() == Some(&session_id)
+                            {
+                                let context = self.session_store.load_context(&session_id);
+                                let targets = speech_targets(&session.messages, context.as_ref());
+                                if targets.last().is_some_and(|target| target.slot >= start) {
+                                    self.speech.prepare_turn_audio(
+                                        &session_id,
+                                        targets,
+                                        &self.session_store,
+                                    );
+                                }
+                            }
                         }
                         if let Some(binding) = binding {
                             session.execution.bind_external(harness, workspace, binding);
@@ -1960,12 +1974,8 @@ impl App {
                         // controls always, generate in the background only
                         // when the user enabled it. Generation never starts
                         // playback - the audio waits for Speak / Ctrl+Y.
-                        self.speech.set_targets(&id, speech_targets);
-                        if self.speech.auto_generate() {
-                            // Disjoint fields: `session` borrows
-                            // `state.session_cache`, not the voice/store.
-                            self.speech.generate_tail(&self.session_store);
-                        }
+                        self.speech
+                            .prepare_turn_audio(&id, speech_targets, &self.session_store);
 
                         // Trigger async title generation for the first response.
                         // The session title starts as a timestamp; the LLM produces

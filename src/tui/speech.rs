@@ -217,6 +217,19 @@ impl SpeechState {
             .collect();
     }
 
+    /// Register finalized answers and prepare the newest clip if enabled.
+    pub fn prepare_turn_audio(
+        &mut self,
+        session_id: &str,
+        targets: Vec<VoiceTarget>,
+        store: &morpheus::session::store::SessionStore,
+    ) {
+        self.set_targets(session_id, targets);
+        if self.auto_generate() {
+            self.generate_tail(store);
+        }
+    }
+
     /// Forget every answer (session switch, or no finalized answer at all).
     pub fn clear_targets(&mut self) {
         self.stop();
@@ -677,12 +690,15 @@ impl SpeechState {
         let Some(session_id) = self.session_id.clone() else {
             return;
         };
-        let output = store.audio_dir(&session_id).join(format!(
-            "closure-{}.wav",
-            target
-                .closure_id
-                .map_or_else(|| "tail".to_string(), |id| id.to_string())
-        ));
+        // External reports have no closure ID. Key their WAVs by answer text.
+        let file = target.closure_id.map_or_else(
+            || {
+                let content_hash = xxhash_rust::xxh64::xxh64(target.text.trim().as_bytes(), 0);
+                format!("answer-{content_hash:016x}.wav")
+            },
+            |id| format!("closure-{id}.wav"),
+        );
+        let output = store.audio_dir(&session_id).join(file);
         if let Some(parent) = output.parent()
             && std::fs::create_dir_all(parent).is_err()
         {

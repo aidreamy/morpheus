@@ -259,6 +259,74 @@ async fn background_issue_completion_does_not_wake_todos_in_another_chat() {
 }
 
 #[tokio::test]
+async fn external_primary_reports_get_voice_targets_when_the_turn_finishes() {
+    use morpheus::{
+        harness::HarnessEvent,
+        session::execution::{AgentTransport, PrimaryHarness},
+    };
+
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.start_new_session();
+    app.speech.set_auto_generate(false);
+    let session_id = app.state.current_session_id.clone().unwrap();
+    let harness = PrimaryHarness::External {
+        agent: "codex".into(),
+        transport: AgentTransport::Acp,
+    };
+    app.state
+        .current_session_mut()
+        .unwrap()
+        .execution
+        .primary_harness = harness.clone();
+
+    for (report, streamed) in [("Streamed report", true), ("Completion report", false)] {
+        let start = app.state.current_session().unwrap().messages.len();
+        app.external_primary_turn_start = Some(start);
+        app.active_loop_session_id = Some(session_id.clone());
+        app.state.status = crate::types::SessionStatus::Working;
+        if streamed {
+            app.event_tx
+                .send(HarnessEvent::Token {
+                    text: report.into(),
+                })
+                .unwrap();
+            app.poll_events();
+            assert_eq!(
+                app.state.current_session().unwrap().messages.len(),
+                start + 1
+            );
+            assert!(app.speech.targets().is_empty());
+        }
+
+        app.event_tx
+            .send(HarnessEvent::ExternalPrimaryDone {
+                session_id: session_id.clone(),
+                harness: harness.clone(),
+                workspace: "/tmp".into(),
+                binding: None,
+                output: report.into(),
+                stop_reason: "end_turn".into(),
+                model: None,
+            })
+            .unwrap();
+        app.poll_events();
+
+        let messages = &app.state.current_session().unwrap().messages;
+        let target = app
+            .speech
+            .targets()
+            .last()
+            .expect("voice target for the finalized report");
+        assert_eq!(messages.len(), start + 1);
+        assert_eq!(target.slot, start);
+        assert_eq!(target.text, report);
+        assert!(target.audio.is_none());
+    }
+}
+
+#[tokio::test]
 async fn deleted_external_issue_session_releases_the_primary_slot_on_completion() {
     use morpheus::{
         harness::HarnessEvent,

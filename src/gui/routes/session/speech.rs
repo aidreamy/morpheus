@@ -142,12 +142,20 @@ impl Chat {
         }
     }
 
-    pub(super) fn prepare_audio(&mut self, context: &ContextManagerState, cx: &mut Context<Self>) {
-        let Some((message, text)) = self
+    pub(super) fn prepare_audio(
+        &mut self,
+        first_message: usize,
+        context: Option<&ContextManagerState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((index, message, text)) = self
             .session
             .messages
-            .last()
-            .and_then(|message| answer(message).map(|text| (message, text)))
+            .iter()
+            .enumerate()
+            .skip(first_message)
+            .rev()
+            .find_map(|(index, message)| answer(message).map(|text| (index, message, text)))
         else {
             return;
         };
@@ -156,7 +164,7 @@ impl Chat {
             return;
         }
         let (closure, path) = context
-            .last_closure_audio()
+            .and_then(ContextManagerState::last_closure_audio)
             .filter(|(closure, content, _)| {
                 content.trim() == text.trim()
                     && self
@@ -169,9 +177,7 @@ impl Chat {
         self.speech
             .tracks
             .insert(id.clone(), Track::new(text.to_owned(), closure, path));
-        if let Some(index) = self.session.messages.len().checked_sub(1) {
-            self.transcript.get_mut().invalidate(index);
-        }
+        self.transcript.get_mut().invalidate(index);
         if self.config.voice_auto_generate {
             self.generate_audio(&id, cx);
         }

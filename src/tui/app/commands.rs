@@ -1072,20 +1072,31 @@ impl App {
         if !self.switch_session_locked(session_id) {
             return false;
         }
-        self.restore_current_session_model();
+        if !self.station_active() {
+            self.restore_current_session_model();
+        }
         self.prompt_view.focus();
         true
     }
 
     pub(super) fn switch_session_locked(&mut self, session_id: &str) -> bool {
+        if morpheus::station::split_key(session_id).is_some() {
+            return self.open_station_session(session_id);
+        }
+        let can_leave_station =
+            !self.station_active() || self.session_store.try_lock_session(session_id);
+        if can_leave_station {
+            self.leave_station();
+        }
         // Finalize stale compaction lines on the OLD session BEFORE the
         // switch: `switch_to_session` persists it, and a persisted session
         // must not carry a still-running compaction stopwatch (it would
         // inflate the elapsed time shown on a later return).
         self.finalize_stale_compaction_lines();
-        if !self
-            .state
-            .switch_to_session(session_id.to_string(), &self.session_store)
+        if !can_leave_station
+            || !self
+                .state
+                .switch_to_session(session_id.to_string(), &self.session_store)
         {
             use crate::ui::toast::{ToastOptions, ToastVariant};
             self.toast_state.show(ToastOptions {
@@ -1247,6 +1258,9 @@ impl App {
     /// the `/new` slash command and the first-message bootstrap.
     /// Selecting the session flips the app into Session mode.
     pub(crate) fn start_new_session(&mut self) {
+        if self.station_new_session() {
+            return;
+        }
         if let Some(source) = self
             .state
             .current_session_id
@@ -1683,6 +1697,12 @@ impl App {
     /// command belongs to.
     pub(super) fn run_slash_command(&mut self, cmd: &crate::ui::slash_menu::SlashCommand) {
         if let Some(name) = morpheus::skill_command::name_from_command(&cmd.name) {
+            if self.station_active() {
+                self.station_error(
+                    "Local skill shortcuts are unavailable on remote Stations.".into(),
+                );
+                return;
+            }
             self.run_skill_command(name);
             return;
         }
@@ -1698,6 +1718,24 @@ impl App {
         use morpheus::commands::Command;
 
         let builtin = Command::from_name(&cmd.name.to_ascii_lowercase());
+        if builtin == Some(Command::Station) {
+            let args = crate::ui::slash_menu::SlashMenu::typed_arg_tail(
+                &self.prompt_view.input,
+                &cmd.name,
+            )
+            .map(str::to_owned);
+            self.slash_menu.visible = false;
+            self.prompt_view.clear_all();
+            self.station_command(args.as_deref().unwrap_or_default());
+            return;
+        }
+        if self.station_active() && !builtin.is_some_and(Command::supports_remote_session) {
+            self.slash_menu.visible = false;
+            self.prompt_view.clear_all();
+            self.station_error(format!("/{} is unavailable for this Station", cmd.name));
+            return;
+        }
+
         if builtin == Some(Command::Sessions) {
             self.show_session_history();
             self.slash_menu.visible = false;

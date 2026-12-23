@@ -207,7 +207,8 @@ impl App {
             .iter()
             .position(|(key, _)| key == current)
             .unwrap_or(0);
-        self.dialog.replace(DialogType::AgentConfigList {
+        self.dialog.replace(DialogType::ChoiceList {
+            action: crate::ui::dialogs::ChoiceAction::Configuration,
             title: title.into(),
             subtitle: None,
             options,

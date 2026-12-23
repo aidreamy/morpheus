@@ -46,6 +46,15 @@ impl Desktop {
     }
 
     pub(crate) fn show_sidebar(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == Mode::Explorer && self.chats[self.active].read(cx).station_id().is_some() {
+            self.chats[self.active].update(cx, |chat, cx| {
+                chat.station_error(
+                    "The file explorer is unavailable on this Station.".into(),
+                    cx,
+                )
+            });
+            return;
+        }
         self.explorer_menu = None;
         let closed_route = self.close_route(window, cx);
         let changed = !self.sidebar.visible || self.sidebar.mode != mode || closed_route;
@@ -86,6 +95,7 @@ impl Desktop {
         }
         let task = match self.sidebar.mode {
             Mode::History => self.refresh_history(force, cx),
+            Mode::Explorer if self.chats[self.active].read(cx).station_id().is_some() => return,
             Mode::Explorer => self.refresh_explorer(cx),
             Mode::Dashboard => self.refresh_usage(force, cx),
         };
@@ -163,13 +173,25 @@ impl Desktop {
     fn refresh_history(&self, force: bool, cx: &mut Context<Self>) -> Task<()> {
         let previous = self.sidebar.history.snapshot.clone().filter(|_| !force);
         let store = self.session_store.clone();
-        let worker = cx.background_spawn(async move {
-            sessions::Snapshot::load(store.sessions_dir(), previous.as_deref())
+        let refresh = force.then(|| {
+            morpheus::assembly::agent_runtime().spawn(morpheus::server::client::refresh_index())
         });
         cx.spawn(async move |desktop, cx| {
-            let snapshot = worker.await;
+            let errors = match refresh {
+                Some(refresh) => refresh.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let snapshot = cx
+                .background_spawn(async move {
+                    sessions::Snapshot::load(store.sessions_dir(), previous.as_deref())
+                })
+                .await;
             let _ = desktop.update(cx, |desktop, cx| {
                 desktop.sidebar.refresh = None;
+                if !errors.is_empty() {
+                    desktop.chats[desktop.active]
+                        .update(cx, |chat, cx| chat.station_error(errors.join("\n"), cx));
+                }
                 if let Some(snapshot) = snapshot {
                     desktop.sidebar.history.snapshot = Some(snapshot);
                     cx.notify();
@@ -463,7 +485,12 @@ impl Desktop {
             .iter()
             .position(|chat| chat.read(cx).session_id() == id)
         {
+            self.chats[index].update(cx, Chat::reload_station);
             self.activate(index, window, cx);
+            return;
+        }
+        if let Some((station, session)) = morpheus::station::split_key(&id) {
+            self.open_station_chat(station, Some(session.to_owned()), window, cx);
             return;
         }
         if self.sidebar.history.pending {
@@ -526,6 +553,7 @@ impl Desktop {
         let ids: Vec<_> = snapshot
             .rows
             .iter()
+            .filter(|row| morpheus::station::split_key(&row.session_id).is_none())
             .filter(|row| id.as_ref().is_none_or(|id| *id == row.session_id))
             .filter(|row| {
                 !self

@@ -22,6 +22,12 @@ pub fn resolve(options: &LaunchOptions) -> Result<Option<String>, String> {
     let cwd = working_directory();
 
     if let Some(id) = &options.session_id {
+        if let Some((station, session)) = morpheus::station::split_key(id)
+            && morpheus::station::valid_id(station)
+            && morpheus::station::valid_id(session)
+        {
+            return Ok(Some(id.clone()));
+        }
         return match store.load_session(id) {
             Some(session) => Ok(Some(session.id)),
             None => Err(format!(

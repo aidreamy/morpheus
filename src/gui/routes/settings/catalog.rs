@@ -18,6 +18,7 @@ pub(super) enum Category {
     Environment,
     Integrations,
     WhatsApp,
+    Stations,
     #[cfg(feature = "speak")]
     Tts,
     #[cfg(feature = "listen")]
@@ -31,6 +32,7 @@ pub(super) const CATEGORIES: &[Category] = &[
     Category::Environment,
     Category::Integrations,
     Category::WhatsApp,
+    Category::Stations,
     #[cfg(feature = "speak")]
     Category::Tts,
     #[cfg(feature = "listen")]
@@ -67,6 +69,7 @@ impl Category {
             Self::Environment => "Environment",
             Self::Integrations => "Integrations",
             Self::WhatsApp => "WhatsApp",
+            Self::Stations => "Stations",
             #[cfg(feature = "speak")]
             Self::Tts => "TTS",
             #[cfg(feature = "listen")]
@@ -84,6 +87,7 @@ impl Category {
                 "Connect GitHub, tool servers, agent harnesses and model providers."
             }
             Self::WhatsApp => "Control who can reach the agent and how it replies.",
+            Self::Stations => "Configure hosts for Morpheus sessions.",
             #[cfg(feature = "speak")]
             Self::Tts => "Choose how Morpheus generates speech.",
             #[cfg(feature = "listen")]
@@ -267,6 +271,15 @@ impl Category {
                             |setup, enabled| setup.native_transport.kilo = transport(enabled),
                         ),
                     ]
+                }
+            }
+            Self::Stations => {
+                const {
+                    &[Setting::new(
+                        "Remote Stations",
+                        "Map stable IDs to a name, HTTPS URL and token environment variable.",
+                        Edit(Editor::Stations),
+                    )]
                 }
             }
             Self::WhatsApp => {

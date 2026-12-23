@@ -9,4 +9,5 @@ pub mod find;
 pub mod hashline;
 pub mod lsp;
 pub mod rollback;
+pub mod sse;
 pub mod tree_sitter;

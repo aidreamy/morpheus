@@ -30,6 +30,7 @@ pub enum Command {
     Export,
     New,
     Sessions,
+    Station,
     Rename,
     Undo,
     Worktree,
@@ -61,6 +62,7 @@ impl Command {
         Self::Export,
         Self::New,
         Self::Sessions,
+        Self::Station,
         Self::Rename,
         Self::Undo,
         Self::Worktree,
@@ -75,6 +77,13 @@ impl Command {
             .iter()
             .copied()
             .find(|command| command.metadata().0 == name)
+    }
+
+    pub fn supports_remote_session(self) -> bool {
+        matches!(
+            self,
+            Self::New | Self::Sessions | Self::Settings | Self::Themes | Self::Export
+        )
     }
 
     pub const fn metadata(self) -> (&'static str, &'static str, Scope) {
@@ -103,6 +112,7 @@ impl Command {
             Self::Compact => ("compact", "Compact context now", Agent),
             Self::Export => ("export", "Export transcript to Markdown", Agent),
             Self::New => ("new", "Start a new session", Global),
+            Self::Station => ("station", "Select the Station for a new session", Global),
             Self::Sessions => ("sessions", "Open the session history", Global),
             Self::Rename => ("rename", "Rename session", Global),
             Self::Undo => ("undo", "Undo last revert", Global),

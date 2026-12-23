@@ -122,6 +122,7 @@ enum ChoiceInput {
     Cache(&'static str),
     /// Editor-command input (the file explorer launches it).
     Editor,
+    Stations,
     GitHubRepository,
     GitHubAccount,
     /// Skill-directories input (`setup.skills.dirs`).
@@ -402,6 +403,16 @@ const INTEGRATIONS: SettingsSection = SettingsSection {
 // under `setup.json` → `whatsapp`: who may reach the agent (the self-chat
 // switch plus the two allowlists) and how replies are paced (the simulated
 // typing default, which a chat's `/human` overrides).
+const STATIONS: SettingsSection = SettingsSection {
+    title: "Stations",
+    items: &[SettingsItem {
+        id: "stations",
+        label: "Remote Stations",
+        description: "Configure stable Station IDs, HTTPS URLs and credential environment variables",
+        kind: SettingKind::Choice(ChoiceInput::Stations),
+    }],
+};
+
 const WHATSAPP: SettingsSection = SettingsSection {
     title: "WhatsApp",
     items: &[
@@ -456,6 +467,7 @@ fn sections() -> &'static [SettingsSection] {
         ENVIRONMENT,
         INTEGRATIONS,
         WHATSAPP,
+        STATIONS,
         GENERAL,
     ]
 }
@@ -504,6 +516,7 @@ fn choice_value(item: &SettingsItem, setup: &Setup) -> Option<String> {
 
 fn cache_choice_value(id: &str, setup: &Setup) -> Option<String> {
     match id {
+        "stations" => Some(format!("{} configured", setup.stations.len())),
         "summarization_models" => Some(if setup.routing.summarization_models.is_empty() {
             "same as agent".into()
         } else {
@@ -1074,6 +1087,7 @@ pub enum SettingsAction {
     /// Open the editor-command input box (Settings → Editor; used by the
     /// Ctrl+F file explorer). Blank = auto-detect (nvim → vim → nano).
     OpenEditorInput,
+    OpenStationsInput,
     OpenGitHubRepositoryInput,
     OpenGitHubAccount,
     ToggleGitHubApproval,
@@ -1320,6 +1334,9 @@ impl SettingsView {
                     // choice, not a hardcoded cycle.
                     SettingKind::Choice(ChoiceInput::Cache(setting)) => {
                         return Some(SettingsAction::OpenCacheInput { setting });
+                    }
+                    SettingKind::Choice(ChoiceInput::Stations) => {
+                        return Some(SettingsAction::OpenStationsInput);
                     }
                     SettingKind::Choice(ChoiceInput::Editor) => {
                         return Some(SettingsAction::OpenEditorInput);
@@ -2556,6 +2573,7 @@ mod tests {
                     list: Allowlist::WhatsAppGroups
                 },
                 cat("whatsapp_humanize"),
+                cat("stations"),
                 cat("telemetry"),
             ])
         );
@@ -2612,6 +2630,7 @@ mod tests {
                     list: Allowlist::WhatsAppGroups
                 },
                 cat("whatsapp_humanize"),
+                cat("stations"),
                 cat("telemetry"),
             ])
         );

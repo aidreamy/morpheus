@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Run Morpheus sessions on a VPS or another remote machine with
+  `morpheus-server`. The TUI and desktop app use `/station` to choose where
+  a new session runs and reopen saved sessions on the machine that owns
+  them. WhatsApp can route new chats to a configured server. Remote sessions
+  use HTTPS with resumable event streaming, and the server also supports
+  STDIO for local subprocesses. [Server setup](docs/usage/stations.md)
+
 - Issues delegation adds an **External agent in background** destination that
   runs an external ACP agent or native server directly and writes its output
   to a log file. The terminal `/router` adds a **Fallback Issues** tab with an

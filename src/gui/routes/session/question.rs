@@ -215,6 +215,7 @@ impl Chat {
     }
 
     fn answer_questions(&mut self, id: u64, cancel: bool, cx: &mut Context<Self>) {
+        let remote = self.station_id().is_some();
         let Some(turn) = self.turn.as_mut() else {
             return;
         };
@@ -232,6 +233,10 @@ impl Chat {
             cx.notify();
             return;
         };
+        if remote {
+            self.station_questions(result, cx);
+            return;
+        }
         let stop_local_turn = cancel && !form.native;
         let answer = turn.answer.clone();
         turn.question = None;

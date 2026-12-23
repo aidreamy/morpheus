@@ -11,13 +11,18 @@ pub struct RuntimeConfig {
     pub agent: AgentConfig,
     pub access: Access,
     pub humanize_default: bool,
+    pub station: Option<String>,
 }
 
 impl RuntimeConfig {
     pub fn load(cwd: &str) -> Self {
         let setup = Setup::load();
         setup.native_transport.apply();
-        Self::new(AgentConfig::initialize(&setup, cwd), &setup)
+        let mut config = Self::new(AgentConfig::initialize(&setup, cwd), &setup);
+        if let Ok(station) = std::env::var("MORPHEUS_WHATSAPP_STATION") {
+            config.station = Some(station);
+        }
+        config
     }
 
     #[cfg(test)]
@@ -30,6 +35,7 @@ impl RuntimeConfig {
             agent,
             access: Access::new(setup.whatsapp.clone()),
             humanize_default: setup.whatsapp.humanize,
+            station: setup.whatsapp.station.clone(),
         }
     }
 

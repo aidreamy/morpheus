@@ -50,15 +50,15 @@ fn unavailable(command: Command) -> Option<&'static str> {
                 Some("Automatic speech requires a build with voice support.")
             }
         }
-        Command::Background
-        | Command::Bell
-        | Command::Spinner
-        | Command::Sessions => Some("This command controls the terminal interface."),
+        Command::Background | Command::Bell | Command::Spinner | Command::Sessions => {
+            Some("This command controls the terminal interface.")
+        }
         Command::Manager => None,
         Command::Harness => None,
         Command::Skill => None,
         Command::Themes
         | Command::Wallpaper
+        | Command::Station
         | Command::New
         | Command::Agents
         | Command::Models
@@ -192,6 +192,37 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let chat = self.chats[self.active].clone();
+        if command == Command::Station {
+            let active = chat
+                .read(cx)
+                .station_id()
+                .unwrap_or(morpheus::station::LOCAL)
+                .to_owned();
+            match morpheus::station::choices() {
+                Ok(choices) if args.trim().is_empty() => {
+                    self.show_dialog(window, cx, |cx| {
+                        CommandDialog::stations(choices, &active, cx)
+                    });
+                }
+                Ok(choices) if choices.iter().any(|(id, _)| id == args.trim()) => {
+                    self.open_station_chat(args.trim(), None, window, cx)
+                }
+                Ok(_) => chat.update(cx, |chat, cx| {
+                    chat.station_error(format!("Station '{}' is not configured", args.trim()), cx)
+                }),
+                Err(error) => chat.update(cx, |chat, cx| chat.station_error(error, cx)),
+            };
+            return;
+        }
+        if chat.read(cx).station_id().is_some() && !command.supports_remote_session() {
+            chat.update(cx, |chat, cx| {
+                chat.station_error(
+                    format!("/{} is unavailable for this Station", command.metadata().0),
+                    cx,
+                )
+            });
+            return;
+        }
         if let Some(message) = unavailable(command) {
             chat.update(cx, |chat, cx| {
                 chat.toast(
@@ -942,6 +973,11 @@ impl Desktop {
                     view.update(cx, |view, cx| view.feedback(&error, cx));
                     return;
                 }
+            }
+            Confirmed::Station(id) => {
+                self.close_dialog(window, cx);
+                self.open_station_chat(id, None, window, cx);
+                return;
             }
             Confirmed::PrimaryHarness(harness) => {
                 if let Err(error) = self.switch_history_harness(harness, window, cx) {

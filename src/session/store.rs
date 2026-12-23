@@ -131,6 +131,7 @@ pub struct SessionStore {
     /// Parity with the bin's former root-level `#![allow(dead_code)]`.
     #[allow(dead_code)]
     cwd_hash: String,
+    workspace: Option<PathBuf>,
     /// Optional UI channel: lock-contention notifications surface as toasts.
     notify: Option<tokio::sync::mpsc::UnboundedSender<HarnessEvent>>,
     /// How long a write waits for a foreign process's lock before giving up.
@@ -166,6 +167,7 @@ impl SessionStore {
         Self {
             sessions_dir,
             cwd_hash: compute_cwd_hash(),
+            workspace: None,
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -205,11 +207,18 @@ impl SessionStore {
         Self {
             sessions_dir,
             cwd_hash,
+            workspace: None,
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             issued_ids: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Record the Station's configured workspace independently of process cwd.
+    pub(crate) fn with_workspace(mut self, workspace: PathBuf) -> Self {
+        self.workspace = Some(workspace);
+        self
     }
 
     /// Test-only: shorten the lock wait so contention tests finish fast.
@@ -266,28 +275,33 @@ impl SessionStore {
     /// Synchronize a display projection through the FIFO append writer and
     /// wait for its deltas to land. Context state is left untouched.
     pub fn save_session(&self, session: &Session) {
-        self.enqueue_job(
-            StoreJob::Save(Box::new(SaveJob {
-                session: Box::new(session.clone()),
-                context: None,
-            })),
-            true,
-        );
+        self.commit_session(session, None);
     }
 
     /// Synchronize display and context projections through the FIFO append
     /// writer and wait. The writer replays the current branch, computes typed
     /// differences, and appends them; it never serializes a replacement file.
     pub fn save_session_with_context(&self, session: &Session, context: &ContextManagerState) {
+        self.commit_session(session, Some(context));
+    }
+
+    /// Persist a session and report whether the append writer committed it.
+    pub(crate) fn commit_session(
+        &self,
+        session: &Session,
+        context: Option<&ContextManagerState>,
+    ) -> bool {
         let mut session = session.clone();
-        Self::update_ctx_ids(&mut session, context);
+        if let Some(context) = context {
+            Self::update_ctx_ids(&mut session, context);
+        }
         self.enqueue_job(
             StoreJob::Save(Box::new(SaveJob {
                 session: Box::new(session),
-                context: Some(Arc::new(context.clone())),
+                context: context.cloned().map(Arc::new),
             })),
             true,
-        );
+        )
     }
 
     /// Synchronize display state without blocking the UI thread. See
@@ -463,6 +477,9 @@ impl SessionStore {
     /// Replay the branch, diff a transport projection against it, and append
     /// one event per changed field/item. `update_ctx_ids` is the caller's duty.
     fn persist(&self, session: &Session, context: Option<&ContextManagerState>) -> bool {
+        if crate::station::split_key(&session.id).is_some() {
+            return false;
+        }
         let direct_path = self.file_path(&session.id);
         let (path, contents, mut projection) = match self.load_history_for_branch(&session.id) {
             Some(loaded) => loaded,
@@ -517,6 +534,7 @@ impl SessionStore {
             .execution
             .native_workspace()
             .map(Path::to_path_buf)
+            .or_else(|| self.workspace.clone())
             .or_else(|| std::env::current_dir().ok())
             .and_then(|path| std::fs::canonicalize(path).ok())
             .map(|path| path.to_string_lossy().to_string())
@@ -1264,6 +1282,9 @@ impl SessionStore {
     /// orphan the lock. Returns `false` when ANOTHER morpheus process already
     /// holds the session open; re-claims by this process are idempotent.
     pub fn try_lock_session(&self, session_id: &str) -> bool {
+        if crate::station::split_key(session_id).is_some() {
+            return false;
+        }
         let mut guards = self
             .session_locks
             .lock()
@@ -1835,7 +1856,7 @@ impl Default for SessionStore {
 }
 
 /// A summary of a session, used for listing in the sidebar/history.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionSummary {
     /// The session ID (timestamp-based).
     pub session_id: String,
@@ -1854,19 +1875,22 @@ pub struct SessionSummary {
     pub title_generated: bool,
 }
 
-/// Display summary of one live branch. The single construction site for
-/// [`SessionSummary`], so the directory listing and
-/// [`SessionStore::last_active_session`] cannot drift.
-fn summarize_branch(branch: &BranchProjection) -> SessionSummary {
-    SessionSummary {
-        session_id: branch.session.id.clone(),
-        title: branch.session.title.clone(),
-        created_at: branch.session.created_at,
-        message_count: branch.session.messages.len(),
-        cwd: branch.cwd.clone(),
-        model: branch.session.model.clone(),
-        title_generated: branch.session.title_generated,
+impl SessionSummary {
+    pub(crate) fn from_session(session: &Session, cwd: String) -> Self {
+        Self {
+            session_id: session.id.clone(),
+            title: session.title.clone(),
+            created_at: session.created_at,
+            message_count: session.messages.len(),
+            cwd,
+            model: session.model.clone(),
+            title_generated: session.title_generated,
+        }
     }
+}
+
+fn summarize_branch(branch: &BranchProjection) -> SessionSummary {
+    SessionSummary::from_session(&branch.session, branch.cwd.clone())
 }
 
 // ── Public helpers ───────────────────────────────────────────────────────
@@ -1890,6 +1914,10 @@ pub fn compute_cwd_hash() -> String {
         .ok()
         .and_then(|p| std::fs::canonicalize(&p).ok())
         .unwrap_or_else(|| PathBuf::from("unknown"));
+    workspace_hash(&cwd)
+}
+
+pub(crate) fn workspace_hash(cwd: &Path) -> String {
     let path_str = cwd.to_string_lossy();
     let hash = xxh32(path_str.as_bytes(), 0);
     format!("{:08x}", hash)
@@ -2277,6 +2305,7 @@ mod tests {
         SessionStore {
             sessions_dir,
             cwd_hash: "testhash".to_string(),
+            workspace: None,
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -4539,6 +4568,7 @@ mod tests {
         let store_a = SessionStore {
             sessions_dir: base.join("proja"),
             cwd_hash: "proja".to_string(),
+            workspace: None,
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -4550,6 +4580,7 @@ mod tests {
         let store_b = SessionStore {
             sessions_dir: base.join("projb"),
             cwd_hash: "projb".to_string(),
+            workspace: None,
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),

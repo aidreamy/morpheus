@@ -108,6 +108,9 @@ impl App {
 
     pub(super) fn resolve_permission_dialog(&mut self, action: DialogPermission) {
         self.mouse_down_pos = None;
+        if self.station_permission_answer(action) {
+            return;
+        }
         if self.pending_worktree_confirmation.is_some() {
             self.resolve_pending_worktree_permission(action);
         } else {
@@ -582,11 +585,7 @@ impl App {
                 return Ok(false);
             }
 
-            // Check the /agents standardized config box (standalone, like
-            // tool-call): the focused pane's own ACP config options.
-            if self.is_agent_config_dialog_visible()
-                && self.handle_agent_config_dialog_key(key.code)
-            {
+            if self.handle_choice_dialog_key(key.code) {
                 return Ok(false);
             }
 
@@ -1154,6 +1153,9 @@ impl App {
                             }) => {
                                 self.open_cache_ttl_input(setting);
                             }
+                            Some(crate::routes::settings::SettingsAction::OpenStationsInput) => {
+                                self.open_stations_input();
+                            }
                             Some(crate::routes::settings::SettingsAction::OpenEditorInput) => {
                                 self.open_editor_input();
                             }
@@ -1441,7 +1443,8 @@ impl App {
                         } else if matches!(
                             self.router_view.focus,
                             FocusTarget::Models | FocusTarget::Fallbacks
-                        ) && let Some(selected) = self.router_view.selected_model(&all_models)
+                        ) && let Some(selected) =
+                            self.router_view.selected_model(&all_models)
                         {
                             let idx = self.router_view.fallbacks.iter().position(|f| {
                                 f.provider == selected.provider && f.model == selected.model
@@ -1892,6 +1895,9 @@ impl App {
                         return Ok(false);
                     }
                     if self.state.status == crate::types::SessionStatus::Working {
+                        if self.station_active() {
+                            return Ok(false);
+                        }
                         // The agent loop is running: ask which queue the
                         // message should join instead of sending it now.
                         let preview = self.prompt_view.input.clone();
@@ -1995,6 +2001,8 @@ impl App {
                         self.clear_rag_pending_state();
                         self.dialog.pop();
                         return Ok(false);
+                    } else if self.cancel_station_turn() {
+                        return Ok(false);
                     } else if self
                         .agents_split
                         .as_mut()
@@ -2059,6 +2067,8 @@ impl App {
                         self.pending_delete = None;
                         self.clear_rag_pending_state();
                         self.dialog.pop();
+                        return Ok(false);
+                    } else if self.cancel_station_turn() {
                         return Ok(false);
                     } else if self.agents_split.is_some() {
                         // Same park contract as the Interrupt ESC above

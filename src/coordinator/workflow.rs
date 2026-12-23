@@ -87,7 +87,15 @@ pub struct Workflow {
     path: PathBuf,
     state: State,
     // Lock a separate inode so replacing the checkpoint never drops the lock.
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Workflow {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a copy of the descriptor until exec.
+        // Release the lock at the end of this workflow's ownership.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Workflow {
@@ -108,11 +116,7 @@ impl Workflow {
                 .collect(),
         };
         install_state(&path, stage_state(&path, &state)?, true)?;
-        Ok(Self {
-            path,
-            state,
-            _lock: lock,
-        })
+        Ok(Self { path, state, lock })
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -153,11 +157,7 @@ impl Workflow {
             return Err(format!("unsupported workflow format {}", state.version));
         }
         validate_plan(state.tasks.iter().map(|task| &task.spec))?;
-        Ok(Self {
-            path,
-            state,
-            _lock: lock,
-        })
+        Ok(Self { path, state, lock })
     }
 
     pub fn status(&self) -> impl Serialize + '_ {

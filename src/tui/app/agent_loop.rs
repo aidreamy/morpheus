@@ -335,7 +335,7 @@ impl App {
     }
 
     pub(super) fn session_navigation_status(&self) -> SessionStatus {
-        if self.is_background_issue() {
+        if self.is_background_issue() || self.station_active() {
             SessionStatus::Idle
         } else {
             self.state.status.clone()
@@ -796,6 +796,10 @@ impl App {
         background: Option<(String, PathBuf)>,
     ) -> Result<(), String> {
         use morpheus::github::issues;
+
+        if background.is_none() && self.station_active() {
+            return Err("This action requires a local session.".into());
+        }
 
         if background.is_none() && self.native_history.restore_pending() {
             return Err("Wait for the snapshot restore to finish.".into());

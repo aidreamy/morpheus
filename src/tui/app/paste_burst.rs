@@ -445,7 +445,7 @@ impl App {
             && !self.is_rag_mode()
             && !self.is_theme_dialog_visible()
             && !self.is_tool_call_dialog_visible()
-            && !self.is_agent_config_dialog_visible()
+            && !self.is_choice_dialog_visible()
             && !self.is_message_actions_dialog_visible()
             && !self.is_undo_dialog_visible()
             // The /agents picker owns the keyboard while open: chars are

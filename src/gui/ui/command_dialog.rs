@@ -31,6 +31,7 @@ pub(crate) enum Confirmed {
     ConfidenceLevel(ConfidenceTarget, Option<Confidence>),
     Model(Option<gpui::EntityId>, ModelEntry, Option<String>),
     ExternalOption(Option<gpui::EntityId>, String, String),
+    Station(String),
     PrimaryHarness(morpheus::session::execution::PrimaryHarness),
     ScopeWorker(gpui::EntityId),
     ScopeApply,
@@ -120,7 +121,10 @@ impl CommandDialog {
         let detail = "Restore the provider snapshot before this message? File changes made after it will be reverted.";
         Self::new(
             "Restore snapshot",
-            Body::RestoreSnapshot { message, detail: detail.into() },
+            Body::RestoreSnapshot {
+                message,
+                detail: detail.into(),
+            },
             cx,
         )
     }
@@ -380,6 +384,23 @@ impl CommandDialog {
         );
         dialog.scroll.scroll_to_item(selected);
         dialog
+    }
+
+    pub(crate) fn stations(
+        stations: Vec<(String, String)>,
+        active: &str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selected = stations.iter().position(|(id, _)| id == active);
+        let choices = stations
+            .into_iter()
+            .map(|(id, label)| Choice {
+                label,
+                detail: None,
+                value: Confirmed::Station(id),
+            })
+            .collect();
+        Self::choices("Stations", choices, selected, cx).with_search("Search Stations", cx)
     }
 
     pub(crate) fn primary_harness(
@@ -793,7 +814,10 @@ impl Render for CommandDialog {
                 button(
                     &theme,
                     "dismiss-dialog",
-                    if matches!(self.body, Body::Worktrees(_) | Body::Shortcuts | Body::Diff(_)) {
+                    if matches!(
+                        self.body,
+                        Body::Worktrees(_) | Body::Shortcuts | Body::Diff(_)
+                    ) {
                         "Close"
                     } else {
                         "Cancel"

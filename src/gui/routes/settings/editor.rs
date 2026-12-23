@@ -28,6 +28,7 @@ pub(super) enum Editor {
     AnthropicCache,
     OpenAiCache,
     EditorCommand,
+    Stations,
     SkillDirs,
     GitHubRepository,
     GitHubAccount,
@@ -164,6 +165,7 @@ impl Editor {
         match self {
             Self::AnthropicCache => format_cache_duration(setup.cache.anthropic_ttl_min),
             Self::OpenAiCache => format_cache_duration(setup.cache.openai_retention_min),
+            Self::Stations => format!("{} configured", setup.stations.len()),
             Self::EditorCommand if setup.editor.is_empty() => "Auto".into(),
             Self::EditorCommand => setup.editor.clone(),
             Self::GitHubRepository if setup.github.repository.is_empty() => "Project origin".into(),
@@ -195,6 +197,7 @@ impl Editor {
             Self::AnthropicCache => "Anthropic cache TTL".into(),
             Self::OpenAiCache => "OpenAI cache retention".into(),
             Self::EditorCommand => "Editor command".into(),
+            Self::Stations => "Remote Stations".into(),
             Self::SkillDirs => "Skill directories".into(),
             Self::GitHubRepository => "GitHub repository".into(),
             Self::GitHubAccount => "GitHub account".into(),
@@ -254,6 +257,11 @@ impl Editor {
                 self.value(setup),
             )],
             Self::OpenAiCache => vec![Field::new("Duration", "Default or 24h", self.value(setup))],
+            Self::Stations => vec![Field::new(
+                "Stations (JSON)",
+                "ID → name, url, token_env",
+                serde_json::to_string(&setup.stations).unwrap_or_default(),
+            )],
             Self::EditorCommand => vec![Field::new(
                 "Command",
                 "Auto (nvim, vim, nano)",
@@ -437,6 +445,12 @@ impl Editor {
                     parse_cache_duration(value())?.unwrap_or_default()
             }
             Self::EditorCommand => setup.editor = value().into(),
+            Self::Stations => {
+                if setup.stations != previous.stations {
+                    return Err("Stations changed in another view. Reopen the editor.".into());
+                }
+                setup.stations = morpheus::station::parse(value())?;
+            }
             Self::GitHubRepository => {
                 if setup.github.repository != previous.github.repository {
                     return Err("The repository changed in another view. Reopen the editor.".into());

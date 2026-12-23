@@ -109,6 +109,9 @@ pub struct SessionExecution {
     pub primary_harness: PrimaryHarness,
     /// Legacy sessions leave this unset and use the surface's existing mode.
     pub primary_mode: Option<Mode>,
+    /// Latest headless turn, persisted before the service acknowledges it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) station_turn: Option<crate::server::protocol::TurnState>,
     /// Whether an Issues report created this session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_origin: bool,
@@ -238,6 +241,7 @@ impl SessionExecution {
         Self {
             primary_harness: self.primary_harness.clone(),
             primary_mode: self.primary_mode,
+            station_turn: self.station_turn.clone(),
             issue_origin: self.issue_origin,
             external_bindings: self.external_bindings.clone(),
             native_workspace: self.native_workspace.clone(),

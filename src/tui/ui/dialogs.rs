@@ -88,7 +88,7 @@ pub(crate) use morpheus::models::matches_filter as model_entry_matches_filter;
 
 /// Only `options` rows matching the shared list-dialog filter (case-
 /// insensitive `contains` over name and value id - the model picker's
-/// convention). The AgentConfigList render arm uses this; the mouse arm
+/// convention). The ChoiceList render arm uses this; the mouse arm
 /// and the keyboard handler re-derive the SAME rows through it, so the
 /// painted list, the hit-test and the Enter target can never drift.
 pub(crate) fn filter_matches(options: &[(String, String)], filter: &str) -> Vec<(String, String)> {
@@ -470,7 +470,7 @@ fn confirm_options_y(dialog_y: u16, dialog_h: u16) -> u16 {
 /// ● indicator and padding, floored at the compact-picker minimum and
 /// clamped to the terminal. The mouse arm computes the SAME width, so the
 /// hit-test always walks the frame the renderer painted.
-pub(crate) fn agent_config_dialog_w(
+pub(crate) fn choice_dialog_w(
     title: &str,
     subtitle: Option<&str>,
     options: &[(String, String)],
@@ -545,6 +545,12 @@ impl Allowlist {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ChoiceAction {
+    Configuration,
+    Station,
+}
+
 #[derive(Clone)]
 pub enum DialogType {
     Alert {
@@ -595,18 +601,9 @@ pub enum DialogType {
     SpinnerList {
         current: String,
     },
-    /// Standardized config picker for a focused `/agents` pane's mapped
-    /// command group (model / provider / mode): the pane's OWN
-    /// ACP config options rendered morpheus-style. `options` are
-    /// `(value_id, display_name)` rows of the matched session config
-    /// option, `current` the active value id (the row indicator); the app
-    /// layer applies the picked value through `session/set_config_option`.
-    /// Filtering/selection/cursor live in the shared list-dialog
-    /// component's [`FilterState`] - the same search box every morpheus list
-    /// picker carries, OMITTED when `search` is false (the reasoning
-    /// sub-box: a level list is never long enough to filter, and it must
-    /// render the exact shape of the morpheus reasoning picker).
-    AgentConfigList {
+    /// Picker for named values with a shared filter, selection and layout.
+    ChoiceList {
+        action: ChoiceAction,
         title: String,
         subtitle: Option<String>,
         options: Vec<(String, String)>,
@@ -696,6 +693,10 @@ pub enum DialogType {
     /// Editor). The user types an editor command ("nvim", "vim -u NONE")
     /// or leaves it blank to fall back to the auto-detected editor
     /// (first of nvim, vim, nano on $PATH).
+    StationsInput {
+        input: String,
+        cursor_pos: usize,
+    },
     EditorInput {
         input: String,
         cursor_pos: usize,
@@ -931,7 +932,7 @@ impl std::fmt::Debug for DialogType {
                 .debug_struct("SpinnerList")
                 .field("current", current)
                 .finish(),
-            Self::AgentConfigList {
+            Self::ChoiceList {
                 title,
                 options,
                 current,
@@ -939,7 +940,7 @@ impl std::fmt::Debug for DialogType {
                 filter,
                 ..
             } => f
-                .debug_struct("AgentConfigList")
+                .debug_struct("ChoiceList")
                 .field("title", title)
                 .field("options", options)
                 .field("current", current)
@@ -1013,6 +1014,10 @@ impl std::fmt::Debug for DialogType {
                 .finish(),
             Self::GitHubRepositoryInput { cursor_pos, .. } => f
                 .debug_struct("GitHubRepositoryInput")
+                .field("cursor_pos", cursor_pos)
+                .finish(),
+            Self::StationsInput { cursor_pos, .. } => f
+                .debug_struct("StationsInput")
                 .field("cursor_pos", cursor_pos)
                 .finish(),
             Self::EditorInput { input, cursor_pos } => f
@@ -1483,8 +1488,8 @@ impl DialogState {
                 let dialog_w = max_w.max(28).min(area.width.saturating_sub(2));
                 let dialog_x = area.x + area.width.saturating_sub(dialog_w) / 2;
 
-                let max_visible = (if *is_user_message { 3usize } else { 1usize })
-                    + 2 * usize::from(*has_diff);
+                let max_visible =
+                    (if *is_user_message { 3usize } else { 1usize }) + 2 * usize::from(*has_diff);
                 let dialog_h = (max_visible + 5) as u16;
                 let dialog_y = area
                     .y
@@ -1724,7 +1729,7 @@ impl DialogState {
 
                 DialogAction::Consumed
             }
-            DialogType::AgentConfigList {
+            DialogType::ChoiceList {
                 title,
                 subtitle,
                 options,
@@ -1742,7 +1747,7 @@ impl DialogState {
                 // dismiss; on a row → select it (release then confirms -
                 // one click applies, like the model list).
                 let rows = filter_matches(options, &filter.filter);
-                let max_w = agent_config_dialog_w(title, subtitle.as_deref(), options, area.width);
+                let max_w = choice_dialog_w(title, subtitle.as_deref(), options, area.width);
                 let layout = filter.layout(
                     filter.clamped(rows.len()),
                     rows.len(),
@@ -1864,6 +1869,7 @@ impl DialogState {
             DialogType::LocalUrlInput { input, .. }
             | DialogType::CacheTtlInput { input, .. }
             | DialogType::EditorInput { input, .. }
+            | DialogType::StationsInput { input, .. }
             | DialogType::GitHubRepositoryInput { input, .. }
             | DialogType::SkillsInput { input, .. }
             | DialogType::SpeechInput { input, .. }
@@ -2681,6 +2687,20 @@ impl DialogState {
                     *cursor_pos,
                 );
             }
+            DialogType::StationsInput { input, cursor_pos } => {
+                render_text_input_dialog(
+                    buf,
+                    area,
+                    theme,
+                    now,
+                    &instance.cursor,
+                    "Remote Stations (JSON)",
+                    "Stable ID → name, url, token_env",
+                    false,
+                    input,
+                    *cursor_pos,
+                );
+            }
             DialogType::EditorInput { input, cursor_pos } => {
                 render_text_input_dialog(
                     buf,
@@ -3314,8 +3334,8 @@ impl DialogState {
                 has_diff,
                 pane_action: _,
             } => {
-                let items = (if *is_user_message { 3usize } else { 1usize })
-                    + 2 * usize::from(*has_diff);
+                let items =
+                    (if *is_user_message { 3usize } else { 1usize }) + 2 * usize::from(*has_diff);
                 let selection = instance.selected.min(items.saturating_sub(1));
                 let max_w = 64u16.min(area.width.saturating_sub(4));
                 let dialog_w = max_w.max(28).min(area.width.saturating_sub(2));
@@ -4003,13 +4023,14 @@ impl DialogState {
                     );
                 }
             }
-            DialogType::AgentConfigList {
+            DialogType::ChoiceList {
                 title,
                 subtitle,
                 options,
                 current,
                 search,
                 filter,
+                ..
             } => {
                 // The shared list-dialog component owns the box: terminal-
                 // clamped geometry, the Search line with the blinking
@@ -4021,7 +4042,7 @@ impl DialogState {
                 // on the active value.
                 let rows = filter_matches(options, &filter.filter);
                 let selection = filter.clamped(rows.len());
-                let max_w = agent_config_dialog_w(title, subtitle.as_deref(), options, area.width);
+                let max_w = choice_dialog_w(title, subtitle.as_deref(), options, area.width);
                 let layout = filter.layout(
                     selection,
                     rows.len(),
@@ -5081,11 +5102,12 @@ mod hook_panel_tests {
         let title = Setting::Destination.title();
         let subtitle = "Reports create a new session or pane.";
         let area = Rect::new(0, 0, 40, 14);
-        let width = agent_config_dialog_w(title, Some(subtitle), &options, area.width);
+        let width = choice_dialog_w(title, Some(subtitle), &options, area.width);
         let filter = FilterState::new();
         let layout = filter.layout(0, options.len(), 10, width, width, area, true, false);
         let mut state = DialogState::new();
-        state.show(DialogType::AgentConfigList {
+        state.show(DialogType::ChoiceList {
+            action: ChoiceAction::Configuration,
             title: title.into(),
             subtitle: Some(subtitle.into()),
             current: "0".into(),
@@ -5122,7 +5144,7 @@ mod hook_panel_tests {
         );
         assert!(matches!(
             state.current().map(|instance| &instance.dialog_type),
-            Some(DialogType::AgentConfigList { filter, .. }) if filter.selected == 2
+            Some(DialogType::ChoiceList { filter, .. }) if filter.selected == 2
         ));
     }
 

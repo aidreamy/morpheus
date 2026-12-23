@@ -68,7 +68,7 @@ async fn confirming_a_model_pick_persists_it_per_agent() {
     assert!(app.agents_model_picks.get("claude").is_none());
 
     app.open_agent_config_dialog(ConfigTarget::ById("model"));
-    assert!(app.is_agent_config_dialog_visible(), "the box opened");
+    assert!(app.is_choice_dialog_visible(), "the box opened");
     // Move to the second row (Model B) and confirm - the pane's current is
     // `model-a`, so the pick is a REAL change, not a no-op re-apply.
     app.process_key_event(crossterm::event::KeyEvent::new(
@@ -177,7 +177,7 @@ async fn non_model_picks_and_defaults_never_persist() {
     app.poll_events();
     app.open_agent_config_dialog(ConfigTarget::ById("reasoning"));
     // The reasoning box opened (one value is still selectable).
-    assert!(app.is_agent_config_dialog_visible(), "the box opened");
+    assert!(app.is_choice_dialog_visible(), "the box opened");
     // The current is already selected; Enter re-applies it - a reasoning
     // pick, never a model write.
     app.process_key_event(crossterm::event::KeyEvent::new(
@@ -189,7 +189,7 @@ async fn non_model_picks_and_defaults_never_persist() {
         app.agents_model_picks.get("claude").is_none(),
         "a reasoning pick must not create a model record"
     );
-    assert!(!app.is_agent_config_dialog_visible());
+    assert!(!app.is_choice_dialog_visible());
 }
 
 /// The /models dot's seed: the persisted pick rides OVER the harness default

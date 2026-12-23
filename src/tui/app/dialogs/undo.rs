@@ -214,7 +214,7 @@ impl App {
         self.state.session_cache.pop(session_id);
         self.state
             .ensure_session_cached(session_id, &self.session_store);
-        self.state.session_summaries = self.session_store.list_sessions();
+        self.refresh_station_rows();
         // An external primary chat cannot truncate its provider context: the
         // rollback restores the local transcript, so abandon the provider
         // session and prime the next fresh one with the restored prefix.
@@ -223,9 +223,7 @@ impl App {
             let rewind = self.state.current_session().and_then(|session| {
                 (session.execution.primary_harness
                     != morpheus::session::execution::PrimaryHarness::Morpheus)
-                    .then(|| {
-                        morpheus::session::rewind::conversation_summary(&session.messages)
-                    })
+                    .then(|| morpheus::session::rewind::conversation_summary(&session.messages))
             });
             if let Some(summary) = rewind {
                 if let Some(session) = self.state.current_session_mut() {

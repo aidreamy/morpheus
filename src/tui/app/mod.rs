@@ -65,8 +65,9 @@ mod prompt_correction;
 mod providers;
 mod rag;
 pub(crate) mod render;
-mod voice;
+mod station;
 mod terminal;
+mod voice;
 
 #[cfg(test)]
 mod tests;
@@ -213,6 +214,7 @@ pub enum PendingSessionDelete {
 }
 
 pub struct App {
+    station: station::State,
     pub state: AppState,
     pub theme: Theme,
     pub theme_registry: ThemeRegistry,
@@ -295,7 +297,7 @@ pub struct App {
     /// spawned task itself exits without emitting a late `PromptCorrection`.
     prompt_correction_cancel: Arc<AtomicBool>,
     pub slash_menu: crate::ui::slash_menu::SlashMenu,
-    /// Context of an open [`DialogType::AgentConfigList`]: the split
+    /// Context of an open [`DialogType::ChoiceList`]: the split
     /// generation (`agents_pane_epoch`), pane index, agent name and ACP
     /// config option id the box was opened FOR - all captured at OPEN time.
     /// Confirm re-validates epoch + agent against the live split, so a
@@ -747,7 +749,7 @@ impl App {
         // Load session summaries derived from the immutable histories.
         // Full sessions are loaded lazily into the LRU cache on demand.
         let session_store = SessionStore::new().with_notify(event_tx.clone());
-        state.session_summaries = session_store.list_sessions();
+        state.session_summaries = morpheus::station::session_rows(session_store.list_sessions());
 
         let theme_registry = ThemeRegistry::new();
         let setup = morpheus::setup::Setup::load();
@@ -1006,6 +1008,7 @@ impl App {
             telemetry_last_feature: None,
             telemetry_install_id,
             session_store,
+            station: station::State::default(),
             pending_delete: None,
             pending_gateway_message: None,
             pending_user_images: Vec::new(),
@@ -1737,6 +1740,7 @@ impl App {
 
     /// Ctrl+S and /sessions both open the left panel on the session history.
     fn show_session_history(&mut self) {
+        self.refresh_station_index();
         self.left_panel = Mode::History;
         self.refresh_native_history();
         self.sidebar.open = true;
@@ -1748,6 +1752,10 @@ impl App {
     /// the startup cwd otherwise). Not a toggle - same one-key-shows-it
     /// contract as Ctrl+U/Ctrl+S.
     fn show_file_explorer(&mut self) {
+        if self.station_active() {
+            self.station_error("The file explorer is unavailable on this Station.".into());
+            return;
+        }
         self.left_panel = Mode::Explorer;
         self.sidebar.open = true;
         self.explorer_menu = None;
@@ -2008,9 +2016,8 @@ impl App {
         // too - its replay streams through the same layout contract.
         let agent_spinner_active = self.agent_spinner_active();
         let voice_spinner_active = self.voice.is_active() && !agent_spinner_active;
-        let correction_spinner_active = self.prompt_correction_active
-            && !agent_spinner_active
-            && !voice_spinner_active;
+        let correction_spinner_active =
+            self.prompt_correction_active && !agent_spinner_active && !voice_spinner_active;
         let spinner_h = u16::from(
             (agent_spinner_active || voice_spinner_active || correction_spinner_active)
                 && !self.question_dialog.visible,

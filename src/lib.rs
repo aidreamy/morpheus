@@ -27,6 +27,7 @@ pub mod project;
 pub mod prompt_correction;
 pub mod prompt_eye;
 pub mod providers;
+pub mod server;
 pub mod session;
 pub mod setup;
 pub mod skill_command;
@@ -34,6 +35,7 @@ pub mod skill_command;
 /// `speak` feature: sherpa-onnx statically links ONNX Runtime.
 #[cfg(feature = "speak")]
 pub mod speak;
+pub mod station;
 pub mod telemetry;
 pub mod theme;
 pub mod tools_config;

@@ -63,7 +63,7 @@ async fn github_handoff_sends_the_guard_in_the_first_model_request() {
 
 #[tokio::test]
 async fn issue_destination_picker_click_updates_the_settings_row_and_persists() {
-    use crate::ui::dialogs::{DialogType, agent_config_dialog_w};
+    use crate::ui::dialogs::{DialogType, choice_dialog_w};
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use morpheus::github::issues::routing::{Destination, Setting};
     use morpheus::setup::Setup;
@@ -85,7 +85,7 @@ async fn issue_destination_picker_click_updates_the_settings_row_and_persists() 
     ] {
         app.process_key_event(super::key(crossterm::event::KeyCode::Enter))
             .unwrap();
-        let DialogType::AgentConfigList {
+        let DialogType::ChoiceList {
             title,
             subtitle,
             options,
@@ -102,7 +102,7 @@ async fn issue_destination_picker_click_updates_the_settings_row_and_persists() 
             .position(|(_, label)| label == destination.label())
             .unwrap();
         let area = app.terminal_size();
-        let width = agent_config_dialog_w(title, subtitle.as_deref(), options, area.width);
+        let width = choice_dialog_w(title, subtitle.as_deref(), options, area.width);
         let layout = filter.layout(
             filter.selected,
             options.len(),
@@ -154,7 +154,7 @@ async fn issue_harness_picker_selects_morpheus_by_default_for_a_new_pane() {
     app.start_new_session();
     app.setup.github.delegation.destination = Destination::NewPane;
     app.open_issues_setting(Setting::Harness);
-    let DialogType::AgentConfigList {
+    let DialogType::ChoiceList {
         options,
         current,
         filter,

@@ -19,6 +19,7 @@ fn text_input_parts(dialog: &mut DialogType) -> Option<(&mut String, &mut usize)
             input, cursor_pos, ..
         }
         | DialogType::EditorInput { input, cursor_pos }
+        | DialogType::StationsInput { input, cursor_pos }
         | DialogType::GitHubRepositoryInput { input, cursor_pos }
         | DialogType::SkillsInput { input, cursor_pos }
         | DialogType::SpeechInput {
@@ -47,6 +48,7 @@ impl App {
                         | DialogType::LocalUrlInput { .. }
                         | DialogType::CacheTtlInput { .. }
                         | DialogType::EditorInput { .. }
+                        | DialogType::StationsInput { .. }
                         | DialogType::GitHubRepositoryInput { .. }
                         | DialogType::SkillsInput { .. }
                         | DialogType::SpeechInput { .. }
@@ -147,7 +149,8 @@ impl App {
         };
         if matches!(
             dialog.dialog_type,
-            DialogType::EditorInput { .. }
+            DialogType::StationsInput { .. }
+                | DialogType::EditorInput { .. }
                 | DialogType::SkillsInput { .. }
                 | DialogType::AllowlistInput {
                     list: Allowlist::WhatsAppContacts | Allowlist::WhatsAppGroups,
@@ -1220,6 +1223,14 @@ impl App {
 
     /// Perform the save for the current text input dialog (API key → keyring,
     /// local URL → setup.json). Returns `true` when the input was accepted.
+    pub(in crate::app) fn open_stations_input(&mut self) {
+        let input = serde_json::to_string(&self.setup.stations).unwrap_or_default();
+        self.dialog.show(DialogType::StationsInput {
+            cursor_pos: input.len(),
+            input,
+        });
+    }
+
     pub(in crate::app) fn save_text_input_dialog(&mut self) -> bool {
         let Some(d) = self.dialog.current() else {
             return false;
@@ -1335,6 +1346,16 @@ impl App {
                     }
                 }
             }
+            DialogType::StationsInput { input, .. } => match morpheus::station::parse(input) {
+                Ok(stations) => {
+                    self.setup.stations = stations;
+                    self.setup.save()
+                }
+                Err(error) => {
+                    self.toast_form_error("Stations", error);
+                    false
+                }
+            },
             DialogType::EditorInput { input, .. } => {
                 // Any typed value is accepted verbatim (it may be a full
                 // command like "vim -u NONE"); empty clears back to the

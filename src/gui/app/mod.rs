@@ -107,8 +107,12 @@ impl Desktop {
     }
 
     fn refresh_branch(&mut self, cx: &App) -> bool {
-        let cwd = self.chats[self.active].read(cx).cwd();
-        let branch = self.branch_tracker.current(cwd);
+        let chat = self.chats[self.active].read(cx);
+        let branch = if chat.station_id().is_none() {
+            self.branch_tracker.current(chat.cwd())
+        } else {
+            None
+        };
         if branch == self.branch {
             return false;
         }
@@ -190,7 +194,9 @@ impl Desktop {
     fn open_chat_for_current_harness(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use morpheus::session::native_history::Source;
         let chat = self.chats[self.active].read(cx);
-        if let Some(source) = Source::for_session_id(chat.session_id()) {
+        if let Some(station) = chat.station_id().map(str::to_owned) {
+            self.open_station_chat(&station, None, window, cx);
+        } else if let Some(source) = Source::for_session_id(chat.session_id()) {
             let workspace = std::path::PathBuf::from(chat.cwd());
             if let Err(error) = self.open_native_draft(source, &workspace, window, cx) {
                 self.toast_active(
@@ -201,6 +207,23 @@ impl Desktop {
         } else {
             self.open_chat(window, cx);
         }
+    }
+
+    fn open_station_chat(
+        &mut self,
+        station: &str,
+        session: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if station == morpheus::station::LOCAL {
+            self.open_chat(window, cx);
+            return;
+        }
+        let config = self.config.clone();
+        let chat = cx.new(|cx| Chat::new_station(config, station.to_owned(), session, cx));
+        self.add_chat(chat, cx);
+        self.activate(self.chats.len() - 1, window, cx);
     }
 
     fn open_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,6 +242,13 @@ impl Desktop {
         }
         self.close_wallpaper(window, cx);
         self.active = index;
+        if self.chats[index].read(cx).station_id().is_some()
+            && self.sidebar.mode == crate::left_panel::Mode::Explorer
+        {
+            self.sidebar.mode = crate::left_panel::Mode::History;
+            self.sidebar.explorer.watcher = None;
+            self.explorer_menu = None;
+        }
         self.sidebar.history.source = morpheus::session::native_history::Source::for_session_id(
             self.chats[index].read(cx).session_id(),
         );

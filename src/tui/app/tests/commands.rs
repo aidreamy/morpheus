@@ -10,6 +10,36 @@ fn slash_cmd(name: &str) -> crate::ui::slash_menu::SlashCommand {
 }
 
 #[tokio::test]
+async fn station_picker_applies_the_filtered_choice_by_id() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.setup.stations = morpheus::station::parse(
+        r#"{"picker-test-vps":{"name":"Development","url":"https://station.test","token_env":"PICKER_TEST_TOKEN"}}"#,
+    ).unwrap();
+    assert!(app.setup.save());
+    app.prompt_view.input = "/station".into();
+    app.run_slash_command(&slash_cmd("station"));
+
+    assert!(matches!(
+        app.dialog.current().map(|dialog| &dialog.dialog_type),
+        Some(DialogType::ChoiceList {
+            action: crate::ui::dialogs::ChoiceAction::Station,
+            ..
+        })
+    ));
+    for ch in "picker-test-vps".chars() {
+        assert!(app.handle_choice_dialog_key(KeyCode::Char(ch)));
+    }
+    assert!(app.handle_choice_dialog_key(KeyCode::Enter));
+    assert_eq!(
+        app.state.current_session_id.as_deref(),
+        Some("remote:picker-test-vps:draft")
+    );
+    assert!(!app.is_choice_dialog_visible());
+}
+
+#[tokio::test]
 async fn preview_manager_syntax_does_not_change_the_focused_role() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
@@ -134,10 +164,10 @@ async fn manager_add_and_edit_use_the_scope_picker() {
     app.slash_menu_refresh();
     let command = app.slash_menu.get_selected_command().unwrap().clone();
     app.run_slash_command(&command);
-    assert!(app.is_agent_config_dialog_visible());
-    app.handle_agent_config_dialog_key(KeyCode::Down);
-    app.handle_agent_config_dialog_key(KeyCode::Char(' '));
-    app.handle_agent_config_dialog_key(KeyCode::Enter);
+    assert!(app.is_choice_dialog_visible());
+    app.handle_choice_dialog_key(KeyCode::Down);
+    app.handle_choice_dialog_key(KeyCode::Char(' '));
+    app.handle_choice_dialog_key(KeyCode::Enter);
 
     let split = app.agents_split.as_ref().unwrap();
     let id = split.panes[0].instance_id.clone().unwrap();
@@ -155,12 +185,12 @@ async fn manager_add_and_edit_use_the_scope_picker() {
     );
     app.prompt_view.input = "/manager edit".into();
     app.run_slash_command(&command);
-    assert!(app.is_agent_config_dialog_visible());
-    app.handle_agent_config_dialog_key(KeyCode::Down);
-    app.handle_agent_config_dialog_key(KeyCode::Char(' '));
-    app.handle_agent_config_dialog_key(KeyCode::Down);
-    app.handle_agent_config_dialog_key(KeyCode::Char(' '));
-    app.handle_agent_config_dialog_key(KeyCode::Enter);
+    assert!(app.is_choice_dialog_visible());
+    app.handle_choice_dialog_key(KeyCode::Down);
+    app.handle_choice_dialog_key(KeyCode::Char(' '));
+    app.handle_choice_dialog_key(KeyCode::Down);
+    app.handle_choice_dialog_key(KeyCode::Char(' '));
+    app.handle_choice_dialog_key(KeyCode::Enter);
     assert_eq!(
         app.state
             .current_session()
@@ -326,7 +356,7 @@ for line in sys.stdin:
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             app.poll_events();
-            if app.is_agent_config_dialog_visible() {
+            if app.is_choice_dialog_visible() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -334,7 +364,7 @@ for line in sys.stdin:
     })
     .await
     .unwrap();
-    assert!(app.is_agent_config_dialog_visible());
+    assert!(app.is_choice_dialog_visible());
     assert!(
         app.slash_menu
             .commands
@@ -349,24 +379,28 @@ for line in sys.stdin:
         app.external_primary_metadata()
             .map(|metadata| metadata.commands.clone())
     );
-    app.handle_agent_config_dialog_key(KeyCode::Esc);
+    app.handle_choice_dialog_key(KeyCode::Esc);
     app.prompt_view.set_draft("/llm".into());
     app.slash_menu_refresh();
     app.process_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert!(
-        app.is_agent_config_dialog_visible(),
+        app.is_choice_dialog_visible(),
         "/llm should open the model picker"
     );
-    app.handle_agent_config_dialog_key(KeyCode::Esc);
+    app.handle_choice_dialog_key(KeyCode::Esc);
     app.prompt_view.set_draft("/fixture".into());
     app.slash_menu_refresh();
     app.process_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.prompt_view.input, "/fixture ");
-    app.prompt_view.set_draft("/fixture Review the guide".into());
+    app.prompt_view
+        .set_draft("/fixture Review the guide".into());
     app.slash_menu_refresh();
-    assert_eq!(app.slash_menu.get_selected_command().unwrap().name, "fixture");
+    assert_eq!(
+        app.slash_menu.get_selected_command().unwrap().name,
+        "fixture"
+    );
     // Programmatic draft changes skip the keystrokes that end a paste burst.
     app.paste_burst = Default::default();
     app.process_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -394,9 +428,9 @@ for line in sys.stdin:
     assert_eq!(metadata.commands[0].name, "fixture");
     assert_eq!(metadata.commands[1].name, "manager");
     app.open_primary_model_picker();
-    assert!(app.is_agent_config_dialog_visible());
-    app.handle_agent_config_dialog_key(KeyCode::Down);
-    app.handle_agent_config_dialog_key(KeyCode::Enter);
+    assert!(app.is_choice_dialog_visible());
+    app.handle_choice_dialog_key(KeyCode::Down);
+    app.handle_choice_dialog_key(KeyCode::Enter);
     let session = app.state.current_session().unwrap();
     assert_eq!(
         session
@@ -470,9 +504,9 @@ async fn confidence_picker_updates_the_focused_external_model() {
     let command = app.slash_menu.get_selected_command().unwrap().clone();
     assert_eq!(command.name, "confidence");
     app.run_slash_command(&command);
-    assert!(app.is_agent_config_dialog_visible());
-    app.handle_agent_config_dialog_key(KeyCode::Down);
-    app.handle_agent_config_dialog_key(KeyCode::Enter);
+    assert!(app.is_choice_dialog_visible());
+    app.handle_choice_dialog_key(KeyCode::Down);
+    app.handle_choice_dialog_key(KeyCode::Enter);
     let split = app.agents_split.as_ref().unwrap();
     let profile = app.pane_profile(split, 0).unwrap();
     assert_eq!(profile.model.as_deref(), Some("sonnet-4"));
@@ -6077,7 +6111,10 @@ async fn slash_worktree_hands_off_external_primary_context() {
         model: None,
     });
     app.session_store.save_session(&session);
-    app.state.current_session_mut().unwrap().clone_from(&session);
+    app.state
+        .current_session_mut()
+        .unwrap()
+        .clone_from(&session);
 
     let wt = repo.join("wt-external-handoff");
     app.prompt_view.input = format!("/worktree add {} feat-ext", wt.display());
@@ -7246,11 +7283,11 @@ async fn a_harness_search_without_matches_keeps_the_picker_open() {
     app.open_primary_harness_picker();
     assert!(app.dialog.visible(), "the harness picker opens");
     if let Some(d) = app.dialog.current_mut()
-        && let DialogType::AgentConfigList { filter, .. } = &mut d.dialog_type
+        && let DialogType::ChoiceList { filter, .. } = &mut d.dialog_type
     {
         filter.filter = "no-such-harness".into();
     }
-    app.confirm_agent_config_selection();
+    app.confirm_choice_selection();
     assert!(
         app.dialog.visible(),
         "an empty result set must not close the picker"

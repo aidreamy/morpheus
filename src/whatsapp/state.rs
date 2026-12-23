@@ -30,6 +30,8 @@ pub const STATE_VERSION: u32 = 2;
 /// One saved chat session: its locked-in agents, ACP bindings and context.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StoredSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<StationBinding>,
     /// Stable id shown in `/sessions` and used by `/session -c <id>`.
     pub id: String,
     /// Short title taken from the first message; empty until one arrives.
@@ -53,6 +55,14 @@ pub struct StoredSession {
     /// The main agent's model-facing context for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextManagerState>,
+}
+
+/// The remote transcript and context are stored on the Station.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StationBinding {
+    pub station: String,
+    pub session: String,
+    pub created: bool,
 }
 
 /// Everything persisted for one chat.
@@ -124,6 +134,7 @@ impl StoredChatV1 {
                 acp_sessions: self.sessions,
                 cwds: self.cwds,
                 context: self.context,
+                station: None,
             }],
             humanize: self.humanize,
             confidence: self.confidence,

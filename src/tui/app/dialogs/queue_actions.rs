@@ -358,6 +358,13 @@ impl App {
     /// agent loop" starts, honoring the queue-actions hold via the deferred
     /// start flag.
     pub(in crate::app) fn submit_prompt_message(&mut self, text: String) {
+        if self.station_active() {
+            self.submit_station(text);
+            return;
+        }
+        if self.state.current_session_id.as_deref() == Some("remote:local:error") {
+            self.state.current_session_id = None;
+        }
         // A manual `/compact` owns the session context. Queue the prompt
         // instead of starting a loop alongside it - the compaction's
         // snapshots and errors must stay attributable to it. The deferred

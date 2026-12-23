@@ -94,7 +94,16 @@ impl WhatsAppAgent {
             match command.action() {
                 commands::Action::Skill(name) => {
                     let control = self.control_for(&key).await;
-                    match control.lock().await.resolve_skill_prompt(&name) {
+                    let control = control.lock().await;
+                    if control
+                        .station_target(self.config.station.as_deref())
+                        .is_some()
+                    {
+                        return ReplyBatch::plain(vec![
+                            "Local skill shortcuts are unavailable on remote Stations.".into(),
+                        ]);
+                    }
+                    match control.resolve_skill_prompt(&name) {
                         Ok(prompt) => skill_prompt = Some(prompt),
                         Err(message) => return ReplyBatch::plain(vec![message]),
                     }
@@ -110,9 +119,23 @@ impl WhatsAppAgent {
                     let control = self.control_for(&key).await;
                     // Answered without a typing window, so `/help` and
                     // `/human` never wait.
-                    return ReplyBatch::plain(vec![
-                        control.lock().await.handle_command(command).await,
-                    ]);
+                    let mut control = control.lock().await;
+                    if control
+                        .station_target(self.config.station.as_deref())
+                        .is_some()
+                        && match command.action() {
+                            commands::Action::Agent(_)
+                            | commands::Action::Cwd(_)
+                            | commands::Action::Confidence(_) => true,
+                            commands::Action::SetMode(mode) => !mode.is_agent(),
+                            _ => false,
+                        }
+                    {
+                        return ReplyBatch::plain(vec![
+                            "This command is unavailable on remote Stations.".into(),
+                        ]);
+                    }
+                    return ReplyBatch::plain(vec![control.handle_command(command).await]);
                 }
             }
         }

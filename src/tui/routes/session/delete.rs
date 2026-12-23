@@ -85,6 +85,9 @@ impl App {
     /// `agents_panes`, so once the parent is tombstoned the pane sessions
     /// are unreferenced and deletable like any other.
     pub fn delete_session(&mut self, session_id: &str) -> bool {
+        if morpheus::station::split_key(session_id).is_some() {
+            return false;
+        }
         if self
             .session_store
             .linked_agents_pane_sessions()
@@ -170,6 +173,7 @@ impl App {
             .state
             .session_summaries
             .iter()
+            .filter(|row| morpheus::station::split_key(&row.session_id).is_none())
             .map(|s| s.session_id.clone())
             .collect();
         let mut deferred = Vec::new();

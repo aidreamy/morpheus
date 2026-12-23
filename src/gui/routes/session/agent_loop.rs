@@ -1,3 +1,7 @@
+#[path = "station.rs"]
+mod station;
+pub(super) use station::StationChat;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -496,6 +500,10 @@ impl Chat {
     }
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.station_id().is_some() {
+            self.station_cancel(cx);
+            return;
+        }
         if let Some(compaction) = &mut self.compaction {
             compaction.stopping = true;
             compaction.cancel.notify_one();
@@ -523,6 +531,9 @@ impl Chat {
     }
 
     pub(super) fn approve(&mut self, id: u64, action: PermissionAction, cx: &mut Context<Self>) {
+        if self.station_approve(id, action, cx) {
+            return;
+        }
         if let Some(turn) = &mut self.turn
             && turn
                 .approval

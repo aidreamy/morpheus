@@ -191,6 +191,48 @@ impl ChatControl {
         session.updated_at = now_ms();
     }
 
+    pub(super) fn station_target(&self, default: Option<&str>) -> Option<String> {
+        match self.active_session() {
+            Some(session) => session
+                .station
+                .as_ref()
+                .map(|binding| binding.station.clone()),
+            None => default
+                .filter(|id| *id != crate::station::LOCAL)
+                .map(str::to_owned),
+        }
+    }
+
+    pub(super) async fn bind_station(
+        &mut self,
+        station: String,
+        input: &str,
+    ) -> Result<super::state::StationBinding, String> {
+        if self.active_session().is_none() {
+            let session = crate::server::protocol::new_id()?;
+            self.ensure_active().station = Some(super::state::StationBinding {
+                station,
+                session,
+                created: false,
+            });
+        }
+        self.touch_session(input);
+        let binding = self
+            .ensure_active()
+            .station
+            .clone()
+            .ok_or("This chat session belongs to the local Station")?;
+        self.persist().await?;
+        Ok(binding)
+    }
+
+    pub(super) async fn station_accepted(&mut self) -> Result<(), String> {
+        if let Some(binding) = self.ensure_active().station.as_mut() {
+            binding.created = true;
+        }
+        self.persist().await
+    }
+
     /// Close every live ACP instance and forget their observations.
     fn shutdown_live(&mut self) {
         for (_, session) in self.acp.drain() {
@@ -431,7 +473,7 @@ impl ChatControl {
             },
             Action::SetMode(mode) => self.set_mode(mode),
             Action::Agent(command) => self.agent_command(command).await,
-            Action::Session(command) => self.session_command(command),
+            Action::Session(command) => self.session_command(command).await,
             Action::Confidence(command) => self.confidence_command(command).await,
             Action::Humanize(enabled) => self.human_command(enabled).await,
             Action::Stop => self.stop_running(),
@@ -917,7 +959,7 @@ impl ChatControl {
     }
 
     /// `/session`: list saved sessions, open one explicitly, or start fresh.
-    fn session_command(&mut self, command: SessionCommand) -> String {
+    async fn session_command(&mut self, command: SessionCommand) -> String {
         match command {
             SessionCommand::List => {
                 let mut entries: Vec<selection::SessionListEntry> = self
@@ -925,7 +967,10 @@ impl ChatControl {
                     .iter()
                     .map(|session| selection::SessionListEntry {
                         id: session.id.clone(),
-                        title: session.title.clone(),
+                        title: session.station.as_ref().map_or_else(
+                            || session.title.clone(),
+                            |binding| format!("[{}] {}", binding.station, session.title),
+                        ),
                         updated_at: session.updated_at,
                         agents: session.roster.clone(),
                         current: self.active.as_deref() == Some(session.id.as_str()),
@@ -965,6 +1010,22 @@ impl ChatControl {
                          list and copy a `/session -c <id>` line."
                     );
                 };
+                let binding = self
+                    .history
+                    .iter()
+                    .find(|session| session.id == session_id)
+                    .and_then(|session| session.station.clone());
+                if let Some(binding) = binding {
+                    let recovered = async {
+                        let remote =
+                            crate::server::client::Remote::connect(&binding.station).await?;
+                        remote.read(&binding.session).await
+                    }
+                    .await;
+                    if let Err(error) = recovered {
+                        return format!("Could not recover session: {error}");
+                    }
+                }
                 if self.active.as_deref() == Some(session_id.as_str()) {
                     let title = display_title(&session_title);
                     return format!("Session *{title}* (`{id}`) is already open.");

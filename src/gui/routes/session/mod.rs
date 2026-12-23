@@ -192,6 +192,7 @@ pub(crate) struct Chat {
     /// the main chat and for a pane still in the workspace directory.
     cwd_override: Option<std::path::PathBuf>,
     turn: Option<Turn>,
+    station: Option<agent_loop::StationChat>,
     native_restore_pending: bool,
     external_primary: Option<agent_loop::PrimaryExternalConnection>,
     external_primary_snapshot: Option<agent_loop::PrimaryExternalSnapshot>,
@@ -374,6 +375,7 @@ impl Chat {
             is_agent_pane,
             issue_origin: false,
             turn: None,
+            station: None,
             native_restore_pending: false,
             external_primary: None,
             external_primary_snapshot: None,
@@ -765,6 +767,10 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         if text.trim().is_empty() && images.is_empty() {
+            return;
+        }
+        if self.station_id().is_some() {
+            self.station_submit(text, images, mode, cx);
             return;
         }
         if self.native_restore_pending && coworker.is_none() {
@@ -1673,7 +1679,9 @@ impl Render for Chat {
             .min_h_0()
             // Paint the clipped backdrop first and keep it outside the scrollable transcript.
             .children(self.wallpaper_layer.as_ref().map(|layer| {
-                layer.clone().cached(div().absolute().inset_0().style().clone())
+                layer
+                    .clone()
+                    .cached(div().absolute().inset_0().style().clone())
             }));
         let column = if split_empty {
             column

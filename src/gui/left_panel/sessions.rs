@@ -35,6 +35,7 @@ pub(crate) struct NativeHistory {
 pub(crate) struct Snapshot {
     files: HashMap<OsString, Arc<HistoryFile>>,
     pub(crate) rows: Vec<Arc<SessionSummary>>,
+    remote: Vec<SessionSummary>,
 }
 
 struct HistoryFile {
@@ -63,8 +64,10 @@ impl Snapshot {
                 .get(name)
                 .filter(|file| stamp.is_some() && file.stamp == stamp)
         };
+        let remote = morpheus::station::remote_rows();
         if previous.is_some_and(|snapshot| {
-            snapshot.files.len() == stamps.len()
+            snapshot.remote == remote
+                && snapshot.files.len() == stamps.len()
                 && stamps
                     .iter()
                     .all(|(name, stamp)| cached(name, *stamp).is_some())
@@ -89,8 +92,20 @@ impl Snapshot {
             .values()
             .flat_map(|file| file.rows.iter().cloned())
             .collect();
-        rows.sort_by(|a, b| b.session_id.cmp(&a.session_id));
-        Some(Arc::new(Self { files, rows }))
+        if !remote.is_empty() {
+            for row in &mut rows {
+                Arc::make_mut(row).title = morpheus::station::local_title(&row.title);
+            }
+            rows.extend(remote.iter().cloned().map(Arc::new));
+            rows.sort_by(|a, b| morpheus::station::compare_rows(a, b));
+        } else {
+            rows.sort_by(|a, b| b.session_id.cmp(&a.session_id));
+        }
+        Some(Arc::new(Self {
+            files,
+            rows,
+            remote,
+        }))
     }
 }
 
@@ -200,26 +215,34 @@ impl History {
                                                 });
                                             }),
                                     )
-                                    .when(!pending && !open, |item| {
-                                        let session = row.session_id.clone();
-                                        item.child(
-                                            control(theme, "delete-session", "×")
-                                                .text_size(px(14.))
-                                                .tooltip(move |_, cx| {
-                                                    tooltip(theme, "Delete session", cx)
-                                                })
-                                                .on_click(move |_, window, cx| {
-                                                    let _ =
-                                                        desktop_delete.update(cx, |desktop, cx| {
-                                                            desktop.confirm_history_delete(
-                                                                Some(session.clone()),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                }),
-                                        )
-                                    }),
+                                    .when(
+                                        !pending
+                                            && !open
+                                            && morpheus::station::split_key(&row.session_id)
+                                                .is_none(),
+                                        |item| {
+                                            let session = row.session_id.clone();
+                                            item.child(
+                                                control(theme, "delete-session", "×")
+                                                    .text_size(px(14.))
+                                                    .tooltip(move |_, cx| {
+                                                        tooltip(theme, "Delete session", cx)
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = desktop_delete.update(
+                                                            cx,
+                                                            |desktop, cx| {
+                                                                desktop.confirm_history_delete(
+                                                                    Some(session.clone()),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    }),
+                                            )
+                                        },
+                                    ),
                             )
                     })
                     .collect::<Vec<_>>()

@@ -1275,8 +1275,8 @@ impl App {
                             DialogType::SpinnerList { .. } => {
                                 self.handle_spinner_dialog_key(KeyCode::Up);
                             }
-                            DialogType::AgentConfigList { .. } => {
-                                self.handle_agent_config_dialog_key(KeyCode::Up);
+                            DialogType::ChoiceList { .. } => {
+                                self.handle_choice_dialog_key(KeyCode::Up);
                             }
                             DialogType::CheckupModelList { .. } => {
                                 self.handle_checkup_model_dialog_key(KeyCode::Up);
@@ -1389,8 +1389,8 @@ impl App {
                             DialogType::SpinnerList { .. } => {
                                 self.handle_spinner_dialog_key(KeyCode::Down);
                             }
-                            DialogType::AgentConfigList { .. } => {
-                                self.handle_agent_config_dialog_key(KeyCode::Down);
+                            DialogType::ChoiceList { .. } => {
+                                self.handle_choice_dialog_key(KeyCode::Down);
                             }
                             DialogType::CheckupModelList { .. } => {
                                 self.handle_checkup_model_dialog_key(KeyCode::Down);
@@ -1497,7 +1497,7 @@ impl App {
             event_type,
             MouseEventType::Move | MouseEventType::Drag | MouseEventType::Down
         ) && self.dialog.current().is_some_and(|d| match &d.dialog_type {
-            DialogType::ModelList { .. } | DialogType::AgentConfigList { .. } => true,
+            DialogType::ModelList { .. } | DialogType::ChoiceList { .. } => true,
             #[cfg(feature = "speak")]
             DialogType::VoiceList { .. } => true,
             _ => false,
@@ -1875,8 +1875,8 @@ impl App {
                                 self.handle_spinner_dialog_key(KeyCode::Enter);
                                 return Ok(true);
                             }
-                            DialogType::AgentConfigList { .. } => {
-                                self.confirm_agent_config_from_mouse();
+                            DialogType::ChoiceList { .. } => {
+                                self.confirm_choice_selection();
                                 return Ok(true);
                             }
                             #[cfg(feature = "speak")]
@@ -1973,16 +1973,7 @@ impl App {
                     return Ok(true);
                 }
                 DialogAction::Dismissed => {
-                    // The /agents config box dismissed by click: drop its
-                    // dispatch context with the box (no restore semantics
-                    // like the model/theme pickers - nothing to revert).
-                    if self.is_agent_config_dialog_visible() {
-                        self.agent_config_edit = None;
-                        self.confidence_edit = None;
-                        self.manager_scope_edit = None;
-                        self.primary_harness_choices = None;
-                        self.issues_setting_choices = None;
-                        self.dialog.pop();
+                    if self.dismiss_choice_dialog() {
                         return Ok(true);
                     }
                     // Reasoning sub-dialog dismissed (click outside): pop back
@@ -2343,6 +2334,9 @@ impl App {
                     }
                     Some(crate::routes::settings::SettingsAction::OpenCacheInput { setting }) => {
                         self.open_cache_ttl_input(setting);
+                    }
+                    Some(crate::routes::settings::SettingsAction::OpenStationsInput) => {
+                        self.open_stations_input();
                     }
                     Some(crate::routes::settings::SettingsAction::OpenEditorInput) => {
                         self.open_editor_input();

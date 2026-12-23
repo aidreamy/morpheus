@@ -353,6 +353,9 @@ impl App {
     }
 
     pub(super) fn submit_question_dialog(&mut self) {
+        if self.station_question_answer(Some(self.question_dialog.build_answers())) {
+            return;
+        }
         let _ = self
             .answer_tx
             .send(Ok(self.question_dialog.build_answers()));
@@ -362,6 +365,9 @@ impl App {
     }
 
     pub(super) fn dismiss_question_dialog(&mut self, stop_local: bool) {
+        if self.station_question_answer(None) {
+            return;
+        }
         let rejection = if self.question_dialog.is_native() {
             self.question_dialog
                 .native_question_id()
@@ -382,6 +388,7 @@ impl App {
     }
 
     pub(super) fn poll_events(&mut self) {
+        self.poll_station();
         self.poll_native_history();
         use crate::types::{
             Message, MessageRole, Part, SessionStatus, TextPart, ToolPart, ToolStatus,
@@ -2430,9 +2437,7 @@ impl App {
                     // so the flag cannot misclassify a concurrent loop error.
                     let manual = self.manual_compaction_active;
                     let background_issue = self.is_background_issue();
-                    if background_issue
-                        && let Some(id) = self.active_loop_session_id.as_deref()
-                    {
+                    if background_issue && let Some(id) = self.active_loop_session_id.as_deref() {
                         morpheus::github::issues::append_background_log(
                             id,
                             &format!("=== Error ===\n{message}"),

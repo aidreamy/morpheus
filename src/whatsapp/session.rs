@@ -186,6 +186,23 @@ impl ChatSession {
         humanize: bool,
         images: Vec<Vec<u8>>,
     ) -> ReplyBatch {
+        let station = self
+            .control
+            .lock()
+            .await
+            .station_target(self.config.station.as_deref());
+        if let Some(station) = station {
+            return match route {
+                Route::Main { body } | Route::Passthrough(body) => ReplyBatch::new(
+                    vec![self.station_turn(station, &body, images).await],
+                    humanize,
+                ),
+                Route::Hint(text) => ReplyBatch::plain(vec![text]),
+                _ => {
+                    ReplyBatch::plain(vec!["Agent routing is unavailable on this Station.".into()])
+                }
+            };
+        }
         // Command mode never consults routing: every message is a shell
         // command. The router sends it as Main (see `agent.rs`). A picture is
         // prompt traffic, never a shell command.
@@ -218,6 +235,88 @@ impl ChatSession {
             // Routing hints are control-plane answers, like commands.
             Route::Hint(text) => ReplyBatch::plain(vec![text]),
         }
+    }
+
+    async fn station_turn(&self, station: String, input: &str, images: Vec<Vec<u8>>) -> String {
+        use crate::server::{
+            client::{Change, Remote},
+            protocol::{self, Request, Start, Status},
+        };
+        let _guard = self.main_turn.lock().await;
+        let (binding, mode, stop) = {
+            let mut control = self.control.lock().await;
+            if control
+                .station_target(self.config.station.as_deref())
+                .as_deref()
+                != Some(station.as_str())
+            {
+                return "The chat changed sessions. Send the prompt again to the intended session."
+                    .into();
+            }
+            let binding = match control.bind_station(station, input).await {
+                Ok(binding) => binding,
+                Err(error) => return format!("Could not save the Station binding: {error}"),
+            };
+            control.begin_turn();
+            (binding, control.mode(), control.stop_signal())
+        };
+        let result = async {
+            let remote = Remote::connect(&binding.station).await?;
+            let turn = protocol::new_id()?;
+            let mut existing = binding.created;
+            if !existing {
+                // A previous admission may have survived a lost acknowledgement.
+                existing = remote.read(&binding.session).await.is_ok();
+            }
+            remote.start(Start {
+                session: binding.session.clone(), turn: turn.clone(), new: !existing,
+                text: input.into(), mode: Some(mode), interactive: false,
+                images: images.iter().map(|image| aiface::connector::ImageBlock::png(image).into()).collect(),
+            }).await?;
+            self.control.lock().await.station_accepted().await?;
+            let (out, mut changes) = mpsc::channel(64);
+            let listening = remote.follow(&binding.session, &turn, 0, &out);
+            let cancellation = crate::harness::core::wait_for_stop_signal(Some(stop));
+            tokio::pin!(listening, cancellation);
+            let mut cancelled = false;
+            let mut snapshot = None;
+            loop {
+                let update = tokio::select! {
+                    result = &mut listening => {
+                        result?;
+                        break;
+                    }
+                    _ = &mut cancellation, if !cancelled => {
+                        cancelled = true;
+                        remote.request(Request::Cancel { session: binding.session.clone(), turn: turn.clone() }).await?;
+                        continue;
+                    }
+                    update = changes.recv() => update,
+                };
+                if let Some(Change::Snapshot(current)) = update {
+                    snapshot = Some(current);
+                }
+            }
+            while let Ok(change) = changes.try_recv() {
+                if let Change::Snapshot(current) = change {
+                    snapshot = Some(current);
+                }
+            }
+            let snapshot = snapshot.ok_or("The Station closed the stream without a session snapshot")?;
+            match snapshot.turn.filter(|active| active.id == turn).map(|active| active.status) {
+                Some(Status::Failed(error)) => return Err(error),
+                Some(Status::Cancelled) => return Ok("The Station turn was stopped.".into()),
+                Some(Status::Completed) => {}
+                _ => return Err("The Station turn was interrupted".into()),
+            }
+            let answer = snapshot.session.messages.iter().rev()
+                .take_while(|message| message.role != crate::types::MessageRole::User)
+                .flat_map(|message| message.parts.iter())
+                .find_map(|part| match part { crate::types::Part::Text(text) => Some(text.text.clone()), _ => None });
+            Ok::<_, String>(truncate(answer.unwrap_or_else(|| "The turn finished without a textual reply.".into())))
+        }.await;
+        self.control.lock().await.end_turn();
+        result.unwrap_or_else(|error| format!("Station turn failed: {error}"))
     }
 
     /// Assemble the harness for this turn and run the agent loop, answering

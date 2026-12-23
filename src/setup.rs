@@ -42,6 +42,7 @@ pub struct Setup {
     /// the owner's own self-chat only; contacts and groups must be listed
     /// explicitly.
     pub whatsapp: WhatsAppConfig,
+    pub stations: crate::station::Stations,
     /// Text-to-speech preferences, persisted even in builds without `speak`.
     pub tts: TtsConfig,
     /// Local speech-to-text preferences.
@@ -158,6 +159,7 @@ impl Default for Setup {
             cache: Cache::default(),
             skills: SkillsConfig::default(),
             whatsapp: WhatsAppConfig::default(),
+            stations: Default::default(),
             tts: TtsConfig::default(),
             stt: stt::SttConfig::default(),
             decision: DecisionConfig::default(),
@@ -913,6 +915,9 @@ pub struct SkillsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhatsAppConfig {
+    /// Default Station ID for new chat sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station: Option<String>,
     /// Answer messages the account sends to its own chat (the self-chat).
     pub self_chat: bool,
     /// Default for simulated typing (`/human`): precede every reply with a
@@ -997,6 +1002,7 @@ impl From<WhatsAppEntry> for WhatsAppEntryRepr {
 impl Default for WhatsAppConfig {
     fn default() -> Self {
         Self {
+            station: None,
             self_chat: true,
             humanize: false,
             contacts: Vec::new(),
@@ -2677,7 +2683,9 @@ mod tests {
             dimensions: Some([0.8, 0.6]),
             z_index: Some("999999999999999999999999999999999999999".into()),
         };
-        decorated.appearance.set_desktop_wallpapers(vec![desktop.clone()]);
+        decorated
+            .appearance
+            .set_desktop_wallpapers(vec![desktop.clone()]);
 
         for merged in [
             themed.merged_over(&baseline, decorated.clone()),

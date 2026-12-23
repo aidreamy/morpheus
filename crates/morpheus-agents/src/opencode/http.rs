@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use morpheus_sdk::sse::{self, FrameBuffer};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -289,9 +290,17 @@ impl EventStream {
 /// decoder only ever parses COMPLETE frames and keeps the remainder buffered
 /// so a multi-byte UTF-8 sequence can span chunks without being decoded
 /// as a replacement character.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseDecoder {
-    buffer: Vec<u8>,
+    frames: FrameBuffer,
+}
+
+impl Default for SseDecoder {
+    fn default() -> Self {
+        Self {
+            frames: FrameBuffer::new(usize::MAX),
+        }
+    }
 }
 
 impl SseDecoder {
@@ -302,16 +311,10 @@ impl SseDecoder {
     /// frame must not kill the turn, because the event union is versioned by
     /// the server and this client is intentionally tolerant.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<serde_json::Value> {
-        self.buffer.extend_from_slice(chunk);
+        self.frames.push(chunk);
         let mut events = Vec::new();
-        // Frames are separated by a blank line; accept both `\n\n` and
-        // `\r\n\r\n` spellings.
-        while let Some((end, skip)) = frame_boundary(&self.buffer) {
-            let frame: Vec<u8> = self.buffer.drain(..end).collect();
-            // Drop the separator itself.
-            self.buffer.drain(..skip);
-            let text = String::from_utf8_lossy(&frame);
-            let data = sse_data(&text);
+        while let Ok(Some(frame)) = self.frames.next_frame() {
+            let data = sse::data(&String::from_utf8_lossy(&frame));
             if data.is_empty() {
                 continue;
             }
@@ -326,36 +329,8 @@ impl SseDecoder {
     /// Whether a partial frame is still buffered (diagnostics only).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
+        self.frames.is_empty()
     }
-}
-
-/// Byte offset where the next complete frame ends, plus the separator length
-/// to drop after it.
-fn frame_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
-    let lf = buffer.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
-    let crlf = buffer
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| (i, 4));
-    match (lf, crlf) {
-        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-/// Join the `data:` lines of one frame (the SSE spec allows several).
-fn sse_data(frame: &str) -> String {
-    let mut lines: Vec<&str> = Vec::new();
-    for line in frame.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(data) = line.strip_prefix("data:") {
-            lines.push(data.strip_prefix(' ').unwrap_or(data));
-        }
-    }
-    lines.join("\n")
 }
 
 #[cfg(test)]

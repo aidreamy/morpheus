@@ -167,7 +167,7 @@ impl AppState {
     /// Insert into the LRU while keeping the pinned turn owner protected:
     /// promote the pin before the insertion so the new key becomes MRU and
     /// the pinned session cannot be the evicted (least-recently-used) one.
-    fn put_cached(&mut self, id: String, session: Session) {
+    pub(crate) fn put_cached(&mut self, id: String, session: Session) {
         if let Some(pinned) = self.pinned_session_id.as_ref()
             && pinned != &id
         {

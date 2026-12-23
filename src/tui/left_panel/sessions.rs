@@ -120,7 +120,10 @@ impl SessionsView {
         let trash_hit = SessionListLayout::trash_span(area, &summary.title)
             .is_some_and(|span| span.contains(&mx));
 
-        if trash_hit && !self.native_history {
+        if trash_hit
+            && !self.native_history
+            && morpheus::station::split_key(&summary.session_id).is_none()
+        {
             return SessionsAction::RequestDelete(summary.session_id.clone());
         }
 
@@ -196,6 +199,9 @@ impl SessionsView {
                 let Some(summary) = summaries.get(idx) else {
                     return SessionsAction::None;
                 };
+                if morpheus::station::split_key(&summary.session_id).is_some() {
+                    return SessionsAction::None;
+                }
                 SessionsAction::RequestDelete(summary.session_id.clone())
             }
             _ => SessionsAction::None,
@@ -319,6 +325,7 @@ impl SessionsView {
             // hit-test, so a visible glyph is always clickable and vice
             // versa.
             if !self.native_history
+                && morpheus::station::split_key(&summary.session_id).is_none()
                 && let Some(span) = SessionListLayout::trash_span(area, label)
             {
                 if let Some(cell) = buf.cell_mut((span.start, y)) {

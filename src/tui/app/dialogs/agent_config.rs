@@ -13,7 +13,7 @@
 //! renders the morpheus reasoning shape: NO Search line (a level list never
 //! needs one) and the "Reasoning" title regardless of the harness's own
 //! spelling - the search flag rides the box ([`DialogType::
-//! AgentConfigList`]), the large option catalogs keep theirs.
+//! ChoiceList`]), the large option catalogs keep theirs.
 
 use super::super::App;
 use crossterm::event::KeyCode;
@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 
 use crate::component::list_dialog::FilterState;
 use crate::routes::session::agent_command_map::ConfigTarget;
-use crate::ui::dialogs::{DialogType, filter_matches};
+use crate::ui::dialogs::{ChoiceAction, DialogType, filter_matches};
 use morpheus_agents::events::AgentConfigOption;
 
 const APPLY_SCOPE: &str = "apply-scope";
@@ -101,7 +101,8 @@ impl App {
         };
         self.primary_config_edit = Some(option.id);
         self.primary_harness_choices = None;
-        self.dialog.replace(DialogType::AgentConfigList {
+        self.dialog.replace(DialogType::ChoiceList {
+            action: ChoiceAction::Configuration,
             title,
             subtitle: None,
             options,
@@ -130,7 +131,8 @@ impl App {
         self.issues_setting_choices = Some(choices);
         let mut filter = FilterState::new();
         filter.selected = current.unwrap_or_default();
-        self.dialog.show(DialogType::AgentConfigList {
+        self.dialog.show(DialogType::ChoiceList {
+            action: ChoiceAction::Configuration,
             title: setting.title().into(),
             subtitle: match setting {
                 Setting::Destination => {
@@ -181,7 +183,8 @@ impl App {
         self.primary_config_edit = None;
         let mut filter = FilterState::new();
         filter.selected = current;
-        self.dialog.replace(DialogType::AgentConfigList {
+        self.dialog.replace(DialogType::ChoiceList {
+            action: ChoiceAction::Configuration,
             title: "Primary harness".into(),
             subtitle: None,
             options,
@@ -263,7 +266,8 @@ impl App {
         });
         self.agent_config_edit = None;
         self.confidence_edit = None;
-        self.dialog.replace(DialogType::AgentConfigList {
+        self.dialog.replace(DialogType::ChoiceList {
+            action: ChoiceAction::Configuration,
             title: "Manager scope (Space selects, Enter applies)".into(),
             subtitle: None,
             options,
@@ -281,7 +285,7 @@ impl App {
         let Some(dialog) = self.dialog.current_mut() else {
             return;
         };
-        let DialogType::AgentConfigList {
+        let DialogType::ChoiceList {
             options, filter, ..
         } = &mut dialog.dialog_type
         else {
@@ -392,7 +396,8 @@ impl App {
         // box can never dispatch a stale config id into a rebuilt pane
         // that merely shares the index.
         self.agent_config_edit = Some((self.agents_pane_epoch, pane, agent, option.id.clone()));
-        self.dialog.replace(DialogType::AgentConfigList {
+        self.dialog.replace(DialogType::ChoiceList {
+            action: ChoiceAction::Configuration,
             title: Self::option_title(option),
             subtitle: None,
             options: option
@@ -409,7 +414,7 @@ impl App {
         // keyboard, mouse and confirm all read it - a `d.selected` mirror
         // here would let the highlight and the applied value drift apart).
         if let Some(d) = self.dialog.current_mut()
-            && let DialogType::AgentConfigList { filter, .. } = &mut d.dialog_type
+            && let DialogType::ChoiceList { filter, .. } = &mut d.dialog_type
         {
             filter.selected = option
                 .values
@@ -437,71 +442,72 @@ impl App {
         Some((pane, agent, option))
     }
 
-    pub(in crate::app) fn is_agent_config_dialog_visible(&self) -> bool {
+    pub(in crate::app) fn is_choice_dialog_visible(&self) -> bool {
         self.dialog
             .current()
-            .is_some_and(|d| matches!(d.dialog_type, DialogType::AgentConfigList { .. }))
+            .is_some_and(|d| matches!(d.dialog_type, DialogType::ChoiceList { .. }))
     }
 
-    /// Keyboard handling while the AgentConfigList is on top: Up/Down walk
-    /// the (filtered) option rows with the component's wrap, Enter records
-    /// the selected value as the pane's pick (every turn re-applies it),
-    /// Esc closes, and typing/Backspace edits the shared Search filter
-    /// (resetting the selection to the first row - the morpheus list-box
-    /// behavior). All three read/write `filter.selected` - the box's
-    /// single source of truth, the same field the render arm and the
-    /// confirm path use, so the highlight can never drift from what Enter
-    /// applies. Returns true when the key was consumed.
-    pub(in crate::app) fn handle_agent_config_dialog_key(&mut self, key: KeyCode) -> bool {
-        if !self.is_agent_config_dialog_visible() {
+    pub(in crate::app) fn dismiss_choice_dialog(&mut self) -> bool {
+        let Some(DialogType::ChoiceList { action, .. }) =
+            self.dialog.current().map(|dialog| &dialog.dialog_type)
+        else {
             return false;
+        };
+        if matches!(action, ChoiceAction::Configuration) {
+            self.agent_config_edit = None;
+            self.confidence_edit = None;
+            self.manager_scope_edit = None;
+            self.primary_harness_choices = None;
+            self.issues_setting_choices = None;
+            self.primary_config_edit = None;
         }
+        self.dialog.pop();
+        true
+    }
+
+    /// Filter navigation and confirmation use the same selection as rendering
+    /// and mouse hit-testing.
+    pub(in crate::app) fn handle_choice_dialog_key(&mut self, key: KeyCode) -> bool {
+        let Some(DialogType::ChoiceList { action, .. }) =
+            self.dialog.current().map(|dialog| &dialog.dialog_type)
+        else {
+            return false;
+        };
+        let configuration = matches!(action, ChoiceAction::Configuration);
+        let manager_scope = configuration && self.manager_scope_edit.is_some();
         match key {
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Down => {
                 if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::AgentConfigList {
+                    && let DialogType::ChoiceList {
                         options, filter, ..
                     } = &mut d.dialog_type
                 {
-                    filter.select_prev(filter_matches(options, &filter.filter).len());
-                }
-                true
-            }
-            KeyCode::Down => {
-                if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::AgentConfigList {
-                        options, filter, ..
-                    } = &mut d.dialog_type
-                {
-                    filter.select_next(filter_matches(options, &filter.filter).len());
+                    let count = filter_matches(options, &filter.filter).len();
+                    if key == KeyCode::Up {
+                        filter.select_prev(count);
+                    } else {
+                        filter.select_next(count);
+                    }
                 }
                 true
             }
             KeyCode::Enter => {
-                if self.manager_scope_edit.is_some() {
+                if manager_scope {
                     self.apply_manager_scope();
                 } else {
-                    self.confirm_agent_config_selection();
+                    self.confirm_choice_selection();
                 }
                 true
             }
-            KeyCode::Esc => {
-                self.agent_config_edit = None;
-                self.confidence_edit = None;
-                self.manager_scope_edit = None;
-                self.primary_harness_choices = None;
-                self.issues_setting_choices = None;
-                self.primary_config_edit = None;
-                self.dialog.pop();
-                true
-            }
-            KeyCode::Char(' ') if self.manager_scope_edit.is_some() => {
+            KeyCode::Esc => self.dismiss_choice_dialog(),
+            KeyCode::Char(' ') if manager_scope => {
                 self.toggle_scope_worker();
                 true
             }
             KeyCode::Backspace => {
                 if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::AgentConfigList { search, filter, .. } = &mut d.dialog_type
+                    && let DialogType::ChoiceList { search, filter, .. } = &mut d.dialog_type
                     && *search
                 {
                     filter.pop_char();
@@ -510,7 +516,7 @@ impl App {
             }
             KeyCode::Char(ch) => {
                 if let Some(d) = self.dialog.current_mut()
-                    && let DialogType::AgentConfigList { search, filter, .. } = &mut d.dialog_type
+                    && let DialogType::ChoiceList { search, filter, .. } = &mut d.dialog_type
                     && *search
                 {
                     filter.push_char(ch);
@@ -521,35 +527,29 @@ impl App {
         }
     }
 
-    /// Resolve the box's selected row and record it on the PANE. ACP config
-    /// options are per-connection state (a set issued on a disposable
-    /// connection dies with it - verified against opencode and kilo), so
-    /// the pick's home is the pane cache: every turn re-applies it inside
-    /// its own connection (`run_session`'s `apply_session_picks`), the
-    /// only path the harnesses respect. Recording is synchronous - no
-    /// background set whose slow response could race a newer pick.
-    pub(in crate::app) fn confirm_agent_config_selection(&mut self) {
-        let selection = self
-            .dialog
-            .current()
-            .and_then(|d| match &d.dialog_type {
-                DialogType::AgentConfigList {
-                    options, filter, ..
-                } => {
-                    // The FILTERED rows, indexed by the box's single source
-                    // of truth - Enter must apply the row the search
-                    // painted and the highlight sits on, not an invisible
-                    // unfiltered twin. An empty filtered list (a filter
-                    // that matches nothing) must NOT fall back to an empty
-                    // value at the harness - the same guard the open path
-                    // applies for value-less options.
-                    let rows = filter_matches(options, &filter.filter);
-                    rows.get(filter.clamped(rows.len()))
-                        .map(|(value, _)| value.clone())
-                }
-                _ => None,
-            })
+    /// Confirm the highlighted row in the filtered list.
+    pub(in crate::app) fn confirm_choice_selection(&mut self) {
+        let Some(DialogType::ChoiceList {
+            action,
+            options,
+            filter,
+            ..
+        }) = self.dialog.current().map(|dialog| &dialog.dialog_type)
+        else {
+            return;
+        };
+        let rows = filter_matches(options, &filter.filter);
+        let selection = rows
+            .get(filter.clamped(rows.len()))
+            .map(|(value, _)| value.clone())
             .filter(|value| !value.is_empty());
+        if matches!(action, ChoiceAction::Station) {
+            if let Some(id) = selection {
+                self.dialog.pop();
+                self.select_station(&id);
+            }
+            return;
+        }
         if self.manager_scope_edit.is_some() {
             if selection.as_deref() == Some(APPLY_SCOPE) {
                 self.apply_manager_scope();
@@ -575,7 +575,7 @@ impl App {
             } else {
                 self.setup.github = previous;
                 if let Some(dialog) = self.dialog.current_mut()
-                    && let DialogType::AgentConfigList { subtitle, .. } = &mut dialog.dialog_type
+                    && let DialogType::ChoiceList { subtitle, .. } = &mut dialog.dialog_type
                 {
                     *subtitle = Some("Could not save settings. Try again.".into());
                 }
@@ -765,15 +765,5 @@ impl App {
                 self.show_agent_config_box(pane, open_agent, &follow_up);
             }
         }
-    }
-
-    /// Mouse routing hook for the AgentConfigList (called from the dialog
-    /// Confirm arm): the box confirms on a row click like ToolCallList.
-    pub(in crate::app) fn confirm_agent_config_from_mouse(&mut self) -> bool {
-        if !self.is_agent_config_dialog_visible() {
-            return false;
-        }
-        self.confirm_agent_config_selection();
-        true
     }
 }

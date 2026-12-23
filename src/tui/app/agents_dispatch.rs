@@ -253,7 +253,9 @@ pub(super) fn route_agent_slash_command(
             return true;
         }
         Some(ExternalAction::Command(command)) => &command.name,
-        None if morpheus::commands::Command::from_name(&cmd.name.to_ascii_lowercase()).is_some() => {
+        None if morpheus::commands::Command::from_name(&cmd.name.to_ascii_lowercase())
+            .is_some() =>
+        {
             app.toast_state.show(ToastOptions {
                 title: Some("Command".into()),
                 message: format!(
@@ -820,9 +822,7 @@ fn assign_main_agent_worktree(app: &mut App, path: Option<&str>, branch: &str) {
             let mut handed_off = false;
             if let Some(session) = app.state.current_session_mut() {
                 handed_off = morpheus::session::rewind::prepare_external_workspace_move(
-                    session,
-                    &previous,
-                    &target,
+                    session, &previous, &target,
                 );
                 session.main_agent_worktree = Some(worktree);
             }
@@ -864,12 +864,9 @@ fn clear_main_agent_worktree(app: &mut App) {
     }
     let target = app.state.main_agent_cwd();
     let mut handed_off = false;
-    if was_pinned
-        && let Some(session) = app.state.current_session_mut()
-    {
-        handed_off = morpheus::session::rewind::prepare_external_workspace_move(
-            session, &previous, &target,
-        );
+    if was_pinned && let Some(session) = app.state.current_session_mut() {
+        handed_off =
+            morpheus::session::rewind::prepare_external_workspace_move(session, &previous, &target);
     }
     if handed_off {
         app.external_primary = None;
@@ -3466,7 +3463,7 @@ impl App {
         {
             pane.session_id = Some(session_id.clone());
         }
-        self.state.session_summaries = self.session_store.list_sessions();
+        self.refresh_station_rows();
         Some(session_id)
     }
 

@@ -97,6 +97,9 @@ After installing, run `morpheus` in your terminal. If the install directory is n
 
 ## Roadmap
 
+See the [project roadmap](./ROADMAP.md) for planned features and the
+[contribution guide](./CONTRIBUTING.md) for how to report bugs and propose changes.
+
 - **Laya/ONNX decision engine**: optional `onnx` feature backed by the `morpheus-onnx` crate; see the [crate guide](./docs/onnx/onnx.md).
 - **Graph-based harness orchestration**: a new session mode for coordinating multiple harnesses.
 

@@ -25,17 +25,17 @@
 //! # Architecture
 //!
 //! ```text
-//! WhatsApp events ──► run()                 (this file: QR, lifecycle, fan-out)
+//! WhatsApp events ──► run()                 (this file: QR, lifecycle, tasks)
 //!                       │
 //!                       ▼
-//!                   WhatsAppAgent           (agent.rs: chat → worker routing)
-//!                       │
+//!                   WhatsAppAgent           (agent.rs: routing, per-chat
+//!                       │                    runtimes, delivery lock)
 //!          ┌────────────┴────────────┐
 //!          ▼                         ▼
 //!   ChatControl                  ChatSession
-//!   (control.rs: commands,        (session.rs: main turn, ACP turns,
-//!    mode, roster, sessions,       @all fan-out)
-//!    context, stop signals)            │
+//!   (control.rs: saved sessions,  (session.rs: main turn, ACP turns,
+//!    open session, commands,       @all fan-out; per-target locks)
+//!    ACP handles, stop signals)        │
 //!          │                           ▼
 //!          ▼                    crate::assembly::assemble
 //!   commands::parse             (the SAME harness assembly as the TUI)
@@ -45,23 +45,25 @@
 //! - **`commands.rs`** owns the slash-command grammar and the allowlist that
 //!   is published over WhatsApp. It is pure: parsing, argument validation
 //!   and help text are unit-tested without a network or a harness.
-//! - **`control.rs`** owns each chat's mode, external-agent roster, ACP
-//!   session ids, main-agent context and stop signal, and answers every slash
-//!   command immediately, outside the turn queue.
-//! - **`selection.rs`** parses and validates `/agent` rosters and routes an
-//!   inbound message (`@name`, `@name#k`, `@all`, main); **`state.rs`**
-//!   persists roster, sessions and context per chat, atomically.
+//! - **`control.rs`** owns each chat's saved sessions, the open session,
+//!   mode, external-agent roster, ACP handles, context and stop signal, and
+//!   answers every slash command immediately.
+//! - **`selection.rs`** parses and validates `/agent` rosters, renders
+//!   `/sessions` items with copyable commands, and routes an inbound message
+//!   (`@name`, `@name#k`, `@all`, main); **`state.rs`** persists sessions per
+//!   chat, atomically.
 //! - **`executor.rs`** wraps one ACP instance: open/resume, mode and model
 //!   mapping, permission policy and turn event draining.
 //! - **`mode.rs`** owns the harness mode spellings (`build`, `ask`, `yolo`,
 //!   `command`, `manager`), all case-insensitive.
 //! - **`config.rs`** resolves `setup.json` into one immutable
 //!   [`config::RuntimeConfig`] and turns it into a `HarnessAssembly`.
-//! - **`session.rs`** runs one chat's turns. Main turns assemble a fresh
-//!   harness and carry the model-facing context forward (persisted per chat);
-//!   addressed turns drive ACP instances; `@all` runs them concurrently.
-//! - **`agent.rs`** serializes prompts per chat and filters traffic the
-//!   agent should not answer (echoes, broadcasts, channels, reactions).
+//! - **`session.rs`** runs turns concurrently. Main turns serialize per chat
+//!   (one ordered context); addressed turns serialize per ACP instance, so
+//!   different agents run in parallel; `@all` runs every selected instance.
+//! - **`agent.rs`** routes commands and messages, keeps one runtime per chat,
+//!   serializes outbound delivery per chat, and filters traffic the agent
+//!   should not answer (echoes, broadcasts, channels, reactions).
 //! - **`delivery.rs`** is the one outbound path: it drops empty replies,
 //!   optionally shows the simulated typing state, sends, and logs failures.
 //!   **`typing.rs`** owns the pure, bounded delay calculation behind it.
@@ -72,12 +74,16 @@
 //! # Commands
 //!
 //! `/help` lists the surface; `/mode <mode>` switches the harness mode;
-//! `/agent` selects the external ACP agents for the chat (`/agent` and
-//! `/agent ls` list, `/agent ls all` includes not-installed agents,
+//! `/sessions` lists saved sessions with copyable `/session -c <id>` lines,
+//! `/session -c <id>` opens one and reuses its linked agents and context,
+//! and `/session new` starts a fresh session; `/agent` selects the external
+//! ACP agents for the open session (`/agent` and `/agent ls` list, `/agent ls
+//! all` includes not-installed agents, `/agent remove <name>` drops one,
 //! `/agent off` clears the roster, `/agent reset <name>` ends one session,
-//! `/agent model <name>` reports one model and `/agent model <name> <model>`
-//! picks it); `/human [on|off]` turns the simulated typing state on or off for
-//! the chat (off by default); `/stop` cancels the turns running in this chat.
+//! `/agent model <name>` reports
+//! one model and `/agent model <name> <model>` picks it); `/human [on|off]`
+//! turns the simulated typing state on or off for the chat (off by default);
+//! `/stop` cancels the turns running in this chat.
 //!
 //! A message with no prefix always goes to the main agent. An external agent
 //! is reached only with `@name` (or `@name#k` for an instance); `@all` runs
@@ -115,18 +121,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use morpheus_whatsapp::{Config, Event, WhatsApp, qr};
 
 use agent::WhatsAppAgent;
 use config::RuntimeConfig;
-
-/// How many conversations may be answered at once. The same ceiling the
-/// crate's `serve` uses: a slow model call must not block pairing or other
-/// chats, but a burst must not open unbounded turns.
-const MAX_IN_FLIGHT: usize = 4;
 
 /// Run the WhatsApp interface until the device is unlinked or the link dies.
 ///
@@ -195,7 +195,6 @@ pub async fn run() -> i32 {
             }
         };
 
-        let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
         let mut tasks = JoinSet::new();
         let mut connected = false;
 
@@ -286,31 +285,11 @@ pub async fn run() -> i32 {
                         );
                         continue;
                     }
-                    let Some(permit) = Arc::clone(&slots).try_acquire_owned().ok() else {
-                        log::warn!(
-                            "morpheus whatsapp: all {MAX_IN_FLIGHT} conversation slots are busy; \
-                         replying busy for message {}",
-                            message.id
-                        );
-                        let link = whatsapp.clone();
-                        let chat = message.chat.clone();
-                        tokio::spawn(async move {
-                            let _ = link
-                            .send_text(
-                                &chat,
-                                "I'm busy with other requests right now. Please resend your message in a moment.",
-                            )
-                            .await;
-                        });
-                        continue;
-                    };
-
                     let agent = Arc::clone(&agent);
                     let link = whatsapp.clone();
                     tasks.spawn(async move {
-                        let _permit = permit;
                         let batch = agent.handle(&message).await;
-                        delivery::send(&link, &message.chat, batch).await;
+                        agent.deliver(&link, &message.chat, batch).await;
                     });
                 }
                 // `Event` is `#[non_exhaustive]`: a future variant this build
@@ -322,6 +301,7 @@ pub async fn run() -> i32 {
         // Do not let in-flight turns outlive the link they would reply on.
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+        agent.reset_running().await;
         whatsapp.close().await;
         // Windows keeps the SQLite handles open until the last clone is
         // dropped, so the store cannot be deleted while `whatsapp` is alive.

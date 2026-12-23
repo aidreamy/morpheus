@@ -62,8 +62,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "agent",
-        summary: "Select the external ACP agents for this chat",
-        usage: "/agent [ls|ls all|off|reset <name>|model <name> <model>|<name>[,<name>...]]",
+        summary: "Add external ACP agents to the current session (also /agents)",
+        usage: "/agent [ls|ls all|off|remove <name>|reset <name>|model <name> <model>|<name>[,<name>...]]",
+    },
+    CommandSpec {
+        name: "session",
+        summary: "List saved sessions, open one or start a fresh session (also /sessions)",
+        usage: "/session [ls|new|-c <id>]",
     },
     CommandSpec {
         name: "human",
@@ -116,6 +121,8 @@ pub enum Action {
     SetMode(Mode),
     /// Inspect or change the external-agent roster.
     Agent(AgentCommand),
+    /// List, open or start a session.
+    Session(SessionCommand),
     Confidence(ConfidenceCommand),
     /// Inspect (`None`) or change the simulated-typing setting.
     Humanize(Option<bool>),
@@ -145,6 +152,19 @@ pub enum CwdCommand {
     Usage(String),
 }
 
+/// What `/session` asks the chat controller to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCommand {
+    /// `/session`, `/sessions` or `/session ls`: list saved sessions.
+    List,
+    /// `/session new`: start a fresh session.
+    New,
+    /// `/session -c <id>`: open a saved session.
+    Continue(String),
+    /// A malformed spelling: answer with this text instead of acting.
+    Usage(String),
+}
+
 /// What `/agent` asks the chat controller to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentCommand {
@@ -154,6 +174,8 @@ pub enum AgentCommand {
     ListAll,
     /// `/agent off`: clear the roster and end external sessions.
     Off,
+    /// `/agent remove <name>[,<name>...]`: drop those agents from the roster.
+    Remove(String),
     /// `/agent reset <name>`: drop one agent's (or instance's) session.
     Reset(String),
     /// `/agent model <name> <model>`: persist the model for one agent.
@@ -161,8 +183,8 @@ pub enum AgentCommand {
     /// `/agent model <name>`: report the model currently picked for one
     /// agent, without changing anything.
     ModelStatus(String),
-    /// `/agent a,b`: replace the roster with the (still unvalidated)
-    /// comma-separated expression.
+    /// `/agent a,b`: add the (still unvalidated) comma-separated expression
+    /// to the roster, keeping the agents already selected.
     Set(String),
     /// A malformed `/agent` spelling: send this usage message back.
     Usage(String),
@@ -208,6 +230,28 @@ pub fn parse(text: &str) -> Option<IncomingCommand> {
         });
     }
 
+    // `/agents` is a friendlier alias for `/agent`; both accept the same
+    // subcommands and comma-separated roster expressions.
+    if lower == "agents" {
+        return Some(IncomingCommand {
+            name: "agent".to_string(),
+            args: args.to_string(),
+        });
+    }
+
+    // `/sessions` is the list form of `/session`.
+    if lower == "sessions" {
+        let args = if args.is_empty() {
+            "ls".to_string()
+        } else {
+            format!("ls {args}")
+        };
+        return Some(IncomingCommand {
+            name: "session".to_string(),
+            args,
+        });
+    }
+
     lookup(&lower)?;
     Some(IncomingCommand {
         name: lower,
@@ -248,6 +292,17 @@ impl IncomingCommand {
             [word] if word == "ls" => AgentCommand::List,
             [ls, all] if ls == "ls" && all == "all" => AgentCommand::ListAll,
             [off] if off == "off" => AgentCommand::Off,
+            [remove, rest @ ..] if remove == "remove" => {
+                if rest.is_empty() {
+                    AgentCommand::Usage(
+                        "`/agent remove <name>` drops one agent from the roster (e.g. \
+                         `/agent remove claude`)."
+                            .to_string(),
+                    )
+                } else {
+                    AgentCommand::Remove(rest.join(" "))
+                }
+            }
             [reset, name] if reset == "reset" => AgentCommand::Reset(name.clone()),
             [model, name, model_id] if model == "model" => AgentCommand::Model {
                 name: name.clone(),
@@ -256,21 +311,44 @@ impl IncomingCommand {
             [model, name] if model == "model" => AgentCommand::ModelStatus(name.clone()),
             [ls, ..] if ls == "ls" => AgentCommand::Usage(
                 "`/agent ls` lists the agents; `/agent ls all` also shows the ones that are not \
-                 installed."
+                 installed.\n  try: `/agent ls` or `/agent ls all`"
                     .to_string(),
             ),
-            [off, ..] if off == "off" => {
-                AgentCommand::Usage("`/agent off` takes no arguments.".to_string())
-            }
-            [reset, ..] if reset == "reset" => {
-                AgentCommand::Usage("`/agent reset <name>` drops one agent's session.".to_string())
-            }
+            [off, ..] if off == "off" => AgentCommand::Usage(
+                "`/agent off` takes no arguments.\n  try: `/agent off`\n  note: to drop one \
+                 agent use `/agent remove <name>`."
+                    .to_string(),
+            ),
+            [reset, ..] if reset == "reset" => AgentCommand::Usage(
+                "`/agent reset <name>` drops one agent's session and takes exactly one name.\n  \
+                 try: `/agent reset claude` or `/agent reset claude#2`"
+                    .to_string(),
+            ),
             [model, ..] if model == "model" => AgentCommand::Usage(
-                "`/agent model <name>` shows the model for one agent; \
-                 `/agent model <name> <model>` sets it."
+                "`/agent model <name>` shows the model for one agent; `/agent model <name> \
+                 <model>` sets it.\n  try: `/agent model claude` or `/agent model claude \
+                 sonnet-4`"
                     .to_string(),
             ),
             _ => AgentCommand::Set(self.args.clone()),
+        }
+    }
+
+    /// Resolve `/session`'s arguments.
+    fn session_command(&self) -> SessionCommand {
+        let words: Vec<&str> = self.args.split_whitespace().collect();
+        match words.as_slice() {
+            [] => SessionCommand::List,
+            [word] if word.eq_ignore_ascii_case("ls") => SessionCommand::List,
+            [word] if word.eq_ignore_ascii_case("new") => SessionCommand::New,
+            [flag, id] if flag.eq_ignore_ascii_case("-c") => {
+                SessionCommand::Continue((*id).to_string())
+            }
+            _ => SessionCommand::Usage(
+                "Use `/sessions` to list them, `/session -c <id>` to open one (copy a line from \
+                 `/sessions`), or `/session new` to start a fresh session."
+                    .to_string(),
+            ),
         }
     }
 
@@ -333,6 +411,7 @@ impl IncomingCommand {
                 }
             }
             "agent" => Action::Agent(self.agent_command()),
+            "session" => Action::Session(self.session_command()),
             "confidence" => match ConfidenceCommand::parse(&self.args) {
                 Ok(command) => Action::Confidence(command),
                 Err(usage) => Action::Usage(format!("Use `{usage}`.")),
@@ -397,7 +476,7 @@ pub fn help_text() -> String {
     for command in COMMANDS {
         text.push_str(&format!("• {} - {}\n", command.usage, command.summary));
     }
-    text.push_str("\nSkills:\n• `/skill` or `/skills` lists the available skills.\n• `/skill:<name>` starts the agent with that skill's prompt.\n\nWorking directories:\n");
+    text.push_str("\nSkills:\n• `/skill` or `/skills` lists the available skills.\n• `/skill:<name>` starts the agent with that skill's prompt.\n\nSessions:\n• Each chat keeps saved sessions; a new session starts fresh and agents are never resumed automatically.\n• `/sessions` lists saved sessions with a copyable `/session -c <id>` line.\n• `/session -c <id>` opens one and reuses its linked agents and context.\n• `/session new` starts a fresh session; link agents with `/agent <name>`.\n\nAgent commands:\n• `/agent` and `/agents` are synonyms.\n• `/agent <name>` adds an agent and keeps the ones already selected.\n• `/agent <name1>,<name2>` adds several at once.\n• `/agent remove <name>` drops one agent; `/agent off` clears all.\n\nWorking directories:\n");
     if let Some(cwd) = lookup("cwd") {
         text.push_str(&format!("• {} - {}\n", cwd.usage, cwd.summary));
     }
@@ -510,6 +589,82 @@ mod tests {
         );
         // Colon form with an invalid skill name stays ordinary text.
         assert_eq!(parse("/skill:a/b"), None);
+    }
+
+    #[test]
+    fn agent_and_agents_are_synonyms_for_every_form() {
+        for (singular, plural) in [
+            ("/agent", "/agents"),
+            ("/agent ls", "/agents ls"),
+            ("/agent ls all", "/agents ls all"),
+            ("/agent off", "/agents off"),
+            ("/agent remove claude,codex", "/agents remove claude,codex"),
+            ("/agent reset claude", "/agents reset claude"),
+            (
+                "/agent model claude sonnet-4",
+                "/agents model claude sonnet-4",
+            ),
+            ("/agent claude,codex", "/agents claude,codex"),
+        ] {
+            let a = parse(singular).unwrap_or_else(|| panic!("{singular} must parse"));
+            let b = parse(plural).unwrap_or_else(|| panic!("{plural} must parse"));
+            assert_eq!(a, b, "{singular} and {plural} must resolve the same way");
+        }
+        assert_eq!(
+            parse("/AGENTS Claude, codex"),
+            parse("/agent Claude, codex")
+        );
+        assert!(matches!(
+            parse("/agents claude,codex").unwrap().action(),
+            Action::Agent(AgentCommand::Set(_))
+        ));
+    }
+
+    #[test]
+    fn session_lists_opens_and_starts_fresh_sessions() {
+        assert_eq!(parse("/sessions"), Some(cmd("session", "ls")));
+        assert_eq!(parse("/SESSION"), Some(cmd("session", "")));
+        assert_eq!(parse("/SESSIONS"), Some(cmd("session", "ls")));
+        assert_eq!(parse("/session"), Some(cmd("session", "")));
+        assert_eq!(parse("/session ls"), Some(cmd("session", "ls")));
+        assert_eq!(parse("/session new"), Some(cmd("session", "new")));
+        assert_eq!(
+            parse("/session -c 1766000000000"),
+            Some(cmd("session", "-c 1766000000000"))
+        );
+        assert_eq!(
+            cmd("session", "").action(),
+            Action::Session(SessionCommand::List)
+        );
+        assert_eq!(
+            cmd("session", "ls").action(),
+            Action::Session(SessionCommand::List)
+        );
+        assert_eq!(
+            cmd("session", "new").action(),
+            Action::Session(SessionCommand::New)
+        );
+        assert_eq!(
+            cmd("session", "-c 42").action(),
+            Action::Session(SessionCommand::Continue("42".into()))
+        );
+        for args in ["-c", "-c a b", "open 42"] {
+            match cmd("session", args).action() {
+                Action::Session(SessionCommand::Usage(message)) => {
+                    assert!(message.contains("/session -c <id>"), "{args}: {message}");
+                }
+                other => panic!("{args}: expected usage, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn help_explains_sessions_and_copyable_commands() {
+        let help = help_text();
+        assert!(help.contains("/sessions"), "{help}");
+        assert!(help.contains("/session -c <id>"), "{help}");
+        assert!(help.contains("/session new"), "{help}");
+        assert!(help.contains("never resumed automatically"), "{help}");
     }
 
     #[test]

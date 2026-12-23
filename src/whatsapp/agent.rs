@@ -1,57 +1,43 @@
-//! Inbound-message routing: one conversation → one worker.
+//! Inbound-message routing: commands, routing and concurrent turns.
 //!
-//! WhatsApp delivers messages from every chat on one event stream. A chat's
-//! harness is stateful (its context, its mode), so messages from the same
-//! chat must run one at a time, while different chats may run in parallel.
-//! The routing layer is therefore a map of chat → worker:
+//! Every chat has a shared control state and runtime. There is no FIFO turn
+//! queue: each routed message starts its own task, so different agents run in
+//! parallel like the TUI. Only inherently stateful targets serialize:
 //!
-//! - slash commands are answered immediately from the chat's control state
-//!   and never enter the queue;
-//! - every other message is routed (`@name`, `@all`, no prefix → main) and
-//!   sent to the chat's FIFO queue;
-//! - the worker owns the harness and the live ACP instances, and processes
-//!   requests in order.
+//! - slash commands are answered immediately from the chat's control state;
+//! - a main-agent turn takes the chat's main lock (one ordered context);
+//! - an ACP instance takes its own instance lock (one prompt per session);
+//! - delivery takes a per-chat lock, so two replies never overlap in the chat.
 //!
-//! This mirrors the `serve` loop of `morpheus-whatsapp` (which also isolates
-//! conversations) while keeping the session state that `serve` deliberately
-//! does not own. Which messages are prompts at all is not decided here:
-//! `WhatsApp::is_prompt` owns that rule, so this interface and the crate's
-//! `serve` cannot drift apart on self chats, echoes or noise.
+//! Which messages are prompts at all is not decided here: `WhatsApp::is_prompt`
+//! owns that rule, so this interface and the crate's `serve` cannot drift apart
+//! on self chats, echoes or noise.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::Mutex as AsyncMutex;
 
-use morpheus_whatsapp::{IncomingMessage, MessageContent};
+use morpheus_whatsapp::{ChatId, IncomingMessage, MessageContent, WhatsApp};
 
 use super::commands;
 use super::config::RuntimeConfig;
 use super::control::ChatControl;
-use super::delivery::ReplyBatch;
+use super::delivery::{self, ReplyBatch};
 use super::selection::{self, Route};
 use super::session::ChatSession;
 use super::state::ChatStore;
-
-/// One routed message waiting for the chat's worker.
-struct TurnRequest {
-    route: Route,
-    /// Pictures attached to the message, decrypted PNG/JPEG bytes. Empty for
-    /// a text-only message.
-    images: Vec<Vec<u8>>,
-    /// `/human` at the moment the message was admitted, so a queued message
-    /// keeps the setting it arrived with.
-    humanize: bool,
-    reply: oneshot::Sender<ReplyBatch>,
-}
 
 /// Routes inbound messages to their per-chat session.
 pub struct WhatsAppAgent {
     config: Arc<RuntimeConfig>,
     store: ChatStore,
-    /// Mode, roster and state per chat, shared with that chat's worker.
+    /// Mode, saved sessions and live ACP state per chat.
     controls: Mutex<HashMap<String, Arc<AsyncMutex<ChatControl>>>>,
-    sessions: Mutex<HashMap<String, mpsc::UnboundedSender<TurnRequest>>>,
+    /// Per-chat runtime (turn locks); created on the first routed message.
+    sessions: Mutex<HashMap<String, Arc<ChatSession>>>,
+    /// Serializes outbound batches per chat so replies never interleave.
+    deliveries: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl WhatsAppAgent {
@@ -69,6 +55,7 @@ impl WhatsAppAgent {
             store,
             controls: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            deliveries: Mutex::new(HashMap::new()),
         }
     }
 
@@ -98,10 +85,9 @@ impl WhatsAppAgent {
         // nobody on the other side to show a typing state to.
         let own_chat = message.from_me;
 
-        // Commands are control-plane traffic: they are answered from the
-        // chat's control state and never enter the turn queue. That is what
-        // keeps `/help` and `/agent ls` responsive during a long turn.
-        // `/skill:<name>` is the exception: it resolves a skill into the
+        // Commands are answered from the chat's control state and never start
+        // a turn, so `/help` and `/agent ls` stay responsive during a long
+        // turn. `/skill:<name>` is the exception: it resolves a skill into the
         // prompt and runs it as a normal main-agent turn.
         let mut skill_prompt = None;
         if let Some(command) = commands::parse(text) {
@@ -122,11 +108,10 @@ impl WhatsAppAgent {
                 }
                 _ => {
                     let control = self.control_for(&key).await;
-                    // Commands are control-plane traffic: they are answered
-                    // without a typing window, so `/help` and `/human` never
-                    // wait.
+                    // Answered without a typing window, so `/help` and
+                    // `/human` never wait.
                     return ReplyBatch::plain(vec![
-                        control.lock().await.handle_command(command).await
+                        control.lock().await.handle_command(command).await,
                     ]);
                 }
             }
@@ -154,53 +139,31 @@ impl WhatsAppAgent {
             (route, control.humanize() && !own_chat)
         };
 
-        match self.enqueue(key, route, humanize, images).await {
-            Some(batch) => batch,
-            None => ReplyBatch::plain(vec![
-                "The agent session for this chat ended; send the message again.".into(),
-            ]),
+        if let Route::Hint(text) = route {
+            return ReplyBatch::plain(vec![text]);
         }
+
+        let session = self.session_for(key).await;
+        session.handle_route(route, humanize, images).await
     }
 
-    /// Send one route to the chat's worker; retry once against a fresh worker
-    /// if the previous one died (most likely a panic).
-    async fn enqueue(
-        &self,
-        key: String,
-        route: Route,
-        humanize: bool,
-        images: Vec<Vec<u8>>,
-    ) -> Option<ReplyBatch> {
-        let tx = self.channel_for(key.clone()).await;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if tx
-            .send(TurnRequest {
-                route: route.clone(),
-                images: images.clone(),
-                humanize,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            if let Ok(mut sessions) = self.sessions.lock() {
-                sessions.remove(&key);
-            }
-            let tx = self.channel_for(key).await;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(TurnRequest {
-                    route,
-                    images,
-                    humanize,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                return None;
-            }
-            return reply_rx.await.ok();
-        }
-        reply_rx.await.ok()
+    /// Send one reply batch after every other batch for the same chat has
+    /// finished. Turns still run concurrently; only delivery is ordered.
+    pub async fn deliver(&self, link: &WhatsApp, chat: &ChatId, batch: ReplyBatch) {
+        let key = chat.storage_key();
+        let lock = {
+            let mut deliveries = self
+                .deliveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                deliveries
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        let _guard = lock.lock().await;
+        delivery::send(link, chat, batch).await;
     }
 
     /// The control state for `chat_key`, loading it on first use.
@@ -236,49 +199,41 @@ impl WhatsAppAgent {
         Arc::clone(controls.entry(chat_key.to_string()).or_insert(loaded))
     }
 
-    /// The worker queue for `chat_key`, spawning the worker on first use.
-    async fn channel_for(&self, chat_key: String) -> mpsc::UnboundedSender<TurnRequest> {
-        if let Some(tx) = self
+    /// Clear in-flight turn counters after the link aborted its tasks.
+    pub async fn reset_running(&self) {
+        let controls: Vec<Arc<AsyncMutex<ChatControl>>> = self
+            .controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for control in controls {
+            control.lock().await.reset_running();
+        }
+    }
+
+    /// The shared runtime for `chat_key`, created on first routed message.
+    async fn session_for(&self, chat_key: String) -> Arc<ChatSession> {
+        if let Some(session) = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&chat_key)
         {
-            return tx.clone();
+            return Arc::clone(session);
         }
-
         let control = self.control_for(&chat_key).await;
         let config = Arc::clone(&self.config);
-
-        // Spawn and insert under the same lock, so a concurrent first message
-        // cannot start a second worker for the same chat.
         let mut sessions = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(tx) = sessions.get(&chat_key) {
-            return tx.clone();
-        }
-        let (tx, rx) = mpsc::unbounded_channel();
-        let key = chat_key.clone();
-        tokio::spawn(async move {
-            let mut session = ChatSession::new(config, key, control);
-            run_worker(&mut session, rx).await;
-        });
-        sessions.insert(chat_key, tx.clone());
-        tx
-    }
-}
-
-/// Serialize one chat's prompts through its session.
-async fn run_worker(session: &mut ChatSession, mut rx: mpsc::UnboundedReceiver<TurnRequest>) {
-    while let Some(request) = rx.recv().await {
-        let batch = session
-            .handle_route(request.route, request.humanize, request.images)
-            .await;
-        // The requester may have gone away (link closed); the turn's result
-        // still belongs to the session context, which was already updated.
-        let _ = request.reply.send(batch);
+        Arc::clone(
+            sessions
+                .entry(chat_key.clone())
+                .or_insert_with(|| Arc::new(ChatSession::new(config, chat_key, control))),
+        )
     }
 }
 
@@ -326,7 +281,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commands_are_answered_before_a_worker_exists() {
+    async fn commands_are_answered_before_a_runtime_exists() {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
         let agent = WhatsAppAgent::with_store(config, ChatStore::at(dir.path()));
@@ -339,7 +294,7 @@ mod tests {
         assert!(!help.humanize, "commands are never typed");
         assert!(
             agent.sessions.lock().expect("sessions").is_empty(),
-            "a command must not spawn a turn worker"
+            "a command must not create a turn runtime"
         );
         assert_eq!(agent.controls.lock().expect("controls").len(), 1);
 
@@ -367,99 +322,38 @@ mod tests {
         );
         assert!(
             agent.sessions.lock().expect("sessions").is_empty(),
-            "commands must never spawn a turn worker"
+            "commands must never create a turn runtime"
         );
     }
 
     #[tokio::test]
-    async fn humanize_is_snapshotted_when_the_message_is_admitted() {
-        // A fake worker channel lets the test read the request `handle`
-        // builds, including the `/human` snapshot, without a harness.
+    async fn session_commands_answer_without_creating_a_runtime() {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
-        let agent = Arc::new(WhatsAppAgent::with_store(config, ChatStore::at(dir.path())));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let key = message(DIRECT, MessageContent::Text(String::new()))
-            .chat
-            .storage_key();
-        agent.sessions.lock().expect("sessions").insert(key, tx);
+        let agent = WhatsAppAgent::with_store(config, ChatStore::at(dir.path()));
 
-        async fn admitted(
-            agent: &Arc<WhatsAppAgent>,
-            rx: &mut mpsc::UnboundedReceiver<TurnRequest>,
-        ) -> bool {
-            let turn = {
-                let agent = Arc::clone(agent);
-                tokio::spawn(async move {
-                    agent
-                        .handle(&message(DIRECT, MessageContent::Text("hello".into())))
-                        .await
-                })
-            };
-            let request = rx.recv().await.expect("the message reached the worker");
-            let humanize = request.humanize;
-            request
-                .reply
-                .send(ReplyBatch::plain(vec!["ok".into()]))
-                .expect("reply");
-            let batch = turn.await.expect("join");
-            assert_eq!(batch.replies, ["ok"]);
-            humanize
-        }
-
-        assert!(!admitted(&agent, &mut rx).await, "the default is off");
-
-        agent
-            .handle(&message(DIRECT, MessageContent::Text("/human on".into())))
+        let list = agent
+            .handle(&message(DIRECT, MessageContent::Text("/sessions".into())))
             .await;
         assert!(
-            admitted(&agent, &mut rx).await,
-            "the next message sees the new setting"
+            list.replies[0].contains("No saved sessions"),
+            "{}",
+            list.replies[0]
         );
+        assert!(agent.sessions.lock().expect("sessions").is_empty());
 
-        agent
-            .handle(&message(DIRECT, MessageContent::Text("/human off".into())))
+        let new = agent
+            .handle(&message(
+                DIRECT,
+                MessageContent::Text("/session new".into()),
+            ))
             .await;
         assert!(
-            !admitted(&agent, &mut rx).await,
-            "/human off takes effect for the next message"
+            new.replies[0].contains("New session ready"),
+            "{}",
+            new.replies[0]
         );
-    }
-
-    #[tokio::test]
-    async fn the_self_chat_is_never_humanized() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let store = ChatStore::at(dir.path());
-        let mut own = message(DIRECT, MessageContent::Text("hello".into()));
-        own.from_me = true;
-        let key = own.chat.storage_key();
-        store
-            .save(
-                &key,
-                &super::super::state::StoredChat {
-                    humanize: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("seed the chat's choice");
-
-        let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
-        let agent = Arc::new(WhatsAppAgent::with_store(config, store));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        agent.sessions.lock().expect("sessions").insert(key, tx);
-
-        let turn = {
-            let agent = Arc::clone(&agent);
-            tokio::spawn(async move { agent.handle(&own).await })
-        };
-        let request = rx.recv().await.expect("the message reached the worker");
-        assert!(!request.humanize, "a note to self is never paced");
-        request
-            .reply
-            .send(ReplyBatch::plain(vec!["ok".into()]))
-            .expect("reply");
-        assert_eq!(turn.await.expect("join").replies, ["ok"]);
+        assert!(agent.sessions.lock().expect("sessions").is_empty());
     }
 
     #[tokio::test]
@@ -483,43 +377,6 @@ mod tests {
             None,
             "a setting that cannot apply is not stored"
         );
-    }
-
-    #[tokio::test]
-    async fn an_image_message_reaches_the_worker_with_its_bytes() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
-        let agent = Arc::new(WhatsAppAgent::with_store(config, ChatStore::at(dir.path())));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let key = message(DIRECT, MessageContent::Text(String::new()))
-            .chat
-            .storage_key();
-        agent.sessions.lock().expect("sessions").insert(key, tx);
-
-        let mut image = message(
-            DIRECT,
-            MessageContent::Image {
-                caption: None,
-                mime_type: Some("image/png".into()),
-            },
-        );
-        image.media = Some(vec![0x89, b'P', b'N', b'G']);
-        let turn = {
-            let agent = Arc::clone(&agent);
-            tokio::spawn(async move { agent.handle(&image).await })
-        };
-
-        let request = rx.recv().await.expect("the message reached the worker");
-        assert_eq!(request.images, [vec![0x89, b'P', b'N', b'G']]);
-        assert!(
-            matches!(request.route, Route::Main { .. }),
-            "an uncaptioned picture is a main-agent prompt"
-        );
-        request
-            .reply
-            .send(ReplyBatch::plain(vec!["ok".into()]))
-            .expect("reply");
-        assert_eq!(turn.await.expect("join").replies, ["ok"]);
     }
 
     #[test]

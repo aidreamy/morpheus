@@ -1,10 +1,12 @@
-//! One WhatsApp chat's turn worker: the main harness, ACP instances and
-//! fan-out.
+//! One WhatsApp chat's concurrent turn runtime: the main harness, ACP
+//! instances and fan-out.
 //!
-//! Each chat gets its own worker (see [`super::agent`]) and therefore its own
-//! [`ChatSession`]. The worker owns the live ACP handles for that chat; the
-//! durable mode, roster, session ids and main-agent context live in the shared
-//! [`ChatControl`], because slash commands change them immediately while a
+//! Each chat gets one shared [`ChatSession`] (see [`super::agent`]). There is
+//! no serializing queue: messages start their turns immediately. Only the main
+//! agent (one ordered context) and each ACP instance (one prompt per session)
+//! serialize their own turns; different agents and chats run in parallel. The
+//! durable saved sessions, open session, roster, ACP handles and context live
+//! in the shared [`ChatControl`], because slash commands change them while a
 //! turn may still be running.
 //!
 //! A main-agent turn assembles a fresh harness (the ONE assembly in
@@ -14,9 +16,7 @@
 //! labels every reply with the agent (and instance) that produced it.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
@@ -30,7 +30,7 @@ use crate::setup::data_dir_override;
 use super::config::RuntimeConfig;
 use super::control::ChatControl;
 use super::delivery::ReplyBatch;
-use super::executor::{self, AcpSession};
+use super::executor;
 use super::reply::{self, truncate};
 use super::selection::{self, Route};
 
@@ -136,18 +136,24 @@ impl Turn {
     }
 }
 
-/// The state of one WhatsApp chat's worker.
+/// The shared runtime for one WhatsApp chat. It carries no queue: routes run
+/// concurrently, serialized only per target (one turn at a time for the main
+/// agent and for each ACP instance) and in delivery.
 pub struct ChatSession {
     config: Arc<RuntimeConfig>,
     chat_key: String,
-    /// Mode, roster, durable sessions and context, shared with the router.
+    /// Mode, saved sessions, live ACP instances and context, shared with the
+    /// router and commands.
     control: Arc<Mutex<ChatControl>>,
-    /// Live ACP instances keyed by `agent#index`.
-    acp: HashMap<String, AcpSession>,
+    /// Serializes main-agent turns, whose context is one ordered transcript.
+    main_turn: Mutex<()>,
+    /// Serializes turns per ACP instance (`claude#1`, ...): one ACP session
+    /// cannot run two prompts at once. Different instances still run together.
+    instance_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl ChatSession {
-    /// Start a chat worker in the user's persisted mode, with no history.
+    /// Start the runtime for one chat. No session is opened automatically.
     #[must_use]
     pub fn new(
         config: Arc<RuntimeConfig>,
@@ -158,23 +164,31 @@ impl ChatSession {
             config,
             chat_key,
             control,
-            acp: HashMap::new(),
+            main_turn: Mutex::new(()),
+            instance_locks: StdMutex::new(HashMap::new()),
         }
     }
 
-    /// Execute one routed message and return the replies to send, in order.
-    ///
-    /// `humanize` was captured when the message was admitted, so a `/human`
-    /// change never affects a message already in the queue.
+    fn instance_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        Arc::clone(
+            self.instance_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Execute one routed message and return its replies.
     pub async fn handle_route(
-        &mut self,
+        self: &Arc<Self>,
         route: Route,
         humanize: bool,
         images: Vec<Vec<u8>>,
     ) -> ReplyBatch {
         // Command mode never consults routing: every message is a shell
-        // command. The router queues Main for it (see `agent.rs`). A picture
-        // is prompt traffic, never a shell command.
+        // command. The router sends it as Main (see `agent.rs`). A picture is
+        // prompt traffic, never a shell command.
         if images.is_empty()
             && self.control.lock().await.mode() == Mode::Command
             && let Route::Main { body } | Route::Passthrough(body) = route
@@ -208,10 +222,12 @@ impl ChatSession {
 
     /// Assemble the harness for this turn and run the agent loop, answering
     /// the loop's UI requests and waiting for it to finish.
-    async fn run_turn(&mut self, input: &str, images: Vec<Vec<u8>>) -> String {
+    async fn run_turn(&self, input: &str, images: Vec<Vec<u8>>) -> String {
+        let _main_guard = self.main_turn.lock().await;
         let (mode, context, stop_signal, profiles) = {
             let mut control = self.control.lock().await;
             control.begin_turn();
+            control.touch_session(input);
             (
                 control.mode(),
                 control.context(),
@@ -244,7 +260,10 @@ impl ChatSession {
                 .with_background_session(session_id)
                 .with_external_agent_cards(cards),
             Err(error) => {
-                self.control.lock().await.end_turn();
+                let mut control = self.control.lock().await;
+                if let Err(error) = control.finish_turn(None).await {
+                    log::warn!("morpheus whatsapp: could not persist the chat state: {error}");
+                }
                 return format!("Could not start the agent for this chat: {error}");
             }
         };
@@ -280,125 +299,93 @@ impl ChatSession {
 
         // A turn that never reached the context manager keeps the previous
         // snapshot instead of erasing the conversation history.
-        if let Some(context) = turn.context.take() {
-            let mut control = self.control.lock().await;
-            if let Err(error) = control.set_context(Some(context)).await {
-                log::warn!("morpheus whatsapp: could not persist the chat context: {error}");
-            }
-            control.end_turn();
-        } else {
-            self.control.lock().await.end_turn();
+        let context = turn.context.take();
+        let mut control = self.control.lock().await;
+        if let Err(error) = control.finish_turn(context).await {
+            log::warn!("morpheus whatsapp: could not persist the chat state: {error}");
         }
         turn.reply(&harness)
     }
 
-    /// Run one ACP instance and format its labeled reply.
+    /// Run one ACP instance and format its labeled reply. Turns on the same
+    /// instance are serialized; different instances run concurrently.
     async fn agent_turn(
-        &mut self,
+        &self,
         agent: &str,
         index: usize,
         total: usize,
         input: &str,
         images: Vec<Vec<u8>>,
     ) -> String {
-        let (mode, stop_signal, yolo) = {
+        let key = selection::instance_key(agent, index);
+        let lock = self.instance_lock(&key);
+        let _instance_guard = lock.lock().await;
+
+        let start = {
             let mut control = self.control.lock().await;
             control.begin_turn();
+            control.begin_instance_turn(&key);
+            control.touch_session(input);
             let mode = control.mode();
-            (mode, control.stop_signal(), mode == Mode::Yolo)
+            let stop = control.stop_signal();
+            let yolo = mode == Mode::Yolo;
+            let cwd = control.pane_cwd_or(&key, &self.config.agent.cwd);
+            control
+                .open_acp(agent, &key, &cwd)
+                .map(|(handle, modes, options)| (mode, stop, yolo, handle, modes, options))
         };
-        let reply = match self
-            .acp_turn(agent, index, total, input, images, mode, stop_signal, yolo)
-            .await
-        {
-            Ok(text) => text,
+
+        let reply = match start {
             Err(error) => reply::format_agent_error(agent, index, total, &error),
+            Ok((mode, stop, yolo, handle, modes, options)) => {
+                let model = ModelPicks::new(&data_dir_override().join("agents"))
+                    .get(agent)
+                    .map(str::to_string);
+                let result = executor::run(
+                    handle,
+                    input.to_string(),
+                    images,
+                    modes,
+                    options,
+                    mode,
+                    model,
+                    yolo,
+                    stop,
+                )
+                .await;
+                log::debug!(
+                    "morpheus whatsapp: {} turn ended ({})",
+                    key,
+                    result.stop_reason
+                );
+                let note = reply::denial_note(&result.denied_tools);
+                {
+                    let mut control = self.control.lock().await;
+                    control.absorb_acp_turn(&key, &result);
+                }
+                if result.failed {
+                    reply::format_agent_error(agent, index, total, &result.output)
+                } else {
+                    let mut body = result.output;
+                    if let Some(note) = note {
+                        body.push_str(&note);
+                    }
+                    reply::format_agent_reply(agent, index, total, body)
+                }
+            }
         };
-        self.control.lock().await.end_turn();
+
+        let mut control = self.control.lock().await;
+        control.end_instance_turn(&key);
+        if let Err(error) = control.finish_turn(None).await {
+            log::warn!("morpheus whatsapp: could not persist the chat state: {error}");
+        }
         reply
-    }
-
-    /// Drive one instance, reusing or reopening its live session.
-    async fn acp_turn(
-        &mut self,
-        agent: &str,
-        index: usize,
-        total: usize,
-        input: &str,
-        images: Vec<Vec<u8>>,
-        mode: Mode,
-        stop_signal: Arc<AtomicBool>,
-        yolo: bool,
-    ) -> Result<String, String> {
-        let key = selection::instance_key(agent, index);
-        // `/cwd` moves THIS instance only; without an override the chat's
-        // workspace is the directory (the main agent never has an override).
-        let cwd = self
-            .control
-            .lock()
-            .await
-            .pane_cwd_or(&key, &self.config.agent.cwd);
-        self.ensure_session(agent, &key, &cwd).await?;
-
-        let model = ModelPicks::new(&data_dir_override().join("agents"))
-            .get(agent)
-            .map(str::to_string);
-        let (handle, modes, options) = {
-            let session = self.acp.get(&key).ok_or("the ACP session vanished")?;
-            (
-                session.handle(),
-                session.modes.clone(),
-                session.config_options.clone(),
-            )
-        };
-
-        let result = executor::run(
-            handle,
-            input.to_string(),
-            images,
-            modes,
-            options,
-            mode,
-            model,
-            yolo,
-            stop_signal,
-        )
-        .await;
-
-        log::debug!(
-            "morpheus whatsapp: {} turn ended ({})",
-            key,
-            result.stop_reason
-        );
-        if let Some(session) = self.acp.get_mut(&key) {
-            session.absorb(&result);
-        }
-        self.control
-            .lock()
-            .await
-            .record_observation(&key, result.observation.clone());
-        if result.failed {
-            if let Some(session) = self.acp.remove(&key) {
-                session.shutdown();
-            }
-            return Err(result.output);
-        }
-        if let Some(id) = result.session_id {
-            if let Err(error) = self.control.lock().await.record_session(&key, id).await {
-                log::warn!("morpheus whatsapp: could not persist the ACP session id: {error}");
-            }
-        }
-
-        let mut body = result.output;
-        if let Some(note) = reply::denial_note(&result.denied_tools) {
-            body.push_str(&note);
-        }
-        Ok(reply::format_agent_reply(agent, index, total, body))
     }
 
     /// One concurrent turn per selected instance; replies in completion order.
     async fn fanout(
-        &mut self,
+        self: &Arc<Self>,
         targets: Vec<selection::RosterEntry>,
         input: &str,
         images: Vec<Vec<u8>>,
@@ -408,146 +395,36 @@ impl ChatSession {
                 "No external agents are selected. Send `/agent <name>` first.".to_string(),
             ];
         }
-
-        let (mode, stop_signal, yolo) = {
-            let mut control = self.control.lock().await;
-            control.begin_turn();
-            let mode = control.mode();
-            (mode, control.stop_signal(), mode == Mode::Yolo)
-        };
-        // Open the sessions first (sequential, cheap) so the turns can then
-        // run concurrently without borrowing `self`.
-        let mut prepared = Vec::new();
-        for entry in targets {
-            let key = selection::instance_key(&entry.agent, entry.index);
-            let cwd = self
-                .control
-                .lock()
-                .await
-                .pane_cwd_or(&key, &self.config.agent.cwd);
-            if let Err(error) = self.ensure_session(&entry.agent, &key, &cwd).await {
-                prepared.push(Err((entry, error)));
-                continue;
-            }
-            let session = self.acp.get(&key).expect("the session was just ensured");
-            prepared.push(Ok((
-                entry,
-                key,
-                session.handle(),
-                session.modes.clone(),
-                session.config_options.clone(),
-            )));
-        }
-
         let input = input.to_string();
+        let images = Arc::new(images);
         let mut turns = JoinSet::new();
-        let mut immediate = Vec::new();
-        for item in prepared {
-            match item {
-                Err((entry, error)) => immediate.push(reply::format_agent_error(
-                    &entry.agent,
-                    entry.index,
-                    entry.total,
-                    &error,
-                )),
-                Ok((entry, key, handle, modes, options)) => {
-                    let model = ModelPicks::new(&data_dir_override().join("agents"))
-                        .get(&entry.agent)
-                        .map(str::to_string);
-                    let stop = Arc::clone(&stop_signal);
-                    let turn_input = input.clone();
-                    let turn_images = images.clone();
-                    turns.spawn(async move {
-                        let result = executor::run(
-                            handle,
-                            turn_input,
-                            turn_images,
-                            modes,
-                            options,
-                            mode,
-                            model,
-                            yolo,
-                            stop,
-                        )
-                        .await;
-                        (entry, key, result)
-                    });
-                }
-            }
+        for entry in targets {
+            let session = Arc::clone(self);
+            let turn_input = input.clone();
+            let turn_images = Arc::clone(&images);
+            turns.spawn(async move {
+                let reply = session
+                    .agent_turn(
+                        &entry.agent,
+                        entry.index,
+                        entry.total,
+                        &turn_input,
+                        (*turn_images).clone(),
+                    )
+                    .await;
+                (entry, reply)
+            });
         }
-
-        let mut replies = immediate;
+        let mut replies = Vec::new();
         while let Some(joined) = turns.join_next().await {
-            let Ok((entry, key, result)) = joined else {
-                log::error!("morpheus whatsapp: an @all turn panicked");
-                continue;
-            };
-            if let Some(session) = self.acp.get_mut(&key) {
-                session.absorb(&result);
-            }
-            self.control
-                .lock()
-                .await
-                .record_observation(&key, result.observation.clone());
-            if result.failed {
-                if let Some(session) = self.acp.remove(&key) {
-                    session.shutdown();
+            match joined {
+                Ok((_entry, reply)) => replies.push(reply),
+                Err(error) => {
+                    log::error!("morpheus whatsapp: an @all turn panicked: {error}");
                 }
-                replies.push(reply::format_agent_error(
-                    &entry.agent,
-                    entry.index,
-                    entry.total,
-                    &result.output,
-                ));
-                continue;
             }
-            if let Some(id) = result.session_id
-                && let Err(error) = self.control.lock().await.record_session(&key, id).await
-            {
-                log::warn!("morpheus whatsapp: could not persist the ACP session id: {error}");
-            }
-            let mut body = result.output;
-            if let Some(note) = reply::denial_note(&result.denied_tools) {
-                body.push_str(&note);
-            }
-            replies.push(reply::format_agent_reply(
-                &entry.agent,
-                entry.index,
-                entry.total,
-                body,
-            ));
         }
-        self.control.lock().await.end_turn();
         replies
-    }
-
-    /// Reuse a live session when it is usable; otherwise open (and resume)
-    /// a new one. The router's persisted id survives a restart.
-    async fn ensure_session(
-        &mut self,
-        agent: &str,
-        key: &str,
-        cwd: &PathBuf,
-    ) -> Result<(), String> {
-        let reusable = self
-            .acp
-            .get(key)
-            .is_some_and(|session| session.is_usable(cwd));
-        if reusable {
-            return Ok(());
-        }
-        if let Some(stale) = self.acp.remove(key) {
-            stale.shutdown();
-        }
-        let resume = self.control.lock().await.session_id(key);
-        let session = AcpSession::open(agent, resume, cwd)?;
-        let handle = session.handle();
-        self.control
-            .lock()
-            .await
-            .register_handle(key.to_string(), handle);
-        self.acp.insert(key.to_string(), session);
-        Ok(())
     }
 
     /// Command mode: the message IS a shell command. No LLM call, no

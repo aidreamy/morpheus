@@ -65,20 +65,18 @@ pub fn instance_label(agent: &str, index: usize, total: usize) -> String {
     }
 }
 
-/// Parse and validate a `/agent` roster expression.
+/// Parse one comma-separated `/agent` expression (the roster cap is applied
+/// by [`extend_roster`]).
 ///
-/// The grammar is a comma-separated list of canonical agent ids
-/// (`claude,codex`). Whitespace around entries and case are tolerated; a
-/// repeated name creates another instance. Validation is all-or-nothing: on
-/// any error the caller keeps the previous roster.
-///
-/// # Errors
-///
-/// Returns a user-facing message for an empty entry, too many entries, the
-/// main agent, or an agent that is not installed.
-pub fn parse_roster(raw: &str, installed: &[String]) -> Result<Vec<String>, String> {
+/// Whitespace around entries and case are tolerated; a repeated name creates
+/// another instance. Validation is all-or-nothing.
+fn parse_entries(raw: &str, installed: &[String]) -> Result<Vec<String>, String> {
     if raw.trim().is_empty() {
-        return Err("Name at least one agent: `/agent <name>[,<name>...]`.".to_string());
+        return Err(
+            "Name at least one agent: `/agent <name>[,<name>...]`.\n  try: `/agent claude` \
+             or `/agents claude,codex`\n  note: `/agent ls all` shows every registered agent."
+                .to_string(),
+        );
     }
 
     let mut roster: Vec<String> = Vec::new();
@@ -86,14 +84,16 @@ pub fn parse_roster(raw: &str, installed: &[String]) -> Result<Vec<String>, Stri
         let name = entry.trim().to_ascii_lowercase();
         if name.is_empty() {
             return Err(format!(
-                "Entry {} is empty. Use `/agent claude,codex` (no blank entries).",
+                "Entry {} is empty, so nothing was changed.\n  try: `/agent claude,codex` \
+                 (separate names with commas, no blank entries).",
                 index + 1
             ));
         }
         if name == "morpheus" {
             return Err(
                 "`morpheus` is the main agent: it is always available without a prefix, so it \
-                 cannot be selected."
+                 cannot be selected.\n  try: send the message without a prefix to reach it, \
+                 or pick an installed agent like `/agent claude`."
                     .to_string(),
             );
         }
@@ -101,23 +101,110 @@ pub fn parse_roster(raw: &str, installed: &[String]) -> Result<Vec<String>, Stri
             let available = if installed.is_empty() {
                 "No ACP agents are installed.".to_string()
             } else {
-                format!("Installed: {}.", installed.join(", "))
+                format!(
+                    "\n  help: installed agents: {}.\n  try: `/agent {}`",
+                    installed.join(", "),
+                    installed[0]
+                )
             };
             return Err(format!(
-                "`{name}` is not installed. {available} Send `/agent ls all` to see every \
-                 registered agent."
+                "`{name}` is not installed. {available}\n  note: `/agent ls all` shows \
+                 every registered agent."
             ));
         }
         roster.push(name);
     }
+    Ok(roster)
+}
 
-    if roster.len() > MAX_ROSTER {
+/// Add the agents named in `raw` to an existing roster.
+///
+/// `/agent <name>` is additive: selecting a new agent keeps the agents already
+/// selected (and their live sessions). Repeating a name still adds another
+/// instance, exactly like the comma-separated form. Validation is
+/// all-or-nothing, and the cap applies to the combined roster.
+///
+/// # Errors
+///
+/// Returns a user-facing message for an empty or invalid expression, or when
+/// the combined roster would exceed [`MAX_ROSTER`].
+pub fn extend_roster(
+    existing: &[String],
+    raw: &str,
+    installed: &[String],
+) -> Result<Vec<String>, String> {
+    let additions = parse_entries(raw, installed)?;
+    let mut combined = existing.to_vec();
+    for name in &additions {
+        let repeated = additions.iter().filter(|other| *other == name).count() > 1;
+        // `/agent claude` repeated is idempotent; an explicit repeat in the
+        // same expression (`claude,claude`) still creates instances.
+        if !repeated && existing.iter().any(|agent| agent == name) {
+            continue;
+        }
+        combined.push(name.clone());
+    }
+    if combined.len() > MAX_ROSTER {
         return Err(format!(
-            "`/agent` selects at most {MAX_ROSTER} instances; got {}.",
-            roster.len()
+            "`/agent` selects at most {MAX_ROSTER} instances; this would select {} ({} already \
+             selected), so nothing was changed.\n  help: remove one with `/agent remove \
+             <name>`, or clear them with `/agent off`.\n  note: repeating a name creates another \
+             instance (`claude,claude`).",
+            combined.len(),
+            existing.len()
         ));
     }
-    Ok(roster)
+    Ok(combined)
+}
+
+/// Remove every instance of the agents named in `raw` from `existing`.
+///
+/// The expression is a comma-separated list of agent names (`claude,codex`).
+/// Unknown or unselected names are rejected so a typo never silently changes
+/// nothing.
+///
+/// # Errors
+///
+/// Returns a user-facing message for an empty list, an empty entry, or a name
+/// that is not selected.
+pub fn remove_from_roster(existing: &[String], raw: &str) -> Result<Vec<String>, String> {
+    if raw.trim().is_empty() {
+        return Err(
+            "Name at least one agent to remove: `/agent remove <name>[,<name>...]`.\n  try: \
+             `/agent remove claude`\n  note: `/agent off` clears every selected agent."
+                .to_string(),
+        );
+    }
+    let mut names: Vec<String> = Vec::new();
+    for (index, entry) in raw.split(',').enumerate() {
+        let name = entry.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err(format!(
+                "Entry {} is empty, so nothing was removed.\n  try: `/agent remove claude,codex` \
+                 (separate names with commas, no blank entries).",
+                index + 1
+            ));
+        }
+        if !existing
+            .iter()
+            .any(|agent| agent.eq_ignore_ascii_case(&name))
+        {
+            return Err(format!(
+                "`{name}` is not selected, so there is nothing to remove. Selected: {}.\n  \
+                 help: `/agent ls` shows the roster; selecting an agent first is \
+                 `/agent <name>`.",
+                render_roster(existing)
+            ));
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(existing
+        .iter()
+        .filter(|agent| !names.iter().any(|name| name.eq_ignore_ascii_case(agent)))
+        .cloned()
+        .collect())
 }
 
 /// Clean a roster read from disk.
@@ -178,13 +265,30 @@ pub fn render_list(summaries: &[AgentSummary], installed: &[String]) -> String {
     }
     text.push_str(&format!("\nInstalled: {}.\n", installed.join(", ")));
     text.push_str(&format!(
-        "\nAdd or replace: `/agent <name>[,<name>...]` (up to {MAX_ROSTER} instances)."
+        "\nAdd agents: `/agent <name>[,<name>...]` (up to {MAX_ROSTER} instances). Adding keeps the \
+         agents already selected."
     ));
     if let Some(first) = installed.first() {
         text.push_str(&format!("\nExample: `/agent {first}`"));
     }
     text.push_str("\nRepeat a name to add an instance: `/agent claude,claude`");
+    text.push_str("\nRemove one: `/agent remove <name>`");
     text.push_str("\nTurn them off: `/agent off`");
+    if let Some(first) = summaries.first() {
+        let address = if first.total > 1 {
+            format!("{}#{}", first.agent, first.index)
+        } else {
+            first.agent.clone()
+        };
+        text.push_str(&format!(
+            "\n\nTalk to one: `@{address} your message`\nSend to all selected: `@all your \
+             message`\nNo prefix goes to the main agent (morpheus)."
+        ));
+    } else if let Some(first) = installed.first() {
+        text.push_str(&format!(
+            "\n\nAfter `/agent {first}`, talk to it with `@{first} your message`."
+        ));
+    }
     text
 }
 
@@ -235,6 +339,49 @@ pub fn render_all(
         };
         text.push_str(&format!("• {agent} - {mark}\n"));
     }
+    text.trim_end().to_string()
+}
+
+/// One saved session as `/sessions` renders it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionListEntry {
+    pub id: String,
+    pub title: String,
+    pub updated_at: u64,
+    pub agents: Vec<String>,
+    pub current: bool,
+}
+
+/// The `/sessions` body: each item ends with a complete copyable command.
+#[must_use]
+pub fn render_sessions(entries: &[SessionListEntry]) -> String {
+    if entries.is_empty() {
+        return "No saved sessions yet. Send a message to start one, or `/session new` to start \
+                fresh."
+            .to_string();
+    }
+    let mut text = String::from("*Sessions*\n\n");
+    for entry in entries {
+        let title = if entry.title.trim().is_empty() {
+            "New session"
+        } else {
+            entry.title.trim()
+        };
+        let marker = if entry.current { " (current)" } else { "" };
+        let agents = if entry.agents.is_empty() {
+            "none".to_string()
+        } else {
+            render_roster(&entry.agents)
+        };
+        let date = crate::session::store::format_session_timestamp(entry.updated_at);
+        text.push_str(&format!(
+            "• *{title}*{marker} — {date}\n  agents: {agents}\n  /session -c {}\n\n",
+            entry.id
+        ));
+    }
+    text.push_str(
+        "Copy a `/session -c <id>` line above to open a session. Start fresh: `/session new`.",
+    );
     text.trim_end().to_string()
 }
 
@@ -313,19 +460,26 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
     if token.eq_ignore_ascii_case("all") {
         if roster.is_empty() {
             return Route::Hint(
-                "No external agents are selected. Send `/agent <name>` first, or `/agent ls` to \
-                 see what is installed."
+                "No external agents are selected. Send `/agent <name>` first (e.g. `/agent \
+                 claude`), then `@<name> your message` or `@all your message`. `/agent ls` \
+                 shows what is installed."
                     .to_string(),
             );
         }
         if body.trim().is_empty() {
-            return Route::Hint("Send a message after `@all`.".to_string());
+            return Route::Hint(
+                "Send a message after `@all`. For example: `@all review the diff`.".to_string(),
+            );
         }
         return Route::Fanout { body };
     }
     if token.eq_ignore_ascii_case("morpheus") {
         if body.trim().is_empty() {
-            return Route::Hint("Send a message after `@morpheus`.".to_string());
+            return Route::Hint(
+                "Send a message after `@morpheus`. For example: `@morpheus summarize this \
+                 repo`."
+                    .to_string(),
+            );
         }
         return Route::Main { body };
     }
@@ -344,7 +498,8 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
     if matching.is_empty() {
         if installed.iter().any(|name| name == &agent) {
             return Route::Hint(format!(
-                "`{agent}` is not selected. Send `/agent {agent}` first."
+                "`{agent}` is not selected yet. Select it with `/agent {agent}` first, then \
+                 talk to it: `@{agent} your message`."
             ));
         }
         return Route::Passthrough(trimmed.to_string());
@@ -356,9 +511,10 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
             None => {
                 let total = matching.len();
                 return Route::Hint(match total {
-                    1 => format!("`{agent}` has one instance: use `@{agent}`."),
+                    1 => format!("`{agent}` has one instance: use `@{agent} your message`."),
                     _ => format!(
-                        "`{agent}` has instances 1–{total}: use `@{agent}#1` to `@{agent}#{total}`."
+                        "`{agent}` has instances 1–{total}: use `@{agent}#1 your message` to \
+                         `@{agent}#{total} your message`."
                     ),
                 });
             }
@@ -366,7 +522,8 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
         None => {
             if matching.len() > 1 {
                 return Route::Hint(format!(
-                    "`{agent}` has {} instances. Address one with `@{agent}#1` … `@{agent}#{}`.",
+                    "`{agent}` has {} instances. Address one with `@{agent}#1 your message` … \
+                     `@{agent}#{} your message`.",
                     matching.len(),
                     matching.len()
                 ));
@@ -376,7 +533,9 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
     };
 
     if body.trim().is_empty() {
-        return Route::Hint(format!("Send a message after `@{agent}`."));
+        return Route::Hint(format!(
+            "Send a message after `@{agent}`. For example: `@{agent} fix the failing test`."
+        ));
     }
     Route::Agent {
         agent: entry.agent,
@@ -423,6 +582,11 @@ mod tests {
 
     fn installed(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// Parse a fresh roster expression; `extend_roster` on an empty roster.
+    fn parse_roster(raw: &str, installed: &[String]) -> Result<Vec<String>, String> {
+        extend_roster(&[], raw, installed)
     }
 
     #[test]
@@ -500,6 +664,70 @@ mod tests {
                 .len(),
             4
         );
+    }
+
+    #[test]
+    fn adding_an_agent_keeps_the_roster_and_its_instances() {
+        let agents = installed(&["claude", "codex", "gemini"]);
+        let existing = vec!["claude".to_string(), "claude".to_string()];
+        assert_eq!(
+            extend_roster(&existing, "codex", &agents).expect("added"),
+            vec![
+                "claude".to_string(),
+                "claude".to_string(),
+                "codex".to_string()
+            ]
+        );
+        // Repeating an already-selected name alone is idempotent, while an
+        // explicit repeated expression still creates instances.
+        assert_eq!(
+            extend_roster(&existing, "claude", &agents).expect("idempotent"),
+            existing
+        );
+        assert_eq!(
+            extend_roster(&["codex".to_string()], "claude,claude", &agents)
+                .expect("instances")
+                .len(),
+            3
+        );
+        // The cap applies to the combined roster, not just the new expression.
+        let three = vec![
+            "claude".to_string(),
+            "claude".to_string(),
+            "codex".to_string(),
+        ];
+        assert_eq!(
+            extend_roster(&three, "gemini", &agents)
+                .expect("exactly four")
+                .len(),
+            4
+        );
+        let error = extend_roster(&three, "gemini,gemini", &agents).expect_err("over cap");
+        assert!(error.contains("at most 4"), "{error}");
+        assert!(error.contains("remove"), "{error}");
+        // A bad name changes nothing (all-or-nothing).
+        assert!(extend_roster(&existing, "codex,maria", &agents).is_err());
+    }
+
+    #[test]
+    fn removing_agents_drops_every_instance_of_that_name() {
+        let existing = vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "claude".to_string(),
+        ];
+        assert_eq!(
+            remove_from_roster(&existing, "claude").expect("removed"),
+            vec!["codex".to_string()]
+        );
+        assert_eq!(
+            remove_from_roster(&existing, "Claude, codex").expect("removed both"),
+            Vec::<String>::new()
+        );
+        let error = remove_from_roster(&existing, "maria").expect_err("not selected");
+        assert!(error.contains("not selected"), "{error}");
+        assert!(remove_from_roster(&existing, "").is_err());
+        assert!(remove_from_roster(&existing, "claude,,codex").is_err());
     }
 
     #[test]
@@ -802,6 +1030,34 @@ mod tests {
             route("@claude#0 go", &roster, &installed(&["claude"])),
             Route::Hint(_)
         ));
+    }
+
+    #[test]
+    fn session_list_items_carry_a_complete_copyable_command() {
+        assert!(render_sessions(&[]).contains("No saved sessions"));
+        let entries = vec![
+            SessionListEntry {
+                id: "200".into(),
+                title: "Fix the build".into(),
+                updated_at: 1_700_000_000_000,
+                agents: vec!["claude".into(), "codex".into()],
+                current: true,
+            },
+            SessionListEntry {
+                id: "100".into(),
+                title: String::new(),
+                updated_at: 1_700_000_000_000,
+                agents: Vec::new(),
+                current: false,
+            },
+        ];
+        let text = render_sessions(&entries);
+        assert!(text.contains("• *Fix the build* (current)"), "{text}");
+        assert!(text.contains("agents: *claude*, *codex*"), "{text}");
+        assert!(text.contains("  /session -c 200\n"), "{text}");
+        assert!(text.contains("• *New session* —"), "{text}");
+        assert!(text.contains("agents: none"), "{text}");
+        assert!(text.contains("  /session -c 100\n"), "{text}");
     }
 
     #[test]

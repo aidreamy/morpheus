@@ -61,7 +61,8 @@ command, so a path such as `/usr/bin` stays normal text.
 | --- | --- |
 | `/help` | List the commands available over WhatsApp. |
 | `/mode <mode>` | Switch between `build`, `ask`, `yolo`, `command` and `manager`. |
-| `/agent [ls \| ls all \| off \| reset <name> \| model <name> [<model>] \| <name>[,<name>…]]` | Select external ACP agents, reset one session, read or set a model. A chat selects at most 4 instances. |
+| `/session [ls \| new \| -c <id>]` | List saved sessions, open one explicitly, or start a fresh session. `/sessions` lists them. |
+| `/agent [ls \| ls all \| off \| remove <name> \| reset <name> \| model <name> [<model>] \| <name>[,<name>…]]` | Add external ACP agents to the open session (existing ones stay selected), remove one, reset one agent session, read or set a model. `/agents` is a synonym. A session selects at most 4 instances. |
 | `/confidence [<agent> [low\|medium\|high\|max\|reset]]` | List selected external agents with their ratings, or set one agent's confidence for its current model. |
 | `/human [on \| off]` | Turn simulated typing on or off for this chat (off by default; not used in the self-chat). |
 | `/stop` | Stop the turns running in this chat. |
@@ -71,6 +72,27 @@ Modes mean the same as in the TUI (see [Modes](harnesses.md#modes)). There is no
 approval dialog on WhatsApp, so in `build` and `ask` mode a tool that needs
 permission is denied. Use `/mode yolo` to let those tools run.
 
+## Sessions
+
+Each chat keeps saved sessions. A new session starts fresh; no agent session
+is resumed automatically when the process restarts or a message arrives.
+`/sessions` lists the chat's sessions with their title, date and linked agents,
+and shows a complete copyable command for each item:
+
+```
+• *Fix the build* — Dec 23 14:05
+  agents: *claude*, *codex*
+  /session -c 1766000000000
+```
+
+Send `/session -c <id>` (or copy the line from `/sessions`) to open one. The
+session's main context and linked agents are reused: agents already linked to
+that session keep their ACP conversations. If the session has no agents, or
+you need another, add them with `/agent <name>`; they are linked to the open
+session. `/session new` starts a fresh session; `/sessions` lists the saved
+ones. Switching sessions is refused while a turn is running - wait or send
+`/stop` first.
+
 ## Talking to agents
 
 A message without a prefix always goes to the main agent. Address an external
@@ -78,6 +100,18 @@ agent explicitly with `@name`, or `@name#2` for its second instance; `@all`
 reaches every selected instance. External replies are labeled with the agent's
 name, so an unlabeled reply is always the main agent's. An unknown `@name` is
 kept as ordinary text.
+
+`/agent <name>` is additive: selecting a new agent keeps the agents already
+selected in the open session and their ACP sessions. `/agent claude,codex` adds
+several at once and repeating a name creates another instance. `/agent remove
+<name>` drops one agent; `/agent off` clears them all. `/agents` works the same
+as `/agent`.
+
+After selecting an agent, talk to it with `@<name> your message` (for example
+`@claude fix the build`); `@all your message` reaches every selected instance.
+Different agents run in parallel. Turns to the same agent, or to the main
+agent, run one after another because they share state; only the outgoing reply
+batches are serialized per chat so two outputs never overlap in WhatsApp.
 
 `/agent ls` shows each selected instance with its model (`model <name>` or
 `default model`) and whether it already has an ACP session (`session saved`) or
@@ -104,9 +138,10 @@ Inbound image messages are downloaded and forwarded to the agent they address
 (the main agent, an `@name` agent, or every agent for `@all`). An image
 without text still reaches the agent.
 
-Mode, selected agents, their ACP sessions and working directories, the
-`/human` setting and the main agent's context are persisted per chat:
-reconnecting to WhatsApp resumes each conversation where it stopped.
+Each saved session keeps its own selected agents, their ACP sessions and working
+directories, and the main agent's context. The `/human` setting is per chat.
+Reconnecting to WhatsApp lists the saved sessions but does not open any of
+them automatically; use `/session -c <id>` to continue one.
 
 ## Humanized replies
 

@@ -5,7 +5,10 @@ use gpui::{
 use morpheus::github::{
     DiffSide, ProvenanceRole, ReportAssessment, ReviewReason,
     dashboard::{CLARIFICATION_LABELS, Metric, RowAction, SampleCoverage, history::Month},
-    issues::{CheckedReport, HistoryProblem, InboxEntry, Problem, SETTINGS_GUIDE, report_text},
+    issues::{
+        CheckedReport, HistoryProblem, InboxEntry, Problem, SETTINGS_GUIDE, export_issues,
+        export_report, report_text,
+    },
 };
 
 use super::{Issues, Navigate, OverlayKind, Page, ReportSelection, Review, Selection};
@@ -271,7 +274,23 @@ impl Issues {
                     bar.child(button(theme, "history", "History").on_click(cx.listener(
                         |this, _, window, cx| this.open_overlay(OverlayKind::History, window, cx),
                     )))
-                }),
+                })
+                .when(
+                    self.loaded
+                        .as_ref()
+                        .is_some_and(|data| data.snapshot.inbox.is_some()),
+                    |bar| {
+                        bar.child(activate(
+                            cx,
+                            button(theme, "export-issues", "Export reports"),
+                            |this, cx| {
+                                if let Some(data) = &this.loaded {
+                                    this.export_feedback(export_issues(data), cx);
+                                }
+                            },
+                        ))
+                    },
+                ),
         );
         let Some(_) = self.loaded else {
             return activity;
@@ -738,6 +757,15 @@ impl Issues {
         .child(heading("Original report"))
         .child(prose(report_text(
             report.body().unwrap_or("No report body."),
+        )))
+        .child(controls().child(activate(
+            cx,
+            button(theme, "export-github-report", "Export"),
+            move |this, cx| {
+                if let Some(report) = this.inbox_report(index) {
+                    this.export_feedback(export_report(report), cx);
+                }
+            },
         )))
     }
 

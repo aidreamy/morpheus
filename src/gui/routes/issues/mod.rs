@@ -17,7 +17,10 @@ use morpheus::{
 use tokio::{sync::oneshot, task::AbortHandle};
 
 use super::session::{Chat, GitHubDispatch, GitHubTurnTarget};
-use crate::component::prompt::Prompt;
+use crate::component::{
+    prompt::Prompt,
+    toast::{Toast, ToastVariant},
+};
 
 pub(crate) enum Navigate {
     Settings,
@@ -407,6 +410,22 @@ impl Issues {
             .as_ref()?
             .reports
             .get(index)
+    }
+
+    fn export_feedback(&self, result: std::io::Result<PathBuf>, cx: &mut Context<Self>) {
+        let (message, variant) = match result {
+            Ok(path) => (
+                format!("Exported {}", path.display()),
+                ToastVariant::Success,
+            ),
+            Err(error) => (
+                format!("Could not export Markdown. {error}"),
+                ToastVariant::Error,
+            ),
+        };
+        let _ = self.chat.update(cx, |chat, cx| {
+            chat.toast(Toast::new(message, variant).title("Issues"), cx);
+        });
     }
 
     fn edit_report(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

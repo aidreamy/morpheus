@@ -101,6 +101,23 @@ impl App {
             Action::Back if self.issues_view.close_overlay() => {}
             Action::Back => self.close_issues(),
             Action::Refresh => self.refresh_issues(RefreshTrigger::Requested),
+            Action::ExportIssues | Action::ExportReport => {
+                let result = if action == Action::ExportIssues {
+                    self.issues_view.export_issues()
+                } else {
+                    self.issues_view.export_report()
+                };
+                match result {
+                    Ok(path) => self.issues_notice(
+                        format!("Exported {}", path.display()),
+                        ToastVariant::Success,
+                    ),
+                    Err(error) => self.issues_notice(
+                        format!("Could not export Markdown. {error}"),
+                        ToastVariant::Error,
+                    ),
+                }
+            }
             Action::SendToAgent(index) => self.check_issue_for_handoff(index),
             Action::ApproveReport => self.finish_issues_handoff(true),
             Action::OpenIssueSettings => {

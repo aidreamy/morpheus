@@ -51,6 +51,8 @@ impl Drop for Job {
 pub enum Action {
     Back,
     Refresh,
+    ExportIssues,
+    ExportReport,
     PanelWindow(usize),
     RowPage(usize, usize),
     Detail(usize, usize),
@@ -713,7 +715,11 @@ impl IssuesView {
                 };
                 if matches!(
                     action,
-                    Action::SaveRule | Action::ApproveReport | Action::SendToAgent(_)
+                    Action::SaveRule
+                        | Action::ApproveReport
+                        | Action::SendToAgent(_)
+                        | Action::ExportIssues
+                        | Action::ExportReport
                 ) && pressed != Some(action)
                 {
                     return None;
@@ -938,6 +944,8 @@ impl IssuesView {
                 }
             }
             Action::Refresh
+            | Action::ExportIssues
+            | Action::ExportReport
             | Action::Back
             | Action::SendToAgent(_)
             | Action::ApproveReport
@@ -964,6 +972,23 @@ impl IssuesView {
 
     fn selected_report(&self) -> Option<&GitHubReport> {
         self.inbox_report(self.overlay.as_ref()?.report?)
+    }
+
+    pub fn export_issues(&self) -> std::io::Result<PathBuf> {
+        let data = self.loaded.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No issue snapshot is available.",
+            )
+        })?;
+        issues::export_issues(data)
+    }
+
+    pub fn export_report(&self) -> std::io::Result<PathBuf> {
+        let report = self.selected_report().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No report is selected.")
+        })?;
+        issues::export_report(report)
     }
 
     pub fn paste_draft(&mut self, text: &str) {

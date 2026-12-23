@@ -356,6 +356,14 @@ fn inbox_opens_reports_and_keeps_cancelled_edits_out_of_the_saved_draft() {
     assert!(dashboard.contains("Open reports"));
     assert!(dashboard.contains("PR reports. Checked"));
     assert!(dashboard.contains("demo-maintainer Issue"));
+    assert_eq!(
+        mouse_action(&mut view, Action::ExportIssues, MouseEventType::Down),
+        None
+    );
+    assert_eq!(
+        mouse_action(&mut view, Action::ExportIssues, MouseEventType::Up),
+        Some(Action::ExportIssues)
+    );
     click(&mut view, Action::ReportList);
     let report = view
         .loaded
@@ -401,6 +409,14 @@ fn inbox_opens_reports_and_keeps_cancelled_edits_out_of_the_saved_draft() {
     let detail = draw(&mut view, 120, 42);
     assert!(detail.contains("CodeRabbit prompt"));
     assert!(detail.contains("Original report"));
+    assert_eq!(
+        mouse_action(&mut view, Action::ExportReport, MouseEventType::Down),
+        None
+    );
+    assert_eq!(
+        mouse_action(&mut view, Action::ExportReport, MouseEventType::Up),
+        Some(Action::ExportReport)
+    );
     click(&mut view, Action::EditReport);
     assert_eq!(PromptView::wrapped_lines("界界界界", 4), ["界界", "界界"]);
     view.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));

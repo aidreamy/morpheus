@@ -320,10 +320,20 @@ struct Painter<'a> {
 impl Painter<'_> {
     fn inbox(&mut self, area: Rect, inbox: &Inbox, rows: u16) {
         let area = area.inner(Margin::new(2, 0));
-        let heading = self.buttons_right(line(area, 0), &[("All reports", Action::ReportList)]);
+        let label = "Open reports";
+        let buttons = [
+            ("Export reports", Action::ExportIssues),
+            ("All reports", Action::ReportList),
+        ];
+        let buttons = if usize::from(area.width) > label.width() + button_width(&buttons, 2) {
+            &buttons[..]
+        } else {
+            &buttons[1..]
+        };
+        let heading = self.buttons_right(line(area, 0), buttons);
         self.text(
             heading,
-            "Open reports",
+            label,
             ink(self.palette.text).add_modifier(Modifier::BOLD),
         );
         self.text(line(area, 1), &inbox.status(), self.caption());
@@ -1108,6 +1118,7 @@ impl Painter<'_> {
             (DetailPage::History, _) => self.history_lines(&mut rows, data, width),
             (DetailPage::ReportList, _) => {
                 if let Some(inbox) = &data.snapshot.inbox {
+                    buttons.push(("Export reports", Action::ExportIssues));
                     add_lines(&mut rows, &inbox.status(), width, muted);
                     if let Some(problem) = inbox.problem() {
                         add_lines(&mut rows, problem.next_step, width, muted);
@@ -1146,6 +1157,7 @@ impl Painter<'_> {
                             muted,
                         );
                     }
+                    buttons.push(("Export", Action::ExportReport));
                 }
             }
             (DetailPage::EditReport, _) => buttons.push(("Save draft", Action::SaveDraft)),

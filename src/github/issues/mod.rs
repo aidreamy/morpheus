@@ -1,6 +1,7 @@
 //! Shared collection and report handoff for the desktop and terminal Issues views.
 
 mod background_agent;
+mod export;
 pub mod routing;
 mod workspace;
 
@@ -18,6 +19,7 @@ use super::{
 };
 
 pub use background_agent::start_background_agent;
+pub use export::{export_issues, export_report};
 pub use routing::Routing;
 pub use workspace::{RulePreview, load, verified_rule_root};
 

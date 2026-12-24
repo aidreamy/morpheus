@@ -361,7 +361,7 @@ pub struct SessionListEntry {
 #[must_use]
 pub fn render_sessions(entries: &[SessionListEntry]) -> String {
     if entries.is_empty() {
-        return "No saved sessions yet. Send a message to start one, or `/session new` to start \
+        return "No saved sessions yet. Send a message to start one, or /session new to start \
                 fresh."
             .to_string();
     }
@@ -385,13 +385,11 @@ pub fn render_sessions(entries: &[SessionListEntry]) -> String {
         };
         let date = crate::session::store::format_session_timestamp(entry.updated_at);
         text.push_str(&format!(
-            "• *{title}*{current}{busy} — {date}\n  address: `{address}`\n  agents: {agents}\n  /session -c {}\n\n",
+            "• *{title}*{current}{busy} — {date}\n  address: {address}\n  agents: {agents}\n  /session -c {}\n\n",
             entry.id
         ));
     }
-    text.push_str(
-        "Copy a `/session -c <id>` line above to open a session. Start fresh: `/session new`.",
-    );
+    text.push_str("Copy a /session -c line above to open a session. Start fresh: /session new.");
     text.trim_end().to_string()
 }
 
@@ -443,13 +441,18 @@ pub enum Route {
 /// Resolve one message's destination.
 ///
 /// Only a token at the very start (after leading whitespace) is an address.
+/// A leading `/@` escapes the address and sends the `@` as ordinary text.
 /// The token is removed with at most one following whitespace character; the
-/// rest is passed through verbatim. Unknown `@` tokens and invalid address
-/// syntax stay ordinary text for the main agent, which keeps prose and group
-/// mentions from being hijacked.
+/// rest is passed through verbatim. Unresolved `@` tokens are returned intact
+/// for the chat router to handle.
 #[must_use]
 pub fn route(text: &str, roster: &[String], installed: &[String], has_attachment: bool) -> Route {
     let trimmed = text.trim_start();
+    if trimmed.starts_with("/@") {
+        return Route::Main {
+            body: trimmed[1..].to_string(),
+        };
+    }
     let Some(rest) = trimmed.strip_prefix('@') else {
         return Route::Main {
             body: trimmed.to_string(),
@@ -560,7 +563,7 @@ pub fn route(text: &str, roster: &[String], installed: &[String], has_attachment
 
 /// `claude#2` → `("claude", Some(2))`. Returns `None` for everything that is
 /// not a well-formed address token (paths, punctuation, a stray `#`).
-fn parse_agent_token(token: &str) -> Option<(String, Option<usize>)> {
+pub(super) fn parse_agent_token(token: &str) -> Option<(String, Option<usize>)> {
     let (name, index) = match token.split_once('#') {
         Some((name, index)) => {
             if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
@@ -990,6 +993,18 @@ mod tests {
     }
 
     #[test]
+    fn escaped_addresses_are_plain_text_for_main() {
+        for address in ["@zaluski", "@claude", "@all", "@200:claude"] {
+            assert_eq!(
+                route(&format!("/{address} hello"), &["claude".into()], &[]),
+                Route::Main {
+                    body: format!("{address} hello"),
+                }
+            );
+        }
+    }
+
+    #[test]
     fn unknown_and_invalid_addresses_are_preserved_for_main() {
         for text in [
             "@maria hello",
@@ -1121,6 +1136,7 @@ mod tests {
         assert!(text.contains("• *Fix the build* (current)"), "{text}");
         assert!(text.contains("agents: *claude*, *codex*"), "{text}");
         assert!(text.contains("  /session -c 200\n"), "{text}");
+        assert!(text.contains("  address: @200\n"), "{text}");
         assert!(text.contains("• *New session* —"), "{text}");
         assert!(text.contains("agents: none"), "{text}");
         assert!(text.contains("  /session -c 100\n"), "{text}");

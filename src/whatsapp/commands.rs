@@ -355,9 +355,9 @@ impl IncomingCommand {
                 SessionCommand::Map { id: (*id).into(), name: (*name).into() }
             }
             _ => SessionCommand::Usage(
-                "Use `/sessions` to list sessions, `/session -c <id>` to open one, \
-                 `/session -c <id> --map <name>` to name and open it, \
-                 `/session --map <id> <name>` to name it in place, or `/session new` to start fresh."
+                "Use /sessions to list sessions, /session -c <id> to open one, \
+                 /session -c <id> --map <name> to name and open it, \
+                 /session --map <id> <name> to name it in place, or /session new to start fresh."
                     .to_string(),
             ),
         }
@@ -488,7 +488,7 @@ pub fn help_text() -> String {
     for command in COMMANDS {
         text.push_str(&format!("• {} - {}\n", command.usage, command.summary));
     }
-    text.push_str("\nSkills:\n• `/skill` or `/skills` lists the available skills.\n• `/skill:<name>` starts the agent with that skill's prompt.\n\nSessions:\n• Each chat keeps saved sessions; a new session starts fresh and agents are never resumed automatically.\n• `/sessions` lists saved sessions with a copyable `/session -c <id>` line.\n• `/session -c <id>` opens a saved session when the current one is idle.\n• `/session -c <id> --map <name>` (or `-m`) opens it while work in the previous session continues.\n• `/session --map <id> <name>` assigns a name without switching.\n• `@<id-or-name> message` reaches that session's main agent. Use `@<id-or-name>:<agent> message` for a linked agent.\n• `/session new` starts a fresh session; link agents with `/agent <name>`.\n\nAgent commands:\n• `/agent` and `/agents` are synonyms.\n• `/agent <name>` adds an agent and keeps the ones already selected.\n• `/agent <name1>,<name2>` adds several at once.\n• `/agent claude,claude` keeps at least two Claude instances.\n• `/agent remove <name>` removes every instance of that agent; `/agent off` clears all.\n\nWorking directories:\n");
+    text.push_str("\nSkills:\n• `/skill` or `/skills` lists the available skills.\n• `/skill:<name>` starts the agent with that skill's prompt.\n\nSessions:\n• Each chat keeps saved sessions; a new session starts fresh and agents are never resumed automatically.\n• /sessions lists saved sessions with a copyable /session -c <id> line.\n• /session -c <id> opens a saved session when the current one is idle.\n• /session -c <id> --map <name> (or -m) opens it while work in the previous session continues.\n• /session --map <id> <name> assigns a name without switching.\n• @<id-or-name> message reaches that session's main agent. Use @<id-or-name>:<agent> message for a linked agent.\n• /session new starts a fresh session; link agents with /agent <name>.\n\nAgent commands:\n• `/agent` and `/agents` are synonyms.\n• `/agent <name>` adds an agent and keeps the ones already selected.\n• `/agent <name1>,<name2>` adds several at once.\n• `/agent claude,claude` keeps at least two Claude instances.\n• `/agent remove <name>` removes every instance of that agent; `/agent off` clears all.\n\nWorking directories:\n");
     if let Some(cwd) = lookup("cwd") {
         text.push_str(&format!("• {} - {}\n", cwd.usage, cwd.summary));
     }

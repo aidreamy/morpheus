@@ -83,8 +83,8 @@ impl SessionLabel {
     pub(super) fn reply(&self, body: String) -> String {
         let name = self.name.lock().unwrap_or_else(|error| error.into_inner());
         match name.as_deref() {
-            Some(name) => format!("*Session {name}* (`{}`)\n\n{body}", self.id),
-            None => format!("*Session* `{}`\n\n{body}", self.id),
+            Some(name) => format!("*Session {name}* ({})\n\n{body}", self.id),
+            None => format!("*Session* {}\n\n{body}", self.id),
         }
     }
 }
@@ -284,7 +284,7 @@ impl ChatControl {
     }
 
     pub(super) fn no_session(reference: &str) -> String {
-        format!("No saved session `{reference}` in this chat. Send `/sessions` to list them.")
+        format!("No saved session {reference} in this chat. Send /sessions to list them.")
     }
 
     pub(super) fn touch_session(&mut self, id: &str, input: &str) {
@@ -452,9 +452,7 @@ impl ChatControl {
         cwd: &Path,
     ) -> Result<(SessionHandle, Vec<AgentSessionMode>, Vec<AgentConfigOption>), String> {
         if !self.roster_for(Some(id)).iter().any(|name| name == agent) {
-            return Err(format!(
-                "`{agent}` is no longer selected in session `{id}`."
-            ));
+            return Err(format!("`{agent}` is no longer selected in session {id}."));
         }
         let resume = self.binding(id, key);
         let live = self.live_session(id);
@@ -543,7 +541,7 @@ impl ChatControl {
         let old = std::mem::take(&mut live.stop);
         old.store(true, Ordering::SeqCst);
         if target.is_some() {
-            format!("Stop requested for session `{id}`.")
+            format!("Stop requested for session {id}.")
         } else {
             "Stop requested.".to_string()
         }
@@ -1099,14 +1097,14 @@ impl ChatControl {
             SessionCommand::New => {
                 if let Some(current) = self.active_id().filter(|id| self.has_pending_turns(id)) {
                     return format!(
-                        "⚠️ Session `{current}` still has work running or waiting. Send `/stop` and \
-                         retry `/session new` when it has stopped."
+                        "⚠️ Session {current} still has work running or waiting. Send /stop and \
+                         retry /session new when it has stopped."
                     );
                 }
                 self.shutdown_active();
                 self.active = None;
                 "New session ready. Send a message to start it, or link external agents first \
-                 with `/agent <name>`.\nSaved sessions: `/sessions`."
+                 with /agent <name>.\nSaved sessions: /sessions"
                     .to_string()
             }
             SessionCommand::Continue { id, name } => {
@@ -1118,9 +1116,10 @@ impl ChatControl {
                     && let Some(current) = self.active_id().filter(|id| self.has_pending_turns(id))
                 {
                     return format!(
-                        "⚠️ Session `{current}` still has work running or waiting. Send `/stop` and retry \
-                         when it has stopped, or use `/session -c {id} --map <name>` (or `-m`) \
-                         to open the other session while this work continues."
+                        "⚠️ Session {current} still has work running or waiting. Send /stop and retry \
+                         when it has stopped. To open the other session while this work continues, \
+                         use --map (or -m).\n\
+                         /session -c {id} --map <name>"
                     );
                 }
                 if let Some(name) = name.as_deref()
@@ -1129,7 +1128,7 @@ impl ChatControl {
                     return message;
                 }
                 if self.active_id() == Some(id.as_str()) && name.is_none() {
-                    return format!("Session *{title}* (`{id}`) is already open.");
+                    return format!("Session *{title}* ({id}) is already open.");
                 }
                 if name.is_none() {
                     self.shutdown_active();
@@ -1137,7 +1136,7 @@ impl ChatControl {
                 self.active = Some(id.clone());
                 self.live_session(&id);
                 let agents = if self.roster().is_empty() {
-                    "No external agents are linked to this session. Add one with `/agent <name>`."
+                    "No external agents are linked to this session. Add one with /agent <name>."
                         .into()
                 } else {
                     format!(
@@ -1149,14 +1148,14 @@ impl ChatControl {
                 let address = self
                     .session(&id)
                     .and_then(|session| session.name.as_deref())
-                    .map(|name| format!(" Direct address: `@{name}`."))
+                    .map(|name| format!("\nDirect address: @{name}"))
                     .unwrap_or_default();
                 format!(
-                    "Session *{title}* (`{id}`) is open.{address}\n{agents}\nSend a message to continue."
+                    "Session *{title}* ({id}) is open.{address}\n{agents}\nSend a message to continue."
                 )
             }
             SessionCommand::Map { id, name } => match self.map_session(&id, &name).await {
-                Ok(()) => format!("Session `{id}` is mapped to `@{name}`."),
+                Ok(()) => format!("Session {id} is mapped.\nDirect address: @{name}"),
                 Err(message) => message,
             },
             SessionCommand::Usage(message) => message,
@@ -1191,7 +1190,7 @@ impl ChatControl {
         });
         if reserved || taken {
             return Err(format!(
-                "`@{name}` is already used by an agent or a session in this chat."
+                "@{name} is already used by an agent or a session in this chat."
             ));
         }
 

@@ -153,6 +153,7 @@ impl WhatsAppAgent {
             } else if is_text
                 && state.mode() == crate::harness::Mode::Command
                 && !text.starts_with('@')
+                && !text.starts_with("/@")
             {
                 Route::Shell(text.to_string())
             } else if is_text
@@ -167,6 +168,15 @@ impl WhatsAppAgent {
                     state.installed(),
                     has_attachment,
                 );
+                if let Route::Passthrough(_) = route
+                    && let Some(address) = text.split_whitespace().next()
+                    && let Some(name) = address.strip_prefix('@')
+                    && (valid_session_name(name) || selection::parse_agent_token(name).is_some())
+                {
+                    return MessageWork::Reply(format!(
+                        "Unknown agent or session: {address}. To send this mention as plain text, start your message with:\n/{address}"
+                    ));
+                }
                 state.map_external_route(id, route)
             };
             if let Route::Hint(message) = route {
@@ -298,24 +308,24 @@ fn addressed_session<'a>(
     text: &str,
     has_attachment: bool,
 ) -> Result<Option<(&'a str, Route)>, String> {
-    let Some(text) = text.strip_prefix('@') else {
+    let (token, body) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let Some(address) = strip_inline_code(token).strip_prefix('@') else {
         return Ok(None);
     };
-    let (address, body) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let (reference, agent) = match address.split_once(':') {
         Some((reference, agent)) => (reference, Some(agent)),
         None => (address, None),
     };
+    let reference = strip_inline_code(reference);
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|ch| ch.is_ascii_digit());
+    let looks_like_id = match reference.split_once('-') {
+        Some((base, suffix)) => numeric(base) && numeric(suffix),
+        None => numeric(reference),
+    };
     let Some(id) = control.resolve_session(reference) else {
-        // Unrecognized ordinary @mentions still belong to the original
-        // agent router. A well-formed two-part address explicitly asks for a session.
-        if agent.is_some()
-            && (valid_session_name(reference)
-                || (!reference.is_empty()
-                    && reference
-                        .bytes()
-                        .all(|ch| ch.is_ascii_digit() || ch == b'-')))
-        {
+        // Explicit IDs must never fall back to the active session. Ordinary
+        // unknown @names still go through the agent router.
+        if looks_like_id || (agent.is_some() && valid_session_name(reference)) {
             return Err(ChatControl::no_session(reference));
         }
         return Ok(None);
@@ -331,7 +341,7 @@ fn addressed_session<'a>(
         );
         match route {
             Route::Passthrough(_) => Route::Hint(format!(
-                "`{agent}` is not a linked agent in session `{id}`. Open it and use `/agent ls` to check its agents."
+                "`{agent}` is not a linked agent in session {id}. Open it and use /agent ls to check its agents."
             )),
             other => control.map_external_route(Some(id), other),
         }
@@ -341,6 +351,12 @@ fn addressed_session<'a>(
         }
     };
     Ok(Some((id, route)))
+}
+
+fn strip_inline_code(text: &str) -> &str {
+    text.strip_prefix('`')
+        .and_then(|text| text.strip_suffix('`'))
+        .unwrap_or(text)
 }
 
 fn chat_lock(
@@ -441,6 +457,23 @@ mod tests {
             agent.sessions.lock().expect("sessions").is_empty(),
             "commands must never create a turn runtime"
         );
+    }
+
+    #[tokio::test]
+    async fn unknown_addresses_are_rejected_before_a_turn_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
+        let agent = WhatsAppAgent::with_store(config, ChatStore::at(dir.path()));
+
+        for text in ["@zaluski", "@zaluski review this"] {
+            let reply =
+                immediate(&agent, &message(DIRECT, MessageContent::Text(text.into()))).await;
+            assert_eq!(
+                reply,
+                "Unknown agent or session: @zaluski. To send this mention as plain text, start your message with:\n/@zaluski"
+            );
+        }
+        assert!(agent.sessions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -599,7 +632,12 @@ mod tests {
         {
             let control = agent.control_for(&key).await;
             let control = control.lock().await;
-            for text in ["@200 check this", "@checkout check this"] {
+            for text in [
+                "@200 check this",
+                "@checkout check this",
+                "@`200` check this",
+                "`@200` check this",
+            ] {
                 let (id, route) = addressed_session(&control, text, false).unwrap().unwrap();
                 assert_eq!(id, "200");
                 assert_eq!(
@@ -639,6 +677,20 @@ mod tests {
             );
         }
 
+        for text in [
+            "@17980404442500 check this",
+            "@179804044425000 check this",
+            "@17980404442500-1 check this",
+            "@`17980404442500` check this",
+            "`@17980404442500` check this",
+        ] {
+            let reply =
+                immediate(&agent, &message(DIRECT, MessageContent::Text(text.into()))).await;
+            assert!(reply.starts_with("No saved session"), "{text}: {reply}");
+            assert!(reply.contains("/sessions"), "{reply}");
+        }
+        assert!(agent.sessions.lock().unwrap().is_empty());
+
         let mut image = message(
             DIRECT,
             MessageContent::Image {
@@ -658,7 +710,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         work.execute(tx).await;
         let answer = rx.try_recv().unwrap();
-        assert!(answer.starts_with("*Session Checkout* (`200`)"), "{answer}");
+        assert!(answer.starts_with("*Session Checkout* (200)"), "{answer}");
         assert!(answer.contains("Turn cancelled."), "{answer}");
         assert!(answer.contains("OpenCode"), "{answer}");
         assert_eq!(

@@ -448,7 +448,7 @@ pub enum Route {
 /// syntax stay ordinary text for the main agent, which keeps prose and group
 /// mentions from being hijacked.
 #[must_use]
-pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
+pub fn route(text: &str, roster: &[String], installed: &[String], has_attachment: bool) -> Route {
     let trimmed = text.trim_start();
     let Some(rest) = trimmed.strip_prefix('@') else {
         return Route::Main {
@@ -476,7 +476,7 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
                     .to_string(),
             );
         }
-        if body.trim().is_empty() {
+        if body.trim().is_empty() && !has_attachment {
             return Route::Hint(
                 "Send a message after `@all`. For example: `@all review the diff`.".to_string(),
             );
@@ -487,7 +487,7 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
         };
     }
     if token.eq_ignore_ascii_case("morpheus") {
-        if body.trim().is_empty() {
+        if body.trim().is_empty() && !has_attachment {
             return Route::Hint(
                 "Send a message after `@morpheus`. For example: `@morpheus summarize this \
                  repo`."
@@ -545,7 +545,7 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
         }
     };
 
-    if body.trim().is_empty() {
+    if body.trim().is_empty() && !has_attachment {
         return Route::Hint(format!(
             "Send a message after `@{agent}`. For example: `@{agent} fix the failing test`."
         ));
@@ -592,6 +592,10 @@ fn strip_one_separator(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
+        super::route(text, roster, installed, false)
+    }
 
     fn installed(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_string()).collect()
@@ -1056,6 +1060,38 @@ mod tests {
             route("@claude#0 go", &roster, &installed(&["claude"])),
             Route::Hint(_)
         ));
+    }
+
+    #[test]
+    fn image_captions_can_contain_only_an_address() {
+        let roster = vec!["claude".into()];
+        for (caption, expected) in [
+            (
+                "@morpheus",
+                Route::Main {
+                    body: String::new(),
+                },
+            ),
+            (
+                "@all",
+                Route::AgentFanout {
+                    targets: entries(&roster),
+                    body: String::new(),
+                },
+            ),
+            (
+                "@claude",
+                Route::Agent {
+                    agent: "claude".into(),
+                    index: 1,
+                    total: 1,
+                    body: String::new(),
+                },
+            ),
+        ] {
+            assert_eq!(super::route(caption, &roster, &roster, true), expected);
+            assert!(matches!(route(caption, &roster, &roster), Route::Hint(_)));
+        }
     }
 
     #[test]

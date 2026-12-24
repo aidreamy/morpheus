@@ -796,7 +796,7 @@ mod tests {
         let lock = session.instance_lock("testslow#1").lock_owned().await;
         let route = {
             let control = session.control.lock().await;
-            selection::route("@all hello", control.roster(), control.installed())
+            selection::route("@all hello", control.roster(), control.installed(), false)
         };
         let work = prepare(&session, route).await.unwrap();
         let (tx, mut rx) = mpsc::channel(selection::MAX_ROSTER);

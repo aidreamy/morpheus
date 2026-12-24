@@ -111,7 +111,8 @@ impl WhatsAppAgent {
             }
         };
         let text = text.trim();
-        if text.is_empty() && images.is_empty() {
+        let has_attachment = !images.is_empty();
+        if text.is_empty() && !has_attachment {
             return MessageWork::Reply("Send a message or `/help` to see the commands.".into());
         }
 
@@ -136,7 +137,7 @@ impl WhatsAppAgent {
         }
 
         let explicit = if skill_prompt.is_none() {
-            match addressed_session(&state, text) {
+            match addressed_session(&state, text, has_attachment) {
                 Ok(address) => address,
                 Err(message) => return MessageWork::Reply(message),
             }
@@ -160,7 +161,12 @@ impl WhatsAppAgent {
             {
                 route
             } else {
-                let route = selection::route(text, state.roster_for(id), state.installed());
+                let route = selection::route(
+                    text,
+                    state.roster_for(id),
+                    state.installed(),
+                    has_attachment,
+                );
                 state.map_external_route(id, route)
             };
             if let Route::Hint(message) = route {
@@ -194,24 +200,16 @@ impl WhatsAppAgent {
         &self,
         link: &WhatsApp,
         original: &IncomingMessage,
-        mut replies: mpsc::Receiver<String>,
+        replies: mpsc::Receiver<String>,
         show_typing: bool,
     ) {
         let chat = &original.chat;
-        if show_typing {
-            let first = tokio::select! {
-                biased;
-                reply = replies.recv() => reply,
-                () = delivery::show_typing(link, chat) => unreachable!("typing refresh only ends when dropped"),
-            };
-            let Some(first) = first else {
-                return;
-            };
-            self.deliver(link, chat, Some(original), first).await;
-        }
-        while let Some(reply) = replies.recv().await {
-            self.deliver(link, chat, Some(original), reply).await;
-        }
+        relay_replies(
+            replies,
+            |reply| self.deliver(link, chat, Some(original), reply),
+            show_typing.then(|| delivery::show_typing(link, chat)),
+        )
+        .await;
     }
 
     /// The control state for `chat_key`, loading it on first use.
@@ -273,10 +271,32 @@ impl WhatsAppAgent {
     }
 }
 
+async fn relay_replies<F: Future<Output = ()>>(
+    mut replies: mpsc::Receiver<String>,
+    mut deliver: impl FnMut(String) -> F,
+    typing: Option<impl Future<Output = ()>>,
+) {
+    let send = async {
+        while let Some(reply) = replies.recv().await {
+            deliver(reply).await;
+        }
+    };
+    if let Some(typing) = typing {
+        tokio::select! {
+            biased;
+            () = send => {},
+            () = typing => unreachable!("typing refresh only ends when dropped"),
+        }
+    } else {
+        send.await;
+    }
+}
+
 /// Explicit session addresses use their own roster and never change the active session.
 fn addressed_session<'a>(
     control: &'a ChatControl,
     text: &str,
+    has_attachment: bool,
 ) -> Result<Option<(&'a str, Route)>, String> {
     let Some(text) = text.strip_prefix('@') else {
         return Ok(None);
@@ -300,13 +320,14 @@ fn addressed_session<'a>(
         }
         return Ok(None);
     };
-    let route = if body.trim().is_empty() {
+    let route = if body.trim().is_empty() && !has_attachment {
         Route::Hint(format!("Send a message after `@{address}`."))
     } else if let Some(agent) = agent {
         let route = selection::route(
             &format!("@{agent} {body}"),
             control.roster_for(Some(id)),
             control.installed(),
+            has_attachment,
         );
         match route {
             Route::Passthrough(_) => Route::Hint(format!(
@@ -496,6 +517,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typing_continues_after_a_partial_fanout_reply() {
+        let (replies, incoming) = mpsc::channel(2);
+        let (delivered, mut output) = mpsc::unbounded_channel();
+        let (tick, mut ticks) = mpsc::channel::<()>(1);
+        let (refresh, mut refreshed) = mpsc::channel(1);
+        replies.send("An agent is busy.".to_string()).await.unwrap();
+        let typing = async move {
+            while ticks.recv().await.is_some() {
+                refresh.send(()).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        let relay = tokio::spawn(relay_replies(
+            incoming,
+            move |reply| {
+                delivered.send(reply).unwrap();
+                std::future::ready(())
+            },
+            Some(typing),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert_eq!(output.recv().await.as_deref(), Some("An agent is busy."));
+            tick.send(()).await.unwrap();
+            assert_eq!(refreshed.recv().await, Some(()));
+
+            replies
+                .send("A result is ready.".to_string())
+                .await
+                .unwrap();
+            assert_eq!(output.recv().await.as_deref(), Some("A result is ready."));
+            tick.send(()).await.unwrap();
+            assert_eq!(refreshed.recv().await, Some(()));
+
+            drop(replies);
+            relay.await.unwrap();
+            assert_eq!(refreshed.recv().await, None);
+        })
+        .await
+        .expect("delivery and typing should both progress until the last sender closes");
+    }
+
+    #[tokio::test]
     async fn direct_addresses_reach_an_inactive_session_by_id_and_name() {
         use crate::whatsapp::state::{StoredChat, StoredSession};
 
@@ -536,7 +600,7 @@ mod tests {
             let control = agent.control_for(&key).await;
             let control = control.lock().await;
             for text in ["@200 check this", "@checkout check this"] {
-                let (id, route) = addressed_session(&control, text).unwrap().unwrap();
+                let (id, route) = addressed_session(&control, text, false).unwrap().unwrap();
                 assert_eq!(id, "200");
                 assert_eq!(
                     route,
@@ -545,7 +609,7 @@ mod tests {
                     }
                 );
             }
-            let (id, route) = addressed_session(&control, "@200:OpenCode check this")
+            let (id, route) = addressed_session(&control, "@200:OpenCode check this", false)
                 .unwrap()
                 .unwrap();
             assert_eq!(id, "200");
@@ -553,19 +617,37 @@ mod tests {
                 matches!(route, Route::Agent { agent, body, .. } if agent == "opencode" && body == "check this")
             );
             assert!(
-                addressed_session(&control, "@unknown mention")
+                addressed_session(&control, "@unknown mention", false)
                     .unwrap()
                     .is_none()
             );
-            assert!(addressed_session(&control, "@missing:opencode check this").is_err());
+            assert!(addressed_session(&control, "@missing:opencode check this", false).is_err());
+            for caption in ["@checkout", "@checkout:opencode"] {
+                let (_, route) = addressed_session(&control, caption, false)
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(route, Route::Hint(_)), "{caption}: {route:?}");
+            }
+            let (_, route) = addressed_session(&control, "@checkout", true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                route,
+                Route::Main {
+                    body: String::new()
+                }
+            );
         }
 
-        let work = agent
-            .prepare(&message(
-                DIRECT,
-                MessageContent::Text("@Checkout:OpenCode check this".into()),
-            ))
-            .await;
+        let mut image = message(
+            DIRECT,
+            MessageContent::Image {
+                caption: Some("@Checkout:OpenCode".into()),
+                mime_type: Some("image/png".into()),
+            },
+        );
+        image.media = Some(vec![1]);
+        let work = agent.prepare(&image).await;
         assert!(matches!(work, MessageWork::Turn(..)));
         let stop = immediate(
             &agent,
@@ -578,6 +660,7 @@ mod tests {
         let answer = rx.try_recv().unwrap();
         assert!(answer.starts_with("*Session Checkout* (`200`)"), "{answer}");
         assert!(answer.contains("Turn cancelled."), "{answer}");
+        assert!(answer.contains("OpenCode"), "{answer}");
         assert_eq!(
             agent.control_for(&key).await.lock().await.active_id(),
             Some("100")

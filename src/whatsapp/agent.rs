@@ -13,6 +13,7 @@
 //! owns that rule, so this interface and the crate's `serve` cannot drift apart
 //! on self chats, echoes or noise.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -136,6 +137,8 @@ impl WhatsAppAgent {
             }
         }
 
+        let normalized = normalize_address(text);
+        let text = normalized.as_ref();
         let explicit = if skill_prompt.is_none() {
             match addressed_session(&state, text, has_attachment) {
                 Ok(address) => address,
@@ -353,6 +356,18 @@ fn addressed_session<'a>(
     Ok(Some((id, route)))
 }
 
+fn normalize_address(text: &str) -> Cow<'_, str> {
+    let (token, rest) = text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()));
+    let Some(address) = strip_inline_code(token).strip_prefix('@') else {
+        return Cow::Borrowed(text);
+    };
+    let address = strip_inline_code(address);
+    if token.strip_prefix('@') == Some(address) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(format!("@{address}{rest}"))
+}
+
 fn strip_inline_code(text: &str) -> &str {
     text.strip_prefix('`')
         .and_then(|text| text.strip_suffix('`'))
@@ -465,7 +480,12 @@ mod tests {
         let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
         let agent = WhatsAppAgent::with_store(config, ChatStore::at(dir.path()));
 
-        for text in ["@zaluski", "@zaluski review this"] {
+        for text in [
+            "@zaluski",
+            "@zaluski review this",
+            "`@zaluski` review this",
+            "@`zaluski` review this",
+        ] {
             let reply =
                 immediate(&agent, &message(DIRECT, MessageContent::Text(text.into()))).await;
             assert_eq!(
@@ -474,6 +494,12 @@ mod tests {
             );
         }
         assert!(agent.sessions.lock().unwrap().is_empty());
+
+        let escaped = message(DIRECT, MessageContent::Text("/@zaluski review this".into()));
+        assert!(matches!(
+            agent.prepare(&escaped).await,
+            MessageWork::Turn(..)
+        ));
     }
 
     #[tokio::test]

@@ -68,11 +68,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "session",
         summary: "List saved sessions, open one or start a fresh session (also /sessions)",
-        usage: "/session [ls|new|-c <id>]",
+        usage: "/session [ls|new|-c <id> [--map <name>]|--map <id> <name>]",
     },
     CommandSpec {
         name: "human",
-        summary: "Simulate typing before replying",
+        summary: "Show typing while an agent works",
         usage: "/human [on|off]",
     },
     CommandSpec {
@@ -82,8 +82,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "stop",
-        summary: "Stop the turns running in this chat",
-        usage: "/stop",
+        summary: "Stop work in the active or named session",
+        usage: "/stop [<id-or-name>]",
     },
     CommandSpec {
         name: "cwd",
@@ -126,8 +126,8 @@ pub enum Action {
     Confidence(ConfidenceCommand),
     /// Inspect (`None`) or change the simulated-typing setting.
     Humanize(Option<bool>),
-    /// Cancel the turns currently running in this chat.
-    Stop,
+    /// Cancel turns in the selected session, or the active one by default.
+    Stop(Option<String>),
     /// Inspect or move an external agent instance's working directory.
     Cwd(CwdCommand),
     /// The arguments were missing or malformed: send this usage message
@@ -160,7 +160,9 @@ pub enum SessionCommand {
     /// `/session new`: start a fresh session.
     New,
     /// `/session -c <id>`: open a saved session.
-    Continue(String),
+    Continue { id: String, name: Option<String> },
+    /// `/session --map <id> <name>`: name a session without opening it.
+    Map { id: String, name: String },
     /// A malformed spelling: answer with this text instead of acting.
     Usage(String),
 }
@@ -295,7 +297,7 @@ impl IncomingCommand {
             [remove, rest @ ..] if remove == "remove" => {
                 if rest.is_empty() {
                     AgentCommand::Usage(
-                        "`/agent remove <name>` drops one agent from the roster (e.g. \
+                        "`/agent remove <name>` removes every instance of that agent (e.g. \
                          `/agent remove claude`)."
                             .to_string(),
                     )
@@ -342,11 +344,20 @@ impl IncomingCommand {
             [word] if word.eq_ignore_ascii_case("ls") => SessionCommand::List,
             [word] if word.eq_ignore_ascii_case("new") => SessionCommand::New,
             [flag, id] if flag.eq_ignore_ascii_case("-c") => {
-                SessionCommand::Continue((*id).to_string())
+                SessionCommand::Continue { id: (*id).into(), name: None }
+            }
+            [flag, id, map, name] if flag.eq_ignore_ascii_case("-c")
+                && (map.eq_ignore_ascii_case("--map") || map.eq_ignore_ascii_case("-m")) =>
+            {
+                SessionCommand::Continue { id: (*id).into(), name: Some((*name).into()) }
+            }
+            [flag, id, name] if flag.eq_ignore_ascii_case("--map") => {
+                SessionCommand::Map { id: (*id).into(), name: (*name).into() }
             }
             _ => SessionCommand::Usage(
-                "Use `/sessions` to list them, `/session -c <id>` to open one (copy a line from \
-                 `/sessions`), or `/session new` to start a fresh session."
+                "Use `/sessions` to list sessions, `/session -c <id>` to open one, \
+                 `/session -c <id> --map <name>` to name and open it, \
+                 `/session --map <id> <name>` to name it in place, or `/session new` to start fresh."
                     .to_string(),
             ),
         }
@@ -433,10 +444,11 @@ impl IncomingCommand {
                 }
             }
             "stop" => {
-                if self.args.is_empty() {
-                    Action::Stop
-                } else {
-                    Action::Usage("`/stop` takes no arguments.".to_string())
+                let mut words = self.args.split_whitespace();
+                match (words.next(), words.next()) {
+                    (None, _) => Action::Stop(None),
+                    (Some(target), None) => Action::Stop(Some(target.into())),
+                    _ => Action::Usage("Use `/stop [<id-or-name>]`.".to_string()),
                 }
             }
             "cwd" => Action::Cwd(self.cwd_command()),
@@ -476,7 +488,7 @@ pub fn help_text() -> String {
     for command in COMMANDS {
         text.push_str(&format!("• {} - {}\n", command.usage, command.summary));
     }
-    text.push_str("\nSkills:\n• `/skill` or `/skills` lists the available skills.\n• `/skill:<name>` starts the agent with that skill's prompt.\n\nSessions:\n• Each chat keeps saved sessions; a new session starts fresh and agents are never resumed automatically.\n• `/sessions` lists saved sessions with a copyable `/session -c <id>` line.\n• `/session -c <id>` opens one and reuses its linked agents and context.\n• `/session new` starts a fresh session; link agents with `/agent <name>`.\n\nAgent commands:\n• `/agent` and `/agents` are synonyms.\n• `/agent <name>` adds an agent and keeps the ones already selected.\n• `/agent <name1>,<name2>` adds several at once.\n• `/agent remove <name>` drops one agent; `/agent off` clears all.\n\nWorking directories:\n");
+    text.push_str("\nSkills:\n• `/skill` or `/skills` lists the available skills.\n• `/skill:<name>` starts the agent with that skill's prompt.\n\nSessions:\n• Each chat keeps saved sessions; a new session starts fresh and agents are never resumed automatically.\n• `/sessions` lists saved sessions with a copyable `/session -c <id>` line.\n• `/session -c <id>` opens a saved session when the current one is idle.\n• `/session -c <id> --map <name>` (or `-m`) opens it while work in the previous session continues.\n• `/session --map <id> <name>` assigns a name without switching.\n• `@<id-or-name> message` reaches that session's main agent. Use `@<id-or-name>:<agent> message` for a linked agent.\n• `/session new` starts a fresh session; link agents with `/agent <name>`.\n\nAgent commands:\n• `/agent` and `/agents` are synonyms.\n• `/agent <name>` adds an agent and keeps the ones already selected.\n• `/agent <name1>,<name2>` adds several at once.\n• `/agent claude,claude` keeps at least two Claude instances.\n• `/agent remove <name>` removes every instance of that agent; `/agent off` clears all.\n\nWorking directories:\n");
     if let Some(cwd) = lookup("cwd") {
         text.push_str(&format!("• {} - {}\n", cwd.usage, cwd.summary));
     }
@@ -495,9 +507,8 @@ pub fn help_text() -> String {
          • No prefix means the main agent (`morpheus`), always.\n\
          • External replies are labeled; an unlabeled reply is the main agent's.\n\n\
          Humanized replies:\n\
-         • `/human on` shows a simulated “typing…” for about 1–2.5 seconds before \
-         each reply. It is off by default and does not change the answer.\n\
-         • Commands and the self-chat are never delayed.\n\n\
+         • `/human on` shows “typing…” while an agent is working. Replies go out \
+         when ready. It is off by default and does not apply to the self-chat or local commands.\n\n\
          Send any other message to talk to the agent. A message that only \
          looks like a path (e.g. /usr/bin/env) is treated as normal text.",
     );
@@ -646,7 +657,26 @@ mod tests {
         );
         assert_eq!(
             cmd("session", "-c 42").action(),
-            Action::Session(SessionCommand::Continue("42".into()))
+            Action::Session(SessionCommand::Continue {
+                id: "42".into(),
+                name: None
+            })
+        );
+        for flag in ["--map", "-m"] {
+            assert_eq!(
+                cmd("session", &format!("-c 42 {flag} Checkout")).action(),
+                Action::Session(SessionCommand::Continue {
+                    id: "42".into(),
+                    name: Some("Checkout".into())
+                })
+            );
+        }
+        assert_eq!(
+            cmd("session", "--map 42 Checkout").action(),
+            Action::Session(SessionCommand::Map {
+                id: "42".into(),
+                name: "Checkout".into()
+            })
         );
         for args in ["-c", "-c a b", "open 42"] {
             match cmd("session", args).action() {
@@ -695,9 +725,13 @@ mod tests {
     }
 
     #[test]
-    fn stop_takes_no_arguments() {
-        assert_eq!(cmd("stop", "").action(), Action::Stop);
-        assert!(matches!(cmd("stop", "now").action(), Action::Usage(_)));
+    fn stop_accepts_at_most_one_session_reference() {
+        assert_eq!(cmd("stop", "").action(), Action::Stop(None));
+        assert_eq!(
+            cmd("stop", "checkout").action(),
+            Action::Stop(Some("checkout".into()))
+        );
+        assert!(matches!(cmd("stop", "too many").action(), Action::Usage(_)));
         assert_eq!(parse("/STOP"), Some(cmd("stop", "")));
     }
 
@@ -787,7 +821,8 @@ mod tests {
         let help = help_text();
         assert!(help.contains("/human on"), "{help}");
         assert!(help.contains("off by default"), "{help}");
-        assert!(help.contains("self-chat are never delayed"), "{help}");
+        assert!(help.contains("while an agent is working"), "{help}");
+        assert!(help.contains("does not apply to the self-chat"), "{help}");
     }
 
     #[test]

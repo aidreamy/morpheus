@@ -61,11 +61,11 @@ command, so a path such as `/usr/bin` stays normal text.
 | --- | --- |
 | `/help` | List the commands available over WhatsApp. |
 | `/mode <mode>` | Switch between `build`, `ask`, `yolo`, `command` and `manager`. |
-| `/session [ls \| new \| -c <id>]` | List saved sessions, open one explicitly, or start a fresh session. `/sessions` lists them. |
-| `/agent [ls \| ls all \| off \| remove <name> \| reset <name> \| model <name> [<model>] \| <name>[,<name>…]]` | Add external ACP agents to the open session (existing ones stay selected), remove one, reset one agent session, read or set a model. `/agents` is a synonym. A session selects at most 4 instances. |
+| `/session [ls \| new \| -c <id> [--map <name>] \| --map <id> <name>]` | List, open, name, or start a session. `/sessions` lists them. `-m` is short for `--map` when opening a session. |
+| `/agent [ls \| ls all \| off \| remove <name> \| reset <name> \| model <name> [<model>] \| <name>[,<name>…]]` | Add external ACP agents to the open session (existing ones stay selected), remove an agent and its instances, reset one agent session, read or set a model. `/agents` is a synonym. A session selects at most 4 instances. |
 | `/confidence [<agent> [low\|medium\|high\|max\|reset]]` | List selected external agents with their ratings, or set one agent's confidence for its current model. |
 | `/human [on \| off]` | Turn simulated typing on or off for this chat (off by default; not used in the self-chat). |
-| `/stop` | Stop the turns running in this chat. |
+| `/stop [<id-or-name>]` | Cancel pending turns and stop active agents in the addressed session. Plain `/stop` targets the active session. |
 | `/cwd [<agent>\|all [<path>\|reset]]` | Move one selected external agent (or every selected one) to another working directory; bare `/cwd` lists them and `reset` returns one to the workspace. |
 
 Modes mean the same as in the TUI (see [Modes](harnesses.md#modes)). There is no
@@ -85,33 +85,75 @@ and shows a complete copyable command for each item:
   /session -c 1766000000000
 ```
 
-Send `/session -c <id>` (or copy the line from `/sessions`) to open one. The
-session's main context and linked agents are reused: agents already linked to
-that session keep their ACP conversations. If the session has no agents, or
-you need another, add them with `/agent <name>`; they are linked to the open
-session. `/session new` starts a fresh session; `/sessions` lists the saved
-ones. Switching sessions is refused while a turn is running - wait or send
-`/stop` first.
+Send `/session -c <id>` to open a saved session and reuse its main context and
+linked agents. `/session new` starts a fresh session. Pending or active work
+in the current session blocks an ordinary switch. Use `/stop` and retry once
+it finishes, or opt in to parallel sessions:
+
+```text
+/session -c 1766000000000 --map checkout
+/session -c 1766000000000 -m checkout
+```
+
+Either form maps the name and makes that session the destination for new
+unaddressed messages. Work in the previous session continues with its
+original context, agents and mode. Reply headers show the mapped name and
+session ID, or just the ID for unnamed sessions. `/sessions` shows usable
+addresses and marks active and working sessions.
+
+To assign or change a name without switching, use:
+
+```text
+/session --map 1766000000000 checkout
+```
+
+Names are unique in a chat and are matched without regard to case. Use one
+word of up to 32 letters, numbers, hyphens or underscores, starting with a
+letter. Registered agent names, `all` and `morpheus` stay reserved. The
+mapping survives restarts. `/stop checkout` or `/stop 1766000000000` stops
+that session's work without changing the active one. A shell command that
+has already started keeps its slot until it exits.
 
 ## Talking to agents
 
-A message without a prefix always goes to the main agent. Address an external
-agent explicitly with `@name`, or `@name#2` for its second instance; `@all`
-reaches every selected instance. External replies are labeled with the agent's
+Outside command mode, a message without a prefix goes to the main agent.
+Address an external agent with `@name`, or `@name#2` for its second instance.
+`@all` reaches every selected instance. External replies are labeled with the agent's
 name, so an unlabeled reply is always the main agent's. An unknown `@name` is
 kept as ordinary text.
 
+To send a message to another saved session while keeping the current one
+active, address its ID or mapped name:
+
+```text
+@1766000000000 summarize this change
+@checkout summarize this change
+@checkout:opencode investigate the failing test
+```
+
+A session address alone reaches its main agent. The combined form uses the
+specified agent from that session's roster. Instance selectors such as
+`@checkout:opencode#2` also work. Each session has its own turn order,
+context, linked agents and working-directory overrides. Sessions may still
+share a workspace, so use separate worktrees when parallel tasks need to
+edit the same project independently.
+
 `/agent <name>` is additive: selecting a new agent keeps the agents already
 selected in the open session and their ACP sessions. `/agent claude,codex` adds
-several at once and repeating a name creates another instance. `/agent remove
-<name>` drops one agent; `/agent off` clears them all. `/agents` works the same
-as `/agent`.
+several at once. Repeat a name to request that many instances. For example,
+`/agent claude,claude` brings the total to at least two and preserves any
+existing instances. `/agent remove <name>` removes every instance of that
+agent. `/agent off` clears the list, and `/agents` is an alias for `/agent`.
 
-After selecting an agent, talk to it with `@<name> your message` (for example
-`@claude fix the build`); `@all your message` reaches every selected instance.
-Different agents run in parallel. Turns to the same agent, or to the main
-agent, run one after another because they share state; only the outgoing reply
-batches are serialized per chat so two outputs never overlap in WhatsApp.
+Different agents can run in parallel. Turns for the same instance run one
+at a time. The main agent and shell commands also share a single execution
+slot per chat. Each agent publishes its final reply as soon as it is ready,
+including when addressed with `@all`. Replies quote the original message,
+so even results from different requests can alternate in the chat. External
+replies show the responding agent and instance. Each target accepts one
+waiting message beyond its current request. If a target is busy, wait for its
+reply before retrying. Local commands such
+as `/stop` have separate admission slots.
 
 `/agent ls` shows each selected instance with its model (`model <name>` or
 `default model`) and whether it already has an ACP session (`session saved`) or
@@ -136,27 +178,24 @@ new one in the new directory, resuming the same conversation.
 
 Inbound image messages are downloaded and forwarded to the agent they address
 (the main agent, an `@name` agent, or every agent for `@all`). An image
-without text still reaches the agent.
+without text still reaches the agent. If its download fails, WhatsApp asks
+the sender to resend it. In command mode, only plain text sent without an
+agent address goes to the shell.
 
 Each saved session keeps its own selected agents, their ACP sessions and working
 directories, and the main agent's context. The `/human` setting is per chat.
-Reconnecting to WhatsApp lists the saved sessions but does not open any of
-them automatically; use `/session -c <id>` to continue one.
+After a process restart, send `/sessions` to see the saved sessions and use
+`/session -c <id>` to reopen one. A temporary network disconnection keeps
+the current session open while the process continues running.
 
 ## Humanized replies
 
-`/human on` makes the bot show WhatsApp's “typing…” state for about one to 2.5
-seconds before each reply, scaled by the reply length. It is a pacing effect
-only: the answer, its model and its text do not change, and the wait is bounded
-so one `composing` stanza covers it. Commands (`/help`, `/mode`, `/agent`,
-`/human`, `/stop`) are never delayed, `@all` shows a single window for the whole
-batch, and a failed presence call never blocks or loses a reply. The setting is
-per chat: `/human` records a choice for one chat, while the **Humanized
-replies** switch in `/settings` → WhatsApp is the default a chat inherits
-until it chooses (off by default).
+`/human on` shows WhatsApp’s “typing…” indicator while an agent is working.
+A reply goes out as soon as it is ready. Local commands and the self-chat
+skip the indicator. The setting is per chat. The **Humanized replies**
+switch in `/settings` → WhatsApp is the default (off) until a chat chooses.
 
-Some clients do not render presence for groups or the self chat; the message is
-still delivered normally.
+Some clients hide typing indicators in groups. Replies are still delivered.
 
 ## Notes
 

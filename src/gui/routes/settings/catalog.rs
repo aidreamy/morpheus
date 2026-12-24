@@ -290,7 +290,7 @@ impl Category {
                         ),
                         Setting::toggle(
                             "Humanized replies",
-                            "Show a short typing indicator before replies. The /human command overrides this per chat.",
+                            "Show a typing indicator while an agent works. The /human command overrides this per chat.",
                             |setup| setup.whatsapp.humanize,
                             |setup, enabled| setup.whatsapp.humanize = enabled,
                         ),

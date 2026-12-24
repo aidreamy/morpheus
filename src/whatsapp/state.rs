@@ -24,7 +24,7 @@ use crate::harness::ContextManagerState;
 use crate::setup::data_dir_override;
 
 /// Version of the on-disk schema. Bump it when a field changes meaning or is
-/// removed; older/newer files are ignored instead of guessed at.
+/// removed. The loader migrates version 1 and ignores unsupported versions.
 pub const STATE_VERSION: u32 = 2;
 
 /// One saved chat session: its locked-in agents, ACP bindings and context.
@@ -32,6 +32,9 @@ pub const STATE_VERSION: u32 = 2;
 pub struct StoredSession {
     /// Stable id shown in `/sessions` and used by `/session -c <id>`.
     pub id: String,
+    /// User-assigned address within this chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Short title taken from the first message; empty until one arrives.
     #[serde(default)]
     pub title: String,
@@ -117,6 +120,7 @@ impl StoredChatV1 {
             version: STATE_VERSION,
             sessions: vec![StoredSession {
                 id,
+                name: None,
                 title: "Previous conversation".to_string(),
                 created_at: timestamp,
                 updated_at: timestamp,
@@ -135,6 +139,8 @@ impl StoredChatV1 {
 #[derive(Clone, Debug)]
 pub struct ChatStore {
     dir: PathBuf,
+    #[cfg(test)]
+    save_allowed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ChatStore {
@@ -147,7 +153,18 @@ impl ChatStore {
     /// A store rooted at `dir` (tests, or an explicit data directory).
     #[must_use]
     pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            #[cfg(test)]
+            save_allowed: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn allow_only_one_save(&mut self) {
+        self.save_allowed = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
     }
 
     /// The file backing `chat_key`.
@@ -186,18 +203,23 @@ impl ChatStore {
                 return StoredChat::default();
             }
         };
-        let version = value.get("version").and_then(serde_json::Value::as_u64);
+        let version = match value.get("version") {
+            None if value.is_object() => Some(1),
+            field => field.and_then(serde_json::Value::as_u64),
+        };
         match version {
-            Some(2) => match serde_json::from_value::<StoredChat>(value) {
-                Ok(state) => state,
-                Err(error) => {
-                    log::warn!(
-                        "morpheus whatsapp: state at {} is corrupt ({error}); using defaults",
-                        path.display()
-                    );
-                    StoredChat::default()
+            Some(version) if version == u64::from(STATE_VERSION) => {
+                match serde_json::from_value::<StoredChat>(value) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        log::warn!(
+                            "morpheus whatsapp: state at {} is corrupt ({error}); using defaults",
+                            path.display()
+                        );
+                        StoredChat::default()
+                    }
                 }
-            },
+            }
             Some(1) => match serde_json::from_value::<StoredChatV1>(value) {
                 Ok(legacy) => {
                     let id = tokio::fs::metadata(&path)
@@ -237,6 +259,12 @@ impl ChatStore {
     /// Returns the I/O or serialization error so the caller can keep the
     /// in-memory state unchanged when the write does not land.
     pub async fn save(&self, chat_key: &str, state: &StoredChat) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(allowed) = &self.save_allowed
+            && !allowed.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err("injected save failure".to_string());
+        }
         tokio::fs::create_dir_all(&self.dir)
             .await
             .map_err(|error| format!("could not create {}: {error}", self.dir.display()))?;
@@ -397,6 +425,21 @@ mod tests {
         assert_eq!(loaded.sessions[0].roster, ["claude"]);
         assert_eq!(loaded.sessions[0].acp_sessions["claude#1"], "acp-1");
         assert_eq!(loaded.humanize, Some(true));
+    }
+
+    #[tokio::test]
+    async fn implicit_version_one_preserves_the_acp_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::at(dir.path());
+        tokio::fs::write(
+            store.path("chat"),
+            br#"{"roster":["claude"],"sessions":{"claude#1":"acp-1"}}"#,
+        )
+        .await
+        .unwrap();
+        let loaded = store.load("chat").await;
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].acp_sessions["claude#1"], "acp-1");
     }
 
     #[tokio::test]

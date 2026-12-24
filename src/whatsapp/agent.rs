@@ -4,8 +4,8 @@
 //! queue: each routed message starts its own task, so different agents run in
 //! parallel like the TUI. Only inherently stateful targets serialize:
 //!
-//! - slash commands are answered immediately from the chat's control state;
-//! - a main-agent turn takes the chat's main lock (one ordered context);
+//! - local slash commands are handled in the chat's control state;
+//! - the main agent and shell commands use the chat's main lock;
 //! - an ACP instance takes its own instance lock (one prompt per session);
 //! - delivery takes a per-chat lock, so two replies never overlap in the chat.
 //!
@@ -16,16 +16,17 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 
 use morpheus_whatsapp::{ChatId, IncomingMessage, MessageContent, WhatsApp};
 
 use super::commands;
 use super::config::RuntimeConfig;
-use super::control::ChatControl;
-use super::delivery::{self, ReplyBatch};
+use super::control::{ChatControl, valid_session_name};
+use super::delivery;
+use super::queue::{QueuedLock, enqueue};
 use super::selection::{self, Route};
-use super::session::ChatSession;
+use super::session::{ChatSession, PreparedTurn};
 use super::state::ChatStore;
 
 /// Routes inbound messages to their per-chat session.
@@ -34,10 +35,31 @@ pub struct WhatsAppAgent {
     store: ChatStore,
     /// Mode, saved sessions and live ACP state per chat.
     controls: Mutex<HashMap<String, Arc<AsyncMutex<ChatControl>>>>,
-    /// Per-chat runtime (turn locks); created on the first routed message.
-    sessions: Mutex<HashMap<String, Arc<ChatSession>>>,
-    /// Serializes outbound batches per chat so replies never interleave.
+    /// Execution locks keyed by chat and stable session ID.
+    sessions: Mutex<HashMap<(String, String), Arc<ChatSession>>>,
+    admissions: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     deliveries: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    execution_slots: Arc<Semaphore>,
+}
+
+pub(super) enum MessageWork {
+    Reply(String),
+    Turn(Arc<ChatSession>, Box<PreparedTurn>),
+}
+
+impl MessageWork {
+    pub(super) fn show_typing(&self) -> bool {
+        matches!(self, Self::Turn(_, work) if work.show_typing)
+    }
+
+    pub(super) async fn execute(self, replies: mpsc::Sender<String>) {
+        match self {
+            Self::Reply(reply) => {
+                let _ = replies.send(reply).await;
+            }
+            Self::Turn(session, work) => session.execute(*work, &replies).await,
+        }
+    }
 }
 
 impl WhatsAppAgent {
@@ -55,115 +77,141 @@ impl WhatsAppAgent {
             store,
             controls: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            admissions: Mutex::new(HashMap::new()),
             deliveries: Mutex::new(HashMap::new()),
+            execution_slots: Arc::new(Semaphore::new(super::MAX_ACTIVE_TURNS)),
         }
     }
 
-    /// Handle one inbound message and return every reply to send, in order.
-    pub async fn handle(&self, message: &IncomingMessage) -> ReplyBatch {
-        // A picture counts as a message on its own: the caption is optional.
-        let images: Vec<Vec<u8>> = match (&message.content, &message.media) {
-            (MessageContent::Image { .. }, Some(bytes)) => vec![bytes.clone()],
-            _ => Vec::new(),
-        };
-        let Some(text) = reply_text(message).or((!images.is_empty()).then_some("")) else {
-            return ReplyBatch::plain(vec![
-                "I can only handle text and image messages on WhatsApp right now. \
-                 Send the request as text or a picture."
-                    .to_string(),
-            ]);
+    /// Reserve arrival order before the listener spawns the request task.
+    pub(super) fn admission(&self, chat: &ChatId) -> QueuedLock {
+        enqueue(chat_lock(&self.admissions, chat))
+    }
+
+    /// Interpret local commands and reserve a turn against the same open session.
+    pub(super) async fn prepare(&self, message: &IncomingMessage) -> MessageWork {
+        let (text, images, is_text) = match &message.content {
+            MessageContent::Text(text) => (text.as_str(), Vec::new(), true),
+            MessageContent::Image { caption, .. } => {
+                let Some(bytes) = &message.media else {
+                    return MessageWork::Reply(
+                        "I couldn't download the image. Please send it again.".into(),
+                    );
+                };
+                (
+                    caption.as_deref().unwrap_or_default(),
+                    vec![bytes.clone()],
+                    false,
+                )
+            }
+            _ => {
+                return MessageWork::Reply(
+                    "I can only handle text and image messages on WhatsApp right now.".into(),
+                );
+            }
         };
         let text = text.trim();
         if text.is_empty() && images.is_empty() {
-            return ReplyBatch::plain(vec![
-                "Send a message or `/help` to see the commands.".to_string(),
-            ]);
+            return MessageWork::Reply("Send a message or `/help` to see the commands.".into());
         }
 
         let key = message.chat.storage_key();
-        // Only the self-chat produces allowed `from_me` messages, and there is
-        // nobody on the other side to show a typing state to.
         let own_chat = message.from_me;
-
-        // Commands are answered from the chat's control state and never start
-        // a turn, so `/help` and `/agent ls` stay responsive during a long
-        // turn. `/skill:<name>` is the exception: it resolves a skill into the
-        // prompt and runs it as a normal main-agent turn.
+        let control = self.control_for(&key).await;
+        let mut state = control.lock().await;
         let mut skill_prompt = None;
-        if let Some(command) = commands::parse(text) {
+        if let Some(command) = message.text().and_then(commands::parse) {
             match command.action() {
-                commands::Action::Skill(name) => {
-                    let control = self.control_for(&key).await;
-                    match control.lock().await.resolve_skill_prompt(&name) {
-                        Ok(prompt) => skill_prompt = Some(prompt),
-                        Err(message) => return ReplyBatch::plain(vec![message]),
-                    }
-                }
+                commands::Action::Skill(name) => match state.resolve_skill_prompt(&name) {
+                    Ok(prompt) => skill_prompt = Some(prompt),
+                    Err(message) => return MessageWork::Reply(message),
+                },
                 commands::Action::Humanize(_) if own_chat => {
-                    return ReplyBatch::plain(vec![
-                        "Simulated typing only applies to replies in other chats; your own chat \
-                         is never paced."
-                            .to_string(),
-                    ]);
+                    return MessageWork::Reply(
+                        "Simulated typing only applies to other chats.".to_string(),
+                    );
                 }
-                _ => {
-                    let control = self.control_for(&key).await;
-                    // Answered without a typing window, so `/help` and
-                    // `/human` never wait.
-                    return ReplyBatch::plain(vec![
-                        control.lock().await.handle_command(command).await,
-                    ]);
-                }
+                _ => return MessageWork::Reply(state.handle_command(command).await),
             }
         }
 
-        let control = self.control_for(&key).await;
-        let (route, humanize) = {
-            let control = control.lock().await;
+        let explicit = if skill_prompt.is_none() {
+            match addressed_session(&state, text) {
+                Ok(address) => address,
+                Err(message) => return MessageWork::Reply(message),
+            }
+        } else {
+            None
+        };
+        let (id, route) = if let Some((id, route)) = explicit {
+            (id.to_owned(), route)
+        } else {
+            let id = state.active_id();
             let route = if let Some(prompt) = skill_prompt {
                 Route::Main { body: prompt }
-            } else if control.mode() == crate::harness::Mode::Command {
-                // Every message is a shell command in Command mode; routing
-                // would strip an address the shell should see verbatim.
-                Route::Main {
-                    body: text.to_string(),
-                }
-            } else if let Some((name, args)) = commands::split_slash(text)
-                && let Some(route) = control.external_slash_route(&name, &args)
+            } else if is_text
+                && state.mode() == crate::harness::Mode::Command
+                && !text.starts_with('@')
+            {
+                Route::Shell(text.to_string())
+            } else if is_text
+                && let Some((name, args)) = commands::split_slash(text)
+                && let Some(route) = state.external_slash_route(id, &name, &args)
             {
                 route
             } else {
-                let route = selection::route(text, control.roster(), control.installed());
-                control.map_external_route(route)
+                let route = selection::route(text, state.roster_for(id), state.installed());
+                state.map_external_route(id, route)
             };
-            (route, control.humanize() && !own_chat)
+            if let Route::Hint(message) = route {
+                return MessageWork::Reply(message);
+            }
+            (state.ensure_active_id().to_owned(), route)
         };
-
-        if let Route::Hint(text) = route {
-            return ReplyBatch::plain(vec![text]);
+        let session = self.session_for(key, id, Arc::clone(&control));
+        let work = session.prepare(&mut state, route, own_chat, images);
+        match work {
+            Ok(work) => MessageWork::Turn(session, Box::new(work)),
+            Err(reply) => MessageWork::Reply(reply),
         }
-
-        let session = self.session_for(key).await;
-        session.handle_route(route, humanize, images).await
     }
 
-    /// Send one reply batch after every other batch for the same chat has
-    /// finished. Turns still run concurrently; only delivery is ordered.
-    pub async fn deliver(&self, link: &WhatsApp, chat: &ChatId, batch: ReplyBatch) {
-        let key = chat.storage_key();
-        let lock = {
-            let mut deliveries = self
-                .deliveries
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(
-                deliveries
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-            )
-        };
+    /// Serialize individual sends per chat. Presence and agent execution do
+    /// not take the delivery lock.
+    pub(super) async fn deliver(
+        &self,
+        link: &WhatsApp,
+        chat: &ChatId,
+        original: Option<&IncomingMessage>,
+        reply: String,
+    ) {
+        let lock = chat_lock(&self.deliveries, chat);
         let _guard = lock.lock().await;
-        delivery::send(link, chat, batch).await;
+        delivery::send(link, chat, original, reply).await;
+    }
+
+    pub(super) async fn deliver_replies(
+        &self,
+        link: &WhatsApp,
+        original: &IncomingMessage,
+        mut replies: mpsc::Receiver<String>,
+        show_typing: bool,
+    ) {
+        let chat = &original.chat;
+        if show_typing {
+            let first = tokio::select! {
+                biased;
+                reply = replies.recv() => reply,
+                () = delivery::show_typing(link, chat) => unreachable!("typing refresh only ends when dropped"),
+            };
+            let Some(first) = first else {
+                return;
+            };
+            self.deliver(link, chat, Some(original), first).await;
+        }
+        while let Some(reply) = replies.recv().await {
+            self.deliver(link, chat, Some(original), reply).await;
+        }
     }
 
     /// The control state for `chat_key`, loading it on first use.
@@ -199,51 +247,100 @@ impl WhatsAppAgent {
         Arc::clone(controls.entry(chat_key.to_string()).or_insert(loaded))
     }
 
-    /// Clear in-flight turn counters after the link aborted its tasks.
-    pub async fn reset_running(&self) {
-        let controls: Vec<Arc<AsyncMutex<ChatControl>>> = self
-            .controls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for control in controls {
-            control.lock().await.reset_running();
-        }
-    }
-
-    /// The shared runtime for `chat_key`, created on first routed message.
-    async fn session_for(&self, chat_key: String) -> Arc<ChatSession> {
-        if let Some(session) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&chat_key)
-        {
-            return Arc::clone(session);
-        }
-        let control = self.control_for(&chat_key).await;
-        let config = Arc::clone(&self.config);
+    fn session_for(
+        &self,
+        chat_key: String,
+        id: String,
+        control: Arc<AsyncMutex<ChatControl>>,
+    ) -> Arc<ChatSession> {
         let mut sessions = self
             .sessions
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|error| error.into_inner());
         Arc::clone(
             sessions
-                .entry(chat_key.clone())
-                .or_insert_with(|| Arc::new(ChatSession::new(config, chat_key, control))),
+                .entry((chat_key, id))
+                .or_insert_with_key(|(chat_key, id)| {
+                    Arc::new(ChatSession::new(
+                        Arc::clone(&self.config),
+                        chat_key.clone(),
+                        id.clone(),
+                        control,
+                        Arc::clone(&self.execution_slots),
+                    ))
+                }),
         )
     }
 }
 
-/// The text an inbound message contributes, if any.
-///
-/// Media captions are treated as text: they are the user's words about the
-/// attachment. An image's pixels ride `IncomingMessage::media` separately, so a
-/// captioned picture reaches the agent as the caption followed by the picture.
-fn reply_text(message: &IncomingMessage) -> Option<&str> {
-    message.text().or_else(|| message.caption())
+/// Explicit session addresses use their own roster and never change the active session.
+fn addressed_session<'a>(
+    control: &'a ChatControl,
+    text: &str,
+) -> Result<Option<(&'a str, Route)>, String> {
+    let Some(text) = text.strip_prefix('@') else {
+        return Ok(None);
+    };
+    let (address, body) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let (reference, agent) = match address.split_once(':') {
+        Some((reference, agent)) => (reference, Some(agent)),
+        None => (address, None),
+    };
+    let Some(id) = control.resolve_session(reference) else {
+        // Unrecognized ordinary @mentions still belong to the original
+        // agent router. A well-formed two-part address explicitly asks for a session.
+        if agent.is_some()
+            && (valid_session_name(reference)
+                || (!reference.is_empty()
+                    && reference
+                        .bytes()
+                        .all(|ch| ch.is_ascii_digit() || ch == b'-')))
+        {
+            return Err(ChatControl::no_session(reference));
+        }
+        return Ok(None);
+    };
+    let route = if body.trim().is_empty() {
+        Route::Hint(format!("Send a message after `@{address}`."))
+    } else if let Some(agent) = agent {
+        let route = selection::route(
+            &format!("@{agent} {body}"),
+            control.roster_for(Some(id)),
+            control.installed(),
+        );
+        match route {
+            Route::Passthrough(_) => Route::Hint(format!(
+                "`{agent}` is not a linked agent in session `{id}`. Open it and use `/agent ls` to check its agents."
+            )),
+            other => control.map_external_route(Some(id), other),
+        }
+    } else {
+        Route::Main {
+            body: body.to_string(),
+        }
+    };
+    Ok(Some((id, route)))
+}
+
+fn chat_lock(
+    locks: &Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    chat: &ChatId,
+) -> Arc<AsyncMutex<()>> {
+    Arc::clone(
+        locks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(chat.storage_key())
+            .or_default(),
+    )
+}
+
+/// Local commands have admission slots reserved separately from agent turns.
+pub(super) fn is_control_message(message: &IncomingMessage) -> bool {
+    message
+        .text()
+        .and_then(commands::parse)
+        .is_some_and(|command| !matches!(command.action(), commands::Action::Skill(_)))
 }
 
 #[cfg(test)]
@@ -274,10 +371,11 @@ mod tests {
 
     const DIRECT: &str = "5511912345678@s.whatsapp.net";
 
-    #[test]
-    fn direct_text_is_the_prompt() {
-        let text = message(DIRECT, MessageContent::Text("hello".into()));
-        assert_eq!(reply_text(&text), Some("hello"));
+    async fn immediate(agent: &WhatsAppAgent, message: &IncomingMessage) -> String {
+        let MessageWork::Reply(reply) = agent.prepare(message).await else {
+            panic!("expected a local reply");
+        };
+        reply
     }
 
     #[tokio::test]
@@ -286,40 +384,38 @@ mod tests {
         let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
         let agent = WhatsAppAgent::with_store(config, ChatStore::at(dir.path()));
 
-        let help = agent
-            .handle(&message(DIRECT, MessageContent::Text("/help".into())))
-            .await;
-        assert_eq!(help.replies.len(), 1, "a command is one message");
-        assert!(help.replies[0].contains("/agent"), "{}", help.replies[0]);
-        assert!(!help.humanize, "commands are never typed");
+        let help = immediate(
+            &agent,
+            &message(DIRECT, MessageContent::Text("/help".into())),
+        )
+        .await;
+        assert!(help.contains("/agent"), "{help}");
         assert!(
             agent.sessions.lock().expect("sessions").is_empty(),
             "a command must not create a turn runtime"
         );
         assert_eq!(agent.controls.lock().expect("controls").len(), 1);
 
-        let list = agent
-            .handle(&message(DIRECT, MessageContent::Text("/agent ls".into())))
-            .await;
-        assert!(
-            list.replies[0].contains("Selected: none"),
-            "{}",
-            list.replies[0]
-        );
+        let list = immediate(
+            &agent,
+            &message(DIRECT, MessageContent::Text("/agent ls".into())),
+        )
+        .await;
+        assert!(list.contains("Selected: none"), "{list}");
 
-        let stop = agent
-            .handle(&message(DIRECT, MessageContent::Text("/stop".into())))
-            .await;
-        assert_eq!(stop.replies, ["Nothing is running."]);
+        let stop = immediate(
+            &agent,
+            &message(DIRECT, MessageContent::Text("/stop".into())),
+        )
+        .await;
+        assert_eq!(stop, "Nothing is running.");
 
-        let off = agent
-            .handle(&message(DIRECT, MessageContent::Text("/agent off".into())))
-            .await;
-        assert!(
-            off.replies[0].contains("External agents are off"),
-            "{}",
-            off.replies[0]
-        );
+        let off = immediate(
+            &agent,
+            &message(DIRECT, MessageContent::Text("/agent off".into())),
+        )
+        .await;
+        assert!(off.contains("External agents are off"), "{off}");
         assert!(
             agent.sessions.lock().expect("sessions").is_empty(),
             "commands must never create a turn runtime"
@@ -332,27 +428,20 @@ mod tests {
         let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
         let agent = WhatsAppAgent::with_store(config, ChatStore::at(dir.path()));
 
-        let list = agent
-            .handle(&message(DIRECT, MessageContent::Text("/sessions".into())))
-            .await;
-        assert!(
-            list.replies[0].contains("No saved sessions"),
-            "{}",
-            list.replies[0]
-        );
+        let list = immediate(
+            &agent,
+            &message(DIRECT, MessageContent::Text("/sessions".into())),
+        )
+        .await;
+        assert!(list.contains("No saved sessions"), "{list}");
         assert!(agent.sessions.lock().expect("sessions").is_empty());
 
-        let new = agent
-            .handle(&message(
-                DIRECT,
-                MessageContent::Text("/session new".into()),
-            ))
-            .await;
-        assert!(
-            new.replies[0].contains("New session ready"),
-            "{}",
-            new.replies[0]
-        );
+        let new = immediate(
+            &agent,
+            &message(DIRECT, MessageContent::Text("/session new".into())),
+        )
+        .await;
+        assert!(new.contains("New session ready"), "{new}");
         assert!(agent.sessions.lock().expect("sessions").is_empty());
     }
 
@@ -366,12 +455,8 @@ mod tests {
 
         let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
         let agent = WhatsAppAgent::with_store(config, store.clone());
-        let batch = agent.handle(&own).await;
-        assert!(
-            batch.replies[0].contains("never paced"),
-            "{}",
-            batch.replies[0]
-        );
+        let reply = immediate(&agent, &own).await;
+        assert!(reply.contains("only applies to other chats"), "{reply}");
         assert_eq!(
             store.load(&key).await.humanize,
             None,
@@ -380,23 +465,122 @@ mod tests {
     }
 
     #[test]
-    fn media_captions_are_treated_as_text() {
+    fn local_commands_and_skill_turns_use_different_slots() {
+        for (text, expected) in [
+            ("/stop", true),
+            ("/skills", true),
+            ("/skill:review", false),
+            ("hello", false),
+        ] {
+            let incoming = message(DIRECT, MessageContent::Text(text.into()));
+            assert_eq!(is_control_message(&incoming), expected, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_image_download_never_runs_the_caption_as_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
+        config.agent.initial_mode = crate::harness::Mode::Command;
+        let agent = WhatsAppAgent::with_store(config, ChatStore::at(dir.path()));
         let image = message(
             DIRECT,
             MessageContent::Image {
-                caption: Some("/help".into()),
+                caption: Some("echo image".into()),
                 mime_type: Some("image/jpeg".into()),
             },
         );
-        assert_eq!(reply_text(&image), Some("/help"));
+        let reply = immediate(&agent, &image).await;
+        assert!(reply.contains("couldn't download"), "{reply}");
+        assert!(agent.sessions.lock().unwrap().is_empty());
+    }
 
-        let uncaptioned = message(
-            DIRECT,
-            MessageContent::Image {
-                caption: None,
-                mime_type: None,
-            },
+    #[tokio::test]
+    async fn direct_addresses_reach_an_inactive_session_by_id_and_name() {
+        use crate::whatsapp::state::{StoredChat, StoredSession};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::at(dir.path());
+        let key = ChatId::parse(DIRECT).unwrap().storage_key();
+        store
+            .save(
+                &key,
+                &StoredChat {
+                    sessions: vec![
+                        StoredSession {
+                            id: "100".into(),
+                            ..StoredSession::default()
+                        },
+                        StoredSession {
+                            id: "200".into(),
+                            name: Some("Checkout".into()),
+                            roster: vec!["opencode".into()],
+                            ..StoredSession::default()
+                        },
+                    ],
+                    ..StoredChat::default()
+                },
+            )
+            .await
+            .unwrap();
+        let config = RuntimeConfig::from_setup(&Setup::default(), "/tmp/project");
+        let agent = WhatsAppAgent::with_store(config, store);
+        let opened = immediate(
+            &agent,
+            &message(DIRECT, MessageContent::Text("/session -c 100".into())),
+        )
+        .await;
+        assert!(opened.contains("is open"), "{opened}");
+
+        {
+            let control = agent.control_for(&key).await;
+            let control = control.lock().await;
+            for text in ["@200 check this", "@checkout check this"] {
+                let (id, route) = addressed_session(&control, text).unwrap().unwrap();
+                assert_eq!(id, "200");
+                assert_eq!(
+                    route,
+                    Route::Main {
+                        body: "check this".into()
+                    }
+                );
+            }
+            let (id, route) = addressed_session(&control, "@200:OpenCode check this")
+                .unwrap()
+                .unwrap();
+            assert_eq!(id, "200");
+            assert!(
+                matches!(route, Route::Agent { agent, body, .. } if agent == "opencode" && body == "check this")
+            );
+            assert!(
+                addressed_session(&control, "@unknown mention")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(addressed_session(&control, "@missing:opencode check this").is_err());
+        }
+
+        let work = agent
+            .prepare(&message(
+                DIRECT,
+                MessageContent::Text("@Checkout:OpenCode check this".into()),
+            ))
+            .await;
+        assert!(matches!(work, MessageWork::Turn(..)));
+        let stop = immediate(
+            &agent,
+            &message(DIRECT, MessageContent::Text("/stop 200".into())),
+        )
+        .await;
+        assert!(stop.contains("Stop requested"), "{stop}");
+        let (tx, mut rx) = mpsc::channel(1);
+        work.execute(tx).await;
+        let answer = rx.try_recv().unwrap();
+        assert!(answer.starts_with("*Session Checkout* (`200`)"), "{answer}");
+        assert!(answer.contains("Turn cancelled."), "{answer}");
+        assert_eq!(
+            agent.control_for(&key).await.lock().await.active_id(),
+            Some("100")
         );
-        assert_eq!(reply_text(&uncaptioned), None);
     }
 }

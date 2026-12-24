@@ -241,10 +241,21 @@ const WHATSAPP_PAGE: Page = Page {
                     "Select external ACP agents, reset one session, read or set a model",
                 ),
                 Row::Item(
-                    "/human [on|off]",
-                    "Simulate typing before replies (off by default)",
+                    "/session -c <id> [--map <name>]",
+                    "Open a saved session. Add --map or -m to name it and keep the previous work running",
                 ),
-                Row::Item("/stop", "Stop the turns running in this chat"),
+                Row::Item(
+                    "/session --map <id> <name>",
+                    "Name a session without opening it",
+                ),
+                Row::Item(
+                    "/human [on|off]",
+                    "Show typing while an agent works (off by default)",
+                ),
+                Row::Item(
+                    "/stop [<id-or-name>]",
+                    "Stop work in the active or addressed session",
+                ),
                 Row::Item(
                     "/confidence [agent [low|medium|high|max|reset]]",
                     "Check or set confidence for a selected agent's model",
@@ -261,13 +272,13 @@ const WHATSAPP_PAGE: Page = Page {
                     "A message without a prefix always goes to the main agent. Address an external agent explicitly with @name (or @name#2 for an instance); @all reaches every selected instance.",
                 ),
                 Row::Note(
-                    "External replies are labeled with the agent's name; an unlabeled reply is always the main agent's. An unknown @name is kept as ordinary text.",
+                    "Replies identify their session. Use @session to send a message to that session or @session:agent to address a linked agent without switching.",
                 ),
                 Row::Note(
                     "With no approval dialog, tools that need permission are denied in build/ask mode. Use `/mode yolo` to allow them.",
                 ),
                 Row::Note(
-                    "`/human on` shows a simulated typing state for about 1–2.5 seconds before each reply; it is per chat, off by default, and commands are never delayed.",
+                    "`/human on` shows a typing indicator while an agent works. Replies are sent as soon as they are ready. The setting is per chat and off by default.",
                 ),
                 Row::Note("TUI-only commands (theme, spinner) are not available over WhatsApp."),
             ],

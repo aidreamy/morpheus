@@ -8,7 +8,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::pair_code::PairCodeOptions;
-use whatsapp_rust::proto_helpers::MessageExt as _;
+use whatsapp_rust::proto_helpers::{
+    MessageBuilderExt as _, MessageExt as _, build_quote_context_with_info,
+};
 use whatsapp_rust::send::SendOptions;
 use whatsapp_rust::store::SqliteStore;
 use whatsapp_rust::store::traits::Backend;
@@ -237,12 +239,22 @@ impl WhatsApp {
     /// rewriting it to the phone number would land the stanza in a chat the
     /// phone never shows.
     pub async fn send_text(&self, chat: &ChatId, text: impl Into<String>) -> Result<SentMessage> {
-        let message = wa::Message {
-            conversation: Some(text_body(text)?),
-            ..Default::default()
-        };
-        let jid = chat.to_jid()?;
+        self.send_message(chat, wa::Message::text(text_body(text)?))
+            .await
+    }
 
+    /// Send a text reply linked to the original message in the same chat.
+    pub async fn reply_text(
+        &self,
+        original: &IncomingMessage,
+        text: impl Into<String>,
+    ) -> Result<SentMessage> {
+        let message = quoted_text(original, text_body(text)?)?;
+        self.send_message(&original.chat, message).await
+    }
+
+    async fn send_message(&self, chat: &ChatId, message: wa::Message) -> Result<SentMessage> {
+        let jid = chat.to_jid()?;
         let id = self.inner.client.generate_message_id();
         self.inner.sent.remember(&id);
 
@@ -473,6 +485,31 @@ fn account(client: &Client) -> Option<Account> {
     account.is_known().then_some(account)
 }
 
+fn quoted_text(original: &IncomingMessage, text: String) -> Result<wa::Message> {
+    let chat = original.chat.to_jid()?;
+    let sender = original.sender.id.to_jid()?;
+    let quoted = match &original.content {
+        MessageContent::Image { caption, mime_type } => wa::Message {
+            image_message: whatsapp_rust::waproto::buffa::MessageField::some(
+                wa::message::ImageMessage {
+                    caption: caption.clone(),
+                    mimetype: mime_type.clone(),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        },
+        _ => wa::Message::text(
+            original
+                .text()
+                .or_else(|| original.caption())
+                .unwrap_or_default(),
+        ),
+    };
+    let context = build_quote_context_with_info(&original.id, &sender, &chat, &chat, &quoted);
+    Ok(wa::Message::text_with_context(text, context))
+}
+
 /// The text of a message, rejecting blank input.
 fn text_body(text: impl Into<String>) -> Result<String> {
     let text = text.into();
@@ -575,6 +612,37 @@ mod tests {
         message.id = id.to_string();
         message.from_me = true;
         message
+    }
+
+    #[test]
+    fn a_group_reply_references_the_original_stanza_and_sender() {
+        let mut original = message(
+            "120363012345678901@g.us",
+            MessageContent::Text("Review this".into()),
+        );
+        original.sender.id = ChatId::parse("5511987654321@s.whatsapp.net").unwrap();
+        let reply = quoted_text(&original, "Agent result".into()).unwrap();
+        let body = reply.extended_text_message.as_option().unwrap();
+        let context = body.context_info.as_option().unwrap();
+        assert_eq!(body.text.as_deref(), Some("Agent result"));
+        assert_eq!(context.stanza_id.as_deref(), Some(original.id.as_str()));
+        assert_eq!(
+            context.participant.as_deref(),
+            Some(original.sender.id.as_str())
+        );
+        assert!(
+            context.remote_jid.is_none(),
+            "the quote stays in the same chat"
+        );
+        assert_eq!(
+            context
+                .quoted_message
+                .as_option()
+                .unwrap()
+                .conversation
+                .as_deref(),
+            Some("Review this")
+        );
     }
 
     #[test]

@@ -915,10 +915,8 @@ pub struct SkillsConfig {
 pub struct WhatsAppConfig {
     /// Answer messages the account sends to its own chat (the self-chat).
     pub self_chat: bool,
-    /// Default for simulated typing (`/human`): precede every reply with a
-    /// “typing…” state in chats that never chose their own value. Off by
-    /// default; a chat's `/human on|off` wins over this. The self-chat is
-    /// never paced.
+    /// Show “typing…” while an agent works in chats without a `/human`
+    /// preference. Off by default. The self-chat skips the indicator.
     pub humanize: bool,
     /// Direct-chat contacts allowed to use the agent. An entry is a phone
     /// number in international format or an account id (LID included); the

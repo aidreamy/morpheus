@@ -46,8 +46,8 @@
 //!   is published over WhatsApp. It is pure: parsing, argument validation
 //!   and help text are unit-tested without a network or a harness.
 //! - **`control.rs`** owns each chat's saved sessions, the open session,
-//!   mode, external-agent roster, ACP handles, context and stop signal, and
-//!   answers every slash command immediately.
+//!   mode, external-agent roster, ACP handles, context, turn reservations and
+//!   local slash commands.
 //! - **`selection.rs`** parses and validates `/agent` rosters, renders
 //!   `/sessions` items with copyable commands, and routes an inbound message
 //!   (`@name`, `@name#k`, `@all`, main); **`state.rs`** persists sessions per
@@ -58,15 +58,14 @@
 //!   `command`, `manager`), all case-insensitive.
 //! - **`config.rs`** resolves `setup.json` into one immutable
 //!   [`config::RuntimeConfig`] and turns it into a `HarnessAssembly`.
-//! - **`session.rs`** runs turns concurrently. Main turns serialize per chat
-//!   (one ordered context); addressed turns serialize per ACP instance, so
-//!   different agents run in parallel; `@all` runs every selected instance.
+//! - **`session.rs`** runs turns in their reserved session. Its main agent
+//!   shares a lock with its shell commands, and each ACP instance has its
+//!   own lock. `@all` runs every selected instance.
 //! - **`agent.rs`** routes commands and messages, keeps one runtime per chat,
 //!   serializes outbound delivery per chat, and filters traffic the agent
 //!   should not answer (echoes, broadcasts, channels, reactions).
-//! - **`delivery.rs`** is the one outbound path: it drops empty replies,
-//!   optionally shows the simulated typing state, sends, and logs failures.
-//!   **`typing.rs`** owns the pure, bounded delay calculation behind it.
+//! - **`delivery.rs`** sends completed replies as they arrive and updates the
+//!   optional typing indicator while a reply is pending.
 //! - **`access.rs`** owns the authorization policy (`setup.json` →
 //!   `whatsapp`): which chats and which one-to-one contacts may reach the
 //!   agent at all.
@@ -75,15 +74,20 @@
 //!
 //! `/help` lists the surface; `/mode <mode>` switches the harness mode;
 //! `/sessions` lists saved sessions with copyable `/session -c <id>` lines,
-//! `/session -c <id>` opens one and reuses its linked agents and context,
-//! and `/session new` starts a fresh session; `/agent` selects the external
+//! `/session -c <id>` opens one and reuses its linked agents and context.
+//! Add `--map <name>` to keep earlier work running while switching, or use
+//! `/session --map <id> <name>` to name a session in place. `@session` and
+//! `@session:agent` address saved sessions without switching.
+//!
+//! `/session new` starts a fresh session. `/agent` selects the external
 //! ACP agents for the open session (`/agent` and `/agent ls` list, `/agent ls
-//! all` includes not-installed agents, `/agent remove <name>` drops one,
+//! all` includes not-installed agents, `/agent remove <name>` removes all its instances,
 //! `/agent off` clears the roster, `/agent reset <name>` ends one session,
 //! `/agent model <name>` reports
 //! one model and `/agent model <name> <model>` picks it); `/human [on|off]`
 //! turns the simulated typing state on or off for the chat (off by default);
-//! `/stop` cancels the turns running in this chat.
+//! `/stop [<id-or-name>]` cancels pending turns and signals active agents in
+//! the addressed session, or in the active session by default.
 //!
 //! A message with no prefix always goes to the main agent. An external agent
 //! is reached only with `@name` (or `@name#k` for an instance); `@all` runs
@@ -111,22 +115,30 @@ mod control;
 mod delivery;
 mod executor;
 mod mode;
+mod queue;
 mod reply;
 mod selection;
 mod session;
 mod state;
-mod typing;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::task::JoinSet;
+use tokio::{
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+};
 
 use morpheus_whatsapp::{Config, Event, WhatsApp, qr};
 
 use agent::WhatsAppAgent;
 use config::RuntimeConfig;
+
+const MAX_ACTIVE_TURNS: usize = 4;
+// Bound messages and their output buffers separately from active agent calls.
+const MAX_PENDING_MESSAGES: usize = MAX_ACTIVE_TURNS * selection::MAX_ROSTER;
+const MAX_COMMAND_TASKS: usize = 4;
 
 /// Run the WhatsApp interface until the device is unlinked or the link dies.
 ///
@@ -196,6 +208,9 @@ pub async fn run() -> i32 {
         };
 
         let mut tasks = JoinSet::new();
+        let turns = Arc::new(Semaphore::new(MAX_PENDING_MESSAGES));
+        let commands = Arc::new(Semaphore::new(MAX_COMMAND_TASKS));
+        let overload_replies = Arc::new(Semaphore::new(1));
         let mut connected = false;
 
         let outcome = loop {
@@ -285,12 +300,44 @@ pub async fn run() -> i32 {
                         );
                         continue;
                     }
-                    let agent = Arc::clone(&agent);
-                    let link = whatsapp.clone();
-                    tasks.spawn(async move {
-                        let batch = agent.handle(&message).await;
-                        agent.deliver(&link, &message.chat, batch).await;
-                    });
+                    let slots = if agent::is_control_message(&message) {
+                        &commands
+                    } else {
+                        &turns
+                    };
+                    let chat = message.chat.clone();
+                    if !spawn_with_slot(&mut tasks, slots, || {
+                        let admission = agent.admission(&chat);
+                        let router = Arc::clone(&agent);
+                        let link = whatsapp.clone();
+                        async move {
+                            let work = {
+                                let _admission = admission.await;
+                                router.prepare(&message).await
+                            };
+                            let show_typing = work.show_typing();
+                            let (tx, rx) = mpsc::channel(selection::MAX_ROSTER);
+                            tokio::join!(
+                                work.execute(tx),
+                                router.deliver_replies(&link, &message, rx, show_typing),
+                            );
+                        }
+                    }) {
+                        log::debug!("morpheus whatsapp: message backlog is full for {chat}");
+                        let router = Arc::clone(&agent);
+                        let link = whatsapp.clone();
+                        spawn_with_slot(&mut tasks, &overload_replies, || async move {
+                            router
+                                .deliver(
+                                    &link,
+                                    &chat,
+                                    None,
+                                    "I'm busy with other requests. Please try again in a moment."
+                                        .into(),
+                                )
+                                .await;
+                        });
+                    }
                 }
                 // `Event` is `#[non_exhaustive]`: a future variant this build
                 // does not know yet is ignored instead of failing to compile.
@@ -301,7 +348,6 @@ pub async fn run() -> i32 {
         // Do not let in-flight turns outlive the link they would reply on.
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
-        agent.reset_running().await;
         whatsapp.close().await;
         // Windows keeps the SQLite handles open until the last clone is
         // dropped, so the store cannot be deleted while `whatsapp` is alive.
@@ -444,6 +490,25 @@ fn flush_stdout() {
     let _ = std::io::stdout().flush();
 }
 
+fn spawn_with_slot<F>(
+    tasks: &mut JoinSet<()>,
+    slots: &Arc<Semaphore>,
+    work: impl FnOnce() -> F,
+) -> bool
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Ok(permit) = Arc::clone(slots).try_acquire_owned() else {
+        return false;
+    };
+    let work = work();
+    tasks.spawn(async move {
+        let _permit = permit;
+        work.await;
+    });
+    true
+}
+
 /// Reap finished conversation tasks, logging panics instead of losing them.
 fn reap(tasks: &mut JoinSet<()>) {
     while let Some(finished) = tasks.try_join_next() {
@@ -458,6 +523,27 @@ fn reap(tasks: &mut JoinSet<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn saturated_turn_slots_shed_work_and_leave_room_for_commands() {
+        let turns = Arc::new(Semaphore::new(1));
+        let commands = Arc::new(Semaphore::new(1));
+        let mut tasks = JoinSet::new();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        assert!(spawn_with_slot(&mut tasks, &turns, || async {
+            wait.await.unwrap();
+        }));
+        assert!(!spawn_with_slot(&mut tasks, &turns, || async {
+            panic!("overflow must never spawn");
+        }));
+        assert_eq!(tasks.len(), 1);
+        assert!(spawn_with_slot(&mut tasks, &commands, || async {}));
+        tasks.join_next().await.unwrap().unwrap();
+        release.send(()).unwrap();
+        tasks.join_next().await.unwrap().unwrap();
+        assert!(spawn_with_slot(&mut tasks, &turns, || async {}));
+        tasks.join_next().await.unwrap().unwrap();
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

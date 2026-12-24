@@ -68,8 +68,7 @@ pub fn instance_label(agent: &str, index: usize, total: usize) -> String {
 /// Parse one comma-separated `/agent` expression (the roster cap is applied
 /// by [`extend_roster`]).
 ///
-/// Whitespace around entries and case are tolerated; a repeated name creates
-/// another instance. Validation is all-or-nothing.
+/// Whitespace around entries and case are tolerated. Validation is all-or-nothing.
 fn parse_entries(raw: &str, installed: &[String]) -> Result<Vec<String>, String> {
     if raw.trim().is_empty() {
         return Err(
@@ -120,8 +119,8 @@ fn parse_entries(raw: &str, installed: &[String]) -> Result<Vec<String>, String>
 /// Add the agents named in `raw` to an existing roster.
 ///
 /// `/agent <name>` is additive: selecting a new agent keeps the agents already
-/// selected (and their live sessions). Repeating a name still adds another
-/// instance, exactly like the comma-separated form. Validation is
+/// selected (and their live sessions). The number of occurrences of a name
+/// sets the minimum number of instances for that agent. Validation is
 /// all-or-nothing, and the cap applies to the combined roster.
 ///
 /// # Errors
@@ -135,21 +134,25 @@ pub fn extend_roster(
 ) -> Result<Vec<String>, String> {
     let additions = parse_entries(raw, installed)?;
     let mut combined = existing.to_vec();
-    for name in &additions {
-        let repeated = additions.iter().filter(|other| *other == name).count() > 1;
-        // `/agent claude` repeated is idempotent; an explicit repeat in the
-        // same expression (`claude,claude`) still creates instances.
-        if !repeated && existing.iter().any(|agent| agent == name) {
-            continue;
+    let mut available = std::collections::HashMap::new();
+    for name in existing {
+        *available.entry(name.as_str()).or_insert(0) += 1;
+    }
+    for name in additions {
+        if let Some(count) = available.get_mut(name.as_str())
+            && *count > 0
+        {
+            *count -= 1;
+        } else {
+            combined.push(name);
         }
-        combined.push(name.clone());
     }
     if combined.len() > MAX_ROSTER {
         return Err(format!(
             "`/agent` selects at most {MAX_ROSTER} instances; this would select {} ({} already \
              selected), so nothing was changed.\n  help: remove one with `/agent remove \
-             <name>`, or clear them with `/agent off`.\n  note: repeating a name creates another \
-             instance (`claude,claude`).",
+             <name>`, or clear them with `/agent off`.\n  note: `/agent claude,claude` requests \
+             at least two instances.",
             combined.len(),
             existing.len()
         ));
@@ -346,10 +349,12 @@ pub fn render_all(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionListEntry {
     pub id: String,
+    pub name: Option<String>,
     pub title: String,
     pub updated_at: u64,
     pub agents: Vec<String>,
     pub current: bool,
+    pub busy: bool,
 }
 
 /// The `/sessions` body: each item ends with a complete copyable command.
@@ -367,7 +372,12 @@ pub fn render_sessions(entries: &[SessionListEntry]) -> String {
         } else {
             entry.title.trim()
         };
-        let marker = if entry.current { " (current)" } else { "" };
+        let current = if entry.current { " (current)" } else { "" };
+        let busy = if entry.busy { " (working)" } else { "" };
+        let address = entry
+            .name
+            .as_ref()
+            .map_or_else(|| format!("@{}", entry.id), |name| format!("@{name}"));
         let agents = if entry.agents.is_empty() {
             "none".to_string()
         } else {
@@ -375,7 +385,7 @@ pub fn render_sessions(entries: &[SessionListEntry]) -> String {
         };
         let date = crate::session::store::format_session_timestamp(entry.updated_at);
         text.push_str(&format!(
-            "• *{title}*{marker} — {date}\n  agents: {agents}\n  /session -c {}\n\n",
+            "• *{title}*{current}{busy} — {date}\n  address: `{address}`\n  agents: {agents}\n  /session -c {}\n\n",
             entry.id
         ));
     }
@@ -416,9 +426,9 @@ pub enum Route {
         total: usize,
         body: String,
     },
-    /// One turn per selected instance.
-    Fanout { body: String },
-    /// One turn per instance that advertised the command.
+    /// A user-entered shell command.
+    Shell(String),
+    /// One turn per targeted instance.
     AgentFanout {
         targets: Vec<RosterEntry>,
         body: String,
@@ -471,7 +481,10 @@ pub fn route(text: &str, roster: &[String], installed: &[String]) -> Route {
                 "Send a message after `@all`. For example: `@all review the diff`.".to_string(),
             );
         }
-        return Route::Fanout { body };
+        return Route::AgentFanout {
+            targets: entries(roster),
+            body,
+        };
     }
     if token.eq_ignore_ascii_case("morpheus") {
         if body.trim().is_empty() {
@@ -710,6 +723,17 @@ mod tests {
     }
 
     #[test]
+    fn requesting_two_instances_preserves_the_first_and_adds_one() {
+        let agents = installed(&["claude"]);
+        let roster = extend_roster(&["claude".into()], "claude,claude", &agents).unwrap();
+        assert_eq!(roster, ["claude", "claude"]);
+        assert_eq!(
+            extend_roster(&roster, "claude,claude", &agents).unwrap(),
+            roster
+        );
+    }
+
+    #[test]
     fn removing_agents_drops_every_instance_of_that_name() {
         let existing = vec![
             "claude".to_string(),
@@ -937,9 +961,11 @@ mod tests {
 
     #[test]
     fn all_targets_the_roster_and_excludes_main() {
+        let roster = ["claude".into()];
         assert_eq!(
-            route("@all review", &["claude".into()], &[]),
-            Route::Fanout {
+            route("@all review", &roster, &[]),
+            Route::AgentFanout {
+                targets: entries(&roster),
                 body: "review".into()
             }
         );
@@ -1038,17 +1064,21 @@ mod tests {
         let entries = vec![
             SessionListEntry {
                 id: "200".into(),
+                name: None,
                 title: "Fix the build".into(),
                 updated_at: 1_700_000_000_000,
                 agents: vec!["claude".into(), "codex".into()],
                 current: true,
+                busy: false,
             },
             SessionListEntry {
                 id: "100".into(),
+                name: None,
                 title: String::new(),
                 updated_at: 1_700_000_000_000,
                 agents: Vec::new(),
                 current: false,
+                busy: false,
             },
         ];
         let text = render_sessions(&entries);

@@ -423,13 +423,11 @@ const WHATSAPP: SettingsSection = SettingsSection {
             description: "Groups that may use the agent (comma-separated ids)",
             kind: SettingKind::Choice(ChoiceInput::Allowlist(Allowlist::WhatsAppGroups)),
         },
-        // Pacing, not access: the default simulated typing state. A chat's
-        // own `/human on|off` outranks it, so the switch is what a fresh
-        // chat inherits.
+        // A fresh chat inherits this typing-indicator setting until it uses /human.
         SettingsItem {
             id: "whatsapp_humanize",
             label: "Humanized replies",
-            description: "Simulated “typing…” for about 1–2.5s before each reply (/human overrides per chat)",
+            description: "Show “typing…” while an agent works (/human overrides per chat)",
             kind: SettingKind::Switch(SwitchAction::WhatsAppHumanize),
         },
     ],

@@ -121,6 +121,14 @@ impl App {
         live = live || self.speech.is_animating();
         // Keep frames flowing while voice input records or finishes.
         live = live || self.voice.is_busy();
+        live = live
+            || (self.sidebar.open
+                && self.left_panel == Mode::History
+                && self.native_history.source.is_none()
+                && self
+                    .local_catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.loading()));
         self.live_requested = live;
         let area = frame.area();
 
@@ -508,11 +516,18 @@ impl App {
                         }
                     }
                 } else {
-                    self.sidebar.render(
+                    let complete = self.local_catalog_complete();
+                    let heading = self
+                        .local_catalog
+                        .as_mut()
+                        .and_then(|catalog| catalog.header());
+                    self.sidebar.render_catalog(
                         buf,
                         sidebar_area,
                         &self.state.session_summaries,
                         &self.theme,
+                        heading.as_deref(),
+                        complete,
                     );
 
                     // Hover tooltip: when the mouse is over a sessions-list

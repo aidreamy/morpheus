@@ -1,24 +1,23 @@
-use std::{
-    collections::HashMap,
-    ffi::OsString,
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use gpui::{Div, FontWeight, SharedString, div, prelude::*, px, uniform_list};
-use morpheus::session::{
-    native_history::{self, Entry, Source},
-    store::{SessionStore, SessionSummary, format_session_timestamp},
+use morpheus::{
+    server::CatalogSnapshot,
+    session::{
+        native_history::{self, Entry, Source},
+        store::format_session_timestamp,
+    },
 };
 
 use super::{control, empty, tooltip};
-use crate::{app::Desktop, theme::Theme};
+use crate::{app::Desktop, component::spinner::spinner, theme::Theme};
 
 #[derive(Default)]
 pub(crate) struct History {
-    pub(crate) snapshot: Option<Arc<Snapshot>>,
+    pub(crate) snapshot: Option<Arc<CatalogSnapshot>>,
+    pub(crate) catalog_loading: bool,
+    pub(crate) catalog_error: Option<String>,
+    pub(crate) catalog_retry_at: Option<Instant>,
     pub(crate) source: Option<Source>,
     pub(crate) native: Option<NativeHistory>,
     pub(crate) pending: bool,
@@ -32,69 +31,69 @@ pub(crate) struct NativeHistory {
     pub(crate) diagnostics: Option<String>,
 }
 
-pub(crate) struct Snapshot {
-    files: HashMap<OsString, Arc<HistoryFile>>,
-    pub(crate) rows: Vec<Arc<SessionSummary>>,
-}
-
-struct HistoryFile {
-    stamp: Option<(SystemTime, u64)>,
-    rows: Vec<Arc<SessionSummary>>,
-}
-
-impl Snapshot {
-    pub(crate) fn load(directory: &Path, previous: Option<&Self>) -> Option<Arc<Self>> {
-        let stamps: Vec<_> = fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
-            .map(|entry| {
-                let stamp = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
-                (entry.file_name(), stamp)
-            })
-            .collect();
-        let cached = |name: &OsString, stamp: Option<(SystemTime, u64)>| {
-            previous?
-                .files
-                .get(name)
-                .filter(|file| stamp.is_some() && file.stamp == stamp)
-        };
-        if previous.is_some_and(|snapshot| {
-            snapshot.files.len() == stamps.len()
-                && stamps
-                    .iter()
-                    .all(|(name, stamp)| cached(name, *stamp).is_some())
-        }) {
-            return None;
-        }
-
-        let files: HashMap<_, _> = stamps
-            .into_iter()
-            .map(|(name, stamp)| {
-                let file = cached(&name, stamp).cloned().unwrap_or_else(|| {
-                    let rows = SessionStore::summarize_history_file(&directory.join(&name))
-                        .filter(|row| Source::for_session_id(&row.session_id).is_none())
-                        .map(Arc::new)
-                        .collect();
-                    Arc::new(HistoryFile { stamp, rows })
-                });
-                (name, file)
-            })
-            .collect();
-        let mut rows: Vec<_> = files
-            .values()
-            .flat_map(|file| file.rows.iter().cloned())
-            .collect();
-        rows.sort_by(|a, b| b.session_id.cmp(&a.session_id));
-        Some(Arc::new(Self { files, rows }))
-    }
-}
-
 impl History {
+    pub(crate) fn catalog_complete(&self) -> bool {
+        !self.catalog_loading
+            && self.catalog_error.is_none()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.unreadable_files == 0)
+    }
+
+    fn operation_notice(&self, theme: Theme) -> Option<Div> {
+        let notice = self.notice.as_deref()?;
+        if !self.pending {
+            return Some(empty(theme, notice.to_owned()));
+        }
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .mx(px(10.))
+                .py(px(6.))
+                .text_sm()
+                .text_color(theme.muted)
+                .child(spinner(theme.muted, 12.))
+                .child(notice.to_owned()),
+        )
+    }
+
+    fn catalog_status(&self, theme: Theme, cx: &mut Context<Desktop>) -> Option<Div> {
+        if self.catalog_loading {
+            return Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .mx(px(10.))
+                    .py(px(6.))
+                    .text_sm()
+                    .text_color(theme.muted)
+                    .child(spinner(theme.muted, 12.))
+                    .child("Loading sessions…"),
+            );
+        }
+        let notice = self.catalog_error.clone().or_else(|| {
+            let count = self.snapshot.as_ref()?.unreadable_files;
+            (count > 0).then(|| format!("{count} history files could not be fully read."))
+        })?;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .mx(px(8.))
+                .gap(px(4.))
+                .child(empty(theme, notice))
+                .child(
+                    control(theme, "retry-local-history", "Retry").on_click(
+                        cx.listener(|desktop, _, _, cx| desktop.refresh_sidebar(true, cx)),
+                    ),
+                ),
+        )
+    }
+
     pub(crate) fn render(
         &self,
         theme: Theme,
@@ -105,19 +104,22 @@ impl History {
         if let Some(source) = self.source {
             return self.render_native(source, theme, current, opened, cx);
         }
-        let mut body = div().flex().flex_col().flex_1().min_h_0();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .children(self.catalog_status(theme, cx));
         let Some(snapshot) = &self.snapshot else {
-            return body.child(empty(theme, "Loading sessions…"));
+            return body;
         };
         let total = snapshot.rows.len();
         if total == 0 {
             return body
-                .child(empty(theme, "No saved sessions in this project."))
-                .children(
-                    self.notice
-                        .as_deref()
-                        .map(|notice| empty(theme, notice.to_owned())),
-                );
+                .when(self.catalog_complete(), |body| {
+                    body.child(empty(theme, "No saved sessions in this project."))
+                })
+                .children(self.operation_notice(theme));
         }
 
         let snapshot = snapshot.clone();
@@ -135,6 +137,7 @@ impl History {
                         let session = row.session_id.clone();
                         let desktop_open = desktop.clone();
                         let desktop_delete = desktop.clone();
+                        let desktop_rename = desktop.clone();
                         let title_tip = title.clone();
                         div()
                             .id(SharedString::from(row.session_id.clone()))
@@ -201,8 +204,23 @@ impl History {
                                             }),
                                     )
                                     .when(!pending && !open, |item| {
+                                        let rename_id = row.session_id.clone();
                                         let session = row.session_id.clone();
                                         item.child(
+                                            control(theme, "rename-session", "Rename").on_click(
+                                                move |_, window, cx| {
+                                                    let _ =
+                                                        desktop_rename.update(cx, |desktop, cx| {
+                                                            desktop.confirm_history_rename(
+                                                                rename_id.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                },
+                                            ),
+                                        )
+                                        .child(
                                             control(theme, "delete-session", "×")
                                                 .text_size(px(14.))
                                                 .tooltip(move |_, cx| {
@@ -227,12 +245,7 @@ impl History {
             .flex_1()
             .min_h_0(),
         );
-        body.children(
-            self.notice
-                .as_deref()
-                .map(|notice| empty(theme, notice.to_owned())),
-        )
-        .child(
+        body.children(self.operation_notice(theme)).child(
             div()
                 .flex()
                 .items_center()
@@ -250,7 +263,7 @@ impl History {
                 } else {
                     format!("{total} sessions")
                 }))
-                .when(!pending, |footer| {
+                .when(!pending && self.catalog_complete(), |footer| {
                     footer.child(
                         control(theme, "delete-project-history", "Delete closed").on_click(
                             cx.listener(|desktop, _, window, cx| {
@@ -387,49 +400,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_history_excludes_native_projections() {
-        let directory = tempfile::tempdir().unwrap();
-        let data = r#"{"title":"History","title_generated":true,"created_at":0,"cwd":"."}"#;
-        for id in ["1000", "native-opencode-1001", "native-kilo-1002"] {
-            fs::write(directory.path().join(format!("session-{id}.jsonl")), data).unwrap();
-        }
-        let snapshot = Snapshot::load(directory.path(), None).unwrap();
-        assert_eq!(snapshot.rows.len(), 1);
-        assert_eq!(snapshot.rows[0].session_id, "1000");
-    }
-
-    #[test]
-    fn refresh_reuses_unchanged_summaries_and_removes_deleted_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let first = directory.path().join("session-1000.jsonl");
-        let second = directory.path().join("session-2000.jsonl");
-        let write = |path: &Path, title| {
-            fs::write(
-                path,
-                serde_json::to_vec(&serde_json::json!({
-                    "title": title,
-                    "title_generated": true,
-                    "created_at": 0,
-                    "cwd": ".",
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        };
-        write(&first, "First");
-        write(&second, "Second");
-        let initial = Snapshot::load(directory.path(), None).unwrap();
-        assert_eq!(initial.rows[0].session_id, "2000");
-        assert!(Snapshot::load(directory.path(), Some(&initial)).is_none());
-
-        write(&first, "Edited first");
-        let updated = Snapshot::load(directory.path(), Some(&initial)).unwrap();
-        assert!(Arc::ptr_eq(&updated.rows[0], &initial.rows[0]));
-        assert_eq!(updated.rows[1].title, "Edited first");
-
-        fs::remove_file(&second).unwrap();
-        let removed = Snapshot::load(directory.path(), Some(&updated)).unwrap();
-        assert_eq!(removed.rows.len(), 1);
-        assert!(Arc::ptr_eq(&removed.rows[0], &updated.rows[1]));
+    fn bulk_actions_require_a_complete_idle_catalog() {
+        let mut history = History::default();
+        assert!(!history.catalog_complete());
+        history.snapshot = Some(Arc::new(CatalogSnapshot {
+            revision: 1,
+            rows: Vec::new(),
+            unreadable_files: 1,
+        }));
+        assert!(!history.catalog_complete());
+        Arc::get_mut(history.snapshot.as_mut().unwrap())
+            .unwrap()
+            .unreadable_files = 0;
+        assert!(history.catalog_complete());
+        history.catalog_loading = true;
+        assert!(!history.catalog_complete());
+        history.catalog_loading = false;
+        history.catalog_error = Some("Catalog unavailable".into());
+        assert!(!history.catalog_complete());
     }
 }

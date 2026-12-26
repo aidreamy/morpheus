@@ -34,6 +34,10 @@ const COMMAND_HELP: &[(&str, &str)] = &[
         "workflow <action>",
         "Run a durable local workflow and verify Git patches",
     ),
+    (
+        "server --stdio",
+        "Serve local session history over JSON-RPC",
+    ),
     ("help [command]", "Show this help, or one command's page"),
 ];
 
@@ -67,6 +71,7 @@ const COMMAND_ROWS: &[Row] = &[
     Row::Item(COMMAND_HELP[2].0, COMMAND_HELP[2].1),
     Row::Item(COMMAND_HELP[3].0, COMMAND_HELP[3].1),
     Row::Item(COMMAND_HELP[4].0, COMMAND_HELP[4].1),
+    Row::Item(COMMAND_HELP[5].0, COMMAND_HELP[5].1),
 ];
 
 const OVERVIEW: Page = Page {
@@ -324,6 +329,32 @@ const WORKFLOW_PAGE: Page = Page {
     ],
 };
 
+const SERVER_PAGE: Page = Page {
+    title: "morpheus server",
+    sections: &[
+        Section {
+            title: "Usage",
+            rows: &[
+                Row::Prose("morpheus server --stdio"),
+                Row::Prose(
+                    "morpheus server --wss <address:port> --tls-cert <file> --tls-key <file>",
+                ),
+            ],
+        },
+        Section {
+            title: "Protocol",
+            rows: &[
+                Row::Prose(
+                    "STDIO exchanges one JSON-RPC 2.0 message per line for the current workspace.",
+                ),
+                Row::Prose(
+                    "WSS serves bounded read-only history at /rpc. Set MORPHEUS_STATION_TOKEN in the server environment and send it as a bearer token on upgrade.",
+                ),
+            ],
+        },
+    ],
+};
+
 const HELP_PAGE: Page = Page {
     title: "morpheus help",
     sections: &[
@@ -359,6 +390,7 @@ fn page_for(subject: Option<&str>) -> &'static Page {
         Some("paths") => &PATHS_PAGE,
         Some("whatsapp") => &WHATSAPP_PAGE,
         Some("workflow") => &WORKFLOW_PAGE,
+        Some("server") => &SERVER_PAGE,
         Some("help") => &HELP_PAGE,
         _ => &OVERVIEW,
     }

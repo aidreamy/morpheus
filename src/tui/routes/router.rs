@@ -20,12 +20,19 @@ const FALLBACK_LIST_TOP_OFFSET: u16 = 2;
 const VISIBLE_COUNT: usize = 20;
 const ROUTER_SECTION_GAP: u16 = 1;
 const TAB_BAR_HEIGHT: u16 = 1;
+const STATIONS_LIST_TOP_OFFSET: u16 = 4;
 const ACP_LIST_TOP_OFFSET: u16 = 2;
 // Title row, one blank gap row, the search bar, then the list.
 const PROMPT_CORRECTOR_CHOOSER_TOP_OFFSET: u16 = 4;
 const TAB_AUTO_TITLE: &str = " Fallback Auto ";
 const TAB_PROMPT_TITLE: &str = " Fallback Prompt Corrector ";
 const TAB_ISSUES_TITLE: &str = " Fallback Issues ";
+const ROUTER_TABS: [RouterTab; 4] = [
+    RouterTab::Auto,
+    RouterTab::PromptCorrector,
+    RouterTab::IssueFallback,
+    RouterTab::Stations,
+];
 /// The router shares the header row with the app's "← esc" hint, which
 /// occupies the five columns after the left padding. Tab titles start two
 /// columns past it, and the row fill skips the hint's cells entirely so the
@@ -209,6 +216,7 @@ pub enum RouterTab {
     PromptCorrector,
     /// Harness fallback chain for Issues delegation.
     IssueFallback,
+    Stations,
 }
 
 impl RouterTab {
@@ -217,6 +225,26 @@ impl RouterTab {
             RouterTab::Auto => TAB_AUTO_TITLE,
             RouterTab::PromptCorrector => TAB_PROMPT_TITLE,
             RouterTab::IssueFallback => TAB_ISSUES_TITLE,
+            RouterTab::Stations => " Stations ",
+        }
+    }
+
+    fn display_title(self, tab_width: u16) -> &'static str {
+        let full_width = u16::try_from(
+            ROUTER_TABS
+                .iter()
+                .map(|tab| tab.title().len() + 2)
+                .sum::<usize>(),
+        )
+        .unwrap_or(u16::MAX);
+        if tab_width.saturating_sub(TAB_BAR_LEFT_PAD) >= full_width {
+            return self.title();
+        }
+        match self {
+            RouterTab::Auto => "Auto",
+            RouterTab::PromptCorrector => "Correct",
+            RouterTab::IssueFallback => "Issues",
+            RouterTab::Stations => "Stations",
         }
     }
 
@@ -224,13 +252,15 @@ impl RouterTab {
         match self {
             RouterTab::Auto => RouterTab::PromptCorrector,
             RouterTab::PromptCorrector => RouterTab::IssueFallback,
-            RouterTab::IssueFallback => RouterTab::Auto,
+            RouterTab::IssueFallback => RouterTab::Stations,
+            RouterTab::Stations => RouterTab::Auto,
         }
     }
 
     const fn prev(self) -> Self {
         match self {
-            RouterTab::Auto => RouterTab::IssueFallback,
+            RouterTab::Auto => RouterTab::Stations,
+            RouterTab::Stations => RouterTab::IssueFallback,
             RouterTab::PromptCorrector => RouterTab::Auto,
             RouterTab::IssueFallback => RouterTab::PromptCorrector,
         }
@@ -246,6 +276,7 @@ pub enum FocusTarget {
     PromptCorrectorFallbacks,
     IssueHarnesses,
     IssueFallbacks,
+    Stations,
 }
 
 /// Router interaction that needs the owning App to persist the Issues fallback chain.
@@ -294,6 +325,8 @@ pub struct RouterView {
     /// Which tab section is currently displayed.
     pub active_tab: RouterTab,
     pub focus: FocusTarget,
+    stations: morpheus::setup::stations::Stations,
+    station_selection: ListSelection,
     selected_fallback: usize,
     fallback_scroll_offset: usize,
     pub issue_selection: ListSelection,
@@ -324,6 +357,8 @@ impl RouterView {
             issue_fallbacks: Vec::new(),
             active_tab: RouterTab::Auto,
             focus: FocusTarget::Models,
+            stations: Default::default(),
+            station_selection: ListSelection::new(),
             selected_fallback: 0,
             fallback_scroll_offset: 0,
             issue_selection: ListSelection::new(),
@@ -555,6 +590,47 @@ impl RouterView {
         present
     }
 
+    pub(crate) fn set_stations(&mut self, stations: morpheus::setup::stations::Stations) {
+        self.stations = stations;
+        self.station_selection
+            .select_first(self.stations.remote.len() + 1);
+    }
+
+    pub(crate) fn select_prev_station(&mut self) {
+        self.station_selection
+            .select_prev(self.stations.remote.len() + 1);
+    }
+
+    pub(crate) fn select_next_station(&mut self) {
+        self.station_selection
+            .select_next(self.stations.remote.len() + 1);
+    }
+
+    pub(crate) fn handle_stations_mouse(&mut self, mouse: &MouseEvent, area: Rect) -> bool {
+        if self.active_tab != RouterTab::Stations {
+            return false;
+        }
+        let layout = self.compute_layout(area);
+        if mouse.y == layout.tab_bar.y
+            && let Some(tab) = self.tab_at(&layout, mouse.x)
+        {
+            self.set_active_tab(tab);
+        } else {
+            let total = self.stations.remote.len() + 1;
+            if let Some(index) = clicked_row_index(
+                mouse.y,
+                area.y.saturating_add(STATIONS_LIST_TOP_OFFSET),
+                area.height.saturating_sub(STATIONS_LIST_TOP_OFFSET + 1) as usize,
+                total,
+                self.station_selection.scroll_offset,
+            ) {
+                self.station_selection.selected_index = index;
+                self.station_selection.clamp(total);
+            }
+        }
+        true
+    }
+
     /// Switch to the other tab section. Called by Left/Right keys and tab
     /// clicks; focus resets to the active tab's first list.
     pub fn set_active_tab(&mut self, tab: RouterTab) {
@@ -566,6 +642,7 @@ impl RouterView {
             RouterTab::Auto => FocusTarget::Models,
             RouterTab::PromptCorrector => FocusTarget::PromptCorrectorAcp,
             RouterTab::IssueFallback => FocusTarget::IssueHarnesses,
+            RouterTab::Stations => FocusTarget::Stations,
         };
     }
 
@@ -591,6 +668,7 @@ impl RouterView {
 
     pub fn cycle_focus(&mut self) {
         self.focus = match self.focus {
+            FocusTarget::Stations => FocusTarget::Stations,
             FocusTarget::Models => FocusTarget::Fallbacks,
             FocusTarget::Fallbacks => FocusTarget::PromptCorrectorAcp,
             FocusTarget::PromptCorrectorAcp => FocusTarget::PromptCorrectorModels,
@@ -1129,8 +1207,8 @@ impl RouterView {
     /// Which tab title sits under the given x coordinate, if any.
     fn tab_at(&self, layout: &RouterLayout, x: u16) -> Option<RouterTab> {
         let mut cursor = layout.tab_bar.x + TAB_BAR_LEFT_PAD;
-        for tab in [RouterTab::Auto, RouterTab::PromptCorrector, RouterTab::IssueFallback] {
-            let width = tab.title().chars().count() as u16;
+        for tab in ROUTER_TABS {
+            let width = tab.display_title(layout.tab_bar.width).len() as u16;
             if x >= cursor && x < cursor + width {
                 return Some(tab);
             }
@@ -1231,17 +1309,18 @@ impl RouterView {
             Style::default().bg(bg_full),
         );
         let mut x = layout.tab_bar.x + TAB_BAR_LEFT_PAD;
-        for tab in [RouterTab::Auto, RouterTab::PromptCorrector, RouterTab::IssueFallback] {
+        for tab in ROUTER_TABS {
             let active = tab == self.active_tab;
+            let label = tab.display_title(layout.tab_bar.width);
             section_title(
                 buf,
                 x,
                 layout.tab_bar.y,
-                tab.title(),
+                label,
                 if active { primary } else { bg_full },
                 if active { contrast } else { muted },
             );
-            x += tab.title().chars().count() as u16 + 2;
+            x += label.len() as u16 + 2;
         }
     }
 
@@ -1647,6 +1726,65 @@ impl RouterView {
         let text_pad = SIDE_PADDING / 2;
         let title_pad = 1;
 
+        if self.active_tab == RouterTab::Stations {
+            self.render_tab_bar(buf, &layout, theme);
+            let start = area.y.saturating_add(STATIONS_LIST_TOP_OFFSET);
+            let visible = area.height.saturating_sub(STATIONS_LIST_TOP_OFFSET + 1) as usize;
+            let preferred: String = self
+                .stations
+                .default
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            if area.height > 3 {
+                draw_text_line(
+                    buf,
+                    &format!("Configured default · {preferred}"),
+                    area.x + SIDE_PADDING,
+                    area.y.saturating_add(2),
+                    area.width.saturating_sub(2 * SIDE_PADDING),
+                    Style::default().fg(muted),
+                );
+            }
+            self.station_selection.set_visible_count(visible);
+            self.station_selection.clamp(self.stations.remote.len() + 1);
+            for (offset, row) in self
+                .stations
+                .router_rows()
+                .enumerate()
+                .skip(self.station_selection.scroll_offset)
+                .take(visible)
+            {
+                let selected = self.station_selection.selected_index == offset;
+                let style = if selected {
+                    Style::default()
+                        .fg(crate::theme::contrast_color(theme.primary))
+                        .bg(primary)
+                } else {
+                    Style::default().fg(muted)
+                };
+                let y = start + (offset - self.station_selection.scroll_offset) as u16;
+                draw_text_line(
+                    buf,
+                    &row,
+                    area.x + SIDE_PADDING,
+                    y,
+                    area.width.saturating_sub(2 * SIDE_PADDING),
+                    style,
+                );
+            }
+            if area.height >= 5 {
+                draw_text_line(
+                    buf,
+                    "←/→ tabs · ↑/↓ stations",
+                    area.x + SIDE_PADDING,
+                    area.bottom().saturating_sub(1),
+                    area.width.saturating_sub(2 * SIDE_PADDING),
+                    Style::default().fg(muted),
+                );
+            }
+            return;
+        }
         if self.active_tab == RouterTab::PromptCorrector {
             // Only the correction section and the tab bar are visible.
             self.render_prompt_corrector(buf, &layout, theme, models);
@@ -2117,6 +2255,15 @@ mod tests {
     }
 
     #[test]
+    fn stations_are_visible_at_standard_terminal_width() {
+        let mut view = RouterView::new();
+        view.set_active_tab(RouterTab::Stations);
+        let rendered = render_view(&mut view, Rect::new(0, 0, 40, 24), &[]);
+        assert!(rendered.contains("Stations"));
+        assert!(rendered.contains("Configured default"));
+    }
+
+    #[test]
     fn left_right_keys_and_clicks_switch_tabs() {
         let mut view = RouterView::new();
         view.select_next_tab();
@@ -2126,8 +2273,13 @@ mod tests {
         assert_eq!(view.active_tab, RouterTab::IssueFallback);
         assert!(matches!(view.focus, FocusTarget::IssueHarnesses));
         view.select_next_tab();
+        assert_eq!(view.active_tab, RouterTab::Stations);
+        assert!(matches!(view.focus, FocusTarget::Stations));
+        view.select_next_tab();
         assert_eq!(view.active_tab, RouterTab::Auto);
         assert!(matches!(view.focus, FocusTarget::Models));
+        view.select_prev_tab();
+        assert_eq!(view.active_tab, RouterTab::Stations);
         view.select_prev_tab();
         assert_eq!(view.active_tab, RouterTab::IssueFallback);
         view.select_prev_tab();

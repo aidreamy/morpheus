@@ -1,0 +1,388 @@
+use serde_json::{Value, json};
+
+use super::*;
+
+#[test]
+fn stdio_lists_and_recovers_a_persisted_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let session: crate::types::Session = serde_json::from_value(json!({
+        "id": "12345",
+        "title": "Persisted title",
+        "created_at": 12345,
+        "title_generated": true,
+        "execution": { "issue_origin": true },
+        "messages": [
+            {"id": "u", "role": "User", "parts": [], "created_at": 12345},
+            {"id": "a", "role": "Assistant", "parts": [], "created_at": 12346}
+        ]
+    }))
+    .unwrap();
+    store.save_session(&session);
+    let mut native_projection = session;
+    native_projection.id = "native-kilo-12345".into();
+    store.save_session(&native_projection);
+    assert!(store.load_session(&native_projection.id).is_some());
+
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/list\",\"id\":0}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"protocol_version\":1},\"id\":\"init\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/list\",\"id\":1}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/get\",\"params\":{\"session_id\":\"12345\"},\"id\":2}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/get\",\"params\":{\"session_id\":\"12346\"},\"id\":3}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/get\",\"params\":{\"session_id\":\"../12345\"},\"id\":4}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/get\",\"params\":{\"session_id\":\"native-kilo-12345\"},\"id\":5}\n",
+    );
+    let mut output = Vec::new();
+    serve(input.as_bytes(), &mut output, &store).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    let replies: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    assert_eq!(replies.len(), 7);
+    assert_eq!(replies[0]["error"]["code"], -32001);
+    assert_eq!(replies[1]["id"], "init");
+    assert_eq!(replies[1]["result"]["protocol_version"], 1);
+    assert_eq!(replies[2]["result"].as_array().unwrap().len(), 1);
+    assert_eq!(replies[2]["result"][0]["session_id"], "12345");
+    assert_eq!(replies[3]["result"]["title"], "Persisted title");
+    assert_eq!(replies[4]["error"]["code"], -32004);
+    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(replies[6]["error"]["code"], -32004);
+}
+
+#[test]
+fn stdio_rejects_an_oversized_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let input = vec![b' '; MAX_REQUEST_BYTES as usize + 1];
+    let mut output = Vec::new();
+
+    let error = serve(input.as_slice(), &mut output, &store).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(output.is_empty());
+}
+
+#[test]
+fn editor_claims_are_independent_even_with_a_shared_workspace_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    std::fs::write(
+        dir.path().join("session-one.jsonl"),
+        r#"{"title":"Before","title_generated":false,"created_at":0,"cwd":"."}"#,
+    )
+    .unwrap();
+    let mut first = protocol::Connection::new(&store);
+    let mut second = protocol::Connection::new(&store);
+    let request = |connection: &mut protocol::Connection, method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    for editor in [&mut first, &mut second] {
+        request(editor, "initialize", json!({"protocol_version":1}));
+    }
+    let id = json!({"session_id":"one"});
+    assert_eq!(
+        request(&mut first, "session/edit_open", id.clone())["result"],
+        Value::Null
+    );
+    assert_eq!(
+        request(&mut second, "session/edit_open", id.clone())["error"]["code"],
+        -32010
+    );
+    let delete = request(
+        &mut second,
+        "session/delete_catalog",
+        json!({"session_ids":["one"]}),
+    );
+    assert_eq!(delete["result"]["kept"], 1);
+    let rename = json!({"session_id":"one", "title":"After"});
+    assert_eq!(
+        request(&mut second, "session/edit_rename", rename.clone())["error"]["code"],
+        -32011
+    );
+    assert_eq!(
+        request(&mut first, "session/edit_rename", rename)["result"],
+        Value::Null
+    );
+    assert_eq!(store.load_session("one").unwrap().title, "After");
+    drop(first);
+    assert_eq!(
+        request(&mut second, "session/edit_open", id)["result"],
+        Value::Null
+    );
+}
+
+#[test]
+fn server_draft_is_claimed_without_creating_a_history_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request("initialize", json!({"protocol_version": 1}));
+    let first = request("session/edit_create", json!({}));
+    let first = first["result"]["session_id"].as_str().unwrap();
+    let second = request("session/edit_create", json!({}));
+    assert_ne!(second["result"]["session_id"], first);
+    assert!(!store.try_lock_session(first));
+    assert!(!store.has_session(first));
+    let page = request("session/edit_read_page", json!({"session_id": first}));
+    assert_eq!(page["result"]["messages"], json!([]));
+    request("session/edit_close", json!({"session_id": first}));
+    assert!(store.try_lock_session(first));
+    assert!(!store.has_session(first));
+}
+
+#[test]
+fn editor_reads_and_writes_do_not_follow_replaced_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let history = dir.path().join("session-one.jsonl");
+    std::fs::write(
+        &history,
+        r#"{"title":"Original","title_generated":false,"created_at":0,"cwd":"."}"#,
+    )
+    .unwrap();
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request("initialize", json!({"protocol_version":1}));
+    let id = json!({"session_id":"one"});
+    assert_eq!(
+        request("session/edit_open", id.clone())["result"],
+        Value::Null
+    );
+    std::fs::remove_file(&history).unwrap();
+    std::fs::write(
+        &history,
+        r#"{"title":"Restored replacement","title_generated":false,"created_at":1,"cwd":"."}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        request("session/edit_read_page", id.clone())["error"]["code"],
+        -32007
+    );
+    let rename = json!({"session_id":"one", "title":"Rename"});
+    assert_eq!(
+        request("session/edit_rename", rename.clone())["error"]["code"],
+        -32012
+    );
+    assert_eq!(
+        store.load_session("one").unwrap().title,
+        "Restored replacement"
+    );
+    assert_eq!(
+        request("session/edit_close", id.clone())["result"],
+        Value::Null
+    );
+    assert_eq!(request("session/edit_open", id)["result"], Value::Null);
+    assert_eq!(
+        request("session/edit_rename", rename)["result"],
+        Value::Null
+    );
+}
+
+#[test]
+fn catalog_deletion_validates_the_entire_batch_before_mutating() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    std::fs::write(
+        dir.path().join("session-valid.jsonl"),
+        r#"{"title":"Kept","title_generated":false,"created_at":0,"cwd":"."}"#,
+    )
+    .unwrap();
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method, params| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request("initialize", json!({"protocol_version": 1}));
+    for invalid in ["../foreign", "valid"] {
+        let result = request(
+            "session/delete_catalog",
+            json!({"session_ids": ["valid", invalid]}),
+        );
+        assert_eq!(result["error"]["code"], -32602);
+        assert!(store.has_session("valid"));
+    }
+}
+
+#[test]
+fn catalog_pagination_omits_conflicting_ids_and_keeps_other_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+    let legacy = r#"{"title":"Session","title_generated":false,"created_at":0,"cwd":"."}"#;
+    for id in (1000..1066).filter(|id| *id != 1003) {
+        std::fs::write(directory.path().join(format!("session-{id}.jsonl")), legacy).unwrap();
+    }
+    let session = serde_json::from_value(json!({
+        "id": "1003",
+        "title": "Modern history",
+        "title_generated": false,
+        "created_at": 0,
+        "messages": [
+            {"id": "u", "role": "User", "parts": [], "created_at": 1},
+            {"id": "a", "role": "Assistant", "parts": [], "created_at": 2}
+        ],
+    }))
+    .unwrap();
+    store.save_session(&session);
+    let original = directory.path().join("session-1003.jsonl");
+    let copy = directory.path().join("session-copy.jsonl");
+    std::fs::copy(&original, &copy).unwrap();
+
+    let mut index = history::CatalogIndex::default();
+    let catalog = index.refresh(&store).unwrap();
+    let first = catalog.page(None).unwrap();
+    assert_eq!(first.unreadable_files, 2);
+    assert_eq!(first.rows.len(), 64);
+    assert_eq!(first.next.as_deref(), Some("1001"));
+    assert!(first.rows.iter().all(|row| row.session_id != "1003"));
+    let last = catalog.page(first.next.as_deref()).unwrap();
+    assert_eq!(last.unreadable_files, 2);
+    assert_eq!(last.rows.len(), 1);
+    assert_eq!(last.rows[0].session_id, "1000");
+    assert!(last.next.is_none());
+
+    let mut fork = session;
+    fork.id = "1003-fork".into();
+    assert!(store.fork_session("1003", "a", &fork));
+    assert!(store.delete_session("1003"));
+    assert!(
+        original.is_file(),
+        "the live fork keeps the tombstone on disk"
+    );
+    let with_tombstone = index.refresh(&store).unwrap();
+    let first = with_tombstone.page(None).unwrap();
+    assert_eq!(first.unreadable_files, 2);
+    assert!(first.rows.iter().all(|row| row.session_id != "1003"));
+    assert!(first.rows.iter().any(|row| row.session_id == "1003-fork"));
+
+    std::fs::remove_file(copy).unwrap();
+    let recovered = index.refresh(&store).unwrap();
+    assert_ne!(recovered.revision, catalog.revision);
+    assert_eq!(recovered.page(None).unwrap().unreadable_files, 0);
+}
+
+#[test]
+fn a_superseded_catalog_revision_cannot_continue_at_the_same_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+    let legacy = r#"{"title":"Session","title_generated":false,"created_at":0,"cwd":"."}"#;
+    for id in 1000..1066 {
+        std::fs::write(directory.path().join(format!("session-{id}.jsonl")), legacy).unwrap();
+    }
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method: &str, params: Value| {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        connection
+            .receive(&serde_json::to_vec(&request).unwrap())
+            .unwrap()
+    };
+
+    request("initialize", json!({ "protocol_version": 1 }));
+    let first = request("session/poll_catalog", json!({}));
+    let old = &first["result"];
+    std::fs::remove_file(directory.path().join("session-1001.jsonl")).unwrap();
+    let second = request(
+        "session/poll_catalog",
+        json!({ "known_revision": old["revision"] }),
+    );
+    let new = &second["result"];
+    assert_eq!(old["first"]["next"], new["first"]["next"]);
+    assert_ne!(old["revision"], new["revision"]);
+
+    let rejected = request(
+        "session/list_page",
+        json!({
+            "before": old["first"]["next"],
+            "revision": old["revision"]
+        }),
+    );
+    assert_eq!(rejected["error"]["code"], -32009);
+
+    let next = request(
+        "session/list_page",
+        json!({
+            "before": new["first"]["next"],
+            "revision": new["revision"]
+        }),
+    );
+    assert_eq!(next["result"]["rows"][0]["session_id"], "1000");
+    assert!(next["result"]["next"].is_null());
+}
+
+#[test]
+fn a_repeated_operation_id_returns_the_first_result_without_a_second_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let mut connection = protocol::Connection::new(&store);
+    let request = |connection: &mut protocol::Connection, method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request(&mut connection, "initialize", json!({"protocol_version":1}));
+    let create = json!({"operation_id": "draft-1"});
+    let first = request(&mut connection, "session/edit_create", create.clone());
+    let retry = request(&mut connection, "session/edit_create", create);
+    assert_eq!(first["result"], retry["result"]);
+    let session_id = first["result"]["session_id"].as_str().unwrap().to_owned();
+
+    let other = request(
+        &mut connection,
+        "session/edit_open",
+        json!({"session_id": session_id.clone(), "operation_id": "draft-1"}),
+    );
+    assert_eq!(other["error"]["code"], -32602);
+
+    let read = request(&mut connection, "session/list", json!({"operation_id": "read"}));
+    assert_eq!(read["error"]["code"], -32602);
+    let invalid = request(
+        &mut connection,
+        "session/edit_create",
+        json!({"operation_id": "two words"}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602);
+}
+
+#[test]
+fn an_unkeyed_mutation_runs_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let mut connection = protocol::Connection::new(&store);
+    let request = |connection: &mut protocol::Connection, method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request(&mut connection, "initialize", json!({"protocol_version":1}));
+    let first = request(&mut connection, "session/edit_create", json!({}));
+    let second = request(&mut connection, "session/edit_create", json!({}));
+    assert_ne!(first["result"]["session_id"], second["result"]["session_id"]);
+}

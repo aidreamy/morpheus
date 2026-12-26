@@ -100,12 +100,17 @@ fn build_small() -> App {
     app.left_panel = Mode::History;
     app.state.session_summaries.clear();
     for i in 0..3 {
+        let id = format!("history-{i}");
+        let title = format!("session {i}");
+        app.state.add_empty_session(id.clone(), title.clone(), i);
+        app.session_store
+            .save_session(app.state.session_cache.peek(&id).unwrap());
         app.state
             .session_summaries
             .push(crate::session::store::SessionSummary {
-                session_id: format!("history-{i}"),
-                title: format!("session {i}"),
-                created_at: i as u64,
+                session_id: id,
+                title,
+                created_at: i,
                 message_count: 0,
                 cwd: String::new(),
                 model: None,
@@ -138,6 +143,19 @@ fn assert_no_dialog_or_focus(app: &App) {
     );
 }
 
+fn cache_history_row(app: &mut App, row: u16) {
+    use crate::left_panel::layout::SessionListLayout;
+    let area = Rect::new(0, 0, LEFT_PANEL_WIDTH, app.terminal_height());
+    let index = SessionListLayout::item_index_at(area, app.sidebar.selection.scroll_offset, row)
+        .expect("visible history row");
+    let summary = app.state.session_summaries[index].clone();
+    let id = summary.session_id;
+    app.state
+        .add_empty_session(id.clone(), summary.title, summary.created_at);
+    app.session_store
+        .save_session(app.state.session_cache.peek(&id).unwrap());
+}
+
 #[tokio::test]
 async fn sidebar_click_on_prompt_row_switches_session() {
     let _guard = HOME_LOCK.lock();
@@ -150,6 +168,7 @@ async fn sidebar_click_on_prompt_row_switches_session() {
     // left panel session below the header.
     let y = prompt_area.y + 1;
     assert!(y >= 3, "row must reference a sidebar session");
+    cache_history_row(&mut app, y);
     let _ = app
         .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 5, y))
         .unwrap();
@@ -176,6 +195,8 @@ async fn sidebar_tiny_drag_switches_session() {
 
     // A drag released one cell away - previously this entered the chat
     // text-region extraction path instead of switching sessions.
+    cache_history_row(&mut app, 10);
+    cache_history_row(&mut app, 11);
     let _ = app
         .handle_mouse_event(mouse(CKind::Down(CBtn::Left), 5, 10))
         .unwrap();
@@ -791,6 +812,7 @@ async fn issues_sidebar_accepts_wheel_and_clicks_outside_the_dashboard() {
         .unwrap();
     assert_eq!(app.sidebar.selection.selected_index, 1);
     let previous = app.state.current_session_id.clone();
+    cache_history_row(&mut app, 5);
     app.handle_mouse_event(mouse(CKind::Down(CBtn::Left), 5, 5))
         .unwrap();
     app.handle_mouse_event(mouse(CKind::Up(CBtn::Left), 5, 5))

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -70,7 +71,7 @@ struct CommitRecord {
 
 type Catalog = HashMap<(u64, u64), Vec<PageRef>>;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Stamp {
     length: u64,
     modified: Option<SystemTime>,
@@ -80,6 +81,12 @@ struct Stamp {
 }
 
 impl Stamp {
+    fn revision(&self) -> u64 {
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        hash.finish()
+    }
+
     fn of(metadata: &Metadata, _file: &File) -> Self {
         #[cfg(unix)]
         let identity = {
@@ -154,9 +161,31 @@ fn invalid(message: impl Into<String>) -> io::Error {
 /// Readers never append. The returned string is just an append delimiter
 /// sentinel; callers must not use it as a copy of the history.
 pub(crate) fn load(path: &Path) -> io::Result<(String, HistoryProjection)> {
+    load_view(path, |cached| {
+        (cached.tail.clone(), cached.projection.clone())
+    })
+}
+
+/// Return the revision of the exact file version that supplied the view.
+pub(crate) fn load_versioned(path: &Path) -> io::Result<(String, HistoryProjection, u64)> {
+    load_view(path, |cached| {
+        (
+            cached.tail.clone(),
+            cached.projection.clone(),
+            cached.stamp.revision(),
+        )
+    })
+}
+
+pub(crate) fn file_revision(path: &Path) -> io::Result<u64> {
+    let file = File::open(path)?;
+    Ok(Stamp::of(&file.metadata()?, &file).revision())
+}
+
+fn load_view<T>(path: &Path, project: impl FnOnce(&Cached) -> T) -> io::Result<T> {
     let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
     let cached = load_cached(path, cache.pop(path))?;
-    let result = (cached.tail.clone(), cached.projection.clone());
+    let result = project(&cached);
     cache.put(path.to_path_buf(), cached);
     Ok(result)
 }
@@ -171,12 +200,13 @@ fn load_cached(path: &Path, previous: Option<Cached>) -> io::Result<Cached> {
         // Only complete-line cached tails can be extended safely. A partial
         // last record may have been completed by another writer since reading.
         if stamp.appended_to(&previous.stamp) && previous.tail == "\n" {
-            file.seek(SeekFrom::Start(previous.stamp.length))?;
-            let mut suffix = String::new();
-            file.read_to_string(&mut suffix)?;
+            let suffix = read_version_range(&mut file, previous.stamp.length, stamp.length)?;
             let parsed = parse_jsonl("", &suffix);
             let mut projection = previous.projection.clone();
-            if parsed.legacy.is_none() && projection.extend(&parsed.events).is_ok() {
+            if parsed.legacy.is_none()
+                && parsed.corrupt_lines.is_empty()
+                && projection.extend(&parsed.events).is_ok()
+            {
                 previous.projection = projection;
                 previous.tail = tail(&suffix);
                 previous.stamp = stamp;
@@ -185,11 +215,9 @@ fn load_cached(path: &Path, previous: Option<Cached>) -> io::Result<Cached> {
         }
     }
     if let Some(mut restored) = restore_snapshot(&mut file, &stamp)? {
-        file.seek(SeekFrom::Start(restored.checkpoint_end))?;
-        let mut suffix = String::new();
-        file.read_to_string(&mut suffix)?;
+        let suffix = read_version_range(&mut file, restored.checkpoint_end, stamp.length)?;
         let parsed = parse_jsonl("", &suffix);
-        if restored.projection.extend(&parsed.events).is_ok() {
+        if parsed.corrupt_lines.is_empty() && restored.projection.extend(&parsed.events).is_ok() {
             restored.tail = if suffix.is_empty() {
                 "\n".into()
             } else {
@@ -200,9 +228,7 @@ fn load_cached(path: &Path, previous: Option<Cached>) -> io::Result<Cached> {
         // A legacy reference may address an event not retained by the snapshot.
         // Full replay can resolve it; do not substitute the nearest view.
     }
-    file.seek(SeekFrom::Start(0))?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
+    let contents = read_version_range(&mut file, 0, stamp.length)?;
     let root_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -210,6 +236,9 @@ fn load_cached(path: &Path, previous: Option<Cached>) -> io::Result<Cached> {
         .ok_or_else(|| invalid("invalid session filename"))?;
     let parsed = parse_jsonl(root_id, &contents);
     if !parsed.corrupt_lines.is_empty() {
+        if parsed.legacy.is_none() && parsed.events.is_empty() {
+            return Err(invalid("history contains no readable records"));
+        }
         log::warn!(
             "session {} has corrupt lines {:?}",
             path.display(),
@@ -226,6 +255,22 @@ fn load_cached(path: &Path, previous: Option<Cached>) -> io::Result<Cached> {
         checkpoint_weight: 0,
         tail: tail(&contents),
     })
+}
+
+/// Limit replay to the bytes observed when the file was opened so a
+/// concurrent append cannot be cached under an earlier file revision.
+fn read_version_range(file: &mut File, start: u64, end: u64) -> io::Result<String> {
+    file.seek(SeekFrom::Start(start))?;
+    let bytes = end - start;
+    let mut contents = String::new();
+    let read = file.take(bytes).read_to_string(&mut contents)?;
+    if read as u64 != bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "history shortened during replay",
+        ));
+    }
+    Ok(contents)
 }
 
 fn tail(contents: &str) -> String {
@@ -462,7 +507,9 @@ fn restore_snapshot(file: &mut File, stamp: &Stamp) -> io::Result<Option<Cached>
     let start = stamp.length.saturating_sub(COMMIT_SEARCH_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut tail = Vec::new();
-    file.read_to_end(&mut tail)?;
+    (&mut *file)
+        .take(stamp.length - start)
+        .read_to_end(&mut tail)?;
     // A final unterminated commit was not published. Work backwards through
     // complete lines, including earlier valid commits after a torn write.
     let mut end = tail.len();

@@ -11,7 +11,7 @@ mod util;
 use gpui::{Bounds, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size};
 
 fn main() {
-    if morpheus::mcp_server::run_stdio_subcommand() {
+    if morpheus::server::run_stdio_subcommand() || morpheus::mcp_server::run_stdio_subcommand() {
         return;
     }
     morpheus::github::oauth::capture_launch_configuration();

@@ -332,3 +332,57 @@ fn a_superseded_catalog_revision_cannot_continue_at_the_same_boundary() {
     assert_eq!(next["result"]["rows"][0]["session_id"], "1000");
     assert!(next["result"]["next"].is_null());
 }
+
+#[test]
+fn a_repeated_operation_id_returns_the_first_result_without_a_second_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let mut connection = protocol::Connection::new(&store);
+    let request = |connection: &mut protocol::Connection, method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request(&mut connection, "initialize", json!({"protocol_version":1}));
+    let create = json!({"operation_id": "draft-1"});
+    let first = request(&mut connection, "session/edit_create", create.clone());
+    let retry = request(&mut connection, "session/edit_create", create);
+    assert_eq!(first["result"], retry["result"]);
+    let session_id = first["result"]["session_id"].as_str().unwrap().to_owned();
+
+    let other = request(
+        &mut connection,
+        "session/edit_open",
+        json!({"session_id": session_id.clone(), "operation_id": "draft-1"}),
+    );
+    assert_eq!(other["error"]["code"], -32602);
+
+    let read = request(&mut connection, "session/list", json!({"operation_id": "read"}));
+    assert_eq!(read["error"]["code"], -32602);
+    let invalid = request(
+        &mut connection,
+        "session/edit_create",
+        json!({"operation_id": "two words"}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602);
+}
+
+#[test]
+fn an_unkeyed_mutation_runs_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let mut connection = protocol::Connection::new(&store);
+    let request = |connection: &mut protocol::Connection, method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request(&mut connection, "initialize", json!({"protocol_version":1}));
+    let first = request(&mut connection, "session/edit_create", json!({}));
+    let second = request(&mut connection, "session/edit_create", json!({}));
+    assert_ne!(first["result"]["session_id"], second["result"]["session_id"]);
+}

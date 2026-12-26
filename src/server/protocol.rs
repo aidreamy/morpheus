@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::session::{native_history::is_native_session, store::SessionStore};
@@ -65,6 +66,55 @@ struct RenameParams {
     title: String,
 }
 
+/// Methods that change durable state. A caller can repeat one with the same
+/// operation ID and receive the first result instead of a second effect.
+const MUTATING_METHODS: [&str; 5] = [
+    "session/delete_catalog",
+    "session/edit_create",
+    "session/edit_open",
+    "session/edit_rename",
+    "session/edit_close",
+];
+const MAX_OPERATION_ID_BYTES: usize = 128;
+const MAX_REMEMBERED_OPERATIONS: usize = 64;
+
+/// Results of recent mutations, keyed by the caller's operation ID.
+///
+/// A client that loses a reply can resend the same request on the same
+/// connection and receive the stored result instead of repeating the effect.
+/// The cache is bounded and belongs to one connection.
+#[derive(Default)]
+struct Operations {
+    accepted: HashMap<String, (String, Value)>,
+    order: VecDeque<String>,
+}
+
+impl Operations {
+    fn replay(&self, id: &str, method: &str) -> Result<Option<Value>, RpcError> {
+        match self.accepted.get(id) {
+            None => Ok(None),
+            Some((first, result)) if first == method => Ok(Some(result.clone())),
+            Some(_) => Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "Operation ID was already used for another request",
+            )),
+        }
+    }
+
+    fn remember(&mut self, id: String, method: &str, result: &Value) {
+        if self.accepted.contains_key(&id) {
+            return;
+        }
+        if self.order.len() >= MAX_REMEMBERED_OPERATIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.accepted.remove(&oldest);
+        }
+        self.order.push_back(id.clone());
+        self.accepted.insert(id, (method.to_owned(), result.clone()));
+    }
+}
+
 pub(super) struct Connection {
     store: SessionStore,
     remote_identity: Option<StationIdentity>,
@@ -72,6 +122,7 @@ pub(super) struct Connection {
     catalog: Option<(String, Arc<history::Catalog>)>,
     catalog_index: history::CatalogIndex,
     editor: edit::Editor,
+    operations: Operations,
 }
 
 impl Connection {
@@ -83,6 +134,7 @@ impl Connection {
             catalog: None,
             catalog_index: history::CatalogIndex::default(),
             editor: edit::Editor::new(store),
+            operations: Operations::default(),
         }
     }
 
@@ -150,6 +202,26 @@ impl Connection {
                 "Method not available on this transport",
             ));
         }
+        let mut params = params;
+        let operation = operation_id(method, &params)?;
+        if operation.is_some()
+            && let Some(object) = params.as_object_mut()
+        {
+            object.remove("operation_id");
+        }
+        if let Some(id) = operation.as_deref()
+            && let Some(result) = self.operations.replay(id, method)?
+        {
+            return Ok(result);
+        }
+        let result = self.execute(method, params)?;
+        if let Some(id) = operation {
+            self.operations.remember(id, method, &result);
+        }
+        Ok(result)
+    }
+
+    fn execute(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
             "session/list" => {
                 let _: ListParams = decode(params)?;
@@ -339,6 +411,38 @@ impl Connection {
         }
         Ok(initialized)
     }
+}
+
+/// Read the optional retry key of a mutation and check its shape.
+fn operation_id(method: &str, params: &Value) -> Result<Option<String>, RpcError> {
+    let Some(id) = params.get("operation_id") else {
+        return Ok(None);
+    };
+    if id.is_null() {
+        return Ok(None);
+    }
+    if !MUTATING_METHODS.contains(&method) {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "Operation IDs are accepted for mutations only",
+        ));
+    }
+    let Some(id) = id.as_str() else {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "Invalid operation ID",
+        ));
+    };
+    if id.is_empty()
+        || id.len() > MAX_OPERATION_ID_BYTES
+        || !id.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "Invalid operation ID",
+        ));
+    }
+    Ok(Some(id.to_owned()))
 }
 
 fn validate_session_id(session_id: &str) -> Result<(), RpcError> {

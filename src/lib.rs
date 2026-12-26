@@ -27,6 +27,7 @@ pub mod project;
 pub mod prompt_correction;
 pub mod prompt_eye;
 pub mod providers;
+pub mod server;
 pub mod session;
 pub mod setup;
 pub mod skill_command;

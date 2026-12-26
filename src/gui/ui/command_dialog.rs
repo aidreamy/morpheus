@@ -18,6 +18,7 @@ use crate::{
 #[derive(Clone)]
 pub(crate) enum Confirmed {
     Rename(String),
+    RenameHistory(String, String),
     Theme(String),
     ToolCall(ToolCallMode),
     RevertMessage(String),
@@ -56,7 +57,11 @@ impl Choice {
 enum Body {
     Shortcuts,
     Diff(String),
-    Rename(Entity<Prompt>),
+    Rename {
+        field: Entity<Prompt>,
+        session_id: Option<String>,
+        original_title: String,
+    },
     Choices {
         items: Vec<Choice>,
         current: Option<usize>,
@@ -130,6 +135,15 @@ impl CommandDialog {
     }
 
     pub(crate) fn rename(title: String, cx: &mut Context<Self>) -> Self {
+        Self::rename_dialog(title, None, cx)
+    }
+
+    pub(crate) fn rename_history(id: String, title: String, cx: &mut Context<Self>) -> Self {
+        Self::rename_dialog(title, Some(id), cx)
+    }
+
+    fn rename_dialog(title: String, session_id: Option<String>, cx: &mut Context<Self>) -> Self {
+        let original_title = title.clone();
         let field = cx.new(|cx| {
             let mut prompt = Prompt::field("Session name", title, false, cx);
             prompt.select_all();
@@ -139,7 +153,15 @@ impl CommandDialog {
             dialog.confirm_name(name, cx);
         })
         .detach();
-        Self::new("Rename session", Body::Rename(field), cx)
+        Self::new(
+            "Rename session",
+            Body::Rename {
+                field,
+                session_id,
+                original_title,
+            },
+            cx,
+        )
     }
 
     pub(crate) fn themes(current: &str, cx: &mut Context<Self>) -> Self {
@@ -591,7 +613,7 @@ impl CommandDialog {
     }
 
     pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if let Body::Rename(field) = &self.body {
+        if let Body::Rename { field, .. } = &self.body {
             field.read(cx).focus_handle(cx)
         } else if let Some(search) = &self.search {
             search.read(cx).focus_handle(cx)
@@ -609,6 +631,17 @@ impl CommandDialog {
         let name = name.trim();
         if name.is_empty() {
             self.feedback("Enter a session name.", cx);
+        } else if let Body::Rename {
+            session_id: Some(id),
+            original_title,
+            ..
+        } = &self.body
+        {
+            if name == original_title.trim() {
+                cx.emit(Confirmed::Close);
+            } else {
+                cx.emit(Confirmed::RenameHistory(id.clone(), name.into()));
+            }
         } else {
             cx.emit(Confirmed::Rename(name.into()));
         }
@@ -681,7 +714,7 @@ impl Render for CommandDialog {
                         }))
                 }))
                 .into_any_element(),
-            Body::Rename(field) => field.clone().into_any_element(),
+            Body::Rename { field, .. } => field.clone().into_any_element(),
             Body::Diff(text) => scrollable
                 .flex()
                 .flex_col()
@@ -809,7 +842,7 @@ impl Render for CommandDialog {
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Confirmed::Close))),
             )
             .children(match &self.body {
-                Body::Rename(field) => {
+                Body::Rename { field, .. } => {
                     let field = field.clone();
                     Some(
                         button(&theme, "confirm-rename", "Rename")

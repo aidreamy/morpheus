@@ -13,3 +13,6 @@ This directory documents Morpheus's public crates and user-facing behavior.
 | ONNX         | [`onnx`](onnx/onnx.md)                                            | Decision models, routing, runtime, hooks, Hub integrity and language detection                               |
 | Voice        | [`voice`](voice/README.md)                                        | Local text-to-speech: bundles, speakers, language frontends and `setup.json`                                 |
 | Telemetry    | [`telemetry`](telemetry/README.md)                                | Collected metrics, local storage, transport and privacy boundaries                                           |
+
+The application server design and local STDIO protocol are documented in
+[ADR 3](adr/0003-app-server-and-stations.md).

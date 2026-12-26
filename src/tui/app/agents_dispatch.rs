@@ -3466,7 +3466,7 @@ impl App {
         {
             pane.session_id = Some(session_id.clone());
         }
-        self.state.session_summaries = self.session_store.list_sessions();
+        self.refresh_session_summaries_after_mutation();
         Some(session_id)
     }
 

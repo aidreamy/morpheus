@@ -956,7 +956,15 @@ impl App {
             self.park_agents_split();
         }
         self.state.right_panel = crate::routes::session::right_panel::types::RightPanelState::new();
-        self.state.switch_to_session(new_id, &self.session_store);
+        if let Err(error) = self.state.switch_to_session(new_id, &self.session_store) {
+            self.toast_state.show(ToastOptions {
+                title: Some("Fork".into()),
+                message: format!("The fork {error}."),
+                variant: ToastVariant::Warning,
+                duration_ms: 4000,
+            });
+            return;
+        }
         self.rehydrate_right_panel();
         self.session_view.hovered_msg_idx = None;
         self.toast_state.show(ToastOptions {

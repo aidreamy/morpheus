@@ -65,6 +65,7 @@ fn unavailable(command: Command) -> Option<&'static str> {
         | Command::Compact
         | Command::Export
         | Command::Router
+        | Command::Stations
         | Command::Providers
         | Command::Settings
         | Command::Issues
@@ -379,7 +380,9 @@ impl Desktop {
                 }
             }
             (Command::Undo, _) => self.open_undo(window, cx),
-            (Command::Router, _) => self.open_page(Page::Router, window, cx),
+            (Command::Router, _) | (Command::Stations, _) => {
+                self.open_page(Page::Router, window, cx)
+            }
             (Command::Providers, _) => self.open_page(Page::Providers, window, cx),
             (Command::Issues, _) => self.open_page(Page::Issues, window, cx),
             (Command::Settings, _) => self.open_page(Page::Settings, window, cx),
@@ -929,6 +932,9 @@ impl Desktop {
                 cx.refresh_windows();
             }
             Confirmed::Rename(title) => chat.update(cx, |chat, cx| chat.rename(title.clone(), cx)),
+            Confirmed::RenameHistory(id, title) => {
+                self.rename_history_session(id.clone(), title.clone(), cx)
+            }
             Confirmed::Model(pane, model, effort) => {
                 if let Some(chat) = self.morpheus_target(*pane, cx) {
                     chat.update(cx, |chat, cx| chat.apply_model(model, effort.clone(), cx));

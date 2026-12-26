@@ -16,6 +16,7 @@
 //! morpheus -s <id> | --session <id> start in a specific session
 //! morpheus update [version] [-y]    install the latest (or a pinned) release
 //! morpheus paths                    print the storage directories
+//! morpheus server --stdio           serve local session history over JSON-RPC
 //! morpheus whatsapp                 answer WhatsApp messages with the agent
 //! morpheus workflow <action>        run a local workflow operation
 //! morpheus -h | --help [command]    show help
@@ -44,7 +45,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// This list is also what `morpheus help <command>` validates against, so a
 /// command cannot ship without a help page (the guard test in [`help`] keeps
 /// the two in lockstep).
-pub const COMMANDS: &[&str] = &["update", "paths", "whatsapp", "workflow", "help"];
+pub const COMMANDS: &[&str] = &["update", "paths", "whatsapp", "workflow", "server", "help"];
 
 /// Options for the plain `morpheus` (TUI) start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,6 +70,10 @@ pub enum Invocation {
     Paths,
     /// `morpheus whatsapp` - the WhatsApp interface without the TUI.
     WhatsApp,
+    /// Serve application RPC on standard input and output.
+    ServerStdio,
+    /// Serve bounded workspace history over authenticated WSS.
+    ServerWss(morpheus::server::WssOptions),
     /// Operate a durable local workflow.
     Workflow(workflow::Options),
     /// `morpheus --check-keyring` - the keyring diagnostic, unchanged.
@@ -196,6 +201,26 @@ fn parse_command(command: &str, rest: &[String]) -> Result<Invocation, CliError>
             }
             Ok(Invocation::WhatsApp)
         }
+        "server" => match rest {
+            [flag] if flag == "--stdio" => Ok(Invocation::ServerStdio),
+            [flag] if flag == "-h" || flag == "--help" => {
+                Ok(Invocation::Help(Some("server".to_string())))
+            }
+            [wss, address, cert_flag, cert, key_flag, key]
+                if wss == "--wss" && cert_flag == "--tls-cert" && key_flag == "--tls-key" =>
+            {
+                Ok(Invocation::ServerWss(morpheus::server::WssOptions {
+                    address: address
+                        .parse()
+                        .map_err(|_| CliError::new("invalid WSS socket address"))?,
+                    certificate: cert.into(),
+                    private_key: key.into(),
+                }))
+            }
+            _ => Err(CliError::new(
+                "usage: morpheus server --stdio | --wss <address:port> --tls-cert <file> --tls-key <file>",
+            )),
+        },
         "help" => Ok(Invocation::Help(help_subject(rest)?)),
         other => Err(CliError::new(format!(
             "unknown command '{other}' - available commands: {}",
@@ -336,6 +361,20 @@ mod tests {
         assert_eq!(parse_args(&["paths"]).unwrap(), Invocation::Paths);
         let error = parse_args(&["paths", "--fast"]).unwrap_err();
         assert!(error.to_string().contains("--fast"), "{error}");
+    }
+
+    #[test]
+    fn server_requires_the_stdio_transport_and_has_help() {
+        assert_eq!(
+            parse_args(&["server", "--stdio"]).unwrap(),
+            Invocation::ServerStdio
+        );
+        assert!(parse_args(&["server"]).is_err());
+        assert!(parse_args(&["server", "--stdio", "--extra"]).is_err());
+        assert_eq!(
+            parse_args(&["server", "--help"]).unwrap(),
+            Invocation::Help(Some("server".into()))
+        );
     }
 
     #[test]

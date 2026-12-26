@@ -1338,6 +1338,7 @@ impl App {
                         self.internal_tools_view.select_prev();
                     } else if matches!(self.mode(), AppMode::Router) {
                         match self.router_view.focus {
+                            FocusTarget::Stations => self.router_view.select_prev_station(),
                             FocusTarget::Fallbacks => self.router_view.select_prev_fallback(),
                             FocusTarget::Models => {
                                 let all_models = self.collect_cached_models();
@@ -1450,6 +1451,7 @@ impl App {
                         self.internal_tools_view.select_next();
                     } else if matches!(self.mode(), AppMode::Router) {
                         match self.router_view.focus {
+                            FocusTarget::Stations => self.router_view.select_next_station(),
                             FocusTarget::Fallbacks => self.router_view.select_next_fallback(),
                             FocusTarget::Models => {
                                 let all_models = self.collect_cached_models();
@@ -1762,8 +1764,8 @@ impl App {
                                 Some(PendingSessionDelete::One(session_id)) => {
                                     self.delete_session(&session_id);
                                 }
-                                Some(PendingSessionDelete::AllOfCwd) => {
-                                    self.delete_all_sessions();
+                                Some(PendingSessionDelete::AllOfCwd(ids)) => {
+                                    self.delete_catalog_sessions(ids);
                                 }
                                 Some(PendingSessionDelete::File(path)) => {
                                     self.delete_explorer_path(&path);
@@ -2220,6 +2222,12 @@ impl App {
                 main_area.width,
                 main_area.height.saturating_sub(3),
             );
+            if event_type == MouseEventType::Up
+                && button == MouseButton::Left
+                && self.router_view.handle_stations_mouse(&mouse, router_area)
+            {
+                return Ok(true);
+            }
             let all_models = self.collect_cached_models();
             if event_type == MouseEventType::Up
                 && button == MouseButton::Left
@@ -2758,10 +2766,19 @@ impl App {
                 true
             }
             SessionsAction::RequestDeleteAll => {
+                if !self.local_catalog_complete() {
+                    return true;
+                }
                 // cwd-scoped by construction: the store's sessions dir is
                 // `{data_dir}/sessions/{cwd_hash}`, so "all" never reaches
                 // other directories' sessions.
-                self.pending_delete = Some(PendingSessionDelete::AllOfCwd);
+                let ids = self
+                    .state
+                    .session_summaries
+                    .iter()
+                    .map(|row| row.session_id.clone())
+                    .collect();
+                self.pending_delete = Some(PendingSessionDelete::AllOfCwd(ids));
                 self.dialog.show(DialogType::Confirm {
                     message: "Delete ALL sessions".into(),
                 });

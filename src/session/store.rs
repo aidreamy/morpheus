@@ -35,9 +35,9 @@
 //! (error-only responses don't count as dialog).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Datelike;
@@ -54,6 +54,23 @@ use crate::session::history::{
 use crate::types::{MessageRole, Part, Session};
 
 const UNDO_VERSIONS_CAP: usize = 10;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SessionOpenError {
+    #[error("is already open in another morpheus process")]
+    InUse,
+    #[error("is no longer available")]
+    Unavailable,
+    #[error("could not be opened for editing")]
+    ClaimFailed,
+}
+
+struct LocatedHistory {
+    path: PathBuf,
+    contents: String,
+    projection: HistoryProjection,
+    revision: u64,
+}
 
 /// One-line, control-character-free preview of the user prompt that a revert
 /// removed. Same sanitization contract as `dialog_preview_text`: the value
@@ -84,6 +101,7 @@ fn revert_prompt_preview(message: &crate::types::Message) -> String {
 struct SaveJob {
     session: Box<crate::types::Session>,
     context: Option<Arc<ContextManagerState>>,
+    preserve_named_title: bool,
 }
 
 enum StoreJob {
@@ -96,8 +114,24 @@ enum StoreJob {
         session_id: String,
         title: String,
     },
+    RenameEditor {
+        session_id: String,
+        revision: u64,
+        title: String,
+        result: std::sync::mpsc::Sender<Option<u64>>,
+    },
+    GeneratedTitle {
+        session_id: String,
+        expected: String,
+        title: String,
+        result: std::sync::mpsc::Sender<bool>,
+    },
     Tombstone {
         session_id: String,
+    },
+    DeleteCatalog {
+        ids: Vec<String>,
+        result: std::sync::mpsc::Sender<CatalogDeletion>,
     },
     Revert {
         session_id: String,
@@ -115,10 +149,73 @@ enum StoreJob {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct CatalogDeletion {
+    pub(crate) deleted: usize,
+    pub(crate) kept: usize,
+    pub(crate) linked: Vec<String>,
+}
+
 struct QueuedStoreJob {
     store: SessionStore,
     job: StoreJob,
     completion: Option<std::sync::mpsc::Sender<bool>>,
+}
+
+enum WriterCommand {
+    Job(QueuedStoreJob),
+    ReleaseSession {
+        store: SessionStore,
+        session_id: String,
+        token: Arc<()>,
+    },
+    Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
+fn store_writer() -> &'static std::sync::mpsc::Sender<WriterCommand> {
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<WriterCommand>> =
+        std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("session-save".into())
+            .spawn(move || {
+                while let Ok(command) = rx.recv() {
+                    match command {
+                        WriterCommand::Job(queued) => {
+                            let succeeded = queued.store.run_job(queued.job);
+                            if let Some(completion) = queued.completion {
+                                let _ = completion.send(succeeded);
+                            }
+                        }
+                        WriterCommand::ReleaseSession {
+                            store,
+                            session_id,
+                            token,
+                        } => {
+                            store.finish_session_release(&session_id, &token);
+                        }
+                        WriterCommand::Barrier(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            log::warn!("failed to spawn session-save thread");
+        }
+        tx
+    })
+}
+
+/// Identifies one uninterrupted local edit claim for deferred work.
+#[derive(Clone, Debug)]
+pub struct SessionEditClaim(Weak<()>);
+
+struct SessionClaim {
+    _file: std::fs::File,
+    identity: Arc<()>,
+    pending_release: Option<Arc<()>>,
 }
 
 /// Manages reading and writing session files to disk, isolated by CWD.
@@ -139,15 +236,16 @@ pub struct SessionStore {
     /// session id. Shared through the `Arc` so every clone of the store
     /// (including the background writer thread) sees the same claims; the
     /// mutex serializes the check-and-insert of the claim step.
-    session_locks: Arc<Mutex<HashMap<String, std::fs::File>>>,
+    session_locks: Arc<Mutex<HashMap<String, SessionClaim>>>,
     /// Every id THIS store ever minted for a fresh session. A released
     /// claim hands the session over to OTHER processes, but must never let
     /// this process re-mint the same id: without this set, two `/new`
     /// commands inside one millisecond (the second running after the first
     /// released its claim) would reuse the first session's id and silently
     /// replace it in the LRU cache. Shared through the `Arc` so clones see
-    /// the same issuance history.
-    issued_ids: Arc<Mutex<HashSet<String>>>,
+    /// the same issuance history. Each value records whether the id has
+    /// ever had a durable history, even if that history is later removed.
+    issued_ids: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl SessionStore {
@@ -159,17 +257,18 @@ impl SessionStore {
     /// Panics if the data directory cannot be determined (no override AND
     /// `ProjectDirs` fails, e.g. no `$HOME` set).
     pub fn new() -> Self {
+        let cwd_hash = compute_cwd_hash();
         let sessions_dir = crate::setup::data_dir_override()
             .join("sessions")
-            .join(compute_cwd_hash());
+            .join(&cwd_hash);
         std::fs::create_dir_all(&sessions_dir).ok();
         Self {
             sessions_dir,
-            cwd_hash: compute_cwd_hash(),
+            cwd_hash,
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
-            issued_ids: Arc::new(Mutex::new(HashSet::new())),
+            issued_ids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -208,7 +307,7 @@ impl SessionStore {
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
-            issued_ids: Arc::new(Mutex::new(HashSet::new())),
+            issued_ids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -270,6 +369,7 @@ impl SessionStore {
             StoreJob::Save(Box::new(SaveJob {
                 session: Box::new(session.clone()),
                 context: None,
+                preserve_named_title: false,
             })),
             true,
         );
@@ -285,6 +385,7 @@ impl SessionStore {
             StoreJob::Save(Box::new(SaveJob {
                 session: Box::new(session),
                 context: Some(Arc::new(context.clone())),
+                preserve_named_title: false,
             })),
             true,
         );
@@ -297,6 +398,7 @@ impl SessionStore {
             StoreJob::Save(Box::new(SaveJob {
                 session: Box::new(session.clone()),
                 context: None,
+                preserve_named_title: true,
             })),
             false,
         );
@@ -330,6 +432,7 @@ impl SessionStore {
             StoreJob::Save(Box::new(SaveJob {
                 session: Box::new(session.clone()),
                 context: Some(context),
+                preserve_named_title: true,
             })),
             false,
         );
@@ -344,25 +447,6 @@ impl SessionStore {
     /// directory - binding one store at first use would silently route every
     /// later job to that first store's directory.
     fn enqueue_job(&self, job: StoreJob, wait: bool) -> bool {
-        static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<QueuedStoreJob>> =
-            std::sync::OnceLock::new();
-        let tx = WRITER.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<QueuedStoreJob>();
-            let spawned = std::thread::Builder::new()
-                .name("session-save".into())
-                .spawn(move || {
-                    while let Ok(queued) = rx.recv() {
-                        let succeeded = queued.store.run_job(queued.job);
-                        if let Some(completion) = queued.completion {
-                            let _ = completion.send(succeeded);
-                        }
-                    }
-                });
-            if spawned.is_err() {
-                log::warn!("failed to spawn session-save thread");
-            }
-            tx
-        });
         let (completion, done) = if wait {
             let (completion, done) = std::sync::mpsc::channel();
             (Some(completion), Some(done))
@@ -370,12 +454,14 @@ impl SessionStore {
             (None, None)
         };
         let mut fallback_result = true;
-        if let Err(send_err) = tx.send(QueuedStoreJob {
+        if let Err(send_err) = store_writer().send(WriterCommand::Job(QueuedStoreJob {
             store: self.clone(),
             job,
             completion,
-        }) {
-            let queued = send_err.0;
+        })) {
+            let WriterCommand::Job(queued) = send_err.0 else {
+                unreachable!("sent a store job")
+            };
             fallback_result = queued.store.run_job(queued.job);
             if let Some(completion) = queued.completion {
                 let _ = completion.send(fallback_result);
@@ -386,6 +472,43 @@ impl SessionStore {
         } else {
             fallback_result
         }
+    }
+
+    /// Create an independent claim owner for a connection in this workspace.
+    pub(crate) fn edit_scope(&self) -> Self {
+        Self {
+            session_locks: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Rename the exact history version the editor opened.
+    pub(crate) fn rename_editable_session(
+        &self,
+        id: &str,
+        revision: u64,
+        title: String,
+    ) -> Option<u64> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.enqueue_job(
+            StoreJob::RenameEditor {
+                session_id: id.to_owned(),
+                revision,
+                title,
+                result: send,
+            },
+            false,
+        );
+        receive.recv().ok().flatten()
+    }
+
+    /// Mark a position in the process's writer queue for an external reader.
+    /// A successful receive means preceding jobs were handled. Their write
+    /// outcomes still follow each operation's normal error path.
+    pub fn writer_barrier() -> tokio::sync::oneshot::Receiver<()> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let _ = store_writer().send(WriterCommand::Barrier(done));
+        wait
     }
 
     fn run_job(&self, job: StoreJob) -> bool {
@@ -440,9 +563,51 @@ impl SessionStore {
                 );
                 append_events(&path, &contents, &[event]).is_ok()
             }
-            StoreJob::Save(job) => self.persist(&job.session, job.context.as_deref()),
-            StoreJob::Title { session_id, title } => self.append_title(&session_id, &title),
-            StoreJob::Tombstone { session_id } => self.append_tombstone(&session_id),
+            StoreJob::Save(job) => self.persist(
+                &job.session,
+                job.context.as_deref(),
+                job.preserve_named_title,
+            ),
+            StoreJob::Title { session_id, title } => self.append_title(&session_id, &title, None),
+            StoreJob::RenameEditor {
+                session_id,
+                revision,
+                title,
+                result,
+            } => {
+                let changed = self.rename_editor_history(&session_id, revision, &title);
+                let _ = result.send(changed);
+                changed.is_some()
+            }
+            StoreJob::GeneratedTitle {
+                session_id,
+                expected,
+                title,
+                result,
+            } => {
+                let saved = self.append_title(&session_id, &title, Some(&expected));
+                let _ = result.send(saved);
+                saved
+            }
+            StoreJob::Tombstone { session_id } => self.append_tombstone(&session_id, false),
+            StoreJob::DeleteCatalog { ids, result } => {
+                let targets = ids.iter().map(String::as_str).collect();
+                let (linked, conflicts) = self.pane_links_and_conflicts(&targets);
+                let mut deletion = CatalogDeletion::default();
+                for id in ids {
+                    if conflicts.contains(&id) {
+                        deletion.kept += 1;
+                    } else if linked.contains(&id) {
+                        deletion.linked.push(id);
+                    } else if self.append_tombstone(&id, true) {
+                        deletion.deleted += 1;
+                    } else {
+                        deletion.kept += 1;
+                    }
+                }
+                let _ = result.send(deletion);
+                true
+            }
             StoreJob::Revert {
                 session_id,
                 message_id,
@@ -456,13 +621,24 @@ impl SessionStore {
                 message_id,
                 forked,
                 workspace,
-            } => self.append_fork(&parent_id, &message_id, &forked, workspace),
+            } => {
+                let saved = self.append_fork(&parent_id, &message_id, &forked, workspace);
+                if saved {
+                    self.mark_issued_session_saved(&forked.id);
+                }
+                saved
+            }
         }
     }
 
     /// Replay the branch, diff a transport projection against it, and append
     /// one event per changed field/item. `update_ctx_ids` is the caller's duty.
-    fn persist(&self, session: &Session, context: Option<&ContextManagerState>) -> bool {
+    fn persist(
+        &self,
+        session: &Session,
+        context: Option<&ContextManagerState>,
+        preserve_named_title: bool,
+    ) -> bool {
         let direct_path = self.file_path(&session.id);
         let (path, contents, mut projection) = match self.load_history_for_branch(&session.id) {
             Some(loaded) => loaded,
@@ -498,7 +674,7 @@ impl SessionStore {
         let Some(current) = projection.branches.get(&session.id) else {
             return false;
         };
-        let changes = self.diff_session(current, session, context);
+        let changes = self.diff_session(current, session, context, preserve_named_title);
         events.extend(changes.into_iter().map(|delta| {
             let event = HistoryEvent::new(next_event_id, &session.id, delta);
             next_event_id += 1;
@@ -508,6 +684,7 @@ impl SessionStore {
             log::warn!("failed to append session {}: {error}", session.id);
             return false;
         }
+        self.mark_issued_session_saved(&session.id);
         true
     }
 
@@ -538,11 +715,15 @@ impl SessionStore {
         current: &BranchProjection,
         requested: &Session,
         requested_context: Option<&ContextManagerState>,
+        preserve_named_title: bool,
     ) -> Vec<Delta> {
         let mut deltas = Vec::new();
         let metadata = self.branch_metadata(requested);
-        if current.session.title != metadata.title
-            || current.session.title_generated != metadata.title_generated
+        // An older display snapshot can still carry the unnamed title
+        // while an automatic title is being committed by the writer.
+        if (!preserve_named_title || !current.session.title_generated || metadata.title_generated)
+            && (current.session.title != metadata.title
+                || current.session.title_generated != metadata.title_generated)
         {
             deltas.push(Delta::Metadata {
                 change: MetadataDelta::Title {
@@ -698,27 +879,65 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Option<(PathBuf, String, HistoryProjection)> {
-        let direct = self.file_path(session_id);
-        if let Some((contents, projection)) = Self::load_history_path(&direct)
-            && projection.branches.contains_key(session_id)
-        {
-            return Some((direct, contents, projection));
+        match self.find_history_for_branch(session_id) {
+            Ok(history) => {
+                history.map(|history| (history.path, history.contents, history.projection))
+            }
+            Err(error) => {
+                log::warn!("could not resolve session {session_id}: {error}");
+                None
+            }
         }
-        let entries = std::fs::read_dir(&self.sessions_dir).ok()?;
-        for entry in entries.flatten() {
+    }
+
+    fn find_history_for_branch(&self, session_id: &str) -> io::Result<Option<LocatedHistory>> {
+        let direct = self.file_path(session_id);
+        let mut failure = match Self::find_branch_in_file(&direct, session_id) {
+            Ok(Some(history)) => return Ok(Some(history)),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        for entry in std::fs::read_dir(&self.sessions_dir)? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
             let path = entry.path();
             if path == direct
                 || path.extension().and_then(|extension| extension.to_str()) != Some("jsonl")
             {
                 continue;
             }
-            if let Some((contents, projection)) = Self::load_history_path(&path)
-                && projection.branches.contains_key(session_id)
-            {
-                return Some((path, contents, projection));
+            match Self::find_branch_in_file(&path, session_id) {
+                Ok(Some(history)) => return Ok(Some(history)),
+                Ok(None) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
         }
-        None
+        failure.map_or(Ok(None), Err)
+    }
+
+    fn find_branch_in_file(path: &Path, session_id: &str) -> io::Result<Option<LocatedHistory>> {
+        match crate::session::snapshots::load_versioned(path) {
+            Ok((contents, projection, revision))
+                if projection.branches.contains_key(session_id) =>
+            {
+                Ok(Some(LocatedHistory {
+                    path: path.to_owned(),
+                    contents,
+                    projection,
+                    revision,
+                }))
+            }
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn load_history_path(path: &std::path::Path) -> Option<(String, HistoryProjection)> {
@@ -729,13 +948,50 @@ impl SessionStore {
             .ok()
     }
 
-    fn append_title(&self, session_id: &str, title: &str) -> bool {
-        let Some((path, contents, projection)) = self.load_history_for_branch(session_id) else {
-            return false;
-        };
+    fn rename_editor_history(&self, id: &str, revision: u64, title: &str) -> Option<u64> {
+        let (_, conflicts) = self.pane_links_and_conflicts(&HashSet::from([id]));
+        if conflicts.contains(id) {
+            return None;
+        }
+        let history = self.find_history_for_branch(id).ok().flatten()?;
+        let branch = history.projection.branches.get(id)?;
+        if history.revision != revision
+            || branch.deleted
+            || super::native_history::is_native_session(&branch.session)
+        {
+            return None;
+        }
+        Self::append_title_at(&history, id, title, None)
+            .then(|| crate::session::snapshots::file_revision(&history.path).ok())
+            .flatten()
+    }
+
+    fn append_title(&self, session_id: &str, title: &str, expected: Option<&str>) -> bool {
+        match self.find_history_for_branch(session_id) {
+            Ok(Some(history)) => Self::append_title_at(&history, session_id, title, expected),
+            Ok(None) => false,
+            Err(error) => {
+                log::warn!("could not resolve session {session_id}: {error}");
+                false
+            }
+        }
+    }
+
+    fn append_title_at(
+        history: &LocatedHistory,
+        session_id: &str,
+        title: &str,
+        expected: Option<&str>,
+    ) -> bool {
+        let projection = &history.projection;
         let Some(branch) = projection.branches.get(session_id) else {
             return false;
         };
+        if expected.is_some_and(|expected| {
+            branch.session.title_generated || branch.session.title != expected
+        }) {
+            return false;
+        }
         if branch.deleted || branch.session.title == title && branch.session.title_generated {
             return !branch.deleted;
         }
@@ -749,14 +1005,14 @@ impl SessionStore {
                 },
             },
         );
-        if let Err(error) = append_events(&path, &contents, &[event]) {
+        if let Err(error) = append_events(&history.path, &history.contents, &[event]) {
             log::warn!("failed to append title for session {session_id}: {error}");
             return false;
         }
         true
     }
 
-    fn append_tombstone(&self, session_id: &str) -> bool {
+    fn append_tombstone(&self, session_id: &str, from_catalog: bool) -> bool {
         let Some((path, contents, projection)) = self.load_history_for_branch(session_id) else {
             return false;
         };
@@ -765,6 +1021,9 @@ impl SessionStore {
         };
         if branch.deleted {
             return true;
+        }
+        if from_catalog && super::native_history::is_native_session(&branch.session) {
+            return false;
         }
         let event = HistoryEvent::new(
             projection.last_event_id.saturating_add(1).max(1),
@@ -1102,11 +1361,44 @@ impl SessionStore {
     pub fn summarize_history_file(path: &std::path::Path) -> impl Iterator<Item = SessionSummary> {
         Self::load_history_path(path)
             .into_iter()
-            .flat_map(|(_, projection)| projection.branches.into_values())
+            .flat_map(|(_, projection)| Self::summarize_projection(projection))
+    }
+
+    fn summarize_projection(projection: HistoryProjection) -> impl Iterator<Item = SessionSummary> {
+        projection
+            .branches
+            .into_values()
             .filter(|branch| {
                 !branch.deleted && !super::native_history::is_native_session(&branch.session)
             })
             .map(|branch| summarize_branch(&branch))
+    }
+
+    pub(crate) fn read_catalog_file(
+        path: &Path,
+    ) -> io::Result<(Vec<SessionSummary>, Vec<String>, u64)> {
+        let (_, projection, revision) = crate::session::snapshots::load_versioned(path)?;
+        let branch_ids = projection.branches.keys().cloned().collect();
+        Ok((
+            Self::summarize_projection(projection).collect(),
+            branch_ids,
+            revision,
+        ))
+    }
+
+    pub(crate) fn read_branch(
+        &self,
+        session_id: &str,
+    ) -> io::Result<Option<(Arc<BranchProjection>, u64)>> {
+        let Some(mut history) = self.find_history_for_branch(session_id)? else {
+            return Ok(None);
+        };
+        Ok(history
+            .projection
+            .branches
+            .remove(session_id)
+            .filter(|branch| !branch.deleted)
+            .map(|branch| (branch, history.revision)))
     }
 
     pub(super) fn native_projection_id(
@@ -1254,6 +1546,21 @@ impl SessionStore {
         )
     }
 
+    /// Inspect pane links and append tombstones under one writer lock.
+    /// The caller holds every target's edit claim until this returns.
+    pub(crate) fn delete_catalog_sessions(&self, ids: Vec<String>) -> CatalogDeletion {
+        let count = ids.len();
+        if count == 0 {
+            return CatalogDeletion::default();
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        self.enqueue_job(StoreJob::DeleteCatalog { ids, result: send }, false);
+        receive.recv().unwrap_or_else(|_| CatalogDeletion {
+            kept: count,
+            ..CatalogDeletion::default()
+        })
+    }
+
     // ── Session open-locks ────────────────────────────────────────────────
 
     /// Try to claim exclusive UI ownership of a session for this process.
@@ -1264,29 +1571,175 @@ impl SessionStore {
     /// orphan the lock. Returns `false` when ANOTHER morpheus process already
     /// holds the session open; re-claims by this process are idempotent.
     pub fn try_lock_session(&self, session_id: &str) -> bool {
+        self.claim_session(session_id).is_ok()
+    }
+
+    pub fn claim_session(&self, session_id: &str) -> Result<(), SessionOpenError> {
         let mut guards = self
             .session_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guards.contains_key(session_id) {
-            return true;
+        if let Some(claim) = guards.get_mut(session_id) {
+            claim.pending_release = None;
+        } else {
+            guards.insert(session_id.to_owned(), self.open_session_claim(session_id)?);
         }
-        match try_lock_session_file(&self.sessions_dir, session_id) {
-            Ok(file) => {
-                guards.insert(session_id.to_string(), file);
-                true
+        Ok(())
+    }
+
+    pub fn active_edit_claim(&self, session_id: &str) -> Option<SessionEditClaim> {
+        self.session_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .filter(|claim| claim.pending_release.is_none())
+            .map(|claim| SessionEditClaim(Arc::downgrade(&claim.identity)))
+    }
+
+    /// Accept an automatic title only under its originating edit claim.
+    /// The writer also verifies that the persisted title is still unnamed.
+    pub fn update_generated_title(
+        &self,
+        session_id: &str,
+        claim: &SessionEditClaim,
+        expected: String,
+        title: String,
+    ) -> bool {
+        let (send, receive) = std::sync::mpsc::channel();
+        {
+            let guards = self
+                .session_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(current) = guards.get(session_id) else {
+                return false;
+            };
+            if current.pending_release.is_some()
+                || !Weak::ptr_eq(&claim.0, &Arc::downgrade(&current.identity))
+            {
+                return false;
             }
-            Err(error) => {
-                // Contention is the expected refusal path (info); an I/O
-                // failure is unexpected and gets a louder log - both refuse
-                // the claim, but they need different diagnosability.
-                if error.kind() == std::io::ErrorKind::WouldBlock {
+            // Ordering the enqueue under the claim mutex puts the write
+            // before any subsequent deferred handoff. Wait outside it.
+            self.enqueue_job(
+                StoreJob::GeneratedTitle {
+                    session_id: session_id.to_owned(),
+                    expected,
+                    title,
+                    result: send,
+                },
+                false,
+            );
+        }
+        receive.recv().unwrap_or(false)
+    }
+
+    pub fn owns_edit_claim(&self, session_id: &str, claim: &SessionEditClaim) -> bool {
+        self.active_edit_claim(session_id)
+            .is_some_and(|current| Weak::ptr_eq(&current.0, &claim.0))
+    }
+
+    fn open_session_claim(&self, session_id: &str) -> Result<SessionClaim, SessionOpenError> {
+        try_lock_session_file(&self.sessions_dir, session_id)
+            .map(|file| SessionClaim {
+                _file: file,
+                identity: Arc::new(()),
+                pending_release: None,
+            })
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
                     log::info!("session {session_id} is open in another process: {error}");
+                    SessionOpenError::InUse
                 } else {
                     log::warn!("failed to lock session {session_id}: {error}");
+                    SessionOpenError::ClaimFailed
                 }
-                false
+            })
+    }
+
+    /// Claim and replay an editable history before publishing its claim.
+    /// An unreadable or missing history leaves the caller's prior claims intact.
+    pub fn load_session_for_open(
+        &self,
+        session_id: &str,
+    ) -> Result<(Session, Option<ContextManagerState>), SessionOpenError> {
+        let mut guards = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claim = if guards.contains_key(session_id) {
+            None
+        } else {
+            Some(self.open_session_claim(session_id)?)
+        };
+        let projection = self
+            .load_session_with_context(session_id)
+            .ok_or(SessionOpenError::Unavailable)?;
+        self.mark_issued_session_saved(session_id);
+        if let Some(claim) = claim {
+            guards.insert(session_id.to_owned(), claim);
+        } else if let Some(claim) = guards.get_mut(session_id) {
+            claim.pending_release = None;
+        }
+        Ok(projection)
+    }
+
+    /// Reuse the cached projection while the claim is still held, or
+    /// return the latest durable projection after acquiring a new claim.
+    /// A locally minted draft can remain in cache until its first save.
+    pub fn reopen_cached_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<Session>, SessionOpenError> {
+        let mut guards = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(claim) = guards.get_mut(session_id) {
+            claim.pending_release = None;
+            return Ok(None);
+        }
+        let claim = self.open_session_claim(session_id)?;
+        let session = match self.find_history_for_branch(session_id) {
+            Ok(Some(history)) => {
+                self.mark_issued_session_saved(session_id);
+                let branch = history
+                    .projection
+                    .branches
+                    .get(session_id)
+                    .filter(|branch| !branch.deleted)
+                    .ok_or(SessionOpenError::Unavailable)?;
+                Some(branch.session.clone())
             }
+            // An unrelated broken history can make the branch scan fail.
+            // A never-saved local draft only needs its own path to be absent.
+            _ if self
+                .issued_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(session_id)
+                == Some(&false)
+                && self
+                    .file_path(session_id)
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            _ => return Err(SessionOpenError::Unavailable),
+        };
+        guards.insert(session_id.to_owned(), claim);
+        Ok(session)
+    }
+
+    fn mark_issued_session_saved(&self, session_id: &str) {
+        if let Some(saved) = self
+            .issued_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(session_id)
+        {
+            *saved = true;
         }
     }
 
@@ -1367,7 +1820,7 @@ impl SessionStore {
                 .issued_ids
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&id)
+                .contains_key(&id)
             {
                 continue;
             }
@@ -1379,7 +1832,7 @@ impl SessionStore {
                 self.issued_ids
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(id.clone());
+                    .insert(id.clone(), false);
                 return Some((id, now_ms));
             }
         }
@@ -1401,6 +1854,46 @@ impl SessionStore {
             .remove(session_id);
     }
 
+    /// Keep the advisory claim until the writer has processed the saves
+    /// already queued. Reopening before that point cancels the handoff.
+    pub fn release_session_lock_after_writes(&self, session_id: &str) {
+        let token = Arc::new(());
+        {
+            let mut guards = self
+                .session_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(claim) = guards.get_mut(session_id) else {
+                return;
+            };
+            claim.pending_release = Some(token.clone());
+        }
+        if store_writer()
+            .send(WriterCommand::ReleaseSession {
+                store: self.clone(),
+                session_id: session_id.to_owned(),
+                token: token.clone(),
+            })
+            .is_err()
+        {
+            self.finish_session_release(session_id, &token);
+        }
+    }
+
+    fn finish_session_release(&self, session_id: &str, token: &Arc<()>) {
+        let mut guards = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guards
+            .get(session_id)
+            .and_then(|claim| claim.pending_release.as_ref())
+            .is_some_and(|pending| Arc::ptr_eq(pending, token))
+        {
+            guards.remove(session_id);
+        }
+    }
+
     /// Check whether a session with the given ID exists on disk.
     pub fn has_session(&self, session_id: &str) -> bool {
         self.load_history_for_branch(session_id)
@@ -1420,9 +1913,18 @@ impl SessionStore {
     /// without a session) link nothing: they never ran (or their rewind
     /// abandoned the session), so there is no session behind them to protect.
     pub fn linked_agents_pane_sessions(&self) -> HashSet<String> {
+        self.pane_links_and_conflicts(&HashSet::new()).0
+    }
+
+    fn pane_links_and_conflicts(
+        &self,
+        targets: &HashSet<&str>,
+    ) -> (HashSet<String>, HashSet<String>) {
         let mut linked = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut conflicts = HashSet::new();
         let Ok(entries) = std::fs::read_dir(&self.sessions_dir) else {
-            return linked;
+            return (linked, conflicts);
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1432,6 +1934,15 @@ impl SessionStore {
             let Some((_, projection)) = Self::load_history_path(&path) else {
                 continue;
             };
+            for id in projection
+                .branches
+                .keys()
+                .filter(|id| targets.contains(id.as_str()))
+            {
+                if !seen.insert(id.clone()) {
+                    conflicts.insert(id.clone());
+                }
+            }
             for branch in projection
                 .branches
                 .values()
@@ -1454,7 +1965,7 @@ impl SessionStore {
                 }
             }
         }
-        linked
+        (linked, conflicts)
     }
 
     // ── Private helpers ───────────────────────────────────────────────────
@@ -1737,7 +2248,17 @@ fn send_toast(
 /// Kernel-managed (`flock` via the standard library), like the store lock:
 /// the OS releases it when the holder drops the file OR dies, so a crashed
 /// process can never lock a session forever.
+pub(crate) fn safe_history_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains(['/', '\\']) && !id.chars().any(char::is_control)
+}
+
 fn try_lock_session_file(sessions_dir: &Path, session_id: &str) -> std::io::Result<std::fs::File> {
+    if !safe_history_id(session_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid session ID",
+        ));
+    }
     let path = sessions_dir.join(format!("session-{session_id}.lock"));
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -1835,7 +2356,7 @@ impl Default for SessionStore {
 }
 
 /// A summary of a session, used for listing in the sidebar/history.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionSummary {
     /// The session ID (timestamp-based).
     pub session_id: String,
@@ -1890,7 +2411,11 @@ pub fn compute_cwd_hash() -> String {
         .ok()
         .and_then(|p| std::fs::canonicalize(&p).ok())
         .unwrap_or_else(|| PathBuf::from("unknown"));
-    let path_str = cwd.to_string_lossy();
+    workspace_storage_key(&cwd)
+}
+
+pub(crate) fn workspace_storage_key(workspace: &Path) -> String {
+    let path_str = workspace.to_string_lossy();
     let hash = xxh32(path_str.as_bytes(), 0);
     format!("{:08x}", hash)
 }
@@ -1955,6 +2480,75 @@ mod tests {
     use super::*;
     use crate::harness::context::{ContextItem, SplitState};
     use crate::types::{Message, Part, ReasoningPart, TextPart, ToolPart, ToolStatus};
+
+    #[test]
+    fn claim_handoff_follows_pending_saves_and_reopening_cancels_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let foreign = test_store(&dir);
+        let (id, _) = store.claim_fresh_session_id().unwrap();
+        let mut session = make_test_session(&id, "Before handoff", Vec::new());
+
+        let lock = acquire_store_lock(store.sessions_dir(), None, LOCK_WAIT_TIMEOUT).unwrap();
+        store.save_session_async(&session);
+        store.release_session_lock_after_writes(&id);
+        assert!(!foreign.try_lock_session(&id));
+        assert!(store.reopen_cached_session(&id).unwrap().is_none());
+        drop(lock);
+
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+        assert!(!foreign.try_lock_session(&id));
+        assert_eq!(store.load_session(&id).unwrap().title, session.title);
+
+        let lock = acquire_store_lock(store.sessions_dir(), None, LOCK_WAIT_TIMEOUT).unwrap();
+        session.title = "After handoff".into();
+        store.save_session_async(&session);
+        store.release_session_lock_after_writes(&id);
+        assert!(!foreign.try_lock_session(&id));
+        drop(lock);
+
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+        let (opened, _) = foreign.load_session_for_open(&id).unwrap();
+        assert_eq!(opened.title, session.title);
+    }
+
+    #[test]
+    fn generated_title_respects_the_edit_claim_and_the_current_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        let (id, _) = store.claim_fresh_session_id().unwrap();
+        let unnamed = make_test_session(&id, "Timestamp", Vec::new());
+        store.save_session(&unnamed);
+        let claim = store.active_edit_claim(&id).unwrap();
+
+        assert!(store.update_generated_title(&id, &claim, "Timestamp".into(), "Generated".into()));
+        store.save_session_async(&unnamed);
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+        assert_eq!(store.load_session(&id).unwrap().title, "Generated");
+
+        store.update_title(&id, "Manual name");
+        assert!(!store.update_generated_title(&id, &claim, "Generated".into(), "Late".into()));
+        assert_eq!(store.load_session(&id).unwrap().title, "Manual name");
+
+        store.release_session_lock_after_writes(&id);
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+        store.load_session_for_open(&id).unwrap();
+        assert!(!store.owns_edit_claim(&id, &claim));
+
+        let (untitled, _) = store.claim_fresh_session_id().unwrap();
+        store.save_session(&make_test_session(&untitled, "Timestamp", Vec::new()));
+        let old_claim = store.active_edit_claim(&untitled).unwrap();
+        store.release_session_lock_after_writes(&untitled);
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+        store.load_session_for_open(&untitled).unwrap();
+        assert!(!store.update_generated_title(
+            &untitled,
+            &old_claim,
+            "Timestamp".into(),
+            "Old editor".into(),
+        ));
+        assert_eq!(store.load_session(&untitled).unwrap().title, "Timestamp");
+    }
 
     #[test]
     fn audio_dir_sits_next_to_the_session_jsonl() {
@@ -2280,7 +2874,7 @@ mod tests {
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
-            issued_ids: Arc::new(Mutex::new(HashSet::new())),
+            issued_ids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -4542,7 +5136,7 @@ mod tests {
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
-            issued_ids: Arc::new(Mutex::new(HashSet::new())),
+            issued_ids: Arc::new(Mutex::new(HashMap::new())),
         };
         std::fs::create_dir_all(base.join("proja")).ok();
 
@@ -4553,7 +5147,7 @@ mod tests {
             notify: None,
             lock_wait: LOCK_WAIT_TIMEOUT,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
-            issued_ids: Arc::new(Mutex::new(HashSet::new())),
+            issued_ids: Arc::new(Mutex::new(HashMap::new())),
         };
         std::fs::create_dir_all(base.join("projb")).ok();
 

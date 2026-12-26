@@ -136,8 +136,8 @@ branch in the same physical file. Closing or losing the process releases
 the claims. A lost rename reply leaves the outcome unknown until the
 client refreshes the history.
 
-A mutation may carry an optional `operation_id` of 1 to 128 printable
-ASCII bytes. The server stores the result of the last 64 accepted
+A mutation may carry an optional `operation_id` of 1 to 128 non-space
+printable ASCII bytes. The server stores the result of the last 64 accepted
 mutations of a connection and returns that result when the same method
 repeats the ID, so a resent request does not create a second draft or
 delete twice. An ID reused for a different method is invalid params. Read
@@ -212,6 +212,3 @@ JSONL
   use with recovery after a drop. Collaboration subsequently adds
   operator identities, per-workspace authorization, permission routing,
   and controlled concurrent input with one active turn per session.
-
-[Detailed plan](../../PLAN.md) · [Live tracker](../../TODO.md) ·
-[Append-only guarantees](../../GUARANTEES.md)

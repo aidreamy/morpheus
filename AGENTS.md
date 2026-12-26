@@ -38,6 +38,7 @@ Follow the project's commit conventional: `type(escopo)`
 - Documentation is not a second scope when it describes the work of the
   main scope. An ADR, a usage page or a changelog entry written for that
   work keeps the scope, as in `feat(server): ...`.
-- Omit the scope when the documentation is a separate change, for example a
-  correction of a page that belongs to another area.
+- Omit the scope when the documentation is a change of its own, such as a
+  correction of a page from another area. Every such change drops the scope,
+  and the header keeps only the type.
 - Keep commits well-organied and properly formattted, avoiding excessively long lines.

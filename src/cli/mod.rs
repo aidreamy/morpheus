@@ -25,6 +25,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 
 pub mod help;
 pub mod paths;
@@ -124,26 +125,27 @@ where
     if args.first().is_some_and(|arg| arg == "workflow") {
         return workflow::parse(&args[1..]);
     }
-    // Lossy on purpose: for the other commands the only values are an
-    // optional session id and a release version, both ASCII by construction.
-    // A non-UTF-8 argument elsewhere is an unknown argument, not a crash.
-    let args: Vec<String> = args
-        .into_iter()
+    // Lossy on purpose: for the top-level flags and the session commands the
+    // only values are an optional session id and a release version, both ASCII
+    // by construction. A non-UTF-8 argument elsewhere is an unknown argument,
+    // not a crash. `server` reads its paths from the raw arguments instead.
+    let lossy: Vec<String> = args
+        .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
 
     let mut launch = LaunchOptions::default();
     let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
+    while index < lossy.len() {
+        let arg = lossy[index].as_str();
         match arg {
-            "-h" | "--help" => return Ok(Invocation::Help(help_subject(&args[index + 1..])?)),
+            "-h" | "--help" => return Ok(Invocation::Help(help_subject(&lossy[index + 1..])?)),
             "-v" | "--version" => return Ok(Invocation::Version),
             "-c" | "--continue" => launch.continue_last = true,
             #[cfg(debug_assertions)]
             "--mock-issues" => launch.mock_issues = true,
             "-s" | "--session" => {
-                let value = args.get(index + 1).ok_or_else(|| {
+                let value = lossy.get(index + 1).ok_or_else(|| {
                     CliError::new("a session id is required: -s <id> / --session <id>")
                 })?;
                 if launch.session_id.replace(value.clone()).is_some() {
@@ -180,9 +182,16 @@ where
 
 /// Parse the first positional token as a command name plus that command's own
 /// arguments.
-fn parse_command(command: &str, rest: &[String]) -> Result<Invocation, CliError> {
+fn parse_command(command: &str, rest: &[OsString]) -> Result<Invocation, CliError> {
+    if command == "server" {
+        return parse_server(rest);
+    }
+    let rest: Vec<String> = rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     match command {
-        "update" => parse_update(rest),
+        "update" => parse_update(&rest),
         "paths" => {
             if let Some(arg) = rest.first() {
                 match arg.as_str() {
@@ -201,31 +210,41 @@ fn parse_command(command: &str, rest: &[String]) -> Result<Invocation, CliError>
             }
             Ok(Invocation::WhatsApp)
         }
-        "server" => match rest {
-            [flag] if flag == "--stdio" => Ok(Invocation::ServerStdio),
-            [flag] if flag == "-h" || flag == "--help" => {
-                Ok(Invocation::Help(Some("server".to_string())))
-            }
-            [wss, address, cert_flag, cert, key_flag, key]
-                if wss == "--wss" && cert_flag == "--tls-cert" && key_flag == "--tls-key" =>
-            {
-                Ok(Invocation::ServerWss(morpheus::server::WssOptions {
-                    address: address
-                        .parse()
-                        .map_err(|_| CliError::new("invalid WSS socket address"))?,
-                    certificate: cert.into(),
-                    private_key: key.into(),
-                }))
-            }
-            _ => Err(CliError::new(
-                "usage: morpheus server --stdio | --wss <address:port> --tls-cert <file> --tls-key <file>",
-            )),
-        },
-        "help" => Ok(Invocation::Help(help_subject(rest)?)),
+        "help" => Ok(Invocation::Help(help_subject(&rest)?)),
         other => Err(CliError::new(format!(
             "unknown command '{other}' - available commands: {}",
             COMMANDS.join(", ")
         ))),
+    }
+}
+
+/// Parse `morpheus server` from the raw arguments, so the certificate and
+/// private-key paths reach the listener byte for byte.
+fn parse_server(rest: &[OsString]) -> Result<Invocation, CliError> {
+    let flag = |arg: &OsString, expected: &str| arg.to_str() == Some(expected);
+    match rest {
+        [stdio] if flag(stdio, "--stdio") => Ok(Invocation::ServerStdio),
+        [help] if flag(help, "-h") || flag(help, "--help") => {
+            Ok(Invocation::Help(Some("server".to_string())))
+        }
+        [wss, address, cert_flag, cert, key_flag, key]
+            if flag(wss, "--wss")
+                && flag(cert_flag, "--tls-cert")
+                && flag(key_flag, "--tls-key") =>
+        {
+            let address = address
+                .to_str()
+                .and_then(|address| address.parse().ok())
+                .ok_or_else(|| CliError::new("invalid WSS socket address"))?;
+            Ok(Invocation::ServerWss(morpheus::server::WssOptions {
+                address,
+                certificate: PathBuf::from(cert),
+                private_key: PathBuf::from(key),
+            }))
+        }
+        _ => Err(CliError::new(
+            "usage: morpheus server --stdio | --wss <address:port> --tls-cert <file> --tls-key <file>",
+        )),
     }
 }
 
@@ -375,6 +394,31 @@ mod tests {
             parse_args(&["server", "--help"]).unwrap(),
             Invocation::Help(Some("server".into()))
         );
+    }
+
+    /// A key path is not text: the bytes reach the listener unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn server_keeps_the_byte_paths_of_the_key_files() {
+        use std::os::unix::ffi::OsStringExt;
+        let cert = OsString::from_vec(b"cert-\xff.pem".to_vec());
+        let key = OsString::from_vec(b"key-\xfe.pem".to_vec());
+        let args = [
+            OsString::from("server"),
+            OsString::from("--wss"),
+            OsString::from("127.0.0.1:7443"),
+            OsString::from("--tls-cert"),
+            cert.clone(),
+            OsString::from("--tls-key"),
+            key.clone(),
+        ];
+        match parse(args).unwrap() {
+            Invocation::ServerWss(options) => {
+                assert_eq!(options.certificate, PathBuf::from(cert));
+                assert_eq!(options.private_key, PathBuf::from(key));
+            }
+            other => panic!("expected a WSS server, got {other:?}"),
+        }
     }
 
     #[test]

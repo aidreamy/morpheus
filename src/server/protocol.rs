@@ -229,7 +229,11 @@ impl Connection {
             }
             "session/latest" => {
                 let _: ListParams = decode(params)?;
-                encode(self.store.last_active_session())
+                let latest = self.store.last_active_session().map(|mut row| {
+                    history::bound_display_title(&mut row.title);
+                    row
+                });
+                encode(latest)
             }
             "session/latest_id" => {
                 let _: ListParams = decode(params)?;

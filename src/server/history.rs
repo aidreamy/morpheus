@@ -59,6 +59,17 @@ pub(super) struct CatalogUpdate {
     pub first: CatalogPage,
 }
 
+/// Cap a title at the display limit, on a character boundary.
+pub(super) fn bound_display_title(title: &mut String) {
+    if title.len() <= DISPLAY_TITLE_BYTES {
+        return;
+    }
+    let suffix = '…';
+    let end = title.floor_char_boundary(DISPLAY_TITLE_BYTES - suffix.len_utf8());
+    title.truncate(end);
+    title.push(suffix);
+}
+
 struct IndexedFile {
     revision: u64,
     rows: Vec<SessionSummary>,
@@ -69,16 +80,9 @@ struct IndexedFile {
 impl IndexedFile {
     fn load(path: &Path) -> io::Result<Self> {
         let (mut rows, branch_ids, revision) = SessionStore::read_catalog_file(path)?;
-        let original_count = rows.len();
+        let         original_count = rows.len();
         rows.retain_mut(|row| {
-            if row.title.len() > DISPLAY_TITLE_BYTES {
-                let suffix = '…';
-                let end = row
-                    .title
-                    .floor_char_boundary(DISPLAY_TITLE_BYTES - suffix.len_utf8());
-                row.title.truncate(end);
-                row.title.push(suffix);
-            }
+            bound_display_title(&mut row.title);
             bounded_prefix(std::slice::from_ref(row)).is_ok()
         });
         let incomplete = original_count != rows.len();

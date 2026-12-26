@@ -592,10 +592,13 @@ impl SessionStore {
             StoreJob::Tombstone { session_id } => self.append_tombstone(&session_id, false),
             StoreJob::DeleteCatalog { ids, result } => {
                 let targets = ids.iter().map(String::as_str).collect();
-                let (linked, conflicts) = self.pane_links_and_conflicts(&targets);
+                let (linked, conflicts, complete) = self.pane_links_and_conflicts(&targets);
                 let mut deletion = CatalogDeletion::default();
                 for id in ids {
-                    if conflicts.contains(&id) {
+                    // An unreadable history may hold the link to this target,
+                    // so a partial scan keeps every target instead of freeing
+                    // one that a pane still uses.
+                    if !complete || conflicts.contains(&id) {
                         deletion.kept += 1;
                     } else if linked.contains(&id) {
                         deletion.linked.push(id);
@@ -949,7 +952,7 @@ impl SessionStore {
     }
 
     fn rename_editor_history(&self, id: &str, revision: u64, title: &str) -> Option<u64> {
-        let (_, conflicts) = self.pane_links_and_conflicts(&HashSet::from([id]));
+        let (_, conflicts, _) = self.pane_links_and_conflicts(&HashSet::from([id]));
         if conflicts.contains(id) {
             return None;
         }
@@ -1916,22 +1919,32 @@ impl SessionStore {
         self.pane_links_and_conflicts(&HashSet::new()).0
     }
 
+    /// Returns the linked pane sessions, the targets found in more than one
+    /// history, and whether every history could be read. A history that does
+    /// not load can hide a link, so a caller that deletes must not trust an
+    /// incomplete scan.
     fn pane_links_and_conflicts(
         &self,
         targets: &HashSet<&str>,
-    ) -> (HashSet<String>, HashSet<String>) {
+    ) -> (HashSet<String>, HashSet<String>, bool) {
         let mut linked = HashSet::new();
         let mut seen = HashSet::new();
         let mut conflicts = HashSet::new();
         let Ok(entries) = std::fs::read_dir(&self.sessions_dir) else {
-            return (linked, conflicts);
+            return (linked, conflicts, false);
         };
-        for entry in entries.flatten() {
+        let mut complete = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
             let path = entry.path();
             if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
                 continue;
             }
             let Some((_, projection)) = Self::load_history_path(&path) else {
+                complete = false;
                 continue;
             };
             for id in projection
@@ -1965,7 +1978,7 @@ impl SessionStore {
                 }
             }
         }
-        (linked, conflicts)
+        (linked, conflicts, complete)
     }
 
     // ── Private helpers ───────────────────────────────────────────────────
@@ -4957,6 +4970,31 @@ mod tests {
             store.linked_agents_pane_sessions().is_empty(),
             "a deleted parent must not keep guarding its panes"
         );
+    }
+
+    /// A history that does not load can hide the link to a target, so the
+    /// catalog delete keeps its targets instead of freeing one that a pane
+    /// may still use. The same delete succeeds once every history reads.
+    #[test]
+    fn a_catalog_delete_keeps_targets_when_a_history_does_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        store.save_session(&make_test_session("7300", "Free", vec![]));
+        let corrupt = store.sessions_dir.join("session-7301.jsonl");
+        std::fs::write(&corrupt, "{not json").unwrap();
+
+        let deletion = store.delete_catalog_sessions(vec!["7300".into()]);
+        assert_eq!(deletion.deleted, 0);
+        assert_eq!(deletion.kept, 1);
+        assert!(
+            store.has_session("7300"),
+            "a target survives a scan that could not read every history"
+        );
+
+        std::fs::remove_file(&corrupt).unwrap();
+        let deletion = store.delete_catalog_sessions(vec!["7300".into()]);
+        assert_eq!(deletion.deleted, 1);
+        assert!(!store.has_session("7300"));
     }
 
     /// The check scans ALL live branches of every history file, not just the

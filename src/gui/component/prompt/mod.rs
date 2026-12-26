@@ -45,8 +45,7 @@ use crate::{
 const VOICE_AVAILABLE: bool = cfg!(feature = "listen");
 
 const TAB_HEIGHT: Pixels = px(28.);
-const TAB_LIFT: Pixels = px(4.);
-const TAB_RAISE: Pixels = px(4.);
+const TAB_LIFT: Pixels = px(8.);
 const TAB_TRANSITION: Duration = Duration::from_millis(120);
 const COMPOSER_INSET: Pixels = px(16.);
 
@@ -1099,15 +1098,14 @@ impl Prompt {
             .model_label
             .as_ref()
             .map(|label| label(self.target(), cx));
-        // Keep the hover region fixed; the tab rises from its resting offset
-        // while keeping the band's controls vertically centered.
+        // Keep the hover region fixed and the tab flush with the editor as it lifts.
         div()
             .id("composer-tab")
             .absolute()
-            .top(-(TAB_LIFT + TAB_RAISE))
+            .top(-TAB_LIFT)
             .left(COMPOSER_INSET)
             .right(COMPOSER_INSET)
-            .h(TAB_HEIGHT + TAB_LIFT + TAB_RAISE)
+            .h(TAB_HEIGHT + TAB_LIFT)
             .when(self.model_label.is_some(), |tab| {
                 tab.on_hover(cx.listener(|prompt, hovered: &bool, _, cx| {
                     if prompt.tab_lift.hovered != *hovered {
@@ -1125,7 +1123,7 @@ impl Prompt {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .h(TAB_HEIGHT + TAB_RAISE + offset)
+                    .h(TAB_HEIGHT + offset)
                     .rounded_t(px(16.))
                     .border_t_1()
                     .border_l_1()

@@ -14,8 +14,8 @@ use std::{
 };
 
 use gpui::{
-    App, CursorStyle, Div, EntityId, EventEmitter, FocusHandle, MouseButton, Pixels, Stateful,
-    Window, div, ease_in_out, prelude::*, px,
+    App, CursorStyle, Div, EntityId, EventEmitter, FocusHandle, FontWeight, MouseButton, Pixels,
+    Stateful, Window, div, ease_in_out, prelude::*, px,
 };
 
 use morpheus::{
@@ -46,6 +46,7 @@ const VOICE_AVAILABLE: bool = cfg!(feature = "listen");
 
 const TAB_HEIGHT: Pixels = px(28.);
 const TAB_LIFT: Pixels = px(4.);
+const TAB_RAISE: Pixels = px(4.);
 const TAB_TRANSITION: Duration = Duration::from_millis(120);
 const COMPOSER_INSET: Pixels = px(16.);
 
@@ -1098,14 +1099,15 @@ impl Prompt {
             .model_label
             .as_ref()
             .map(|label| label(self.target(), cx));
-        // Keep the hover region fixed and the tab flush with the editor as it lifts.
+        // Keep the hover region fixed; the tab rises from its resting offset
+        // while keeping the band's controls vertically centered.
         div()
             .id("composer-tab")
             .absolute()
-            .top(-TAB_LIFT)
+            .top(-(TAB_LIFT + TAB_RAISE))
             .left(COMPOSER_INSET)
             .right(COMPOSER_INSET)
-            .h(TAB_HEIGHT + TAB_LIFT)
+            .h(TAB_HEIGHT + TAB_LIFT + TAB_RAISE)
             .when(self.model_label.is_some(), |tab| {
                 tab.on_hover(cx.listener(|prompt, hovered: &bool, _, cx| {
                     if prompt.tab_lift.hovered != *hovered {
@@ -1123,7 +1125,7 @@ impl Prompt {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .h(TAB_HEIGHT + offset)
+                    .h(TAB_HEIGHT + TAB_RAISE + offset)
                     .rounded_t(px(16.))
                     .border_t_1()
                     .border_l_1()
@@ -1131,11 +1133,11 @@ impl Prompt {
                     .border_color(theme.prompt.border(false))
                     .bg(theme.prompt.fill)
                     .px(px(14.))
-                    .pt(px(5.))
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(theme.muted)
                     .flex()
+                    .items_center()
                     .justify_between()
                     .gap(px(12.))
                     .child(self.render_band_controls(theme, cx))
@@ -1159,26 +1161,36 @@ impl Prompt {
     /// The band's controls, left to right on the strip above the input: the
     /// `/models` command's own spelling, which runs that command's dispatch
     /// so it lands where typing it would, and the whole-draft correction.
-    /// Plain labels that brighten while hovered, so the strip keeps its
-    /// muted resting look.
+    /// Compact versions of the sidebar's segmented controls, muted at rest
+    /// and highlighted on hover.
     fn render_band_controls(
         &self,
         theme: &theme::Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (muted, text) = (theme.muted, theme.text);
+        let (muted, text, hover) = (theme.muted, theme.text, theme.hover);
         let control = move |id: &'static str, label: &'static str| {
             div()
                 .id(id)
                 .cursor_pointer()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(muted)
-                .hover(move |style| style.text_color(text))
+                .hover(move |style| style.bg(hover).text_color(text))
                 .child(label)
         };
         div()
             .flex()
             .flex_shrink_0()
-            .gap(px(12.))
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(theme.menu)
+            .text_size(px(11.))
+            .line_height(px(14.))
             .child(control("band-models", "/models").on_click(cx.listener(
                 |prompt, _, window, cx| {
                     prompt.focus(window, cx);

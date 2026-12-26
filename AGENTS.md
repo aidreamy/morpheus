@@ -32,5 +32,12 @@ Follow the project's commit conventional: `type(escopo)`
 - Use only valid scopes. Never invent or use non-existent scopes.
 - Write the commit body in prose.
 - Commits involving multiple tasks must be organized into separate paragraphs.
-- Commits involving multiple scopes must omit the scope from the header, keeping only the type.
+- Omit the scope from the header, keeping only the type, only when the
+  change has two or more significant scopes, for example code from two
+  unrelated areas.
+- Documentation is not a second scope when it describes the work of the
+  main scope. An ADR, a usage page or a changelog entry written for that
+  work keeps the scope, as in `feat(server): ...`.
+- Omit the scope when the documentation is a separate change, for example a
+  correction of a page that belongs to another area.
 - Keep commits well-organied and properly formattted, avoiding excessively long lines.

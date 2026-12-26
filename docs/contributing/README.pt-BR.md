@@ -74,8 +74,14 @@ Abra um PR com a proposta e comece a implementação após o aceite.
 ## Convenções
 
 - Siga o [AGENTS.md](../../AGENTS.md) para o formato dos commits. Use
-  `tipo(escopo)` com um escopo existente. Omita o escopo em mudanças que
-  envolvam vários escopos. Escreva o corpo em prosa.
+  `tipo(escopo)` com um escopo existente. Omita o escopo apenas quando a
+  mudança tiver dois ou mais escopos relevantes, por exemplo código de duas
+  áreas não relacionadas. A documentação não conta como segundo escopo
+  quando descreve o trabalho do escopo principal: uma ADR, uma página de uso
+  ou uma entrada de changelog feita para esse trabalho mantém o escopo, como
+  em `feat(server): ...`. Omita o escopo quando a documentação for uma
+  mudança separada, por exemplo a correção de uma página de outra área.
+  Escreva o corpo em prosa.
 - Siga os padrões existentes no módulo que você está alterando.
 - Mantenha os PRs focados. Explique por que a mudança é necessária e liste
   as verificações que você executou.

@@ -9,7 +9,7 @@ pub(crate) fn render(theme: &Theme) -> Div {
         .min_w_0()
         .p(px(16.))
         .gap(px(9.))
-        .bg(theme.canvas)
+        .bg(theme.surface)
         .rounded(px(10.))
         .border_1()
         .border_color(theme.border)

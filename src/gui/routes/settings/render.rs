@@ -168,7 +168,7 @@ impl Render for Settings {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .bg(theme.surface)
+            .bg(theme.canvas)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if this.dialog.is_none()
@@ -320,7 +320,7 @@ impl Settings {
             .w_full()
             .min_w_0()
             .rounded(px(10.))
-            .bg(theme.canvas)
+            .bg(theme.surface)
             .border_1()
             .border_color(theme.border)
             .child(

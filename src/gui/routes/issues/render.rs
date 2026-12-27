@@ -44,7 +44,7 @@ impl Render for Issues {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .bg(theme.surface)
+            .bg(theme.canvas)
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 if !this.back(window, cx) {
                     cx.propagate();
@@ -1064,7 +1064,7 @@ fn coverage(theme: &Theme, label: &'static str, sample: &SampleCoverage) -> Div 
         .min_w_0()
         .p(px(8.))
         .rounded(px(6.))
-        .bg(theme.surface)
+        .bg(theme.canvas)
         .child(heading(label))
         .child(prose(format!(
             "{} of {} checked",

@@ -437,8 +437,8 @@ impl Desktop {
             return;
         }
         let can_modify = chat.read(cx).has_checkpoint(&action.1);
-        let can_diff = can_modify || chat.read(cx).can_show_native_diff(&action.1);
-        if can_diff {
+        let can_diff = chat.read(cx).can_show_native_diff(&action.1);
+        if can_modify || can_diff {
             self.show_dialog(window, cx, |cx| {
                 CommandDialog::history_actions(action.1.clone(), can_modify, can_diff, cx)
             });

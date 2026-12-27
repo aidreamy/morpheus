@@ -1127,6 +1127,6 @@ impl Chat {
             .flatten()
             .filter(|value| !value.trim().is_empty())
             .collect::<Vec<_>>()
-            .join(" · ")
+            .join(" ")
     }
 }

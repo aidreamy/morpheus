@@ -172,6 +172,11 @@ impl Prompt {
             .right_0()
             .bottom(relative(1.))
             .pb(px(8.))
+            .on_mouse_down_out(cx.listener(|prompt, _, _, cx| {
+                if prompt.close_models() {
+                    cx.notify();
+                }
+            }))
             .child(self.model_picker.render(
                 theme,
                 &self.text,

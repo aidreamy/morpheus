@@ -928,27 +928,36 @@ impl Prompt {
             return None;
         }
         let view = cx.entity().downgrade();
-        self.menu.render(
-            theme,
-            &self.text,
-            (window.viewport_size().height - px(218.)).min(px(294.)),
-            move |command, _, window, cx| {
-                let _ = view.update(cx, |prompt, cx| {
-                    // A click during IME composition must not pick a
-                    // command, matching the `submit` guard.
-                    if prompt.marked.is_some() {
-                        return;
-                    }
-                    let args = prompt
-                        .menu
-                        .submit(&prompt.text)
-                        .filter(|(typed, _)| *typed == command)
-                        .map_or("", |(_, args)| args)
-                        .to_owned();
-                    prompt.pick_entry(command, args, window, cx);
-                });
-            },
-        )
+        let dismiss_view = view.clone();
+        self.menu
+            .render(
+                theme,
+                &self.text,
+                (window.viewport_size().height - px(218.)).min(px(294.)),
+                move |command, _, window, cx| {
+                    let _ = view.update(cx, |prompt, cx| {
+                        // A click during IME composition must not pick a
+                        // command, matching the `submit` guard.
+                        if prompt.marked.is_some() {
+                            return;
+                        }
+                        let args = prompt
+                            .menu
+                            .submit(&prompt.text)
+                            .filter(|(typed, _)| *typed == command)
+                            .map_or("", |(_, args)| args)
+                            .to_owned();
+                        prompt.pick_entry(command, args, window, cx);
+                    });
+                },
+            )
+            .map(|menu| {
+                menu.on_mouse_down_out(move |_, _, cx| {
+                    let _ = dismiss_view.update(cx, |prompt, cx| {
+                        prompt.dismiss_commands(cx);
+                    });
+                })
+            })
     }
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -968,6 +977,7 @@ impl Prompt {
             .get_font_for_id(text_system.resolve_font(&font))
             .unwrap_or(font)
             .italic();
+        let badge = theme::mode_badge(self.mode(), &theme);
         let footer = div()
             .flex()
             .items_center()
@@ -977,10 +987,15 @@ impl Prompt {
             .h(px(36.))
             .child(
                 div()
+                    .rounded(px(6.))
+                    .bg(badge.background)
+                    .px(px(6.))
+                    .py(px(1.))
                     .line_height(px(18.))
                     .text_size(px(13.))
                     .font(label_font)
-                    .text_color(theme::mode_label(self.mode(), &theme))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(badge.text)
                     .child(mode_preview::label(self.mode())),
             )
             .child(
@@ -1013,7 +1028,7 @@ impl Prompt {
                             &theme,
                             self.voice_active,
                             self.voice_processing,
-                            theme::mode_label(self.mode(), &theme),
+                            theme::mode_accent(self.mode(), &theme),
                             cx.listener(|prompt, _, window, cx| {
                                 prompt.focus(window, cx);
                                 cx.emit(VoiceToggleRequested);
@@ -1246,6 +1261,7 @@ impl Render for Prompt {
             if self.agent_modes.is_none() {
                 return input;
             }
+            let badge = theme::mode_badge(self.mode(), &theme);
             return div()
                 .flex()
                 .flex_col()
@@ -1263,7 +1279,9 @@ impl Render for Prompt {
                                 "pane-mode",
                                 mode_preview::label(self.mode()),
                             )
-                            .text_color(theme::mode_label(self.mode(), &theme))
+                            .bg(badge.background)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(badge.text)
                             .on_click(cx.listener(
                                 |prompt, _, window, cx| {
                                     prompt.cycle_mode_preview(cx);

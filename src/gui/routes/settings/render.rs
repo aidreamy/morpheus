@@ -613,6 +613,9 @@ impl Settings {
                     .bg(theme.menu)
                     .shadow_md()
                     .block_mouse_except_scroll()
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                        this.close_editor(window, cx);
+                    }))
                     .child(
                         div()
                             .flex_shrink_0()

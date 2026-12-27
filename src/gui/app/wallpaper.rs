@@ -1004,6 +1004,11 @@ impl Desktop {
                 .any(|(draft, saved)| {
                     draft.settings != saved.settings || !Arc::ptr_eq(&draft.image, &saved.image)
                 });
+        let dismiss = cx.listener(
+            |this: &mut Self, _, window: &mut Window, cx: &mut Context<Self>| {
+                this.close_wallpaper(window, cx);
+            },
+        );
         let preview = has_images.then(|| self.wallpaper_preview(editor, theme, cx));
         let invalid_coordinates = editor
             .coordinates
@@ -1029,6 +1034,7 @@ impl Desktop {
             .border_color(theme.menu_border)
             .bg(theme.menu)
             .shadow_md()
+            .on_mouse_down_out(dismiss)
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)

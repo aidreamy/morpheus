@@ -1,4 +1,6 @@
-use gpui::{App, ClickEvent, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px};
+use gpui::{
+    App, ClickEvent, Div, FontWeight, Pixels, ScrollHandle, Stateful, Window, div, prelude::*, px,
+};
 
 pub(crate) use morpheus::commands::Command;
 use morpheus::coordinator::agent_commands::{
@@ -387,7 +389,7 @@ impl Menu {
         text: &str,
         height: Pixels,
         on_pick: F,
-    ) -> Option<impl IntoElement>
+    ) -> Option<Stateful<Div>>
     where
         F: Fn(Entry, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
     {

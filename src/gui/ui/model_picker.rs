@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, FontWeight, MouseButton, Pixels, ScrollStrategy, UniformListScrollHandle,
-    Window, div, prelude::*, px, uniform_list,
+    App, ClickEvent, MouseButton, Pixels, ScrollStrategy, UniformListScrollHandle, Window, div,
+    prelude::*, px, uniform_list,
 };
 use morpheus::{ModelEntry, models::matches_filter};
 
@@ -138,13 +138,12 @@ impl ModelPicker {
         let pressed = self.pressed.clone();
         let current = self.current.clone();
         let loading = self.loading;
-        let status = if choices.is_empty() {
-            "No models match this search."
-        } else if self.models.len() == 1 {
+        let status = if self.models.len() == 1 {
             "No provider models are available."
         } else {
-            "↑ ↓ to navigate · Enter to select"
+            "No models match this search."
         };
+        let empty = choices.is_empty();
         let list_height = (ROW_HEIGHT * choices.len()).min(height.max(ROW_HEIGHT));
 
         div()
@@ -161,27 +160,8 @@ impl ModelPicker {
             .border_color(theme.menu_border)
             .shadow_md()
             .block_mouse_except_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .justify_between()
-                    .items_center()
-                    .px(px(3.))
-                    .mb(px(8.))
-                    .text_color(theme.text)
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Choose a model")
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted)
-                            .child("Esc"),
-                    ),
-            )
             .child(input)
-            .when(!choices.is_empty(), |panel| {
+            .when(!empty, |panel| {
                 panel.child(
                     uniform_list("available-models", choices.len(), move |range, _, _| {
                         range
@@ -264,18 +244,20 @@ impl ModelPicker {
                     .track_scroll(&self.scroll),
                 )
             })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pt(px(8.))
-                    .px(px(3.))
-                    .when(loading, |row| {
-                        row.flex().items_center().child(spinner(theme.muted, 14.))
-                    })
-                    .when(!loading, |row| {
-                        row.text_size(px(11.)).text_color(theme.muted).child(status)
-                    }),
-            )
+            .when(loading || empty, |panel| {
+                panel.child(
+                    div()
+                        .flex_shrink_0()
+                        .pt(px(8.))
+                        .px(px(3.))
+                        .when(loading, |row| {
+                            row.flex().items_center().child(spinner(theme.muted, 14.))
+                        })
+                        .when(!loading, |row| {
+                            row.text_size(px(11.)).text_color(theme.muted).child(status)
+                        }),
+                )
+            })
     }
 }
 

@@ -1611,7 +1611,7 @@ impl Render for Chat {
                             &theme,
                             self.voice.is_active(),
                             self.voice.is_processing(),
-                            theme::mode_label(mode, &theme),
+                            theme::mode_accent(mode, &theme),
                             cx.listener(|this, _, _, cx| this.toggle_voice(cx)),
                         ))
                     })

@@ -14,6 +14,7 @@ const BORDER_BLEND: f32 = 0.20;
 const MENU_BORDER_BLEND: f32 = 0.25;
 const PROMPT_BORDER_BLEND: f32 = 0.20;
 const PROMPT_FOCUSED_BORDER_BLEND: f32 = 0.35;
+const MODE_BADGE_BACKGROUND: f32 = 0.16;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Theme {
@@ -83,7 +84,16 @@ pub(crate) struct SyntaxColors {
     pub(crate) data_type: Hsla,
 }
 
-pub(crate) fn mode_label(mode: Mode, theme: &Theme) -> Hsla {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct ModeBadge {
+    pub(crate) background: Hsla,
+    pub(crate) text: Hsla,
+}
+
+pub(crate) fn mode_accent(mode: Mode, theme: &Theme) -> Hsla {
+    if mode == Mode::Yolo && *theme == morpheus() {
+        return rgb(0x19100d).into();
+    }
     let color = match mode {
         Mode::Build => 0x9698ae,
         Mode::Ask => 0x5fd4cb,
@@ -98,6 +108,22 @@ pub(crate) fn mode_label(mode: Mode, theme: &Theme) -> Hsla {
         rgba_of(theme.text),
         &[background],
     ))
+}
+
+pub(crate) fn mode_badge(mode: Mode, theme: &Theme) -> ModeBadge {
+    let accent = mode_accent(mode, theme);
+    let background = if mode == Mode::Yolo && *theme == morpheus() {
+        rgb(0x19100d).into()
+    } else {
+        accent.opacity(MODE_BADGE_BACKGROUND)
+    };
+    let prompt = composite(rgba_of(theme.prompt.fill), rgba_of(theme.canvas));
+    let backgrounds = [theme.prompt.fill, theme.surface, theme.hover, theme.selected]
+        .map(|surface| composite(rgba_of(background), composite(rgba_of(surface), prompt)));
+    ModeBadge {
+        background,
+        text: hsla_of(readable_ink(rgba_of(theme.text), &backgrounds)),
+    }
 }
 
 impl Global for Theme {}
@@ -425,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_labels_are_readable_in_each_theme() {
+    fn mode_badges_are_readable_in_each_theme() {
         for name in morpheus::theme::ThemeRegistry::new().names() {
             let theme = named(name).unwrap();
             let background = composite(rgba_of(theme.prompt.fill), rgba_of(theme.canvas));
@@ -436,9 +462,11 @@ mod tests {
                 Mode::Manager,
                 Mode::Command,
             ] {
+                let badge = mode_badge(mode, &theme);
+                let badge_background = composite(rgba_of(badge.background), background);
                 assert!(
-                    contrast(rgba_of(mode_label(mode, &theme)), background) >= 4.49,
-                    "{name}: {mode:?} label on {background:?}"
+                    contrast(rgba_of(badge.text), badge_background) >= 4.49,
+                    "{name}: {mode:?} badge text on {badge_background:?}"
                 );
             }
         }

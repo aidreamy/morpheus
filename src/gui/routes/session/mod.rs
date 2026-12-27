@@ -39,7 +39,7 @@ use morpheus::{
 use crate::{
     component::mini_explorer::{ExplorerEvent, MiniExplorer},
     component::prompt::{
-        CorrectRequested, Delivery, ModeChanged, Prompt, SkillFailed, Submitted,
+        CorrectRequested, Delivery, ModeChanged, Prompt, SkillFailed, StopRequested, Submitted,
         VoiceToggleRequested,
     },
     component::toast::{Toast, ToastVariant},
@@ -156,6 +156,7 @@ pub(crate) struct Chat {
     _prompt_correction: Subscription,
     _prompt_skill_failed: Subscription,
     _prompt_voice: Subscription,
+    _prompt_stop: Subscription,
     /// The in-flight one-shot correction of the composer's draft, if any.
     /// Held here so it means "running", and so dropping the chat drops it.
     prompt_correction: Option<gpui::Task<()>>,
@@ -338,6 +339,9 @@ impl Chat {
         let prompt_voice = cx.subscribe(&prompt, |chat, _, _: &VoiceToggleRequested, cx| {
             chat.toggle_voice(cx);
         });
+        let prompt_stop = cx.subscribe(&prompt, |chat, _, _: &StopRequested, cx| {
+            chat.stop_prompt_owner(cx);
+        });
         let coworkers = morpheus::harness::agent_coworkers::CoworkerRegistry::default();
         let coworker_watch = (!is_agent_pane).then(|| Self::watch_coworkers(coworkers.clone(), cx));
         Self {
@@ -347,6 +351,7 @@ impl Chat {
             _prompt_correction: prompt_correction,
             _prompt_skill_failed: prompt_skill_failed,
             _prompt_voice: prompt_voice,
+            _prompt_stop: prompt_stop,
             prompt_correction: None,
             shared_prompt: None,
             cwd_explorer: None,

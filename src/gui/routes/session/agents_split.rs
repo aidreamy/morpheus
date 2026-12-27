@@ -42,7 +42,7 @@ use super::{
     tool_render, transcript, turn_activity,
 };
 use crate::{
-    component::prompt::{Delivery, ModeChanged, Prompt, SkillFailed, Submitted},
+    component::prompt::{Delivery, ModeChanged, Prompt, SkillFailed, StopRequested, Submitted},
     component::toast::{Toast, ToastVariant},
     theme,
     ui::button,
@@ -516,6 +516,7 @@ pub(super) struct ExternalPane {
     prompt: Entity<Prompt>,
     _submitted: Subscription,
     _skill_failed: Subscription,
+    _stop_requested: Subscription,
     shared_prompt: Option<Entity<Prompt>>,
     session: Option<Arc<LiveSession>>,
     manager: Option<Arc<morpheus::mcp_server::ManagerEndpoint>>,
@@ -603,6 +604,9 @@ impl ExternalPane {
             });
             cx.notify();
         });
+        let stop_requested = cx.subscribe(&prompt, |pane, _, _: &StopRequested, cx| {
+            pane.stop(cx);
+        });
         Self {
             agent,
             instance_id: Some(pane_instance_id(cx.entity_id())),
@@ -616,6 +620,7 @@ impl ExternalPane {
             prompt,
             _submitted: submitted,
             _skill_failed: skill_failed,
+            _stop_requested: stop_requested,
             shared_prompt: None,
             session: None,
             manager: None,
@@ -1334,11 +1339,11 @@ impl ExternalPane {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
+        self.prompt
+            .update(cx, |prompt, cx| prompt.set_queueable(false, None, cx));
         let had_permission = self.needs_permission();
         if let Some(turn) = &mut self.turn {
             turn.request_stop();
-            self.prompt
-                .update(cx, |prompt, cx| prompt.set_queueable(false, None, cx));
             if had_permission {
                 cx.emit(AttentionChanged);
             }

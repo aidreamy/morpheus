@@ -152,12 +152,15 @@ pub(crate) struct SkillFailed(pub(crate) String);
 
 /// The composer's microphone button asked the chat to toggle voice input.
 pub(crate) struct VoiceToggleRequested;
+/// The composer's stop button asked to interrupt the active agent loop.
+pub(crate) struct StopRequested;
 
 impl EventEmitter<Submitted> for Prompt {}
 impl EventEmitter<ModeChanged> for Prompt {}
 impl EventEmitter<CorrectRequested> for Prompt {}
 impl EventEmitter<SkillFailed> for Prompt {}
 impl EventEmitter<VoiceToggleRequested> for Prompt {}
+impl EventEmitter<StopRequested> for Prompt {}
 
 impl Prompt {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
@@ -1035,19 +1038,24 @@ impl Prompt {
                             }),
                         ))
                     })
-                    .when(can_send, |actions| {
-                        if self.busy() && self.queueable() {
-                            actions.child(
-                                crate::ui::button(&theme, "queue-prompt", "Next turn").on_click(
-                                    cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
-                                ),
-                            )
-                        } else {
-                            actions.child(send_button::render(
-                                &theme,
+                    .when(can_send && self.busy() && self.queueable(), |actions| {
+                        actions.child(
+                            crate::ui::button(&theme, "queue-prompt", "Next turn").on_click(
                                 cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
-                            ))
-                        }
+                            ),
+                        )
+                    })
+                    .when(self.busy() && self.queueable(), |actions| {
+                        actions.child(send_button::render_stop(
+                            &theme,
+                            cx.listener(|_, _, _, cx| cx.emit(StopRequested)),
+                        ))
+                    })
+                    .when(!self.busy() && can_send, |actions| {
+                        actions.child(send_button::render(
+                            &theme,
+                            cx.listener(|prompt, _, window, cx| prompt.submit(window, cx)),
+                        ))
                     }),
             );
 

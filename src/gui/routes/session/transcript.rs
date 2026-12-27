@@ -442,11 +442,12 @@ fn reasoning_control(theme: &Theme, collapsed: bool) -> Stateful<Div> {
 
     div()
         .id("toggle-reasoning")
-        .size(px(22.))
+        .h(px(22.))
+        .px(px(4.))
         .rounded(px(4.))
         .flex()
         .items_center()
-        .justify_center()
+        .gap(px(2.))
         .cursor_pointer()
         .focusable()
         .tab_stop(true)
@@ -460,6 +461,12 @@ fn reasoning_control(theme: &Theme, collapsed: bool) -> Stateful<Div> {
             };
             tooltip(theme, label, cx)
         })
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .child("Thought"),
+        )
         .child(chevron)
 }
 

@@ -22,7 +22,10 @@ use xxhash_rust::xxh64::xxh64;
 
 use crate::session::history::{HistoryProjection, parse_jsonl};
 
-const FORMAT: u32 = 1;
+/// Version 2 checkpoints are written only from a complete history. Version 1
+/// commits may describe a salvaged projection, so they are ignored and the
+/// history is replayed instead.
+const FORMAT: u32 = 2;
 const LEAF_BYTES: usize = 16 * 1024;
 const FANOUT: usize = 64;
 const MIN_CHECKPOINT_BYTES: u64 = 256 * 1024;
@@ -227,7 +230,10 @@ fn load_cached(path: &Path, previous: Option<Cached>) -> io::Result<Cached> {
     if let Some(mut restored) = restore_snapshot(&mut file, &stamp)? {
         let suffix = read_version_range(&mut file, restored.checkpoint_end, stamp.length)?;
         let parsed = parse_jsonl("", &suffix);
-        if parsed.corrupt_lines.is_empty() && restored.projection.extend(&parsed.events).is_ok() {
+        if parsed.legacy.is_none()
+            && parsed.corrupt_lines.is_empty()
+            && restored.projection.extend(&parsed.events).is_ok()
+        {
             restored.tail = if suffix.is_empty() {
                 "\n".into()
             } else {
@@ -779,6 +785,25 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn older_checkpoint_format_is_not_treated_as_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session-root.jsonl");
+        fixture(&path, 20);
+        force_checkpoint(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let downgraded = raw.replace(&format!("\"version\":{FORMAT}"), "\"version\":1");
+        assert_ne!(raw, downgraded);
+        std::fs::write(&path, downgraded).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let stamp = Stamp::of(&file.metadata().unwrap(), &file);
+        assert!(restore_snapshot(&mut file, &stamp).unwrap().is_none());
+        evict(&path);
+        let (_, projection, complete) = load(&path).unwrap();
+        assert!(complete);
+        assert_matches_replay(&path, &projection);
     }
 
     #[test]

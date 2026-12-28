@@ -1,4 +1,10 @@
-use std::{borrow::Cow, cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{BTreeSet, HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
@@ -62,6 +68,7 @@ pub(super) struct Transcript {
     indexed: usize,
     dirty: BTreeSet<usize>,
     cache: Rc<RefCell<tool_render::Cache>>,
+    expanded_tools: Rc<RefCell<HashMap<String, HashSet<usize>>>>,
 }
 
 impl Default for Transcript {
@@ -73,6 +80,7 @@ impl Default for Transcript {
             indexed: 0,
             dirty: BTreeSet::new(),
             cache: Rc::new(RefCell::new(tool_render::Cache::new())),
+            expanded_tools: Rc::default(),
         }
     }
 }
@@ -115,6 +123,22 @@ impl Transcript {
 
     pub(super) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    fn toggle_tool(&mut self, message: &str, part: usize) {
+        let mut expanded = self.expanded_tools.borrow_mut();
+        let empty = {
+            let parts = expanded.entry(message.to_owned()).or_default();
+            if parts.remove(&part) {
+                parts.is_empty()
+            } else {
+                parts.insert(part);
+                false
+            }
+        };
+        if empty {
+            expanded.remove(message);
+        }
     }
 
     pub(super) fn scroll_to_bottom(&self) {
@@ -189,6 +213,7 @@ impl Transcript {
         let rows = self.rows.clone();
         self.cache.borrow_mut().begin_frame();
         let cache = self.cache.clone();
+        let expanded_tools = self.expanded_tools.clone();
         let scroll = &self.lists[usize::from(history_actions)];
         let transcript = scroll.render("transcript", px(CONTENT_PADDING), move |row, _, cx| {
             chat.read_with(cx, |chat_state, _| {
@@ -204,6 +229,7 @@ impl Transcript {
                     entry,
                     &chat,
                     &mut cache.borrow_mut(),
+                    &expanded_tools.borrow(),
                     history_actions,
                     native_history,
                     waiting,
@@ -475,6 +501,7 @@ fn message(
     message: &Message,
     chat: &gpui::WeakEntity<super::Chat>,
     cache: &mut tool_render::Cache,
+    expanded_tools: &HashMap<String, HashSet<usize>>,
     history_actions: bool,
     native_history: bool,
     waiting: Option<(&ToolPart, &'static str)>,
@@ -569,6 +596,29 @@ fn message(
                     )));
                     text_group += 1;
                 }
+                let expanded = expanded_tools
+                    .get(&message.id)
+                    .is_some_and(|parts| parts.contains(&index));
+                let toggle = {
+                    let chat = chat.clone();
+                    let message_id = message.id.clone();
+                    move |cx: &mut App| {
+                        let _ = chat.update(cx, |chat, cx| {
+                            let message_index = chat.message_index(&message_id);
+                            let transcript = chat.transcript.get_mut();
+                            transcript.toggle_tool(&message_id, index);
+                            if let Some(message_index) = message_index {
+                                transcript.invalidate(message_index);
+                            }
+                            cx.notify();
+                        });
+                    }
+                };
+                let expansion = tool_render::Expansion::new(
+                    expanded,
+                    format!("tool-expand-{}-{index}", message.id),
+                    toggle,
+                );
                 body = body.child(
                     div()
                         .id(("tool-card", index))
@@ -579,6 +629,7 @@ fn message(
                             index,
                             cache,
                             waiting,
+                            &expansion,
                         ))
                         .into_any_element(),
                 );
@@ -813,6 +864,25 @@ mod tests {
             assert_eq!(anchor.item_ix, 24_999);
             assert_eq!(anchor.offset_in_item, px(12.));
         }
+    }
+
+    #[test]
+    fn toggling_tool_expansion_only_affects_its_own_call() {
+        let mut transcript = Transcript::default();
+        transcript.toggle_tool("first", 0);
+        transcript.toggle_tool("first", 1);
+        transcript.toggle_tool("second", 0);
+        assert!(transcript.expanded_tools.borrow()["first"].contains(&0));
+        assert!(transcript.expanded_tools.borrow()["first"].contains(&1));
+        assert!(transcript.expanded_tools.borrow()["second"].contains(&0));
+
+        transcript.toggle_tool("first", 0);
+        assert!(!transcript.expanded_tools.borrow()["first"].contains(&0));
+        assert!(transcript.expanded_tools.borrow()["first"].contains(&1));
+
+        transcript.toggle_tool("first", 1);
+        transcript.toggle_tool("second", 0);
+        assert!(transcript.expanded_tools.borrow().is_empty());
     }
 
     #[test]

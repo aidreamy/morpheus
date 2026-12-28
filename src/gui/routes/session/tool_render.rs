@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, App, Bounds, DispatchPhase, Div, DivFrameState, Element, ElementId,
@@ -18,6 +18,7 @@ use tool_details::{Body, Kind, Output};
 
 use super::right_panel::todo;
 use crate::{
+    left_panel::tooltip,
     theme::Theme,
     util::{markdown, selectable::Text},
 };
@@ -28,6 +29,96 @@ pub(super) const TODO: &str = "plan_todo_write";
 pub(super) const SUBAGENT: &str = "subagent_call";
 const MAX_OUTPUT: usize = 32 * 1024;
 const OUTPUT_HEIGHT: Pixels = px(178.);
+const COLLAPSED_LINES: usize = 9;
+const COLLAPSED_CHARS: usize = 800;
+
+#[derive(Clone)]
+pub(super) struct Expansion {
+    expanded: bool,
+    control_id: ElementId,
+    toggle: Rc<dyn Fn(&mut App)>,
+}
+
+impl Expansion {
+    pub(super) fn new(
+        expanded: bool,
+        control_id: impl Into<ElementId>,
+        toggle: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        Self {
+            expanded,
+            control_id: control_id.into(),
+            toggle: Rc::new(toggle),
+        }
+    }
+
+    fn control(&self, theme: &Theme) -> Stateful<Div> {
+        let theme = *theme;
+        let expanded = self.expanded;
+        let toggle = self.toggle.clone();
+        let icon = if expanded {
+            "chevron-up.svg"
+        } else {
+            "chevron-down.svg"
+        };
+        let label = if expanded {
+            "Collapse tool output"
+        } else {
+            "Expand tool output"
+        };
+        div()
+            .id(self.control_id.clone())
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .h(px(22.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.hover))
+            .tooltip(move |_, cx| tooltip(theme, label, cx))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                toggle(cx);
+            })
+            .child(svg().path(icon).size(px(14.)).text_color(theme.muted))
+    }
+}
+
+fn overflows(text: &str) -> bool {
+    lines_overflow(text) || text.chars().count() > COLLAPSED_CHARS
+}
+
+fn lines_overflow(text: &str) -> bool {
+    text.lines().count() > COLLAPSED_LINES
+}
+
+fn fields_overflow(fields: &[(String, String)]) -> bool {
+    let lines: usize = fields.iter().map(|(_, value)| value.lines().count()).sum();
+    let chars: usize = fields
+        .iter()
+        .map(|(key, value)| key.chars().count() + value.chars().count())
+        .sum();
+    lines > COLLAPSED_LINES || chars > COLLAPSED_CHARS
+}
+
+fn body_overflows(body: &Body) -> bool {
+    match body {
+        Body::Literal(text) | Body::Diff(text) => lines_overflow(text),
+        Body::Markdown(text) => overflows(text),
+    }
+}
+
+fn output_overflows(output: &Output) -> bool {
+    output.body.as_ref().is_some_and(body_overflows)
+        || output.summary.as_deref().is_some_and(overflows)
+        || output.warning.as_deref().is_some_and(overflows)
+        || output.extra.as_deref().is_some_and(overflows)
+}
+
+fn failure_overflows(status: &ToolStatus) -> bool {
+    matches!(status, ToolStatus::Failed(error) if overflows(error))
+}
 
 pub(super) fn record(
     messages: &mut Vec<Message>,
@@ -103,15 +194,46 @@ pub(super) fn render(
     index: usize,
     cache: &mut Cache,
     waiting: Option<(&ToolPart, &'static str)>,
+    expansion: &Expansion,
 ) -> AnyElement {
     let status = card_status(theme, part, waiting);
     match part.tool.as_str() {
         tool if is_bash(tool) => {
-            bash_card(theme, "Bash", part, OUTPUT_HEIGHT, status).into_any_element()
+            let height = (!expansion.expanded).then_some(OUTPUT_HEIGHT);
+            let (card, expandable) =
+                bash_card_view(theme, "Bash", part, height, status, Some(expansion));
+            wrap_card(card, expandable, expansion, message_id, index)
         }
         TODO => todo::render_call(theme, part, status).into_any_element(),
-        _ => details(theme, part, message_id, index, cache, status).into_any_element(),
+        _ => {
+            let (card, expandable) =
+                details(theme, part, message_id, index, cache, status, expansion);
+            wrap_card(card, expandable, expansion, message_id, index)
+        }
     }
+}
+
+fn wrap_card(
+    card: Div,
+    expandable: bool,
+    expansion: &Expansion,
+    message_id: &str,
+    index: usize,
+) -> AnyElement {
+    if !expandable {
+        return card.into_any_element();
+    }
+    let toggle = expansion.toggle.clone();
+    card.id(SharedString::from(format!(
+        "tool-card-{message_id}-{index}"
+    )))
+    .on_click(move |event, _, cx| {
+        if event.click_count() == 2 {
+            cx.stop_propagation();
+            toggle(cx);
+        }
+    })
+    .into_any_element()
 }
 
 fn details(
@@ -121,7 +243,8 @@ fn details(
     index: usize,
     cache: &mut Cache,
     status: Div,
-) -> Div {
+    expansion: &Expansion,
+) -> (Div, bool) {
     let kind = Kind::of(&part.tool);
     let subject = kind.subject(&part.input);
     let output = cache.text(message_id, index, part);
@@ -136,7 +259,15 @@ fn details(
             .flatten()
             .filter(|text| !text.is_empty());
     let has_subject = subject.is_some();
-    card(
+    let input = (show_input && !has_subject)
+        .then(|| tool_details::input_fields(&part.input))
+        .filter(|fields| !fields.is_empty());
+    let expandable = input.as_deref().is_some_and(fields_overflow)
+        || preview.is_some_and(lines_overflow)
+        || output_overflows(&output)
+        || failure_overflows(&part.status);
+    let height = (!expansion.expanded).then_some(OUTPUT_HEIGHT);
+    let card = card(
         theme,
         Text::new(theme, "tool-name", kind.label(&part.tool).to_owned()),
         status,
@@ -147,9 +278,9 @@ fn details(
             .child(Text::new(theme, "tool-subject", text))
     }))
     .children(
-        (show_input && !has_subject)
-            .then(|| input_block(theme, "tool-input", &part.input))
-            .flatten(),
+        input
+            .as_deref()
+            .map(|fields| input_block(theme, "tool-input", fields, height)),
     )
     .children(progress.map(|count| {
         let label = if count == 1 { "match" } else { "matches" };
@@ -160,23 +291,36 @@ fn details(
         ))
     }))
     .children(
-        preview.map(|text| literal_block(theme, "write-preview", text.to_owned(), OUTPUT_HEIGHT)),
+        preview.map(|text| literal_block(theme, "write-preview", text.to_owned(), height)),
     )
-    .children(result_panel(theme, output))
+    .children(result_panel(theme, output, height))
     .children(diagnostics(theme, part))
-    .children(failure(theme, &part.status))
+    .children(failure_block(theme, &part.status, height));
+    let card = card.when(expandable, |card| card.child(expansion.control(theme)));
+    (card, expandable)
 }
 
 pub(super) fn agent_output(theme: &Theme, tool: &str, shell: bool, text: &str) -> Option<Div> {
     if shell {
         let text = morpheus::bash::strip_ansi(text.as_bytes());
-        (!text.trim().is_empty()).then(|| literal_block(theme, "tool-output", text, OUTPUT_HEIGHT))
+        (!text.trim().is_empty()).then(|| {
+            literal_block(
+                theme,
+                "tool-output",
+                text,
+                Some(OUTPUT_HEIGHT),
+            )
+        })
     } else {
-        result_panel(theme, Kind::of(tool).output(SharedString::new(text)))
+        result_panel(
+            theme,
+            Kind::of(tool).output(SharedString::new(text)),
+            Some(OUTPUT_HEIGHT),
+        )
     }
 }
 
-fn result_panel(theme: &Theme, output: Output) -> Option<Div> {
+fn result_panel(theme: &Theme, output: Output, height: Option<Pixels>) -> Option<Div> {
     if output.body.is_none()
         && output.summary.is_none()
         && output.warning.is_none()
@@ -194,7 +338,7 @@ fn result_panel(theme: &Theme, output: Output) -> Option<Div> {
                     .text_color(theme.muted)
                     .child(Text::new(theme, "tool-summary", summary))
             }))
-            .children(output.body.map(|body| render_body(theme, body)))
+            .children(output.body.map(|body| render_body(theme, body, height)))
             .children(output.warning.map(|warning| {
                 div()
                     .text_color(theme.warning)
@@ -203,16 +347,16 @@ fn result_panel(theme: &Theme, output: Output) -> Option<Div> {
             .children(
                 output
                     .extra
-                    .map(|extra| markdown_block(theme, "tool-extra", &extra)),
+                    .map(|extra| markdown_block(theme, "tool-extra", &extra, height)),
             ),
     )
 }
 
-fn render_body(theme: &Theme, body: Body) -> Div {
+fn render_body(theme: &Theme, body: Body, height: Option<Pixels>) -> Div {
     match body {
-        Body::Literal(text) => literal_block(theme, "tool-output", text, OUTPUT_HEIGHT),
-        Body::Markdown(text) => markdown_block(theme, "tool-output", &text),
-        Body::Diff(text) => diff_block(theme, text),
+        Body::Literal(text) => literal_block(theme, "tool-output", text, height),
+        Body::Markdown(text) => markdown_block(theme, "tool-output", &text, height),
+        Body::Diff(text) => diff_panel(theme, text, height),
     }
 }
 
@@ -251,21 +395,40 @@ pub(super) fn bash_card(
     output_height: Pixels,
     status: Div,
 ) -> Div {
+    bash_card_view(theme, label, part, Some(output_height), status, None).0
+}
+
+fn bash_card_view(
+    theme: &Theme,
+    label: &'static str,
+    part: &ToolPart,
+    output_height: Option<Pixels>,
+    status: Div,
+    expansion: Option<&Expansion>,
+) -> (Div, bool) {
     let command = bash_command(part).unwrap_or_default();
-    card(theme, Text::new(theme, "tool-name", label), status)
+    let output = bash_output(part);
+    let expandable = lines_overflow(&command)
+        || output.as_deref().is_some_and(lines_overflow)
+        || failure_overflows(&part.status);
+    let card = card(theme, Text::new(theme, "tool-name", label), status)
         .when(!command.is_empty(), |card| {
             card.child(literal_block(
                 theme,
                 "bash-command",
                 command,
-                OUTPUT_HEIGHT,
+                output_height,
             ))
         })
         .children(
-            bash_output(part)
-                .map(|output| literal_block(theme, "bash-output", output, output_height)),
+            output.map(|output| literal_block(theme, "bash-output", output, output_height)),
         )
-        .children(failure(theme, &part.status))
+        .children(failure_block(theme, &part.status, output_height));
+    let card = match (expandable, expansion) {
+        (true, Some(expansion)) => card.child(expansion.control(theme)),
+        _ => card,
+    };
+    (card, expandable)
 }
 
 pub(super) fn card_status(
@@ -314,12 +477,17 @@ pub(super) fn indicator(label: impl Into<SharedString>, color: Hsla, running: bo
 }
 
 pub(super) fn failure(theme: &Theme, status: &ToolStatus) -> Option<Div> {
+    failure_block(theme, status, Some(OUTPUT_HEIGHT))
+}
+
+fn failure_block(theme: &Theme, status: &ToolStatus, height: Option<Pixels>) -> Option<Div> {
     let ToolStatus::Failed(error) = status else {
         return None;
     };
     result_panel(
         theme,
         Kind::Generic.output(SharedString::new(error.as_str())),
+        height,
     )
     .map(|panel| panel.text_color(theme.error))
 }
@@ -359,46 +527,53 @@ fn literal_block(
     theme: &Theme,
     id: &'static str,
     text: impl Into<SharedString>,
-    height: Pixels,
+    height: Option<Pixels>,
 ) -> Div {
     code_panel(theme, id, height, Text::new(theme, "tool-code", text))
 }
 
-fn input_block(theme: &Theme, id: &'static str, input: &Value) -> Option<Div> {
-    let fields = tool_details::input_fields(input);
-    if fields.is_empty() {
-        return None;
-    }
+fn input_block(
+    theme: &Theme,
+    id: &'static str,
+    fields: &[(String, String)],
+    height: Option<Pixels>,
+) -> Div {
     let theme = *theme;
-    let rows = fields.into_iter().enumerate().map(move |(index, (key, value))| {
-        div()
-            .flex()
-            .items_start()
-            .gap(px(8.))
-            .when(!key.is_empty(), |row| {
-                row.child(
+    let rows = fields
+        .to_vec()
+        .into_iter()
+        .enumerate()
+        .map(move |(index, (key, value))| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .when(!key.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(theme.muted)
+                            .child(Text::new(&theme, ("tool-input-key", index), key)),
+                    )
+                })
+                .child(
                     div()
-                        .flex_shrink_0()
-                        .text_color(theme.muted)
-                        .child(Text::new(&theme, ("tool-input-key", index), key)),
+                        .min_w_0()
+                        .flex_1()
+                        .text_color(theme.text)
+                        .child(Text::new(&theme, ("tool-input-value", index), value)),
                 )
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .text_color(theme.text)
-                    .child(Text::new(&theme, ("tool-input-value", index), value)),
-            )
-    });
-    Some(
-        div().child(BodyPanel::new(id, theme, OUTPUT_HEIGHT, move |panel| {
-            panel.flex().flex_col().gap(px(4.)).children(rows)
-        })),
-    )
+        });
+    div().child(BodyPanel::new(id, theme, height, move |panel| {
+        panel.flex().flex_col().gap(px(4.)).children(rows)
+    }))
 }
 
 pub(super) fn diff_block(theme: &Theme, text: SharedString) -> Div {
+    diff_panel(theme, text, Some(OUTPUT_HEIGHT))
+}
+
+fn diff_panel(theme: &Theme, text: SharedString, height: Option<Pixels>) -> Div {
     let mut offset = 0;
     let highlights: Vec<_> = text
         .split_inclusive('\n')
@@ -427,12 +602,12 @@ pub(super) fn diff_block(theme: &Theme, text: SharedString) -> Div {
     code_panel(
         theme,
         "tool-diff",
-        OUTPUT_HEIGHT,
+        height,
         Text::new(theme, "tool-code", text).highlights(highlights),
     )
 }
 
-fn code_panel(theme: &Theme, id: &'static str, height: Pixels, text: Text) -> Div {
+fn code_panel(theme: &Theme, id: &'static str, height: Option<Pixels>, text: Text) -> Div {
     let theme = *theme;
     div().child(BodyPanel::new(id, theme, height, move |panel| {
         panel
@@ -444,9 +619,9 @@ fn code_panel(theme: &Theme, id: &'static str, height: Pixels, text: Text) -> Di
     }))
 }
 
-fn markdown_block(theme: &Theme, id: &'static str, text: &str) -> Div {
+fn markdown_block(theme: &Theme, id: &'static str, text: &str, height: Option<Pixels>) -> Div {
     let body = markdown::render(theme, text);
-    div().child(BodyPanel::new(id, *theme, OUTPUT_HEIGHT, move |panel| {
+    div().child(BodyPanel::new(id, *theme, height, move |panel| {
         panel.child(body)
     }))
 }
@@ -461,7 +636,7 @@ fn markdown_block(theme: &Theme, id: &'static str, text: &str) -> Div {
 struct BodyPanel<F> {
     id: ElementId,
     theme: Theme,
-    height: Pixels,
+    height: Option<Pixels>,
     build: Option<F>,
 }
 
@@ -469,7 +644,7 @@ impl<F> BodyPanel<F>
 where
     F: FnOnce(Stateful<Div>) -> Stateful<Div> + 'static,
 {
-    fn new(id: impl Into<ElementId>, theme: Theme, height: Pixels, build: F) -> Self {
+    fn new(id: impl Into<ElementId>, theme: Theme, height: Option<Pixels>, build: F) -> Self {
         Self {
             id: id.into(),
             theme,
@@ -513,17 +688,17 @@ where
             (scroll.clone(), scroll)
         });
         let build = self.build.take().expect("a body panel is built once");
-        let mut inner = build(
-            div()
-                .id(self.id.clone())
-                .min_w_0()
-                .max_h(self.height)
-                .overflow_y_scroll()
-                .p(px(7.))
-                .rounded(px(5.))
-                .bg(self.theme.canvas),
-        )
-        .track_scroll(&scroll);
+        let mut panel = div()
+            .id(self.id.clone())
+            .min_w_0()
+            .overflow_y_scroll()
+            .p(px(7.))
+            .rounded(px(5.))
+            .bg(self.theme.canvas);
+        if let Some(height) = self.height {
+            panel = panel.max_h(height);
+        }
+        let mut inner = build(panel).track_scroll(&scroll);
         let (layout_id, frame) = inner.request_layout(Some(global_id), inspector_id, window, cx);
         (
             layout_id,
@@ -754,7 +929,7 @@ mod tests {
                     .child(BodyPanel::new(
                         "test-panel",
                         theme,
-                        px(200.),
+                        Some(px(200.)),
                         move |panel| {
                             panel.child(Text::new(&theme, "panel-body", "line\n".repeat(200)))
                         },
@@ -907,5 +1082,22 @@ mod tests {
                 .output
                 .is_none()
         );
+    }
+
+    #[test]
+    fn overflow_detection_matches_the_panel_shape() {
+        assert!(!overflows("short"));
+        assert!(overflows(&"line\n".repeat(COLLAPSED_LINES + 1)));
+        assert!(overflows(&"x".repeat(COLLAPSED_CHARS + 1)));
+        assert!(!lines_overflow(&"x".repeat(COLLAPSED_CHARS + 1)));
+        assert!(lines_overflow(&"line\n".repeat(COLLAPSED_LINES + 1)));
+
+        let long_line = "x".repeat(COLLAPSED_CHARS + 1);
+        assert!(!body_overflows(&Body::Literal(long_line.clone().into())));
+        assert!(body_overflows(&Body::Markdown(long_line.into())));
+        assert!(fields_overflow(&[(
+            "key".into(),
+            "line\n".repeat(COLLAPSED_LINES + 1)
+        )]));
     }
 }

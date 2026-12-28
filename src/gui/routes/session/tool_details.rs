@@ -193,6 +193,14 @@ pub(super) enum Body {
     Diff(SharedString),
 }
 
+impl Body {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Literal(text) | Self::Markdown(text) | Self::Diff(text) => text,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Output {
     pub(super) body: Option<Body>,
@@ -210,10 +218,7 @@ impl Output {
     }
 
     pub(super) fn byte_len(&self) -> usize {
-        let body = match &self.body {
-            Some(Body::Literal(text) | Body::Markdown(text) | Body::Diff(text)) => text.len(),
-            None => 0,
-        };
+        let body = self.body.as_ref().map_or(0, |body| body.text().len());
         [&self.summary, &self.warning, &self.extra]
             .into_iter()
             .flatten()

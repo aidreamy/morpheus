@@ -1,6 +1,6 @@
 use std::{fs, io::Write, path::Path};
 
-use morpheus::server::{ClientError, LocalClient, LocalEditor};
+use morpheus::server::{ClientError, DeleteSummary, LocalClient, LocalEditor};
 use morpheus::session::store::SessionStore;
 use morpheus::types::{Message, MessageRole, Session};
 use serde_json::json;
@@ -263,7 +263,13 @@ async fn the_server_deletes_only_confirmed_unclaimed_catalog_histories() {
     let mut selection = vec!["pane".to_owned()];
     selection.extend((0..63).map(|i| format!("missing-{i}")));
     selection.extend(["parent", "busy", "native-kilo-1", legacy].map(str::to_owned));
-    assert_eq!(client.delete_catalog_sessions(selection).await.unwrap(), 65);
+    assert_eq!(
+        client.delete_catalog_sessions(selection).await.unwrap(),
+        DeleteSummary {
+            kept: 1,
+            indeterminate: 64,
+        }
+    );
     for id in ["pane", "parent", legacy] {
         assert!(!store.has_session(id));
         assert!(store.try_lock_session(id));
@@ -278,7 +284,10 @@ async fn the_server_deletes_only_confirmed_unclaimed_catalog_histories() {
             .delete_catalog_sessions(vec!["busy".into()])
             .await
             .unwrap(),
-        0
+        DeleteSummary {
+            kept: 0,
+            indeterminate: 0,
+        }
     );
     assert!(!store.has_session("busy"));
     client.shutdown().await.unwrap();
@@ -318,7 +327,10 @@ async fn a_dedicated_editor_holds_the_claim_until_close_or_disconnect() {
             .delete_catalog_sessions(vec![id.into()])
             .await
             .unwrap(),
-        1
+        DeleteSummary {
+            kept: 1,
+            indeterminate: 0,
+        }
     );
     assert!(first.read_page(id, None).await.unwrap().messages.is_empty());
 

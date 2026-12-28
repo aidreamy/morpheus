@@ -44,6 +44,15 @@ pub enum ClientError {
     Rpc { code: i32, message: String },
 }
 
+/// Result counts from a catalog deletion request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteSummary {
+    /// Sessions the server confirmed as kept.
+    pub kept: usize,
+    /// Sessions whose deletion outcome could not be confirmed.
+    pub indeterminate: usize,
+}
+
 /// One local app-server connection for a workspace.
 ///
 /// The process is started and initialized on the first call. The local
@@ -137,13 +146,15 @@ impl LocalClient {
         .await
     }
 
-    /// Delete closed local histories. Returns the number kept by the server.
-    /// A transport failure leaves the current batch's outcome unknown.
+    /// Delete closed local histories. Returns confirmed keeps separately from
+    /// outcomes the server could not confirm. A transport failure leaves the
+    /// current batch's outcome unknown.
     pub async fn delete_catalog_sessions(
         &self,
         mut ids: Vec<String>,
-    ) -> Result<usize, ClientError> {
+    ) -> Result<DeleteSummary, ClientError> {
         let mut kept = 0;
+        let mut indeterminate = 0;
         while !ids.is_empty() {
             let mut linked = Vec::new();
             let mut deleted = 0;
@@ -154,8 +165,13 @@ impl LocalClient {
                 let mut returned = std::collections::HashSet::new();
                 if result.deleted > batch.len()
                     || result.kept > batch.len()
+                    || result.indeterminate > batch.len()
                     || result.linked.len() > batch.len()
-                    || result.deleted + result.kept + result.linked.len() != batch.len()
+                    || result.deleted
+                        + result.kept
+                        + result.indeterminate
+                        + result.linked.len()
+                        != batch.len()
                     || !result
                         .linked
                         .iter()
@@ -166,15 +182,22 @@ impl LocalClient {
                     ));
                 }
                 kept += result.kept;
+                indeterminate += result.indeterminate;
                 deleted += result.deleted;
                 linked.extend(result.linked);
             }
             if deleted == 0 {
-                return Ok(kept + linked.len());
+                return Ok(DeleteSummary {
+                    kept,
+                    indeterminate: indeterminate + linked.len(),
+                });
             }
             ids = linked;
         }
-        Ok(kept)
+        Ok(DeleteSummary {
+            kept,
+            indeterminate,
+        })
     }
 
     /// Close stdin and reap the child. Another request can start a fresh child.

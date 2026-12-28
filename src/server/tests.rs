@@ -506,6 +506,42 @@ fn catalog_pagination_omits_conflicting_ids_and_keeps_other_rows() {
 }
 
 #[test]
+fn salvaged_history_marks_the_catalog_incomplete_and_reports_indeterminate_deletion() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+    let legacy = r#"{"title":"Session","title_generated":false,"created_at":0,"cwd":"."}"#;
+    std::fs::write(
+        directory.path().join("session-1500.jsonl"),
+        format!("{legacy}\n{{\"broken\":\n"),
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("session-1501.jsonl"), legacy).unwrap();
+
+    let mut index = history::CatalogIndex::default();
+    let catalog = index.refresh(&store).unwrap();
+    let page = catalog.page(None).unwrap();
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.unreadable_files, 1);
+
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request("initialize", json!({"protocol_version": 1}));
+    let delete = request(
+        "session/delete_catalog",
+        json!({"session_ids": ["1501", "missing"]}),
+    );
+    assert_eq!(delete["result"]["deleted"], 0);
+    assert_eq!(delete["result"]["kept"], 1);
+    assert_eq!(delete["result"]["indeterminate"], 1);
+}
+
+#[test]
 fn a_superseded_catalog_revision_cannot_continue_at_the_same_boundary() {
     let directory = tempfile::tempdir().unwrap();
     let store = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());

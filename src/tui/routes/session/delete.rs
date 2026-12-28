@@ -87,11 +87,18 @@ impl App {
             self.warn_unverified_history();
             return false;
         }
-        if self
-            .session_store
-            .linked_agents_pane_sessions()
-            .contains(session_id)
-        {
+        let (linked, complete) = self.session_store.linked_agents_pane_sessions_checked();
+        if !complete {
+            self.toast_state.show(ToastOptions {
+                title: Some("Delete".to_string()),
+                message: "Session history is incomplete; could not verify /agents pane links"
+                    .to_string(),
+                variant: ToastVariant::Warning,
+                duration_ms: 4000,
+            });
+            return false;
+        }
+        if linked.contains(session_id) {
             self.toast_state.show(ToastOptions {
                 title: Some("Delete".to_string()),
                 message: "Session in use by a /agents pane".to_string(),

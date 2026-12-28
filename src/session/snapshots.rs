@@ -147,6 +147,9 @@ struct Cached {
     checkpoint_weight: u64,
     /// Only the final byte is needed by the append writer, not the full log.
     tail: String,
+    /// Every record replayed without dropping a corrupt line. Only a complete
+    /// view is sufficient to authorize deletion.
+    complete: bool,
 }
 
 fn cache() -> &'static Mutex<LruCache<PathBuf, Cached>> {
@@ -160,19 +163,26 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 /// Readers never append. The returned string is just an append delimiter
 /// sentinel; callers must not use it as a copy of the history.
-pub(crate) fn load(path: &Path) -> io::Result<(String, HistoryProjection)> {
+pub(crate) fn load(path: &Path) -> io::Result<(String, HistoryProjection, bool)> {
     load_view(path, |cached| {
-        (cached.tail.clone(), cached.projection.clone())
+        (
+            cached.tail.clone(),
+            cached.projection.clone(),
+            cached.complete,
+        )
     })
 }
 
 /// Return the revision of the exact file version that supplied the view.
-pub(crate) fn load_versioned(path: &Path) -> io::Result<(String, HistoryProjection, u64)> {
+pub(crate) fn load_versioned(
+    path: &Path,
+) -> io::Result<(String, HistoryProjection, u64, bool)> {
     load_view(path, |cached| {
         (
             cached.tail.clone(),
             cached.projection.clone(),
             cached.stamp.revision(),
+            cached.complete,
         )
     })
 }
@@ -235,7 +245,8 @@ fn load_cached(path: &Path, previous: Option<Cached>) -> io::Result<Cached> {
         .and_then(|s| s.strip_prefix("session-"))
         .ok_or_else(|| invalid("invalid session filename"))?;
     let parsed = parse_jsonl(root_id, &contents);
-    if !parsed.corrupt_lines.is_empty() {
+    let complete = parsed.corrupt_lines.is_empty();
+    if !complete {
         if parsed.legacy.is_none() && parsed.events.is_empty() {
             return Err(invalid("history contains no readable records"));
         }
@@ -254,6 +265,7 @@ fn load_cached(path: &Path, previous: Option<Cached>) -> io::Result<Cached> {
         checkpoint_end: 0,
         checkpoint_weight: 0,
         tail: tail(&contents),
+        complete,
     })
 }
 
@@ -292,7 +304,10 @@ fn checkpoint_impl(path: &Path, force: bool) -> io::Result<()> {
     let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
     let mut state = load_cached(path, cache.pop(path))?;
     let threshold = MIN_CHECKPOINT_BYTES.max(state.checkpoint_weight / 4);
-    if !force && state.stamp.length.saturating_sub(state.checkpoint_end) < threshold {
+    if !state.complete
+        || (!force && state.stamp.length.saturating_sub(state.checkpoint_end) < threshold)
+    {
+        // Never publish a salvaged projection as if it were complete.
         cache.put(path.to_path_buf(), state);
         return Ok(());
     }
@@ -546,6 +561,7 @@ fn restore_snapshot(file: &mut File, stamp: &Stamp) -> io::Result<Option<Cached>
                             checkpoint_end,
                             checkpoint_weight: commit.checkpoint_weight,
                             tail: "\n".into(),
+                            complete: true,
                         }));
                     }
                 }

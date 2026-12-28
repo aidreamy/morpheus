@@ -18,7 +18,7 @@ const DISPLAY_TITLE_BYTES: usize = 4096;
 pub(super) const SESSION_NOT_FOUND: i32 = -32004;
 pub(super) const SESSION_UNREADABLE: i32 = -32005;
 const CATALOG_UNAVAILABLE: i32 = -32006;
-const TRANSCRIPT_CHANGED: i32 = -32007;
+pub(super) const TRANSCRIPT_CHANGED: i32 = -32007;
 const ITEM_TOO_LARGE: i32 = -32008;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -85,15 +85,15 @@ struct IndexedFile {
 
 impl IndexedFile {
     fn load(path: &Path) -> io::Result<Self> {
-        let (mut rows, branch_ids, revision) = SessionStore::read_catalog_file(path)?;
-        let         original_count = rows.len();
+        let (mut rows, branch_ids, revision, complete) = SessionStore::read_catalog_file(path)?;
+        let original_count = rows.len();
         rows.retain_mut(|row| {
             bound_display_title(&mut row.title);
             bounded_prefix(std::slice::from_ref(row)).is_ok()
         });
-        let incomplete = original_count != rows.len();
+        let incomplete = original_count != rows.len() || !complete;
         if incomplete {
-            log::warn!("omitted oversized catalog metadata from {}", path.display());
+            log::warn!("incomplete catalog metadata from {}", path.display());
         }
         Ok(Self {
             revision,

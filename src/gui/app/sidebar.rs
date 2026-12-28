@@ -754,10 +754,23 @@ impl Desktop {
                 desktop.sidebar.history.pending = false;
                 desktop.sidebar.history.notice = None;
                 let notice = match result {
-                    Ok(0) => None,
-                    Ok(skipped) => Some(format!(
-                        "Kept {skipped} sessions that are in use, linked to an agent pane, or could not be deleted."
-                    )),
+                    Ok(summary) if summary.kept == 0 && summary.indeterminate == 0 => None,
+                    Ok(summary) => {
+                        let mut parts = Vec::new();
+                        if summary.kept > 0 {
+                            parts.push(format!(
+                                "Kept {} sessions that are in use, linked to an agent pane, or could not be deleted.",
+                                summary.kept
+                            ));
+                        }
+                        if summary.indeterminate > 0 {
+                            parts.push(format!(
+                                "Could not confirm the outcome for {} sessions.",
+                                summary.indeterminate
+                            ));
+                        }
+                        Some(parts.join(" "))
+                    }
                     Err(error) => {
                         log::warn!("could not confirm catalog deletion: {error}");
                         Some("Could not confirm all deletions. The session list is being refreshed.".into())

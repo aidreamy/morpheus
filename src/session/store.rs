@@ -153,11 +153,14 @@ enum StoreJob {
 pub(crate) struct CatalogDeletion {
     pub(crate) deleted: usize,
     pub(crate) kept: usize,
+    pub(crate) indeterminate: usize,
     pub(crate) linked: Vec<String>,
 }
 
 pub(crate) enum EditorRenameOutcome {
     Renamed(u64),
+    /// The title was appended but the new revision could not be read.
+    Committed,
     Changed,
     Unreadable,
     Failed,
@@ -223,6 +226,8 @@ struct SessionClaim {
     _file: std::fs::File,
     identity: Arc<()>,
     pending_release: Option<Arc<()>>,
+    /// The last queued save for this claim did not reach durable storage.
+    save_failed: bool,
 }
 
 /// Manages reading and writing session files to disk, isolated by CWD.
@@ -519,6 +524,29 @@ impl SessionStore {
     }
 
     fn run_job(&self, job: StoreJob) -> bool {
+        let saved_id = match &job {
+            StoreJob::Save(job) => Some(job.session.id.clone()),
+            _ => None,
+        };
+        let succeeded = self.run_job_unlocked(job);
+        if let Some(session_id) = saved_id {
+            self.record_save_outcome(&session_id, succeeded);
+        }
+        succeeded
+    }
+
+    fn record_save_outcome(&self, session_id: &str, succeeded: bool) {
+        if let Some(claim) = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(session_id)
+        {
+            claim.save_failed = !succeeded;
+        }
+    }
+
+    fn run_job_unlocked(&self, job: StoreJob) -> bool {
         // One exclusive kernel lock covers the whole read-diff-append window
         // of every write job. The lock is bound to the open file
         // description: if this process dies, the OS releases it - no orphan
@@ -597,7 +625,12 @@ impl SessionStore {
                 let _ = result.send(saved);
                 saved
             }
-            StoreJob::Tombstone { session_id } => self.append_tombstone(&session_id, false),
+            StoreJob::Tombstone { session_id } => {
+                matches!(
+                    self.append_tombstone(&session_id, false),
+                    TombstoneOutcome::Deleted
+                )
+            }
             StoreJob::DeleteCatalog { ids, result } => {
                 let targets = ids.iter().map(String::as_str).collect();
                 let (linked, conflicts, complete) = self.pane_links_and_conflicts(&targets);
@@ -610,10 +643,12 @@ impl SessionStore {
                         deletion.kept += 1;
                     } else if linked.contains(&id) {
                         deletion.linked.push(id);
-                    } else if self.append_tombstone(&id, true) {
-                        deletion.deleted += 1;
                     } else {
-                        deletion.kept += 1;
+                        match self.append_tombstone(&id, true) {
+                            TombstoneOutcome::Deleted => deletion.deleted += 1,
+                            TombstoneOutcome::Kept => deletion.kept += 1,
+                            TombstoneOutcome::Indeterminate => deletion.indeterminate += 1,
+                        }
                     }
                 }
                 let _ = result.send(deletion);
@@ -935,7 +970,7 @@ impl SessionStore {
 
     fn find_branch_in_file(path: &Path, session_id: &str) -> io::Result<Option<LocatedHistory>> {
         match crate::session::snapshots::load_versioned(path) {
-            Ok((contents, projection, revision))
+            Ok((contents, projection, revision, _))
                 if projection.branches.contains_key(session_id) =>
             {
                 Ok(Some(LocatedHistory {
@@ -951,7 +986,7 @@ impl SessionStore {
         }
     }
 
-    fn load_history_path(path: &std::path::Path) -> Option<(String, HistoryProjection)> {
+    fn load_history_path(path: &std::path::Path) -> Option<(String, HistoryProjection, bool)> {
         crate::session::snapshots::load(path)
             .map_err(|error| {
                 log::warn!("failed to load session history {}: {error}", path.display());
@@ -965,6 +1000,8 @@ impl SessionStore {
         revision: u64,
         title: &str,
     ) -> EditorRenameOutcome {
+        // The title append is durable before the new revision is read. A
+        // failed revision read must not report the committed rename as failed.
         let (_, conflicts, _) = self.pane_links_and_conflicts(&HashSet::from([id]));
         if conflicts.contains(id) {
             return EditorRenameOutcome::Changed;
@@ -993,7 +1030,7 @@ impl SessionStore {
             Ok(revision) => EditorRenameOutcome::Renamed(revision),
             Err(error) => {
                 log::warn!("failed to read revision for session {id}: {error}");
-                EditorRenameOutcome::Failed
+                EditorRenameOutcome::Committed
             }
         }
     }
@@ -1044,30 +1081,40 @@ impl SessionStore {
         true
     }
 
-    fn append_tombstone(&self, session_id: &str, from_catalog: bool) -> bool {
+    fn append_tombstone(&self, session_id: &str, from_catalog: bool) -> TombstoneOutcome {
         let Some((path, contents, projection)) = self.load_history_for_branch(session_id) else {
-            return false;
+            return TombstoneOutcome::Kept;
         };
         let Some(branch) = projection.branches.get(session_id) else {
-            return false;
+            return TombstoneOutcome::Kept;
         };
         if branch.deleted {
-            return true;
+            return TombstoneOutcome::Deleted;
         }
         if from_catalog && super::native_history::is_native_session(&branch.session) {
-            return false;
+            return TombstoneOutcome::Kept;
         }
         let event = HistoryEvent::new(
             projection.last_event_id.saturating_add(1).max(1),
             session_id,
             Delta::Tombstone,
         );
-        if let Err(error) = append_events(&path, &contents, &[event]) {
-            log::warn!("failed to append deletion for session {session_id}: {error}");
-            return false;
+        match append_events(&path, &contents, &[event]) {
+            Ok(()) => {
+                self.remove_file_when_fully_deleted(&path);
+                TombstoneOutcome::Deleted
+            }
+            Err(AppendFailure::NotWritten(error)) => {
+                log::warn!("failed to append deletion for session {session_id}: {error}");
+                TombstoneOutcome::Kept
+            }
+            Err(AppendFailure::Uncertain(error)) => {
+                log::warn!(
+                    "deletion for session {session_id} was written but its durability is unknown: {error}"
+                );
+                TombstoneOutcome::Indeterminate
+            }
         }
-        self.remove_file_when_fully_deleted(&path);
-        true
     }
 
     /// Physically remove a history file once NONE of its branches is active
@@ -1077,7 +1124,7 @@ impl SessionStore {
     /// in the TUI, so keeping it on disk would only accumulate garbage.
     /// A reload failure is conservative: the file stays on disk.
     fn remove_file_when_fully_deleted(&self, path: &std::path::Path) {
-        let Some((_, projection)) = Self::load_history_path(path) else {
+        let Some((_, projection, _)) = Self::load_history_path(path) else {
             return;
         };
         if projection.branches.is_empty()
@@ -1333,7 +1380,7 @@ impl SessionStore {
         // branch answers the question, without replaying every history here.
         histories.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
         for (_, path) in histories {
-            let Some((_, projection)) = Self::load_history_path(&path) else {
+            let Some((_, projection, _)) = Self::load_history_path(&path) else {
                 continue;
             };
             let newest = projection
@@ -1393,7 +1440,7 @@ impl SessionStore {
     pub fn summarize_history_file(path: &std::path::Path) -> impl Iterator<Item = SessionSummary> {
         Self::load_history_path(path)
             .into_iter()
-            .flat_map(|(_, projection)| Self::summarize_projection(projection))
+            .flat_map(|(_, projection, _)| Self::summarize_projection(projection))
     }
 
     fn summarize_projection(projection: HistoryProjection) -> impl Iterator<Item = SessionSummary> {
@@ -1408,13 +1455,15 @@ impl SessionStore {
 
     pub(crate) fn read_catalog_file(
         path: &Path,
-    ) -> io::Result<(Vec<SessionSummary>, Vec<String>, u64)> {
-        let (_, projection, revision) = crate::session::snapshots::load_versioned(path)?;
+    ) -> io::Result<(Vec<SessionSummary>, Vec<String>, u64, bool)> {
+        let (_, projection, revision, complete) =
+            crate::session::snapshots::load_versioned(path)?;
         let branch_ids = projection.branches.keys().cloned().collect();
         Ok((
             Self::summarize_projection(projection).collect(),
             branch_ids,
             revision,
+            complete,
         ))
     }
 
@@ -1448,7 +1497,7 @@ impl SessionStore {
                     .is_some_and(|extension| extension == "jsonl")
             })
             .filter_map(|path| Self::load_history_path(&path))
-            .flat_map(|(_, projection)| projection.branches.into_values())
+            .flat_map(|(_, projection, _)| projection.branches.into_values())
             .find_map(|branch| {
                 let execution = &branch.session.execution;
                 (!branch.deleted
@@ -1677,6 +1726,7 @@ impl SessionStore {
                 _file: file,
                 identity: Arc::new(()),
                 pending_release: None,
+                save_failed: false,
             })
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
@@ -1917,11 +1967,21 @@ impl SessionStore {
             .session_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guards
-            .get(session_id)
-            .and_then(|claim| claim.pending_release.as_ref())
+        let Some(claim) = guards.get_mut(session_id) else {
+            return;
+        };
+        if !claim
+            .pending_release
+            .as_ref()
             .is_some_and(|pending| Arc::ptr_eq(pending, token))
         {
+            return;
+        }
+        if claim.save_failed {
+            // Keep the claim and cached state so a newer save can retry and
+            // reopening cannot replace it with the older durable branch.
+            claim.pending_release = None;
+        } else {
             guards.remove(session_id);
         }
     }
@@ -1948,6 +2008,14 @@ impl SessionStore {
         self.pane_links_and_conflicts(&HashSet::new()).0
     }
 
+    /// Like [`Self::linked_agents_pane_sessions`], with whether every history
+    /// replayed without dropping a record. An incomplete scan cannot authorize
+    /// deletion.
+    pub fn linked_agents_pane_sessions_checked(&self) -> (HashSet<String>, bool) {
+        let (linked, _, complete) = self.pane_links_and_conflicts(&HashSet::new());
+        (linked, complete)
+    }
+
     /// Returns the linked pane sessions, the targets found in more than one
     /// history, and whether every history could be read. A history that does
     /// not load can hide a link, so a caller that deletes must not trust an
@@ -1972,10 +2040,11 @@ impl SessionStore {
             if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Some((_, projection)) = Self::load_history_path(&path) else {
+            let Some((_, projection, readable)) = Self::load_history_path(&path) else {
                 complete = false;
                 continue;
             };
+            complete &= readable;
             for id in projection
                 .branches
                 .keys()
@@ -2353,35 +2422,59 @@ fn acquire_store_lock(
     }
 }
 
+enum TombstoneOutcome {
+    Deleted,
+    Kept,
+    Indeterminate,
+}
+
+enum AppendFailure {
+    /// The append did not write any bytes; retrying is safe.
+    NotWritten(std::io::Error),
+    /// Bytes may have been written, but their durable state is unconfirmed.
+    Uncertain(std::io::Error),
+}
+
+impl std::fmt::Display for AppendFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotWritten(error) | Self::Uncertain(error) => error.fmt(formatter),
+        }
+    }
+}
+
 fn append_events(
     path: &std::path::Path,
     previous_contents: &str,
     events: &[HistoryEvent],
-) -> std::io::Result<()> {
+) -> Result<(), AppendFailure> {
     if events.is_empty() {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(AppendFailure::NotWritten)?;
     }
     let mut bytes = Vec::new();
     if !previous_contents.is_empty() && !previous_contents.ends_with('\n') {
         bytes.push(b'\n');
     }
     for event in events {
-        serde_json::to_writer(&mut bytes, event).map_err(std::io::Error::other)?;
+        serde_json::to_writer(&mut bytes, event)
+            .map_err(|error| AppendFailure::NotWritten(std::io::Error::other(error)))?;
         bytes.push(b'\n');
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
-    file.write_all(&bytes)?;
+        .open(path)
+        .map_err(AppendFailure::NotWritten)?;
+    file.write_all(&bytes)
+        .map_err(AppendFailure::Uncertain)?;
     // Durability against an OS crash, not just a process crash: the kernel
     // keeps appended data across a process death, but only an explicit sync
     // orders it onto the storage device. fdatasync flushes the new bytes and
     // the file size they depend on.
-    file.sync_data()?;
+    file.sync_data().map_err(AppendFailure::Uncertain)?;
     // Snapshots are a rebuildable acceleration structure. Once the event
     // append is durable, a failed snapshot must not report a failed action
     // (retrying a successful revert would produce a second undo record).
@@ -2552,6 +2645,43 @@ mod tests {
         SessionStore::writer_barrier().blocking_recv().unwrap();
         let (opened, _) = foreign.load_session_for_open(&id).unwrap();
         assert_eq!(opened.title, session.title);
+    }
+
+    #[test]
+    fn failed_save_keeps_the_claim_and_the_cached_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = test_store(&dir);
+        store.lock_wait = Duration::from_millis(100);
+        let foreign = test_store(&dir);
+        let (id, _) = store.claim_fresh_session_id().unwrap();
+        let session = make_test_session(&id, "Durable", Vec::new());
+        store.save_session(&session);
+        let claim = store.active_edit_claim(&id).unwrap();
+
+        let lock = acquire_store_lock(store.sessions_dir(), None, LOCK_WAIT_TIMEOUT).unwrap();
+        let mut newer = session.clone();
+        newer.title = "Newer unsaved".into();
+        store.save_session_async(&newer);
+        store.release_session_lock_after_writes(&id);
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+        drop(lock);
+
+        assert!(
+            !foreign.try_lock_session(&id),
+            "a failed save must keep the claim"
+        );
+        assert!(
+            store.reopen_cached_session(&id).unwrap().is_none(),
+            "reopening must keep the newer cached session"
+        );
+        assert!(store.owns_edit_claim(&id, &claim));
+        assert_eq!(store.load_session(&id).unwrap().title, "Durable");
+
+        store.save_session_async(&newer);
+        store.release_session_lock_after_writes(&id);
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+        assert!(foreign.try_lock_session(&id));
+        assert_eq!(store.load_session(&id).unwrap().title, "Newer unsaved");
     }
 
     #[test]
@@ -5024,6 +5154,35 @@ mod tests {
         let deletion = store.delete_catalog_sessions(vec!["7300".into()]);
         assert_eq!(deletion.deleted, 1);
         assert!(!store.has_session("7300"));
+    }
+
+    /// A history with a salvaged projection is still usable for display, but
+    /// a dropped record could have carried a pane link. The catalog marks it
+    /// incomplete and deletion keeps targets until the history is clean.
+    #[test]
+    fn salvaged_history_is_incomplete_and_blocks_deletion() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir);
+        store.save_session(&make_test_session("7400", "Parent", vec![]));
+        store.save_session(&make_test_session("7400-pane", "Pane", vec![]));
+        let path = store.sessions_dir.join("session-7400.jsonl");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{{\"dropped\":").unwrap();
+        file.sync_data().unwrap();
+
+        assert!(store.has_session("7400"), "the salvaged view stays usable");
+        let (rows, _, _, complete) = SessionStore::read_catalog_file(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!complete);
+        let (_, scan_complete) = store.linked_agents_pane_sessions_checked();
+        assert!(!scan_complete);
+
+        let deletion = store.delete_catalog_sessions(vec!["7400-pane".into()]);
+        assert_eq!(deletion.deleted, 0);
+        assert_eq!(deletion.kept, 1);
+        assert!(store.has_session("7400-pane"));
     }
 
     /// The check scans ALL live branches of every history file, not just the

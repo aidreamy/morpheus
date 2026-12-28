@@ -8,7 +8,7 @@ use crate::session::{
 };
 use crate::util::rpc_error::RpcError;
 
-use super::history::{Catalog, SESSION_NOT_FOUND, SESSION_UNREADABLE};
+use super::history::{Catalog, SESSION_NOT_FOUND, SESSION_UNREADABLE, TRANSCRIPT_CHANGED};
 
 pub(super) const DELETE_BATCH_SIZE: usize = 64;
 pub(super) const MAX_SESSION_ID_BYTES: usize = 241;
@@ -17,6 +17,7 @@ pub(super) const MAX_SESSION_ID_BYTES: usize = 241;
 pub(super) struct DeleteBatch {
     pub(super) deleted: usize,
     pub(super) kept: usize,
+    pub(super) indeterminate: usize,
     pub(super) linked: Vec<String>,
 }
 
@@ -27,18 +28,28 @@ pub(super) fn delete_batch(
     catalog: &Catalog,
     ids: Vec<String>,
 ) -> DeleteBatch {
-    let requested = ids.len();
-    let claimed: Vec<_> = ids
-        .into_iter()
-        .filter(|id| catalog.contains(id) && store.claim_session(id).is_ok())
-        .collect();
+    let mut claimed = Vec::new();
+    let mut kept = 0;
+    let mut indeterminate = 0;
+    for id in ids {
+        if !catalog.contains(&id) {
+            // The catalog cannot distinguish an absent history from one that
+            // was already removed or is hidden by an incomplete scan.
+            indeterminate += 1;
+        } else if store.claim_session(&id).is_ok() {
+            claimed.push(id);
+        } else {
+            kept += 1;
+        }
+    }
     let result = store.delete_catalog_sessions(claimed.clone());
     for id in &claimed {
         store.release_session_lock(id);
     }
     DeleteBatch {
         deleted: result.deleted,
-        kept: requested - claimed.len() + result.kept,
+        kept: kept + result.kept,
+        indeterminate: indeterminate + result.indeterminate,
         linked: result.linked,
     }
 }
@@ -60,8 +71,15 @@ const EDIT_LIMIT: i32 = -32013;
 /// different claim map and therefore contend with these editable opens.
 pub(super) struct Editor {
     store: SessionStore,
-    // None is a draft. A persisted history carries its observed revision.
-    open: HashMap<String, Option<u64>>,
+    open: HashMap<String, OpenRevision>,
+}
+
+#[derive(Clone, Copy)]
+enum OpenRevision {
+    Draft,
+    Known(u64),
+    /// A rename committed but its new revision could not be read.
+    Stale,
 }
 
 impl Editor {
@@ -78,7 +96,7 @@ impl Editor {
             .store
             .claim_fresh_session_id()
             .ok_or_else(|| RpcError::new(EDIT_NOT_COMMITTED, "Could not claim a new session ID"))?;
-        self.open.insert(session_id.clone(), None);
+        self.open.insert(session_id.clone(), OpenRevision::Draft);
         Ok(SessionDraft {
             session_id,
             created_at,
@@ -129,22 +147,50 @@ impl Editor {
                 ));
             }
         };
-        self.open.insert(id, Some(revision));
+        self.open.insert(id, OpenRevision::Known(revision));
         Ok(())
     }
 
     pub(super) fn revision(&self, id: &str) -> Result<Option<u64>, RpcError> {
         validate_id(id)?;
-        self.open
+        match self
+            .open
             .get(id)
             .copied()
-            .ok_or_else(|| RpcError::new(EDIT_NOT_OPEN, "Open the editable session first"))
+            .ok_or_else(|| RpcError::new(EDIT_NOT_OPEN, "Open the editable session first"))?
+        {
+            OpenRevision::Draft => Ok(None),
+            OpenRevision::Known(revision) => Ok(Some(revision)),
+            OpenRevision::Stale => Err(RpcError::new(
+                TRANSCRIPT_CHANGED,
+                "Editable history changed; close and reopen it",
+            )),
+        }
     }
 
     pub(super) fn rename(&mut self, id: &str, title: String) -> Result<(), RpcError> {
-        let revision = self
-            .revision(id)?
-            .ok_or_else(|| RpcError::new(EDIT_NOT_COMMITTED, "Draft has no durable history yet"))?;
+        validate_id(id)?;
+        let revision = match self.open.get(id).copied() {
+            None => {
+                return Err(RpcError::new(
+                    EDIT_NOT_OPEN,
+                    "Open the editable session first",
+                ));
+            }
+            Some(OpenRevision::Draft) => {
+                return Err(RpcError::new(
+                    EDIT_NOT_COMMITTED,
+                    "Draft has no durable history yet",
+                ));
+            }
+            Some(OpenRevision::Stale) => {
+                return Err(RpcError::new(
+                    EDIT_NOT_COMMITTED,
+                    "Could not commit session title; reopen the session if its history changed",
+                ));
+            }
+            Some(OpenRevision::Known(revision)) => revision,
+        };
         if title.trim().is_empty()
             || title.len() > MAX_TITLE_BYTES
             || title.chars().any(char::is_control)
@@ -156,7 +202,14 @@ impl Editor {
         }
         match self.store.rename_editable_session(id, revision, title) {
             EditorRenameOutcome::Renamed(new_revision) => {
-                self.open.insert(id.to_owned(), Some(new_revision));
+                self.open
+                    .insert(id.to_owned(), OpenRevision::Known(new_revision));
+                Ok(())
+            }
+            EditorRenameOutcome::Committed => {
+                // The rename succeeded; force the caller to reopen before
+                // using the stale revision for another operation.
+                self.open.insert(id.to_owned(), OpenRevision::Stale);
                 Ok(())
             }
             EditorRenameOutcome::Unreadable => Err(RpcError::new(

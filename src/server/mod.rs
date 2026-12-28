@@ -7,7 +7,7 @@ mod protocol;
 mod remote;
 mod remote_client;
 
-pub use client::{ClientError, LocalClient, LocalEditor};
+pub use client::{ClientError, DeleteSummary, LocalClient, LocalEditor};
 pub use edit::SessionDraft;
 pub use history::{CatalogPage, CatalogSnapshot, TranscriptCursor, TranscriptPage};
 pub use remote::{StationIdentity, WssOptions, run_wss};

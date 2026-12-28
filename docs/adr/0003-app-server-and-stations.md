@@ -121,7 +121,7 @@ The local editing methods are additive.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
-| `session/delete_catalog` | Up to 64 selected `session_ids` | Deleted and kept counts and linked IDs eligible for another pass |
+| `session/delete_catalog` | Up to 64 selected `session_ids` | Deleted, kept, and indeterminate counts and linked IDs eligible for another pass |
 | `session/edit_create` | Omitted or `{}` | Fresh session ID and timestamp, claimed on the connection |
 | `session/edit_open` | `session_id` | A connection-owned claim on the current history revision |
 | `session/edit_read_page` | `session_id` and optional `cursor` | Transcript page for the claimed revision |

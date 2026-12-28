@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use lru::LruCache;
 
 use crate::routes::session::right_panel::types::RightPanelState;
-use crate::session::store::SessionSummary;
+use crate::session::store::{SessionOpenError, SessionSummary};
 use crate::types::{Session, SessionStatus};
 use morpheus::harness::Mode;
 
@@ -331,50 +331,42 @@ impl AppState {
     /// Swap the current session: save one, load another. The old session is
     /// upserted into the cache (so subsequent switches are fast).
     ///
-    /// Returns `false` when the target session is already open in another
-    /// morpheus process - the switch is refused and the caller is expected to
-    /// surface that to the user. Otherwise releases the previous session's
-    /// open-lock, claims the target's and performs the switch.
+    /// Claims and validates the target before releasing the outgoing session.
+    /// An unavailable history leaves the current session selected and locked.
     pub fn switch_to_session(
         &mut self,
         session_id: String,
         store: &crate::session::store::SessionStore,
-    ) -> bool {
-        // Refuse a session another process already holds open, BEFORE any
-        // state mutation: the switch must be all-or-nothing.
-        if !store.try_lock_session(&session_id) {
-            return false;
+    ) -> Result<(), SessionOpenError> {
+        let mut incoming = if self.session_cache.contains(&session_id) {
+            store.reopen_cached_session(&session_id)?
+        } else {
+            Some(store.load_session_for_open(&session_id)?.0)
+        };
+        if let Some(session) = incoming.as_mut() {
+            session.ensure_tool_call_ids();
+            crate::app::events::seed_tool_call_seq_beyond_session(session);
         }
-        // Save current session to disk only if it has real content
-        let old_id = self.current_session_id.clone();
-        if let Some(ref oid) = old_id {
-            let should_save = self
-                .session_cache
-                .get(oid)
-                .is_some_and(crate::session::store::is_valid_session);
-            if should_save {
-                // Reborrow to avoid borrow conflict with ensure_session_summary
-                if let Some(session) = self.session_cache.get(oid) {
-                    store.save_session_async(session);
-                }
-                self.ensure_session_summary(oid);
+        if let Some(oid) = self.current_session_id.clone() {
+            // A freshly replayed selection takes precedence over its cached copy.
+            if (oid != session_id || incoming.is_none())
+                && let Some(session) = self.session_cache.get(&oid)
+                && crate::session::store::is_valid_session(session)
+            {
+                store.save_session_async(session);
+                self.ensure_session_summary(&oid);
             }
-            // The old session is no longer open in this process: free its
-            // open-lock so another morpheus instance can take it over. Re-selecting
-            // the session already being viewed must NOT release - the claim
-            // just re-verified above is the one this process keeps holding.
-            // The running turn's pinned owner keeps its lock until the turn
-            // ends: a background loop still checkpoints and saves under it,
-            // and releasing would let another process interleave that JSONL.
-            if oid != &session_id && self.pinned_session_id.as_deref() != Some(oid.as_str()) {
-                store.release_session_lock(oid);
+            // The selected session and any background turn retain their claims.
+            if oid != session_id && self.pinned_session_id.as_deref() != Some(oid.as_str()) {
+                store.release_session_lock_after_writes(&oid);
             }
         }
 
-        // Ensure target is cached
-        self.ensure_session_cached(&session_id, store);
+        if let Some(session) = incoming {
+            self.put_cached(session_id.clone(), session);
+        }
         self.current_session_id = Some(session_id);
-        true
+        Ok(())
     }
 
     pub fn unique_agents(&self) -> Vec<String> {
@@ -389,5 +381,78 @@ impl AppState {
             }
         }
         seen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::store::SessionStore;
+
+    #[test]
+    fn an_unavailable_history_keeps_the_previous_session_and_claim() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+        let foreign = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+        let mut state = AppState::new();
+        let current = open_draft(&mut state, &store, "Current draft");
+
+        assert_eq!(
+            state.switch_to_session("absent".into(), &store),
+            Err(SessionOpenError::Unavailable)
+        );
+        assert_eq!(state.current_session_id.as_deref(), Some(current.as_str()));
+        assert!(!foreign.try_lock_session(&current));
+        assert!(foreign.try_lock_session("absent"));
+    }
+
+    fn open_draft(state: &mut AppState, store: &SessionStore, title: &str) -> String {
+        let (id, created_at) = store.claim_fresh_session_id().unwrap();
+        state.add_empty_session(id.clone(), title.into(), created_at);
+        state.switch_to_session(id.clone(), store).unwrap();
+        id
+    }
+
+    #[test]
+    fn cached_history_is_replayed_after_handoff_and_cannot_resurrect() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+        let foreign = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+        let mut state = AppState::new();
+        let saved = open_draft(&mut state, &store, "Original");
+        store.save_session(state.current_session().unwrap());
+        let draft = open_draft(&mut state, &store, "Another draft");
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+
+        assert!(foreign.try_lock_session(&saved));
+        let mut changed = foreign.load_session(&saved).unwrap();
+        changed.title = "Updated by the other editor".into();
+        foreign.save_session(&changed);
+        foreign.release_session_lock(&saved);
+
+        state.switch_to_session(saved.clone(), &store).unwrap();
+        assert_eq!(state.current_session().unwrap().title, changed.title);
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+        std::fs::write(
+            directory.path().join("session-broken.jsonl"),
+            "invalid JSON",
+        )
+        .unwrap();
+        state.switch_to_session(draft.clone(), &store).unwrap();
+        assert_eq!(state.current_session().unwrap().title, "Another draft");
+        SessionStore::writer_barrier().blocking_recv().unwrap();
+
+        assert!(foreign.try_lock_session(&saved));
+        std::fs::remove_file(directory.path().join(format!("session-{saved}.jsonl"))).unwrap();
+        foreign.release_session_lock(&saved);
+
+        assert_eq!(
+            state.switch_to_session(saved.clone(), &store),
+            Err(SessionOpenError::Unavailable)
+        );
+        assert_eq!(state.current_session_id.as_deref(), Some(draft.as_str()));
+        assert!(!foreign.try_lock_session(&draft));
+        assert!(foreign.try_lock_session(&saved));
+        assert!(!foreign.has_session(&saved));
     }
 }

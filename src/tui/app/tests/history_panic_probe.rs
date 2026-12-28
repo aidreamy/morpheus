@@ -53,6 +53,8 @@ fn session_with_user_messages(app: &mut App, id: &str, n: usize, tag: &str) {
             });
         }
     }
+    app.session_store
+        .save_session(app.state.current_session().unwrap());
 }
 
 /// Ctrl+Up browses to older messages; walk the whole history of a long
@@ -91,7 +93,7 @@ async fn history_up_after_session_switch_never_panics() {
     // Switch to the short session WITHOUT touching the prompt (the real
     // switch path resets hovered_msg_idx and the panel but NOT
     // history_index).
-    app.switch_session_locked("short");
+    assert!(app.switch_session_locked("short"));
     app.prompt_view.focus();
     assert_eq!(
         app.prompt_view.history_index, 7,
@@ -120,7 +122,7 @@ async fn history_down_after_session_switch_never_panics() {
     app.prompt_view.focus();
     browse_to_top(&mut app, 8); // history_index = 5 in a 6-message session
 
-    app.switch_session_locked("b");
+    assert!(app.switch_session_locked("b"));
     app.prompt_view.focus();
 
     // Walk down past the end of the short session's history repeatedly -
@@ -147,7 +149,9 @@ async fn history_up_on_empty_session_never_panics() {
     // Switch to a session with NO user messages at all.
     app.state
         .add_empty_session("empty".into(), "empty".into(), 0);
-    app.switch_session_locked("empty");
+    app.session_store
+        .save_session(app.state.session_cache.peek("empty").unwrap());
+    assert!(app.switch_session_locked("empty"));
     app.prompt_view.focus();
 
     // Both directions from a carried index into an empty history.

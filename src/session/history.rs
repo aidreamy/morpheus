@@ -1294,9 +1294,11 @@ pub(crate) fn parse_jsonl(session_id: &str, contents: &str) -> ParsedHistory {
             continue;
         }
         match serde_json::from_str::<LegacyRecord>(line) {
-            Ok(LegacyRecord::Message(message)) => legacy_messages.push(message),
-            Ok(LegacyRecord::Item(item)) => legacy_items.push_back(item),
-            Err(_) => parsed.corrupt_lines.push(index + 1),
+            Ok(LegacyRecord::Message(message)) if legacy_header.is_some() => {
+                legacy_messages.push(message)
+            }
+            Ok(LegacyRecord::Item(item)) if legacy_header.is_some() => legacy_items.push_back(item),
+            _ => parsed.corrupt_lines.push(index + 1),
         }
     }
 

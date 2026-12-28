@@ -6,7 +6,7 @@
 //! before the terminal is initialized, which is why the messages are plain
 //! stderr lines instead of toasts.
 
-use morpheus::session::store::SessionStore;
+use morpheus::server::LocalClient;
 
 use crate::cli::LaunchOptions;
 
@@ -15,27 +15,27 @@ use crate::cli::LaunchOptions;
 /// `Ok(None)` means "start normally" (no flag, or `-c` with nothing to
 /// continue - a warning is printed and a fresh session is the right place to
 /// land).
-/// `Err` is reserved for an explicit `-s <id>` that cannot be honoured: the
-/// user named a session, so silently starting elsewhere would be a lie.
-pub fn resolve(options: &LaunchOptions) -> Result<Option<String>, String> {
-    let store = SessionStore::new();
-    let cwd = working_directory();
-
+/// An explicit ID is passed to the authoritative editable open. A lookup
+/// error here means that the app server could not resolve `--continue`.
+pub async fn resolve(options: &LaunchOptions) -> Result<Option<String>, String> {
     if let Some(id) = &options.session_id {
-        return match store.load_session(id) {
-            Some(session) => Ok(Some(session.id)),
-            None => Err(format!(
-                "no session '{id}' in {cwd}\n  Sessions are stored per directory; run `morpheus -c` to continue the last one here, or press Ctrl+S in morpheus to browse."
-            )),
-        };
+        return Ok(Some(id.clone()));
     }
 
     if !options.continue_last {
         return Ok(None);
     }
 
-    match store.last_active_session() {
-        Some(summary) => Ok(Some(summary.session_id)),
+    let cwd = working_directory();
+    let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
+    let client =
+        LocalClient::for_current_executable(workspace).map_err(|error| error.to_string())?;
+    let result = client.latest_session_id().await;
+    if let Err(error) = client.shutdown().await {
+        log::warn!("could not reap the local app server after session lookup: {error}");
+    }
+    match result.map_err(|error| format!("could not look up the last session in {cwd}: {error}"))? {
+        Some(id) => Ok(Some(id)),
         None => {
             eprintln!(
                 "morpheus: nothing to continue in {cwd} yet - starting a new session.\n  Sessions are stored per directory, so `-c` only resumes sessions started here."

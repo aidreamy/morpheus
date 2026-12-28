@@ -694,6 +694,7 @@ mod tests {
             "themes",
             "spinner",
             "router",
+            "stations",
             "download",
             "providers",
             "agents",

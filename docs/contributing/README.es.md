@@ -73,8 +73,14 @@ Abre un PR con la propuesta y comienza a implementarla cuando se acepte.
 ## Convenciones
 
 - Sigue [AGENTS.md](../../AGENTS.md) para el formato de los commits.
-  Usa `tipo(ámbito)` con un ámbito existente.
-  Omítelo si el cambio abarca varios ámbitos. Redacta el cuerpo en prosa.
+  Usa `tipo(ámbito)` con un ámbito existente. Omite el ámbito solo cuando el
+  cambio tenga dos o más ámbitos relevantes, por ejemplo código de dos áreas
+  sin relación. La documentación no cuenta como segundo ámbito cuando
+  describe el trabajo del ámbito principal: un ADR, una página de uso o una
+  entrada de changelog escrita para ese trabajo conserva el ámbito, como en
+  `feat(server): ...`. Omite el ámbito cuando la documentación sea un cambio
+  aparte, por ejemplo la corrección de una página de otra área. Redacta el
+  cuerpo en prosa.
 - Sigue los patrones del módulo que estás modificando.
 - Limita cada PR a un objetivo. Explica por qué hace falta el cambio e indica
   las comprobaciones que has realizado.

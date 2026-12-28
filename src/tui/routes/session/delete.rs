@@ -76,15 +76,17 @@ impl App {
     /// raises the flag, drops the loop-owned senders, and clears the owner
     /// record plus the in-flight stream marker so late harness events can
     /// detect the owner is gone instead of touching the viewed session.
-    /// Returns `false` - without touching anything - when the session is
-    /// still linked as a `/agents` pane of a live parent session: the pane's
+    /// Returns `false` before mutating state if the session is open in
+    /// another process or linked as a `/agents` pane of a live parent. The pane's
     /// context belongs to the parent, so deleting it out from under the
     /// parent would orphan the binding (the parent would resume a session
-    /// that no longer exists). Deleting the PARENT is always allowed and is
-    /// exactly what frees its panes: the linkage lives in the parent's
-    /// `agents_panes`, so once the parent is tombstoned the pane sessions
-    /// are unreferenced and deletable like any other.
+    /// that no longer exists). The linkage lives in the parent's
+    /// `agents_panes`. Tombstoning a parent releases the links it owns.
     pub fn delete_session(&mut self, session_id: &str) -> bool {
+        if !self.catalog_session_verified(session_id) {
+            self.warn_unverified_history();
+            return false;
+        }
         if self
             .session_store
             .linked_agents_pane_sessions()
@@ -93,6 +95,15 @@ impl App {
             self.toast_state.show(ToastOptions {
                 title: Some("Delete".to_string()),
                 message: "Session in use by a /agents pane".to_string(),
+                variant: ToastVariant::Warning,
+                duration_ms: 4000,
+            });
+            return false;
+        }
+        if let Err(error) = self.session_store.claim_session(session_id) {
+            self.toast_state.show(ToastOptions {
+                title: Some("Delete".into()),
+                message: format!("This session {error}."),
                 variant: ToastVariant::Warning,
                 duration_ms: 4000,
             });
@@ -142,11 +153,12 @@ impl App {
             }
         }
         self.state.remove_session(session_id);
-        // A deleted session can no longer be open anywhere in this process:
-        // free its open-lock so another morpheus instance may open the id (a
-        // no-op when this process never held the lock).
+        // Release any local claim after the queued saves and tombstone finish.
+        let deleted = self.session_store.delete_session(session_id);
         self.session_store.release_session_lock(session_id);
-        self.session_store.delete_session(session_id);
+        if deleted {
+            self.mark_catalog_session_deleted(session_id);
+        }
         true
     }
 
@@ -166,12 +178,20 @@ impl App {
     /// is deleted LATER in the iteration is simply retried after the first
     /// pass - by then every linkage is gone.
     pub fn delete_all_sessions(&mut self) {
+        if !self.local_catalog_complete() {
+            return;
+        }
         let ids: Vec<String> = self
             .state
             .session_summaries
             .iter()
             .map(|s| s.session_id.clone())
             .collect();
+        self.delete_catalog_sessions(ids);
+    }
+
+    /// Apply the catalog selection that was visible when confirmation opened.
+    pub(crate) fn delete_catalog_sessions(&mut self, ids: Vec<String>) {
         let mut deferred = Vec::new();
         for id in &ids {
             if !self.delete_session(id) {
@@ -191,8 +211,13 @@ mod tests {
     use super::{App, deletion_stops_running_loop};
     use crate::types::SessionStatus;
 
-    fn app_with_running_loop_on(id: &str) -> App {
+    fn app_with_running_loop_on(id: &str) -> (App, tempfile::TempDir) {
         let mut app = App::new("/tmp".to_string());
+        let directory = tempfile::tempdir().unwrap();
+        app.session_store = crate::session::store::SessionStore::with_dir(
+            directory.path().to_owned(),
+            "test".into(),
+        );
         app.state.add_empty_session(id.to_string(), "t".into(), 0);
         app.state.current_session_id = Some(id.to_string());
         app.state.status = SessionStatus::Working;
@@ -200,7 +225,7 @@ mod tests {
         app.stop_signal.store(false, Ordering::Relaxed);
         app.queued_input.push("pending".to_string());
         app.next_request_in_flight = true;
-        app
+        (app, directory)
     }
 
     /// Deleting a session whose agent loop is running must stop that loop:
@@ -209,7 +234,7 @@ mod tests {
     /// dropped so nothing can be injected into the dying loop.
     #[tokio::test]
     async fn deleting_the_loop_owner_session_stops_its_running_loop() {
-        let mut app = app_with_running_loop_on("loop-owner");
+        let (mut app, _directory) = app_with_running_loop_on("loop-owner");
         app.delete_session("loop-owner");
 
         assert!(
@@ -266,7 +291,7 @@ mod tests {
     /// touched.
     #[tokio::test]
     async fn deleting_an_unrelated_session_never_touches_another_sessions_loop() {
-        let mut app = app_with_running_loop_on("loop-owner");
+        let (mut app, _directory) = app_with_running_loop_on("loop-owner");
         app.state
             .add_empty_session("bystander".into(), "t".into(), 0);
 
@@ -301,7 +326,7 @@ mod tests {
     /// otherwise it dangles at the deleted id until the next start.
     #[tokio::test]
     async fn repro_b_owner_cleared_when_its_loop_is_stopped() {
-        let mut app = app_with_running_loop_on("loop-owner");
+        let (mut app, _directory) = app_with_running_loop_on("loop-owner");
         app.delete_session("loop-owner");
         assert_eq!(
             app.active_loop_session_id, None,
@@ -314,7 +339,7 @@ mod tests {
     /// the owner is gone instead of saving A's context into B.
     #[tokio::test]
     async fn repro_a_background_delete_clears_owner_so_stopped_skips_save() {
-        let mut app = app_with_running_loop_on("owner-a");
+        let (mut app, _directory) = app_with_running_loop_on("owner-a");
         app.state
             .add_empty_session("viewer-b".into(), "t".into(), 0);
         app.state.current_session_id = Some("viewer-b".to_string());
@@ -334,7 +359,7 @@ mod tests {
     /// `Streaming` events cannot append to the wrong session.
     #[tokio::test]
     async fn repro_g_stream_msg_cleared_when_loop_stopped_by_delete() {
-        let mut app = app_with_running_loop_on("loop-owner");
+        let (mut app, _directory) = app_with_running_loop_on("loop-owner");
         app.replies.insert(
             "loop-owner".to_string(),
             morpheus::session::reply::ReplyAttempt::for_message("msg-1"),
@@ -410,6 +435,38 @@ mod tests {
         app
     }
 
+    #[tokio::test]
+    async fn deleting_a_foreign_claim_keeps_the_history_and_sidebar_row() {
+        use crate::session::store::SessionStore;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("/tmp".into());
+        app.session_store = SessionStore::with_dir(directory.path().to_owned(), "test".into());
+        let foreign = SessionStore::with_dir(directory.path().to_owned(), "test".into());
+        let id = "owned-elsewhere";
+        app.state
+            .add_empty_session(id.into(), "Saved session".into(), 0);
+        app.state.ensure_session_summary(id);
+        app.session_store
+            .save_session(app.state.session_cache.peek(id).unwrap());
+        assert!(foreign.try_lock_session(id));
+
+        assert!(!app.delete_session(id));
+        assert!(app.state.session_cache.contains(id));
+        assert!(
+            app.state
+                .session_summaries
+                .iter()
+                .any(|row| row.session_id == id)
+        );
+        assert!(foreign.has_session(id));
+
+        foreign.release_session_lock(id);
+        assert!(app.delete_session(id));
+        assert!(!foreign.has_session(id));
+        assert!(foreign.try_lock_session(id));
+    }
+
     /// The core rule: a session linked as a `/agents` pane of a live parent
     /// refuses deletion - the parent's binding would resume a session that
     /// no longer exists. Nothing is removed (state or store).
@@ -467,8 +524,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirmed_catalog_delete_uses_the_original_selection() {
+        let mut app = app_with_pane_linkage("9100", "9100-pane");
+        let ids = vec!["9100".to_owned()];
+        app.delete_catalog_sessions(ids);
+        assert!(!app.session_store.has_session("9100"));
+        assert!(app.session_store.has_session("9100-pane"));
+    }
+
+    #[tokio::test]
     async fn double_delete_is_safe() {
-        let mut app = app_with_running_loop_on("loop-owner");
+        let (mut app, _directory) = app_with_running_loop_on("loop-owner");
         app.delete_session("loop-owner");
         // Second delete of the same (now gone) id must not panic or
         // resurrect state.
@@ -479,7 +545,7 @@ mod tests {
 
     #[tokio::test]
     async fn deleting_unrelated_session_preserves_other_sessions_hint_state() {
-        let mut app = app_with_running_loop_on("loop-owner");
+        let (mut app, _directory) = app_with_running_loop_on("loop-owner");
         app.state
             .add_empty_session("bystander".into(), "t".into(), 0);
         app.state

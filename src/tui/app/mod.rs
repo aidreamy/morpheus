@@ -53,6 +53,7 @@ mod explorer_menu;
 mod gateway_recommendation;
 mod issues;
 mod keys;
+mod local_catalog;
 /// Right Panel feed for the MAIN agent in `/agents` mode: translates main-
 /// loop `HarnessEvent`s into the `SubagentEvent`s the subagent window
 /// viewer already renders (the mirror is a display-only `PtySession` in
@@ -65,8 +66,8 @@ mod prompt_correction;
 mod providers;
 mod rag;
 pub(crate) mod render;
-mod voice;
 mod terminal;
+mod voice;
 
 #[cfg(test)]
 mod tests;
@@ -206,8 +207,8 @@ pub(super) struct EditRequeueHint {
 pub enum PendingSessionDelete {
     /// One specific session.
     One(String),
-    /// Every session of the current working directory.
-    AllOfCwd,
+    /// Current workspace catalog IDs captured when the confirmation opened.
+    AllOfCwd(Vec<String>),
     /// One file or directory tree from the explorer's context menu.
     File(std::path::PathBuf),
 }
@@ -226,6 +227,7 @@ pub struct App {
     pub wallpaper: Option<crate::wallpaper::Wallpaper>,
     pub prompt_view: PromptView,
     pub sidebar: SessionsView,
+    local_catalog: Option<local_catalog::LocalCatalog>,
     native_history: native_history::NativeHistory,
     /// Ctrl+F file explorer shown in the left panel while `left_panel` is
     /// [`Mode::Explorer`]. Built lazily on first open so a user who
@@ -728,15 +730,26 @@ pub struct App {
 
 impl App {
     pub fn new(cwd: String) -> Self {
-        Self::initialize(cwd, true)
+        Self::initialize(cwd, true, None, SessionStore::new(), None)
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn new_without_boot_refresh(cwd: String) -> Self {
-        Self::initialize(cwd, false)
+    pub(crate) fn new_for_launch(
+        cwd: String,
+        run_startup_services: bool,
+        store: SessionStore,
+        startup_session: Option<crate::types::Session>,
+    ) -> Self {
+        let catalog = run_startup_services.then(local_catalog::LocalCatalog::new);
+        Self::initialize(cwd, run_startup_services, catalog, store, startup_session)
     }
 
-    fn initialize(cwd: String, run_startup_services: bool) -> Self {
+    fn initialize(
+        cwd: String,
+        run_startup_services: bool,
+        local_catalog: Option<local_catalog::LocalCatalog>,
+        store: SessionStore,
+        startup_session: Option<crate::types::Session>,
+    ) -> Self {
         let mut state = AppState::new();
         state.working_directory = cwd.clone();
 
@@ -746,8 +759,10 @@ impl App {
 
         // Load session summaries derived from the immutable histories.
         // Full sessions are loaded lazily into the LRU cache on demand.
-        let session_store = SessionStore::new().with_notify(event_tx.clone());
-        state.session_summaries = session_store.list_sessions();
+        let session_store = store.with_notify(event_tx.clone());
+        if local_catalog.is_none() {
+            state.session_summaries = session_store.list_sessions();
+        }
 
         let theme_registry = ThemeRegistry::new();
         let setup = morpheus::setup::Setup::load();
@@ -954,6 +969,7 @@ impl App {
             prompt_view: PromptView::new(),
             voice: crate::voice::VoiceState::default(),
             sidebar: SessionsView::new(),
+            local_catalog,
             native_history: native_history::NativeHistory::default(),
             file_explorer: None,
             explorer_menu: None,
@@ -1104,7 +1120,11 @@ impl App {
         // The app must never be modeless: boot straight into a live session
         // (tests construct `App::new` directly, so the invariant lives here
         // rather than in `main`).
-        app.start_new_session();
+        if let Some(session) = startup_session {
+            app.restore_session_at_startup(session);
+        } else {
+            app.start_new_session();
+        }
         app
     }
 
@@ -1213,6 +1233,7 @@ impl App {
 
     pub fn run(&mut self) -> io::Result<()> {
         let mut terminal = init_terminal()?;
+        self.refresh_local_catalog();
         let mut pacer = FramePacer::default();
 
         'main: while !self.should_quit {
@@ -1328,6 +1349,7 @@ impl App {
                 terminal.clear()?;
             }
 
+            self.poll_local_catalog();
             let draw_started = Instant::now();
             // Synchronized Output (DEC 2026): the frame diff is emitted while
             // the terminal suppresses visual updates, so Windows Terminal (and
@@ -1738,7 +1760,11 @@ impl App {
     /// Ctrl+S and /sessions both open the left panel on the session history.
     fn show_session_history(&mut self) {
         self.left_panel = Mode::History;
-        self.refresh_native_history();
+        if self.native_history.source.is_some() {
+            self.refresh_native_history();
+        } else {
+            self.refresh_local_catalog();
+        }
         self.sidebar.open = true;
         self.explorer_menu = None;
     }
@@ -2008,9 +2034,8 @@ impl App {
         // too - its replay streams through the same layout contract.
         let agent_spinner_active = self.agent_spinner_active();
         let voice_spinner_active = self.voice.is_active() && !agent_spinner_active;
-        let correction_spinner_active = self.prompt_correction_active
-            && !agent_spinner_active
-            && !voice_spinner_active;
+        let correction_spinner_active =
+            self.prompt_correction_active && !agent_spinner_active && !voice_spinner_active;
         let spinner_h = u16::from(
             (agent_spinner_active || voice_spinner_active || correction_spinner_active)
                 && !self.question_dialog.visible,

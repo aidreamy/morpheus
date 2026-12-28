@@ -139,8 +139,8 @@ impl App {
                         self.delete_session(&session_id);
                         self.dialog.pop();
                     }
-                    PendingSessionDelete::AllOfCwd => {
-                        self.delete_all_sessions();
+                    PendingSessionDelete::AllOfCwd(ids) => {
+                        self.delete_catalog_sessions(ids);
                         self.dialog.pop();
                     }
                     PendingSessionDelete::File(path) => {

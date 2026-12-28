@@ -33,7 +33,7 @@ use cli::style::Palette;
 use dotenvy::dotenv;
 
 fn main() {
-    if morpheus::mcp_server::run_stdio_subcommand() {
+    if morpheus::server::run_stdio_subcommand() || morpheus::mcp_server::run_stdio_subcommand() {
         return;
     }
     run();
@@ -70,6 +70,23 @@ async fn run() {
             prepare_plain_command("cli_update");
             std::process::exit(cli::update::run(options).await);
         }
+        cli::Invocation::ServerStdio => {
+            prepare_plain_command("app_server");
+            if let Err(error) = morpheus::server::run_stdio() {
+                eprintln!("morpheus server: {error}");
+                std::process::exit(1);
+            }
+        }
+        cli::Invocation::ServerWss(options) => {
+            prepare_plain_command("app_server");
+            if let Err(error) = morpheus::server::run_wss(options).await {
+                eprintln!("morpheus server: {error}");
+                std::process::exit(1);
+            }
+            // This read-only listener has no edit or turn to drain.
+            // A blocked filesystem read should not delay service shutdown.
+            std::process::exit(0);
+        }
         cli::Invocation::Workflow(options) => std::process::exit(cli::workflow::run(options)),
         cli::Invocation::CheckKeyring => check_keyring(),
         cli::Invocation::Launch(options) => run_tui(options).await,
@@ -98,13 +115,26 @@ async fn run_tui(options: cli::LaunchOptions) {
     // Resolved BEFORE the terminal is initialized, so the messages are plain
     // stderr lines: an unknown `-s` id exits, an empty `-c` falls back to a
     // fresh session with a hint.
-    let startup_session = match cli::resume::resolve(&options) {
+    let startup_session = match cli::resume::resolve(&options).await {
         Ok(session) => session,
         Err(error) => {
             eprintln!("morpheus: {error}");
             std::process::exit(1);
         }
     };
+
+    let store = morpheus::session::store::SessionStore::new();
+    let startup_session = startup_session.and_then(|id| match store.load_session_for_open(&id) {
+        Ok((session, _)) => Some(session),
+        Err(error) if options.session_id.is_some() => {
+            eprintln!("morpheus: session {id} {error} in this workspace.");
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("morpheus: session {id} {error} - starting a new session.");
+            None
+        }
+    });
 
     crate::util::selection::init_clipboard();
     let cwd = std::env::current_dir()
@@ -115,21 +145,7 @@ async fn run_tui(options: cli::LaunchOptions) {
     let mock_issues = options.mock_issues;
     #[cfg(not(debug_assertions))]
     let mock_issues = false;
-    #[cfg(debug_assertions)]
-    let mut app = if mock_issues {
-        App::new_without_boot_refresh(cwd)
-    } else {
-        App::new(cwd)
-    };
-    #[cfg(not(debug_assertions))]
-    let mut app = App::new(cwd);
-    if let Some(session_id) = startup_session
-        && !app.open_session_at_startup(&session_id)
-    {
-        eprintln!(
-            "morpheus: session {session_id} is already open in another morpheus process - starting a new session."
-        );
-    }
+    let mut app = App::new_for_launch(cwd, !mock_issues, store, startup_session);
     #[cfg(debug_assertions)]
     if mock_issues && let Err(error) = app.open_mock_issues() {
         eprintln!("morpheus: could not open the issues mock: {error}");
@@ -142,6 +158,7 @@ async fn run_tui(options: cli::LaunchOptions) {
     if let Err(e) = app.run() {
         eprintln!("Error: {e}");
     }
+    app.shutdown_local_catalog().await;
     // Telemetry shutdown (AFTER the terminal is restored by `run`): enqueue
     // the session summary and flush the queue. Awaited so the bounded
     // upload cannot race process exit; no-op without consent or ingest

@@ -792,6 +792,23 @@ async fn todo_completion_strike_animation_frames() {
     );
 }
 
+/// `/stations` opens Router Settings on the Stations tab.
+#[tokio::test]
+async fn slash_stations_opens_router_on_the_stations_tab() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.router_view
+        .set_active_tab(crate::routes::router::RouterTab::Auto);
+    app.run_slash_command(&slash_cmd("stations"));
+    assert!(app.show_router, "the router view opens");
+    assert_eq!(
+        app.router_view.active_tab(),
+        crate::routes::router::RouterTab::Stations
+    );
+    assert!(!app.slash_menu.visible, "slash menu closes after Enter");
+}
+
 /// Generic slash commands still fill the prompt instead of opening a
 /// dialog (the fallback branch of `run_slash_command`).
 #[tokio::test]
@@ -879,9 +896,8 @@ async fn slash_new_claims_the_fresh_session_lock_against_a_foreign_process() {
 /// (sidebar switch) and then started a NEW session used to keep holding the
 /// old session's lock until the process died - every other morpheus process
 /// trying to open that session was refused with "already open in another
-/// process" while nothing here was using it. A claim must be handed off the
-/// moment the session stops being this process's selected one: /new (and
-/// every other leave-the-session path) releases the previous claim.
+/// process" while nothing here was using it. After the writer drains the
+/// previous session's saves, /new must hand off its claim.
 #[tokio::test]
 async fn slash_new_hands_off_the_previous_session_lock() {
     let _guard = HOME_LOCK.lock();
@@ -917,8 +933,7 @@ async fn slash_new_hands_off_the_previous_session_lock() {
         .expect("a new session was selected");
     assert_ne!(new_id, previous_id, "/new must select a different session");
 
-    // The reported bug: the previous session's lock stayed with this
-    // process after /new. It must be handed off NOW, not at process exit.
+    crate::session::store::SessionStore::writer_barrier().await.unwrap();
     assert!(
         foreign.try_lock_session(&previous_id),
         "starting a new session must release the previous session's \
@@ -959,8 +974,8 @@ async fn slash_new_id_is_unique_per_claim() {
             !foreign.try_lock_session(&id),
             "the current session must carry this process's open-lock"
         );
-        // Every PREVIOUS session's claim was handed off by this /new -
-        // a fresh foreign process can claim it right now.
+        // The writer hands off previous claims before the barrier completes.
+        crate::session::store::SessionStore::writer_barrier().await.unwrap();
         for prev in &superseded {
             let released = crate::session::store::SessionStore::new();
             assert!(
@@ -2264,12 +2279,8 @@ async fn session_switch_restores_the_mode_only_when_it_was_left_open() {
     isolate_home();
     let mut app = App::new("/tmp".to_string());
 
-    // Session A: left OPEN → the switch takes the screen back. The ids are
-    // suffixed because `generate_session_id` is a bare millisecond
-    // timestamp: three rapid calls in one test can collide, and
-    // `add_empty_session` would silently overwrite the earlier cache entry.
-    let unique = |tag: &str| format!("{}-{tag}", crate::session::store::generate_session_id());
-    let a = unique("a");
+    // Session A: left open, so the switch restores its split.
+    let (a, _) = app.session_store.claim_fresh_session_id().unwrap();
     app.state
         .add_empty_session(a.clone(), "open mode".into(), 0);
     app.state.current_session_id = Some(a.clone());
@@ -2280,7 +2291,7 @@ async fn session_switch_restores_the_mode_only_when_it_was_left_open() {
 
     // Session B: parked pane set + flag false (written directly - the shape
     // a session parked and quit carries on disk).
-    let b = unique("b");
+    let (b, _) = app.session_store.claim_fresh_session_id().unwrap();
     app.state
         .add_empty_session(b.clone(), "parked mode".into(), 0);
     // add_empty_session registers the model without selecting it - aim the
@@ -2300,7 +2311,7 @@ async fn session_switch_restores_the_mode_only_when_it_was_left_open() {
     }
 
     // Session C: no agent state at all.
-    let c = unique("c");
+    let (c, _) = app.session_store.claim_fresh_session_id().unwrap();
     app.state
         .add_empty_session(c.clone(), "no agents".into(), 0);
 
@@ -2354,12 +2365,10 @@ async fn session_switch_fails_outstanding_pane_requests_and_resyncs_the_registry
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".to_string());
-    let unique = |tag: &str| format!("{}-{tag}", crate::session::store::generate_session_id());
-
     // Session A: a split with a morpheus pane; a queued `agents_call` request
     // nobody has dispatched yet (the pane is idle - the frame tick would
     // serve it, but the switch races ahead of it).
-    let a = unique("a");
+    let (a, _) = app.session_store.claim_fresh_session_id().unwrap();
     app.state
         .add_empty_session(a.clone(), "with panes".into(), 0);
     app.state.current_session_id = Some(a.clone());
@@ -2386,7 +2395,7 @@ async fn session_switch_fails_outstanding_pane_requests_and_resyncs_the_registry
 
     // Session B: NO pane set - the plainest hang reproduction: after the
     // switch nothing can ever dispatch the old request.
-    let b = unique("b");
+    let (b, _) = app.session_store.claim_fresh_session_id().unwrap();
     app.state.add_empty_session(b.clone(), "no panes".into(), 0);
     assert!(app.switch_session_locked(&b));
     assert!(app.agents_split.is_none());
@@ -4277,8 +4286,9 @@ async fn legacy_empty_pane_set_opens_the_picker_not_an_empty_split() {
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".to_string());
-    let id = crate::session::store::generate_session_id();
-    app.state.add_empty_session(id.clone(), "legacy".into(), 0);
+    let (id, created_at) = app.session_store.claim_fresh_session_id().unwrap();
+    app.state
+        .add_empty_session(id.clone(), "legacy".into(), created_at);
     app.state.current_session_id = Some(id.clone());
     // Persisted BEFORE the fix: an empty visible set, mode closed.
     {

@@ -396,11 +396,12 @@ pub enum HarnessEvent {
         /// TUI toast while preserving the original draft.
         result: Result<String, String>,
     },
-    /// The async title generator produced a semantic title for the session.
-    /// The TUI updates the in-memory session and sidebar.
+    /// The first automatic title was committed under the originating edit claim.
     TitleGenerated {
         /// The session whose title was updated.
         session_id: String,
+        /// The edit claim under which the title was accepted.
+        claim: crate::session::store::SessionEditClaim,
         /// The new human-readable title.
         title: String,
     },

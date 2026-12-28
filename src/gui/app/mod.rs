@@ -16,8 +16,8 @@ use gpui::{
     Window,
 };
 use morpheus::{
-    assembly::config::AgentConfig, git::branch::BranchTracker, session::store::SessionStore,
-    setup::Setup,
+    assembly::config::AgentConfig, git::branch::BranchTracker, server::LocalClient,
+    session::store::SessionStore, setup::Setup,
 };
 
 use crate::{
@@ -40,6 +40,7 @@ pub(crate) struct Desktop {
     branch: Option<String>,
     _branch_refresh: Task<()>,
     sidebar: LeftPanel,
+    local_catalog: Result<Arc<LocalClient>, String>,
     session_store: SessionStore,
     route: Option<commands::Route>,
     issues: Option<Entity<crate::routes::issues::Issues>>,
@@ -92,6 +93,9 @@ impl Desktop {
             branch: None,
             _branch_refresh: branch_refresh,
             sidebar: LeftPanel::new(cx),
+            local_catalog: LocalClient::for_current_executable(cwd)
+                .map(Arc::new)
+                .map_err(|error| error.to_string()),
             session_store: SessionStore::new(),
             route: None,
             issues: None,

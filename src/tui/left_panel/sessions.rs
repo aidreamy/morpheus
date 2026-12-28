@@ -209,7 +209,19 @@ impl SessionsView {
         summaries: &[SessionSummary],
         theme: &Theme,
     ) {
-        self.render_history(buf, area, summaries, theme, None);
+        self.render_history(buf, area, summaries, theme, None, None);
+    }
+
+    pub(crate) fn render_catalog(
+        &mut self,
+        buf: &mut Buffer,
+        area: Rect,
+        summaries: &[SessionSummary],
+        theme: &Theme,
+        header: Option<&str>,
+        complete: bool,
+    ) {
+        self.render_history(buf, area, summaries, theme, None, Some((header, complete)));
     }
 
     pub fn render_native(
@@ -221,7 +233,7 @@ impl SessionsView {
         agent: &str,
         active: Option<&str>,
     ) {
-        self.render_history(buf, area, summaries, theme, Some((agent, active)));
+        self.render_history(buf, area, summaries, theme, Some((agent, active)), None);
     }
 
     fn render_history(
@@ -231,6 +243,7 @@ impl SessionsView {
         summaries: &[SessionSummary],
         theme: &Theme,
         native: Option<(&str, Option<&str>)>,
+        catalog: Option<(Option<&str>, bool)>,
     ) {
         if !self.open || area.is_empty() {
             return;
@@ -241,7 +254,10 @@ impl SessionsView {
         bg_box.render_self(buf, area);
 
         let agent = native.map_or(MORPHEUS_LABEL, |(agent, _)| agent);
-        super::draw_header(buf, area, "Sessions", Some(agent), theme);
+        let heading = catalog
+            .and_then(|(heading, _)| heading)
+            .unwrap_or("Sessions");
+        super::draw_header(buf, area, heading, Some(agent), theme);
 
         // ── Clamp and scroll ──
         let content_start_y = SessionListLayout::content_start_y(area);
@@ -339,6 +355,7 @@ impl SessionsView {
         // directories' sessions. The whole panel-wide row is painted red
         // with white text on the label; only the label span is clickable.
         if !self.native_history
+            && catalog.is_none_or(|(_, complete)| complete)
             && let Some(span) = SessionListLayout::footer_span(area)
         {
             let footer_y = SessionListLayout::footer_row(area);

@@ -72,8 +72,14 @@ implementation after it is accepted.
 ## Conventions
 
 - Follow [AGENTS.md](./AGENTS.md) for commit formatting.
-  Use `type(scope)` with an existing scope. For changes across scopes, use
-  only the type. Write the commit body in prose.
+  Use `type(scope)` with an existing scope. Leave the scope out only when
+  the change has two or more significant scopes, for example code from two
+  unrelated areas. Documentation is not a second scope when it describes
+  the work of the main scope: an ADR, a usage page or a changelog entry
+  written for that work keeps the scope, as in `feat(server): ...`. Leave
+  the scope out when the documentation is a separate change, for example a
+  correction of a page that belongs to another area. Write the commit body
+  in prose.
 - Follow existing patterns in the module you are changing.
 - Keep PRs focused. Explain why the change is needed and list the checks you ran.
 - Remove secrets, tokens, and API keys from commits, logs, and screenshots.

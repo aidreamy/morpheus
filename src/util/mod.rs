@@ -2,6 +2,7 @@ pub mod const_str;
 pub mod edit_history;
 pub mod image_attach;
 pub mod logger;
+pub(crate) mod rpc_error;
 pub mod word_ops;
 
 use tiktoken_rs::CoreBPE;

@@ -1,4 +1,8 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{Context, Pixels, Task, Window, prelude::*};
 use morpheus::{
@@ -10,6 +14,7 @@ use morpheus::{
     },
     usage::UsagePeriod,
 };
+use tokio_util::task::AbortOnDropHandle;
 
 use super::Desktop;
 use crate::{
@@ -18,6 +23,8 @@ use crate::{
     routes::session::Chat,
     ui::command_dialog::CommandDialog,
 };
+
+const CATALOG_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 impl Desktop {
     pub(crate) fn resize_sidebar(&mut self, width: Pixels, cx: &mut Context<Self>) {
@@ -85,6 +92,16 @@ impl Desktop {
             return;
         }
         let task = match self.sidebar.mode {
+            Mode::History
+                if !force
+                    && self
+                        .sidebar
+                        .history
+                        .catalog_retry_at
+                        .is_some_and(|retry| Instant::now() < retry) =>
+            {
+                return;
+            }
             Mode::History => self.refresh_history(force, cx),
             Mode::Explorer => self.refresh_explorer(cx),
             Mode::Dashboard => self.refresh_usage(force, cx),
@@ -160,18 +177,59 @@ impl Desktop {
         })
     }
 
-    fn refresh_history(&self, force: bool, cx: &mut Context<Self>) -> Task<()> {
-        let previous = self.sidebar.history.snapshot.clone().filter(|_| !force);
-        let store = self.session_store.clone();
-        let worker = cx.background_spawn(async move {
-            sessions::Snapshot::load(store.sessions_dir(), previous.as_deref())
-        });
+    fn refresh_history(&mut self, force: bool, cx: &mut Context<Self>) -> Task<()> {
+        let history = &mut self.sidebar.history;
+        let revision = history
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.revision)
+            .filter(|_| !force);
+        history.catalog_loading =
+            force || (history.snapshot.is_none() && history.catalog_error.is_none());
+        if history.catalog_loading {
+            cx.notify();
+        }
+        let client = self.local_catalog.clone();
+        let writes = SessionStore::writer_barrier();
+        let worker =
+            AbortOnDropHandle::new(morpheus::assembly::agent_runtime().spawn(async move {
+                let client = client?;
+                writes
+                    .await
+                    .map_err(|_| "Session writer stopped before catalog refresh".to_string())?;
+                client
+                    .poll_catalog(revision)
+                    .await
+                    .map_err(|error| error.to_string())
+            }));
         cx.spawn(async move |desktop, cx| {
-            let snapshot = worker.await;
+            let result = worker
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
             let _ = desktop.update(cx, |desktop, cx| {
                 desktop.sidebar.refresh = None;
-                if let Some(snapshot) = snapshot {
-                    desktop.sidebar.history.snapshot = Some(snapshot);
+                let history = &mut desktop.sidebar.history;
+                let was_loading = std::mem::take(&mut history.catalog_loading);
+                let changed = match result {
+                    Ok(Some(snapshot)) => {
+                        history.snapshot = Some(Arc::new(snapshot));
+                        history.catalog_error = None;
+                        history.catalog_retry_at = None;
+                        true
+                    }
+                    Ok(None) => {
+                        history.catalog_retry_at = None;
+                        history.catalog_error.take().is_some()
+                    }
+                    Err(error) => {
+                        log::warn!("could not refresh the desktop session catalog: {error}");
+                        history.catalog_error = Some(error);
+                        history.catalog_retry_at = Some(Instant::now() + CATALOG_RETRY_DELAY);
+                        true
+                    }
+                };
+                if changed || was_loading {
                     cx.notify();
                 }
             });
@@ -470,18 +528,19 @@ impl Desktop {
             return;
         }
 
+        let opening_chat = &self.chats[self.active];
+        let opening_from = opening_chat.entity_id();
+        let opening_workspace = PathBuf::from(opening_chat.read(cx).cwd());
+        let opening_source = self.sidebar.history.source;
+        let opening_route = self.route.as_ref().map(|route| route.view.entity_id());
+        let opening_dialog = self.dialog.as_ref().map(|dialog| dialog.view.entity_id());
         self.sidebar.history.pending = true;
         self.sidebar.history.notice = Some("Opening session…".into());
         cx.notify();
         let worker = cx.background_spawn(async move {
             let store = SessionStore::new();
-            if !store.try_lock_session(&id) {
-                return Err("This session is open elsewhere.");
-            }
-            let (session, context) = store
-                .load_session_with_context(&id)
-                .ok_or("This session is no longer available.")?;
-            Ok((store, session, context))
+            let (session, context) = store.load_session_for_open(&id)?;
+            Ok::<_, morpheus::session::store::SessionOpenError>((store, session, context))
         });
         cx.spawn_in(window, async move |desktop, cx| {
             let result = worker.await;
@@ -489,23 +548,143 @@ impl Desktop {
                 let _ = desktop.update(cx, |desktop, cx| {
                     desktop.sidebar.history.pending = false;
                     desktop.sidebar.history.notice = None;
-                    match result {
-                        Ok((store, session, context)) => {
-                            let config = desktop.config.clone();
-                            let chat =
-                                cx.new(|cx| Chat::resume(config, store, session, context, cx));
-                            desktop.add_chat(chat, cx);
-                            desktop.activate(desktop.chats.len() - 1, window, cx);
+                    let chat = &desktop.chats[desktop.active];
+                    if chat.entity_id() == opening_from
+                        && std::path::Path::new(chat.read(cx).cwd()) == opening_workspace
+                        && desktop.sidebar.visible
+                        && desktop.sidebar.mode == Mode::History
+                        && desktop.sidebar.history.source == opening_source
+                        && desktop.route.as_ref().map(|route| route.view.entity_id())
+                            == opening_route
+                        && desktop
+                            .dialog
+                            .as_ref()
+                            .map(|dialog| dialog.view.entity_id())
+                            == opening_dialog
+                    {
+                        match result {
+                            Ok((store, session, context)) => {
+                                let config = desktop.config.clone();
+                                let chat =
+                                    cx.new(|cx| Chat::resume(config, store, session, context, cx));
+                                desktop.add_chat(chat, cx);
+                                desktop.activate(desktop.chats.len() - 1, window, cx);
+                            }
+                            Err(error) => desktop.toast_active(
+                                Toast::new(format!("This session {error}."), ToastVariant::Warning)
+                                    .title("Switch session")
+                                    .duration(std::time::Duration::from_secs(4)),
+                                cx,
+                            ),
                         }
-                        Err(error) => desktop.toast_active(
-                            Toast::new(error, ToastVariant::Warning)
-                                .title("Switch session")
-                                .duration(std::time::Duration::from_secs(4)),
-                            cx,
-                        ),
                     }
                     cx.notify();
                 });
+            });
+        })
+        .detach();
+    }
+
+    fn closed_history_row(
+        &self,
+        id: &str,
+        cx: &gpui::App,
+    ) -> Option<&morpheus::session::store::SessionSummary> {
+        if self.sidebar.history.pending
+            || self
+                .chats
+                .iter()
+                .any(|chat| chat.read(cx).session_id() == id)
+        {
+            return None;
+        }
+        self.sidebar
+            .history
+            .snapshot
+            .as_ref()?
+            .rows
+            .iter()
+            .find(|row| row.session_id == id)
+    }
+
+    pub(crate) fn confirm_history_rename(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.closed_history_row(&id, cx) else {
+            return;
+        };
+        let title = row.title.clone();
+        self.show_dialog(window, cx, |cx| {
+            CommandDialog::rename_history(id, title, cx)
+        });
+    }
+
+    pub(super) fn rename_history_session(
+        &mut self,
+        id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closed_history_row(&id, cx).is_none() {
+            self.toast_active(
+                Toast::new(
+                    "This closed session is no longer available in history.",
+                    ToastVariant::Warning,
+                )
+                .title("Rename"),
+                cx,
+            );
+            return;
+        }
+        self.sidebar.history.pending = true;
+        self.sidebar.history.notice = Some("Renaming session…".into());
+        cx.notify();
+        let writes = SessionStore::writer_barrier();
+        let worker = morpheus::assembly::agent_runtime().spawn(async move {
+            use morpheus::server::LocalEditor;
+            writes
+                .await
+                .map_err(|_| "Session writer stopped".to_owned())?;
+            let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
+            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+            let mut command = tokio::process::Command::new(executable);
+            command.current_dir(workspace);
+            let mut editor = LocalEditor::connect(command)
+                .await
+                .map_err(|error| error.to_string())?;
+            let result = async {
+                editor.open(&id).await?;
+                editor.rename(&id, &title).await
+            }
+            .await;
+            if let Err(error) = editor.shutdown().await {
+                log::warn!("could not reap the session editor: {error}");
+            }
+            result.map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |desktop, cx| {
+            let result = worker
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = desktop.update(cx, |desktop, cx| {
+                desktop.sidebar.history.pending = false;
+                desktop.sidebar.history.notice = None;
+                if let Err(error) = result {
+                    desktop.toast_active(
+                        Toast::new(
+                            format!("Could not confirm the rename. {error}"),
+                            ToastVariant::Warning,
+                        )
+                        .title("Rename"),
+                        cx,
+                    );
+                }
+                desktop.refresh_sidebar(true, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -517,7 +696,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar.history.pending {
+        if self.sidebar.history.pending
+            || (id.is_none() && !self.sidebar.history.catalog_complete())
+        {
             return;
         }
         let Some(snapshot) = &self.sidebar.history.snapshot else {
@@ -555,23 +736,38 @@ impl Desktop {
         self.sidebar.history.pending = true;
         self.sidebar.history.notice = Some("Deleting sessions…".into());
         cx.notify();
-        let worker = cx.background_spawn(async move { delete_sessions(ids) });
+        let client = self.local_catalog.clone();
+        let writes = SessionStore::writer_barrier();
+        let worker = morpheus::assembly::agent_runtime().spawn(async move {
+            let client = client?;
+            writes
+                .await
+                .map_err(|_| "Session writer stopped".to_owned())?;
+            client
+                .delete_catalog_sessions(ids)
+                .await
+                .map_err(|error| error.to_string())
+        });
         cx.spawn(async move |desktop, cx| {
-            let skipped = worker.await;
+            let result = worker.await.map_err(|error| error.to_string()).and_then(|result| result);
             let _ = desktop.update(cx, |desktop, cx| {
                 desktop.sidebar.history.pending = false;
                 desktop.sidebar.history.notice = None;
-                if skipped > 0 {
+                let notice = match result {
+                    Ok(0) => None,
+                    Ok(skipped) => Some(format!(
+                        "Kept {skipped} sessions that are in use, linked to an agent pane, or could not be deleted."
+                    )),
+                    Err(error) => {
+                        log::warn!("could not confirm catalog deletion: {error}");
+                        Some("Could not confirm all deletions. The session list is being refreshed.".into())
+                    }
+                };
+                if let Some(notice) = notice {
                     desktop.toast_active(
-                        Toast::new(
-                            format!(
-                                "Kept {skipped} sessions that are in use, linked to an agent \
-                                 pane, or could not be deleted."
-                            ),
-                            ToastVariant::Warning,
-                        )
-                        .title("Delete")
-                        .duration(std::time::Duration::from_secs(8)),
+                        Toast::new(notice, ToastVariant::Warning)
+                            .title("Delete")
+                            .duration(std::time::Duration::from_secs(8)),
                         cx,
                     );
                 }
@@ -580,32 +776,5 @@ impl Desktop {
             });
         })
         .detach();
-    }
-}
-
-fn delete_sessions(mut ids: Vec<String>) -> usize {
-    let store = SessionStore::new();
-    let mut failed = 0;
-    loop {
-        let linked = store.linked_agents_pane_sessions();
-        let total = ids.len();
-        ids.retain(|id| {
-            if linked.contains(id) {
-                // A parent deleted during this pass may release this pane.
-                return true;
-            }
-            if !store.try_lock_session(id) {
-                failed += 1;
-            } else {
-                if !store.delete_session(id) {
-                    failed += 1;
-                }
-                store.release_session_lock(id);
-            }
-            false
-        });
-        if ids.is_empty() || ids.len() == total {
-            return failed + ids.len();
-        }
     }
 }

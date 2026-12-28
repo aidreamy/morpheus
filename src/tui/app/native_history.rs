@@ -124,6 +124,9 @@ impl App {
             .unwrap_or_default();
         let step = if forward { 1 } else { sources.len() - 1 };
         self.show_native_history(sources[(index + step) % sources.len()]);
+        if self.native_history.source.is_none() {
+            self.refresh_local_catalog();
+        }
         true
     }
 

@@ -8,6 +8,7 @@ morpheus update [version] [-y]       install the latest (or a pinned) release
 morpheus paths                       print the storage directories
 morpheus whatsapp                    answer WhatsApp messages with the agent
 morpheus workflow <action> ...       run a durable local workflow and verify Git patches
+morpheus server --stdio              serve local session history over JSON-RPC
 morpheus -h | --help [command]       show help, or one command's page
 morpheus -v | --version              print the version
 morpheus --check-keyring             report API-key storage status
@@ -91,10 +92,33 @@ in a temporary integration worktree of the current repository. On success it
 records the tested commit and pins it under `refs/morpheus/verified/` for
 review.
 
+### `morpheus server --stdio`
+
+Starts the local app server for the current working directory. It accepts
+one JSON-RPC 2.0 request per line on stdin and sends responses on stdout.
+The local protocol supports paginated history, closed-history deletion,
+and connection-owned editing of session titles. See the [app server protocol](../adr/0003-app-server-and-stations.md#implemented-baseline)
+for the initialization request and supported methods.
+
+### `morpheus server --wss <address:port> --tls-cert <file> --tls-key <file>`
+
+Serves the startup workspace's paginated history over TLS at `/rpc`.
+Use a PEM certificate chain and private key. The server prints its
+installation and workspace IDs at startup for client provisioning. Set a random bearer token
+with at least 32 non-space ASCII characters in `MORPHEUS_STATION_TOKEN`
+and send it in the HTTP `Authorization` header when upgrading. The
+certificate must be trusted by the connecting client. Use the station
+service's own data directory to scope the stored histories it can expose.
+
+Call `initialize` with protocol revision 1. Its response includes the
+persistent installation and workspace IDs and the `history.read` capability. This remote
+profile serves read-only catalog and transcript operations to a native
+client. The local editing methods run over STDIO.
+
 ### `morpheus help [command]`
 
 Prints the top-level help, or the page of the named command (`update`, `paths`,
-`whatsapp`, `workflow`, `help`).
+`whatsapp`, `workflow`, `server`, `help`).
 
 ## Other flags
 

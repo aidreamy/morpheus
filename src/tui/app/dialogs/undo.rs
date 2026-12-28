@@ -214,7 +214,7 @@ impl App {
         self.state.session_cache.pop(session_id);
         self.state
             .ensure_session_cached(session_id, &self.session_store);
-        self.state.session_summaries = self.session_store.list_sessions();
+        self.refresh_session_summaries_after_mutation();
         // An external primary chat cannot truncate its provider context: the
         // rollback restores the local transcript, so abandon the provider
         // session and prime the next fresh one with the restored prefix.

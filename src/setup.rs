@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod settings;
 pub mod speech;
+pub mod stations;
 pub mod stt;
 pub mod voice;
 
@@ -29,6 +30,7 @@ pub struct Setup {
     pub appearance: Appearance,
     pub tools: Tools,
     pub routing: Routing,
+    pub stations: stations::Stations,
     pub hooks: Hooks,
     pub providers: Providers,
     pub model: Model,
@@ -151,6 +153,7 @@ impl Default for Setup {
             appearance: Appearance::default(),
             tools: Tools::default(),
             routing: Routing::default(),
+            stations: stations::Stations::default(),
             hooks: Hooks::default(),
             providers: Providers::default(),
             model: Model::default(),
@@ -1502,6 +1505,12 @@ impl Setup {
                 self.clone()
             }
         };
+        if self.stations != baseline.stations
+            && let Err(error) = merged.stations.validate()
+        {
+            log::warn!("could not save station preferences: {error}");
+            return false;
+        }
         let Ok(json) = serde_json::to_string_pretty(&merged) else {
             log::warn!("setup.json could not be serialized; the change stays in memory");
             return false;
@@ -1521,6 +1530,7 @@ impl Setup {
                 // the NEXT save compares against it - a value reverted back
                 // to a pre-session state still registers as a change.
                 self.appearance = merged.appearance;
+                self.stations = merged.stations;
                 self.github = merged.github;
                 self.stt = merged.stt;
                 self.tts = merged.tts;
@@ -1553,6 +1563,12 @@ impl Setup {
         }
         if section_differs(&self.routing, &baseline.routing) {
             merged.routing = self.routing.clone();
+        }
+        if self.stations.default != baseline.stations.default {
+            merged.stations.default.clone_from(&self.stations.default);
+        }
+        if self.stations.remote != baseline.stations.remote {
+            merged.stations.remote.clone_from(&self.stations.remote);
         }
         if section_differs(&self.hooks, &baseline.hooks) {
             merged.hooks = self.hooks.clone();

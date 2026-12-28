@@ -312,7 +312,7 @@ impl App {
         if let Some(owner) = self.active_loop_session_id.clone()
             && self.state.current_session_id.as_deref() != Some(owner.as_str())
         {
-            self.session_store.release_session_lock(&owner);
+            self.session_store.release_session_lock_after_writes(&owner);
         }
     }
 
@@ -2005,7 +2005,10 @@ impl App {
                                     None
                                 }
                             });
-                            if let Some(user_prompt) = first_user {
+                            if let Some(user_prompt) = first_user
+                                && let Some(claim) = self.session_store.active_edit_claim(&id)
+                            {
+                                let expected = session.title.clone();
                                 let provider = self.llm_config.provider.clone();
                                 let model = self.llm_config.model.clone();
                                 let base_url = self.base_url_for(&provider);
@@ -2043,13 +2046,26 @@ impl App {
                                         morpheus::harness::generate_title(&connector, &user_prompt)
                                             .await
                                     {
-                                        // Persist the updated title to disk.
-                                        session_store.update_title(&session_id, &title);
-                                        // Update the session title in memory.
-                                        let _ = event_tx.send(HarnessEvent::TitleGenerated {
-                                            session_id,
-                                            title,
-                                        });
+                                        let edit_claim = claim.clone();
+                                        let edit_id = session_id.clone();
+                                        let edit_title = title.clone();
+                                        let saved = tokio::task::spawn_blocking(move || {
+                                            session_store.update_generated_title(
+                                                &edit_id,
+                                                &edit_claim,
+                                                expected,
+                                                edit_title,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or(false);
+                                        if saved {
+                                            let _ = event_tx.send(HarnessEvent::TitleGenerated {
+                                                session_id,
+                                                claim,
+                                                title,
+                                            });
+                                        }
                                     }
                                 });
                                 self.title_generated = true;
@@ -2325,7 +2341,7 @@ impl App {
                     if let Some(id) = manual_id
                         && self.state.current_session_id.as_deref() != Some(id.as_str())
                     {
-                        self.session_store.release_session_lock(&id);
+                        self.session_store.release_session_lock_after_writes(&id);
                     }
                     let (title, message, variant) = match outcome {
                         Outcome::Compacted => (
@@ -2739,21 +2755,26 @@ impl App {
                     self.permission_dialog.selected = 1;
                 }
 
-                HarnessEvent::TitleGenerated { session_id, title } => {
-                    // Update the session title in memory.
-                    if let Some(session) = self.state.session_cache.get_mut(&session_id) {
+                HarnessEvent::TitleGenerated {
+                    session_id,
+                    claim,
+                    title,
+                } => {
+                    if self.session_store.owns_edit_claim(&session_id, &claim)
+                        && let Some(session) = self.state.session_cache.get_mut(&session_id)
+                        && !session.title_generated
+                    {
                         session.title = title.clone();
                         session.title_generated = true;
-                    }
-                    // Update the sidebar summary.
-                    if let Some(summary) = self
-                        .state
-                        .session_summaries
-                        .iter_mut()
-                        .find(|s| s.session_id == session_id)
-                    {
-                        summary.title = title;
-                        summary.title_generated = true;
+                        if let Some(summary) = self
+                            .state
+                            .session_summaries
+                            .iter_mut()
+                            .find(|summary| summary.session_id == session_id)
+                        {
+                            summary.title = title;
+                            summary.title_generated = true;
+                        }
                     }
                 }
                 HarnessEvent::Usage {

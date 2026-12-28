@@ -23,6 +23,8 @@ use serde::de::DeserializeOwned;
 use serde::ser::Serialize;
 use serde_json::Value;
 
+pub(crate) use crate::util::rpc_error::RpcError;
+
 use super::ipc_error::Ipc;
 use super::transport::{self, Listener, Stream};
 
@@ -155,32 +157,6 @@ impl Message {
             _ => Err(Ipc::InvalidRequest),
         }
     }
-}
-
-/// The JSON-RPC error object. Application codes live in each daemon's
-/// protocol; the reserved transport codes live here.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RpcError {
-    pub code: i32,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
-}
-
-impl RpcError {
-    pub(crate) fn new(code: i32, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            data: None,
-        }
-    }
-
-    pub(crate) const PARSE: i32 = -32700;
-    pub(crate) const INVALID_REQUEST: i32 = -32600;
-    pub(crate) const METHOD_NOT_FOUND: i32 = -32601;
-    pub(crate) const INVALID_PARAMS: i32 = -32602;
-    pub(crate) const INTERNAL: i32 = -32603;
 }
 
 pub(crate) fn write_frame(stream: &mut Stream, message: &Message) -> Result<(), Ipc> {

@@ -1315,6 +1315,7 @@ impl App {
                 match key.code {
                     KeyCode::Up => {
                         match self.router_view.focus {
+                            FocusTarget::Stations => self.router_view.select_prev_station(),
                             FocusTarget::Fallbacks => self.router_view.select_prev_fallback(),
                             FocusTarget::Models => self.router_view.select_prev(&all_models),
                             FocusTarget::PromptCorrectorModels => {
@@ -1338,6 +1339,7 @@ impl App {
                     }
                     KeyCode::Down => {
                         match self.router_view.focus {
+                            FocusTarget::Stations => self.router_view.select_next_station(),
                             FocusTarget::Fallbacks => self.router_view.select_next_fallback(),
                             FocusTarget::Models => self.router_view.select_next(&all_models),
                             FocusTarget::PromptCorrectorModels => {
@@ -1395,7 +1397,7 @@ impl App {
                                     );
                                 }
                             }
-                            FocusTarget::Fallbacks => {}
+                            FocusTarget::Stations | FocusTarget::Fallbacks => {}
                             FocusTarget::PromptCorrectorFallbacks => {}
                             FocusTarget::IssueFallbacks => {}
                         }
@@ -1692,6 +1694,12 @@ impl App {
                 Some(crate::keymap::Action::ToggleSidebar) => {
                     // Ctrl+B: toggle the left panel open/closed.
                     self.sidebar.open = !self.sidebar.open;
+                    if self.sidebar.open
+                        && self.left_panel == Mode::History
+                        && self.native_history.source.is_none()
+                    {
+                        self.refresh_local_catalog();
+                    }
                 }
                 Some(crate::keymap::Action::ToggleRightPanel) => {
                     // Ctrl+P: toggle the right panel open/closed.
@@ -1764,8 +1772,8 @@ impl App {
                                     self.delete_session(&session_id);
                                     self.dialog.pop();
                                 }
-                                Some(PendingSessionDelete::AllOfCwd) => {
-                                    self.delete_all_sessions();
+                                Some(PendingSessionDelete::AllOfCwd(ids)) => {
+                                    self.delete_catalog_sessions(ids);
                                     self.dialog.pop();
                                 }
                                 Some(PendingSessionDelete::File(path)) => {

@@ -1030,14 +1030,8 @@ impl App {
         }
     }
 
-    /// Persist the current session (when it holds real dialog) and RELEASE
-    /// its per-session open-lock - without touching `current_session_id`.
-    ///
-    /// The hand-off half of the open-lock lifecycle: a process must keep a
-    /// claim ONLY while the session is its selected one. Every path that
-    /// moves the app away from a session (switch, /new) goes through
-    /// this so the lock is handed to the next process the moment the
-    /// session stops being ours - not when this process dies.
+    /// Queue the current transcript and hand off its claim after the writes.
+    /// A running turn retains its pinned claim until its terminal save.
     pub(super) fn persist_and_release_current_session(&mut self) {
         if let Some(id) = self.state.current_session_id.clone() {
             // Single lookup: persist only when the cached session holds
@@ -1047,7 +1041,9 @@ impl App {
             {
                 self.session_store.save_session_async(session);
             }
-            self.session_store.release_session_lock(&id);
+            if self.state.pinned_session_id() != Some(id.as_str()) {
+                self.session_store.release_session_lock_after_writes(&id);
+            }
         }
     }
 
@@ -1058,44 +1054,61 @@ impl App {
     ///
     /// Returns `false` (with the toast shown) when the target session is
     /// locked by another process; `true` on a completed switch.
-    /// Open a session before the first frame - the `morpheus -c` / `morpheus -s`
-    /// startup path.
-    ///
-    /// Runs the sidebar switch (lock, persist the outgoing session, restore
-    /// the incoming one) plus the two steps a startup has and an interactive
-    /// switch does not: the session's own model becomes the live selection,
-    /// and the prompt takes focus so the user can type immediately.
-    ///
-    /// Returns `false` when another morpheus process holds the session open; the
-    /// caller reports that and leaves the user at home.
-    pub fn open_session_at_startup(&mut self, session_id: &str) -> bool {
-        if !self.switch_session_locked(session_id) {
-            return false;
-        }
+    /// Restore the session already claimed before terminal startup.
+    pub(super) fn restore_session_at_startup(&mut self, session: crate::types::Session) {
+        let id = session.id.clone();
+        self.state
+            .session_summaries
+            .retain(|row| row.session_id != id);
+        self.state.add_session(session);
+        self.state.current_session_id = Some(id.clone());
+        self.title_generated = self
+            .state
+            .current_session()
+            .is_some_and(|s| s.title_generated);
+        self.restore_switched_session(&id);
         self.restore_current_session_model();
         self.prompt_view.focus();
-        true
     }
 
     pub(super) fn switch_session_locked(&mut self, session_id: &str) -> bool {
-        // Finalize stale compaction lines on the OLD session BEFORE the
-        // switch: `switch_to_session` persists it, and a persisted session
-        // must not carry a still-running compaction stopwatch (it would
-        // inflate the elapsed time shown on a later return).
-        self.finalize_stale_compaction_lines();
-        if !self
-            .state
-            .switch_to_session(session_id.to_string(), &self.session_store)
-        {
+        if !self.catalog_session_verified(session_id) {
+            self.warn_unverified_history();
+            return false;
+        }
+        if let Err(error) = self.try_switch_session_locked(session_id) {
             use crate::ui::toast::{ToastOptions, ToastVariant};
             self.toast_state.show(ToastOptions {
                 title: Some("Switch session".into()),
-                message: "This session is already open in another morpheus process.".into(),
+                message: format!("This session {error}."),
                 variant: ToastVariant::Warning,
                 duration_ms: 4000,
             });
             return false;
         }
+        true
+    }
+
+    fn try_switch_session_locked(
+        &mut self,
+        session_id: &str,
+    ) -> Result<(), morpheus::session::store::SessionOpenError> {
+        // Seal the old session's compaction display before its state is saved.
+        self.finalize_stale_compaction_lines();
+        let changed = self.state.current_session_id.as_deref() != Some(session_id);
+        self.state
+            .switch_to_session(session_id.to_owned(), &self.session_store)?;
+        if changed {
+            self.title_generated = self
+                .state
+                .current_session()
+                .is_some_and(|s| s.title_generated);
+        }
+        self.restore_switched_session(session_id);
+        Ok(())
+    }
+
+    fn restore_switched_session(&mut self, session_id: &str) {
         self.show_native_history(morpheus::session::native_history::Source::for_session_id(
             session_id,
         ));
@@ -1112,7 +1125,6 @@ impl App {
         }
         self.rehydrate_right_panel();
         self.session_view.hovered_msg_idx = None;
-        self.title_generated = true;
         // The voice controls follow the visible session: its last answer and
         // the audio link persisted with its closure.
         self.refresh_speech_targets();
@@ -1227,7 +1239,6 @@ impl App {
             super::agents_dispatch::ensure_pane_snapshot(self, 0);
         }
         super::agents_dispatch::sync_slash_source(self);
-        true
     }
 
     /// Open the rename dialog for the current session, prefilled with its
@@ -1275,12 +1286,7 @@ impl App {
             return;
         };
         let title = format_session_timestamp(now_ms);
-        // Hand off the PREVIOUS session's open-lock before the new one
-        // becomes current: a process keeps a claim only while the session
-        // is its selected one. Without this, a process that opened session
-        // X and then ran /new kept holding X's lock until it died - every
-        // other morpheus process trying to open X was refused with "already
-        // open in another process" while nothing here was using it.
+        // Queue the previous session's save and claim handoff.
         self.persist_and_release_current_session();
         self.fail_whole_outgoing_pane_set();
         self.state.add_empty_session(id.clone(), title, now_ms);
@@ -1910,6 +1916,11 @@ impl App {
                 self.pre_mark_agents_picker();
             }
             self.prompt_view.clear_all();
+        } else if cmd.name == "stations" {
+            self.router_view.set_stations(morpheus::setup::Setup::load().stations);
+            self.router_view
+                .set_active_tab(crate::routes::router::RouterTab::Stations);
+            self.show_router = true;
         } else if cmd.name == "router" {
             // Same refresh the router needs before opening:
             // fallbacks from the prefs cache; models come from the model
@@ -1920,6 +1931,7 @@ impl App {
             self.router_view.set_prompt_corrector_fallbacks(saved);
             let saved = crate::fallback::load_issue_fallbacks(&self.setup);
             self.router_view.set_issue_fallbacks(saved);
+            self.router_view.set_stations(morpheus::setup::Setup::load().stations);
             self.show_router = true;
         } else if cmd.name == "providers" {
             self.show_add_provider = true;

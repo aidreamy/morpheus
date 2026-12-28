@@ -946,8 +946,9 @@ impl ExternalPane {
         display: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        if self.turn.is_some()
-            || self.restoring
+        // A running turn must fall through to the queue below: `can_queue`
+        // is only true while a turn runs. `queue_busy` rejects the rest.
+        if self.restoring
             || self.changing_worktree
             || (text.trim().is_empty() && images.is_empty())
         {

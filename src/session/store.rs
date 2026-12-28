@@ -118,7 +118,7 @@ enum StoreJob {
         session_id: String,
         revision: u64,
         title: String,
-        result: std::sync::mpsc::Sender<Option<u64>>,
+        result: std::sync::mpsc::Sender<EditorRenameOutcome>,
     },
     GeneratedTitle {
         session_id: String,
@@ -154,6 +154,13 @@ pub(crate) struct CatalogDeletion {
     pub(crate) deleted: usize,
     pub(crate) kept: usize,
     pub(crate) linked: Vec<String>,
+}
+
+pub(crate) enum EditorRenameOutcome {
+    Renamed(u64),
+    Changed,
+    Unreadable,
+    Failed,
 }
 
 struct QueuedStoreJob {
@@ -488,7 +495,7 @@ impl SessionStore {
         id: &str,
         revision: u64,
         title: String,
-    ) -> Option<u64> {
+    ) -> EditorRenameOutcome {
         let (send, receive) = std::sync::mpsc::channel();
         self.enqueue_job(
             StoreJob::RenameEditor {
@@ -499,7 +506,7 @@ impl SessionStore {
             },
             false,
         );
-        receive.recv().ok().flatten()
+        receive.recv().unwrap_or(EditorRenameOutcome::Failed)
     }
 
     /// Mark a position in the process's writer queue for an external reader.
@@ -575,9 +582,10 @@ impl SessionStore {
                 title,
                 result,
             } => {
-                let changed = self.rename_editor_history(&session_id, revision, &title);
-                let _ = result.send(changed);
-                changed.is_some()
+                let outcome = self.rename_editor_history(&session_id, revision, &title);
+                let renamed = matches!(outcome, EditorRenameOutcome::Renamed(_));
+                let _ = result.send(outcome);
+                renamed
             }
             StoreJob::GeneratedTitle {
                 session_id,
@@ -951,22 +959,43 @@ impl SessionStore {
             .ok()
     }
 
-    fn rename_editor_history(&self, id: &str, revision: u64, title: &str) -> Option<u64> {
+    fn rename_editor_history(
+        &self,
+        id: &str,
+        revision: u64,
+        title: &str,
+    ) -> EditorRenameOutcome {
         let (_, conflicts, _) = self.pane_links_and_conflicts(&HashSet::from([id]));
         if conflicts.contains(id) {
-            return None;
+            return EditorRenameOutcome::Changed;
         }
-        let history = self.find_history_for_branch(id).ok().flatten()?;
-        let branch = history.projection.branches.get(id)?;
+        let history = match self.find_history_for_branch(id) {
+            Ok(Some(history)) => history,
+            Ok(None) => return EditorRenameOutcome::Changed,
+            Err(error) => {
+                log::warn!("could not resolve session {id}: {error}");
+                return EditorRenameOutcome::Unreadable;
+            }
+        };
+        let Some(branch) = history.projection.branches.get(id) else {
+            return EditorRenameOutcome::Changed;
+        };
         if history.revision != revision
             || branch.deleted
             || super::native_history::is_native_session(&branch.session)
         {
-            return None;
+            return EditorRenameOutcome::Changed;
         }
-        Self::append_title_at(&history, id, title, None)
-            .then(|| crate::session::snapshots::file_revision(&history.path).ok())
-            .flatten()
+        if !Self::append_title_at(&history, id, title, None) {
+            return EditorRenameOutcome::Failed;
+        }
+        match crate::session::snapshots::file_revision(&history.path) {
+            Ok(revision) => EditorRenameOutcome::Renamed(revision),
+            Err(error) => {
+                log::warn!("failed to read revision for session {id}: {error}");
+                EditorRenameOutcome::Failed
+            }
+        }
     }
 
     fn append_title(&self, session_id: &str, title: &str, expected: Option<&str>) -> bool {

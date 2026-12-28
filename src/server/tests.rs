@@ -55,6 +55,172 @@ fn stdio_lists_and_recovers_a_persisted_session() {
 }
 
 #[test]
+fn legacy_safe_session_ids_share_one_validator() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let session: crate::types::Session = serde_json::from_value(json!({
+        "id": "legacy.é",
+        "title": "Legacy identifier",
+        "created_at": 1,
+        "title_generated": true,
+        "execution": { "issue_origin": true },
+        "messages": [
+            {"id": "u", "role": "User", "parts": [], "created_at": 1},
+            {"id": "a", "role": "Assistant", "parts": [], "created_at": 2}
+        ]
+    }))
+    .unwrap();
+    store.save_session(&session);
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request("initialize", json!({"protocol_version": 1}));
+    let id = json!({"session_id": "legacy.é"});
+    assert_eq!(
+        request("session/get", id.clone())["result"]["title"],
+        "Legacy identifier"
+    );
+    assert!(request("session/read_page", id.clone())["result"]["messages"].is_array());
+    assert_eq!(request("session/edit_open", id.clone())["result"], Value::Null);
+    assert_eq!(request("session/edit_close", id)["result"], Value::Null);
+
+    let over_limit = "a".repeat(super::edit::MAX_SESSION_ID_BYTES + 1);
+    assert_eq!(
+        request("session/get", json!({"session_id": over_limit}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        request("session/read_page", json!({"session_id": over_limit}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        request("session/edit_open", json!({"session_id": over_limit}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        request(
+            "session/delete_catalog",
+            json!({"session_ids": [over_limit]})
+        )["error"]["code"],
+        -32602
+    );
+
+    let at_limit = "a".repeat(super::edit::MAX_SESSION_ID_BYTES);
+    assert_eq!(
+        request("session/get", json!({"session_id": at_limit}))["error"]["code"],
+        -32004
+    );
+    assert_eq!(
+        request("session/edit_open", json!({"session_id": at_limit}))["error"]["code"],
+        -32004
+    );
+}
+
+#[test]
+fn transcript_reads_verify_the_catalog_before_resolving() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let session: crate::types::Session = serde_json::from_value(json!({
+        "id": "one",
+        "title": "Readable",
+        "created_at": 1,
+        "title_generated": true,
+        "execution": { "issue_origin": true },
+        "messages": [
+            {"id": "u", "role": "User", "parts": [], "created_at": 1},
+            {"id": "a", "role": "Assistant", "parts": [], "created_at": 2}
+        ]
+    }))
+    .unwrap();
+    store.save_session(&session);
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request("initialize", json!({"protocol_version": 1}));
+    assert_eq!(
+        request("session/read_page", json!({"session_id": "one"}))["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        request("session/read_page", json!({"session_id": "missing"}))["error"]["code"],
+        -32004
+    );
+    let damaged = dir.path().join("session-damaged.jsonl");
+    std::fs::write(&damaged, "{broken json}\n").unwrap();
+    assert_eq!(
+        request("session/read_page", json!({"session_id": "one"}))["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        request("session/read_page", json!({"session_id": "missing"}))["error"]["code"],
+        -32005
+    );
+    assert_eq!(
+        request("session/read_page", json!({"session_id": "damaged"}))["error"]["code"],
+        -32005
+    );
+    std::fs::remove_file(damaged).unwrap();
+    assert_eq!(
+        request("session/read_page", json!({"session_id": "missing"}))["error"]["code"],
+        -32004
+    );
+}
+
+#[test]
+fn latest_summary_is_bounded_by_the_page_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let session: crate::types::Session = serde_json::from_value(json!({
+        "id": "oversized",
+        "title": "Large metadata",
+        "provider": "test-provider",
+        "model": "x".repeat(history::PAGE_BYTES),
+        "created_at": 1,
+        "title_generated": true,
+        "execution": { "issue_origin": true },
+        "messages": [
+            {"id": "u", "role": "User", "parts": [], "created_at": 1},
+            {"id": "a", "role": "Assistant", "parts": [], "created_at": 2}
+        ]
+    }))
+    .unwrap();
+    store.save_session(&session);
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request("initialize", json!({"protocol_version": 1}));
+    assert_eq!(
+        request("session/latest", json!({}))["error"]["code"],
+        -32008
+    );
+    assert_eq!(
+        request("session/latest_id", json!({}))["result"],
+        "oversized"
+    );
+}
+
+#[test]
 fn stdio_rejects_an_oversized_request() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
@@ -201,6 +367,60 @@ fn editor_reads_and_writes_do_not_follow_replaced_files() {
 }
 
 #[test]
+fn editor_errors_distinguish_unreadable_history_from_missing_and_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let history = dir.path().join("session-one.jsonl");
+    std::fs::write(
+        &history,
+        r#"{"title":"Before","title_generated":false,"created_at":0,"cwd":"."}"#,
+    )
+    .unwrap();
+    let mut connection = protocol::Connection::new(&store);
+    let mut request = |method: &str, params: Value| {
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap();
+        connection.receive(&frame).unwrap()
+    };
+    request("initialize", json!({"protocol_version": 1}));
+    assert_eq!(
+        request("session/edit_open", json!({"session_id": "missing"}))["error"]["code"],
+        -32004
+    );
+    assert_eq!(
+        request("session/edit_open", json!({"session_id": "one"}))["result"],
+        Value::Null
+    );
+    std::fs::write(&history, "{broken json}\n").unwrap();
+    assert_eq!(
+        request(
+            "session/edit_rename",
+            json!({"session_id": "one", "title": "After"})
+        )["error"]["code"],
+        -32005
+    );
+    assert_eq!(
+        request("session/edit_close", json!({"session_id": "one"}))["result"],
+        Value::Null
+    );
+    assert_eq!(
+        request("session/edit_open", json!({"session_id": "missing"}))["error"]["code"],
+        -32005
+    );
+    assert_eq!(
+        request("session/edit_open", json!({"session_id": "one"}))["error"]["code"],
+        -32005
+    );
+    std::fs::remove_file(&history).unwrap();
+    assert_eq!(
+        request("session/edit_open", json!({"session_id": "missing"}))["error"]["code"],
+        -32004
+    );
+}
+
+#[test]
 fn catalog_deletion_validates_the_entire_batch_before_mutating() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
@@ -337,6 +557,13 @@ fn a_superseded_catalog_revision_cannot_continue_at_the_same_boundary() {
 fn a_repeated_operation_id_returns_the_first_result_without_a_second_effect() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    for id in ["one", "two"] {
+        std::fs::write(
+            dir.path().join(format!("session-{id}.jsonl")),
+            r#"{"title":"Session","title_generated":false,"created_at":0,"cwd":"."}"#,
+        )
+        .unwrap();
+    }
     let mut connection = protocol::Connection::new(&store);
     let request = |connection: &mut protocol::Connection, method: &str, params: Value| {
         let frame = serde_json::to_vec(&json!({
@@ -345,26 +572,83 @@ fn a_repeated_operation_id_returns_the_first_result_without_a_second_effect() {
         .unwrap();
         connection.receive(&frame).unwrap()
     };
-    request(&mut connection, "initialize", json!({"protocol_version":1}));
-    let create = json!({"operation_id": "draft-1"});
-    let first = request(&mut connection, "session/edit_create", create.clone());
-    let retry = request(&mut connection, "session/edit_create", create);
+    request(&mut connection, "initialize", json!({"protocol_version": 1}));
+
+    let delete = json!({"session_ids": ["one"], "operation_id": "delete-1"});
+    let first = request(&mut connection, "session/delete_catalog", delete.clone());
+    assert_eq!(first["result"]["deleted"], 1);
+    assert_eq!(first["result"]["kept"], 0);
+    let retry = request(&mut connection, "session/delete_catalog", delete);
     assert_eq!(first["result"], retry["result"]);
-    let session_id = first["result"]["session_id"].as_str().unwrap().to_owned();
+    assert!(store.has_session("two"));
 
     let other = request(
         &mut connection,
-        "session/edit_open",
-        json!({"session_id": session_id.clone(), "operation_id": "draft-1"}),
+        "session/delete_catalog",
+        json!({"session_ids": ["two"], "operation_id": "delete-1"}),
     );
     assert_eq!(other["error"]["code"], -32602);
+    assert!(store.has_session("two"));
 
-    let read = request(&mut connection, "session/list", json!({"operation_id": "read"}));
-    assert_eq!(read["error"]["code"], -32602);
-    let invalid = request(
+    let open = request(
+        &mut connection,
+        "session/edit_open",
+        json!({"session_id": "two"}),
+    );
+    assert_eq!(open["result"], Value::Null);
+    let cross_method = request(
+        &mut connection,
+        "session/edit_rename",
+        json!({"session_id": "two", "title": "Other", "operation_id": "delete-1"}),
+    );
+    assert_eq!(cross_method["error"]["code"], -32602);
+    let rename = json!({"session_id": "two", "title": "After", "operation_id": "rename-1"});
+    assert_eq!(
+        request(&mut connection, "session/edit_rename", rename.clone())["result"],
+        Value::Null
+    );
+    assert_eq!(
+        request(&mut connection, "session/edit_rename", rename)["result"],
+        Value::Null
+    );
+    assert_eq!(store.load_session("two").unwrap().title, "After");
+
+    let stateful = request(
         &mut connection,
         "session/edit_create",
-        json!({"operation_id": "two words"}),
+        json!({"operation_id": "draft-1"}),
+    );
+    assert_eq!(stateful["error"]["code"], -32602);
+    assert!(
+        request(
+            &mut connection,
+            "session/edit_create",
+            json!({"operation_id": null})
+        )["result"]["session_id"]
+            .is_string()
+    );
+    assert!(
+        request(
+            &mut connection,
+            "session/list",
+            json!({"operation_id": null})
+        )["result"]
+            .is_array()
+    );
+    for (method, params) in [
+        ("session/edit_open", json!({"session_id": "two", "operation_id": "open-1"})),
+        ("session/edit_close", json!({"session_id": "two", "operation_id": "close-1"})),
+        ("session/list", json!({"operation_id": "read"})),
+    ] {
+        assert_eq!(
+            request(&mut connection, method, params)["error"]["code"],
+            -32602
+        );
+    }
+    let invalid = request(
+        &mut connection,
+        "session/delete_catalog",
+        json!({"session_ids": ["two"], "operation_id": "two words"}),
     );
     assert_eq!(invalid["error"]["code"], -32602);
 }

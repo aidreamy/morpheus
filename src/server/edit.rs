@@ -4,14 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::{
     native_history::is_native_session,
-    store::{SessionOpenError, SessionStore, safe_history_id},
+    store::{EditorRenameOutcome, SessionOpenError, SessionStore, safe_history_id},
 };
 use crate::util::rpc_error::RpcError;
 
-use super::history::{Catalog, SESSION_NOT_FOUND};
+use super::history::{Catalog, SESSION_NOT_FOUND, SESSION_UNREADABLE};
 
 pub(super) const DELETE_BATCH_SIZE: usize = 64;
-pub(super) const MAX_DELETE_ID_BYTES: usize = 255;
+pub(super) const MAX_SESSION_ID_BYTES: usize = 241;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct DeleteBatch {
@@ -98,7 +98,14 @@ impl Editor {
         }
         self.check_capacity()?;
         if !catalog.contains(&id) {
-            return Err(unavailable());
+            return Err(if catalog.incomplete() {
+                RpcError::new(
+                    SESSION_UNREADABLE,
+                    "Could not verify session in an incomplete catalog",
+                )
+            } else {
+                unavailable()
+            });
         }
         self.store.claim_session(&id).map_err(|error| match error {
             SessionOpenError::InUse => RpcError::new(SESSION_BUSY, "Session is in use"),
@@ -107,16 +114,20 @@ impl Editor {
                 RpcError::new(EDIT_NOT_COMMITTED, "Could not claim session")
             }
         })?;
-        let revision = self
-            .store
-            .read_branch(&id)
-            .ok()
-            .flatten()
-            .filter(|(branch, _)| !is_native_session(&branch.session))
-            .map(|(_, revision)| revision);
-        let Some(revision) = revision else {
-            self.store.release_session_lock(&id);
-            return Err(unavailable());
+        let revision = match self.store.read_branch(&id) {
+            Ok(Some((branch, revision))) if !is_native_session(&branch.session) => revision,
+            Ok(_) => {
+                self.store.release_session_lock(&id);
+                return Err(unavailable());
+            }
+            Err(error) => {
+                log::warn!("app server could not resolve session history: {error}");
+                self.store.release_session_lock(&id);
+                return Err(RpcError::new(
+                    SESSION_UNREADABLE,
+                    "Could not read session history",
+                ));
+            }
         };
         self.open.insert(id, Some(revision));
         Ok(())
@@ -143,17 +154,24 @@ impl Editor {
                 "Invalid session title",
             ));
         }
-        let new_revision = self
-            .store
-            .rename_editable_session(id, revision, title)
-            .ok_or_else(|| {
-                RpcError::new(
-                    EDIT_NOT_COMMITTED,
-                    "Could not commit session title; reopen the session if its history changed",
-                )
-            })?;
-        self.open.insert(id.to_owned(), Some(new_revision));
-        Ok(())
+        match self.store.rename_editable_session(id, revision, title) {
+            EditorRenameOutcome::Renamed(new_revision) => {
+                self.open.insert(id.to_owned(), Some(new_revision));
+                Ok(())
+            }
+            EditorRenameOutcome::Unreadable => Err(RpcError::new(
+                SESSION_UNREADABLE,
+                "Could not read session history",
+            )),
+            EditorRenameOutcome::Changed => Err(RpcError::new(
+                EDIT_NOT_COMMITTED,
+                "Could not commit session title; reopen the session if its history changed",
+            )),
+            EditorRenameOutcome::Failed => Err(RpcError::new(
+                EDIT_NOT_COMMITTED,
+                "Could not commit session title",
+            )),
+        }
     }
 
     pub(super) fn close(&mut self, id: &str) -> Result<(), RpcError> {
@@ -166,7 +184,7 @@ impl Editor {
 }
 
 pub(super) fn validate_id(id: &str) -> Result<(), RpcError> {
-    if safe_history_id(id) && id.len() <= MAX_DELETE_ID_BYTES {
+    if safe_history_id(id) && id.len() <= MAX_SESSION_ID_BYTES {
         Ok(())
     } else {
         Err(RpcError::new(

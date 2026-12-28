@@ -136,12 +136,22 @@ branch in the same physical file. Closing or losing the process releases
 the claims. A lost rename reply leaves the outcome unknown until the
 client refreshes the history.
 
-A mutation may carry an optional `operation_id` of 1 to 128 non-space
-printable ASCII bytes. The server stores the result of the last 64 accepted
-mutations of a connection and returns that result when the same method
-repeats the ID, so a resent request does not create a second draft or
-delete twice. An ID reused for a different method is invalid params. Read
-methods reject the field. Without an ID, each call runs again.
+A durable mutation (`session/delete_catalog` or `session/edit_rename`) may
+carry an optional `operation_id` of 1 to 128 non-space printable ASCII
+bytes; a null value is treated as absent. The server stores the method,
+parameters without the operation ID, and result of the last 64 accepted
+durable mutations of a connection and returns the first result when the
+same ID, method, and parameters repeat. An ID reused for a different
+method or different parameters is invalid params. Reads and
+connection-scoped edit methods (`session/edit_create`, `session/edit_open`,
+and `session/edit_close`) reject the field because their effects belong
+to the connection state and cannot be replayed safely from a stale cache.
+Without an ID, each call runs again.
+
+Session identifiers are non-empty, contain no `/`, `\`, or control
+characters, and are at most 241 UTF-8 bytes. Whole-object, paged, edit,
+and deletion methods share this rule; native projections remain excluded
+from Morpheus history methods.
 
 The WSS listener is a single-workspace, read-only transport. It requires
 TLS and a bearer token during upgrade. It rejects browser-origin upgrades
@@ -158,7 +168,10 @@ the current optional store lookup, including missing, removed, or
 unreadable sessions in the original whole-object profile. The paged
 profile reports unreadable history as `-32005`, an unavailable catalog
 as `-32006`, a changed transcript as `-32007`, and an individually
-oversized item as `-32008`. Each page contains at most 64 items, with a
+oversized item as `-32008`. Editable profiles add `-32010` for a session
+in use, `-32011` for an edit that was not opened, `-32012` for an edit
+that could not be committed, and `-32013` for the per-connection open
+session limit. Each page contains at most 64 items, with a
 4 MiB serialized item budget. Paged catalog titles have a 4 KiB UTF-8
 display limit. Transcript cursors identify the session and observed history
 file revision. The server retains one catalog scan per connection until its
@@ -170,6 +183,14 @@ with `-32009`. The server uses file revisions to reuse unchanged summaries
 and only transmits changed catalogs during conditional polling. A file with
 an oversized catalog row contributes to the incomplete-file count while
 rows that fit remain available.
+
+`session/read_page` verifies the logical ID against the current catalog on
+both STDIO and WSS before resolving the transcript, so an absent ID in an
+incomplete catalog returns `-32005` instead of guessing from another
+readable file. Healthy catalog rows remain readable while unrelated files
+are incomplete. `session/latest` applies the display title cap and the
+4 MiB item budget to its summary and returns `-32008` when another field
+exceeds the budget; `session/latest_id` continues to return the ID alone.
 
 The shared local client holds the connection for the complete conditional
 catalog traversal. The TUI
@@ -200,7 +221,7 @@ JSONL
 - The initial WSS deployment supports one operator. Authenticate the
   upgrade, authorize access to configured workspaces, and use an
   installation identity. Use session snapshots and event sequences for
-  recovery, with operation IDs for safe mutation retries.
+  recovery, with operation IDs for safe durable mutation retries.
 - Keep station configuration in a top-level `stations` section, with a
   dedicated Router Settings area in both clients. `/stations` chooses
   the destination of a draft. A persisted session keeps its original

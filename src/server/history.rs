@@ -70,6 +70,12 @@ pub(super) fn bound_display_title(title: &mut String) {
     title.push(suffix);
 }
 
+pub(super) fn bound_summary(summary: &mut SessionSummary) -> Result<(), RpcError> {
+    bound_display_title(&mut summary.title);
+    bounded_prefix(std::slice::from_ref(summary))?;
+    Ok(())
+}
+
 struct IndexedFile {
     revision: u64,
     rows: Vec<SessionSummary>,

@@ -68,32 +68,34 @@ struct RenameParams {
 
 /// Methods that change durable state. A caller can repeat one with the same
 /// operation ID and receive the first result instead of a second effect.
-const MUTATING_METHODS: [&str; 5] = [
-    "session/delete_catalog",
-    "session/edit_create",
-    "session/edit_open",
-    "session/edit_rename",
-    "session/edit_close",
-];
+const REPLAYABLE_MUTATIONS: [&str; 2] = ["session/delete_catalog", "session/edit_rename"];
 const MAX_OPERATION_ID_BYTES: usize = 128;
 const MAX_REMEMBERED_OPERATIONS: usize = 64;
 
-/// Results of recent mutations, keyed by the caller's operation ID.
+struct AcceptedOperation {
+    method: String,
+    params: Value,
+    result: Value,
+}
+
+/// Results of recent durable mutations, keyed by the caller's operation ID.
 ///
 /// A client that loses a reply can resend the same request on the same
 /// connection and receive the stored result instead of repeating the effect.
 /// The cache is bounded and belongs to one connection.
 #[derive(Default)]
 struct Operations {
-    accepted: HashMap<String, (String, Value)>,
+    accepted: HashMap<String, AcceptedOperation>,
     order: VecDeque<String>,
 }
 
 impl Operations {
-    fn replay(&self, id: &str, method: &str) -> Result<Option<Value>, RpcError> {
+    fn replay(&self, id: &str, method: &str, params: &Value) -> Result<Option<Value>, RpcError> {
         match self.accepted.get(id) {
             None => Ok(None),
-            Some((first, result)) if first == method => Ok(Some(result.clone())),
+            Some(operation) if operation.method == method && operation.params == *params => {
+                Ok(Some(operation.result.clone()))
+            }
             Some(_) => Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "Operation ID was already used for another request",
@@ -101,7 +103,7 @@ impl Operations {
         }
     }
 
-    fn remember(&mut self, id: String, method: &str, result: &Value) {
+    fn remember(&mut self, id: String, method: &str, params: &Value, result: &Value) {
         if self.accepted.contains_key(&id) {
             return;
         }
@@ -111,7 +113,14 @@ impl Operations {
             self.accepted.remove(&oldest);
         }
         self.order.push_back(id.clone());
-        self.accepted.insert(id, (method.to_owned(), result.clone()));
+        self.accepted.insert(
+            id,
+            AcceptedOperation {
+                method: method.to_owned(),
+                params: params.clone(),
+                result: result.clone(),
+            },
+        );
     }
 }
 
@@ -204,21 +213,21 @@ impl Connection {
         }
         let mut params = params;
         let operation = operation_id(method, &params)?;
-        if operation.is_some()
-            && let Some(object) = params.as_object_mut()
-        {
+        if let Some(object) = params.as_object_mut() {
             object.remove("operation_id");
         }
         if let Some(id) = operation.as_deref()
-            && let Some(result) = self.operations.replay(id, method)?
+            && let Some(result) = self.operations.replay(id, method, &params)?
         {
             return Ok(result);
         }
-        let result = self.execute(method, params)?;
         if let Some(id) = operation {
-            self.operations.remember(id, method, &result);
+            let result = self.execute(method, params.clone())?;
+            self.operations.remember(id, method, &params, &result);
+            Ok(result)
+        } else {
+            self.execute(method, params)
         }
-        Ok(result)
     }
 
     fn execute(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -229,10 +238,13 @@ impl Connection {
             }
             "session/latest" => {
                 let _: ListParams = decode(params)?;
-                let latest = self.store.last_active_session().map(|mut row| {
-                    history::bound_display_title(&mut row.title);
-                    row
-                });
+                let latest = match self.store.last_active_session() {
+                    Some(mut row) => {
+                        history::bound_summary(&mut row)?;
+                        Some(row)
+                    }
+                    None => None,
+                };
                 encode(latest)
             }
             "session/latest_id" => {
@@ -245,7 +257,7 @@ impl Connection {
             }
             "session/get" => {
                 let GetParams { session_id } = decode(params)?;
-                validate_session_id(&session_id)?;
+                edit::validate_id(&session_id)?;
                 let session = self
                     .store
                     .load_session(&session_id)
@@ -356,22 +368,7 @@ impl Connection {
             "session/read_page" => {
                 let TranscriptParams { session_id, cursor } = decode(params)?;
                 edit::validate_id(&session_id)?;
-                if self.remote_identity.is_some() {
-                    let catalog = self.catalog_index.refresh(&self.store)?;
-                    if !catalog.contains(&session_id) {
-                        return Err(if catalog.incomplete() {
-                            RpcError::new(
-                                SESSION_UNREADABLE,
-                                "Could not verify session in an incomplete catalog",
-                            )
-                        } else {
-                            RpcError::new(
-                                SESSION_NOT_FOUND,
-                                "Session is unavailable in this workspace",
-                            )
-                        });
-                    }
-                }
+                self.require_catalog_session(&session_id)?;
                 encode(history::transcript(&self.store, &session_id, cursor, None)?)
             }
             _ => Err(RpcError::new(
@@ -379,6 +376,24 @@ impl Connection {
                 "Method not found",
             )),
         }
+    }
+
+    fn require_catalog_session(&mut self, session_id: &str) -> Result<(), RpcError> {
+        let catalog = self.catalog_index.refresh(&self.store)?;
+        if catalog.contains(session_id) {
+            return Ok(());
+        }
+        Err(if catalog.incomplete() {
+            RpcError::new(
+                SESSION_UNREADABLE,
+                "Could not verify session in an incomplete catalog",
+            )
+        } else {
+            RpcError::new(
+                SESSION_NOT_FOUND,
+                "Session is unavailable in this workspace",
+            )
+        })
     }
 
     fn catalog_page(
@@ -425,10 +440,10 @@ fn operation_id(method: &str, params: &Value) -> Result<Option<String>, RpcError
     if id.is_null() {
         return Ok(None);
     }
-    if !MUTATING_METHODS.contains(&method) {
+    if !REPLAYABLE_MUTATIONS.contains(&method) {
         return Err(RpcError::new(
             RpcError::INVALID_PARAMS,
-            "Operation IDs are accepted for mutations only",
+            "Operation IDs are accepted for durable mutations only",
         ));
     }
     let Some(id) = id.as_str() else {
@@ -447,20 +462,6 @@ fn operation_id(method: &str, params: &Value) -> Result<Option<String>, RpcError
         ));
     }
     Ok(Some(id.to_owned()))
-}
-
-fn validate_session_id(session_id: &str) -> Result<(), RpcError> {
-    if session_id.is_empty()
-        || !session_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        return Err(RpcError::new(
-            RpcError::INVALID_PARAMS,
-            "Invalid session ID",
-        ));
-    }
-    Ok(())
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, RpcError> {

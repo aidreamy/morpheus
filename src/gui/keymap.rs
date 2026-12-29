@@ -20,7 +20,9 @@ actions!(
         RestoreAgentPane,
         StopAgentPane,
         RevealAttention,
-        Cancel
+        Cancel,
+        CycleReasoning,
+        ToggleVoiceInput
     ]
 );
 
@@ -102,6 +104,9 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
             ("Ctrl+Z outside the prompt", "Restore the last hidden agent pane"),
             ("Ctrl+Shift+A", "Jump to a pending question or approval"),
             ("Ctrl+T", "Expand or collapse reasoning blocks"),
+            ("Ctrl+R", "Cycle the model's reasoning effort"),
+            #[cfg(feature = "listen")]
+            ("Alt+V", "Toggle live voice input"),
             ("Tab", "Cycle the composer mode"),
             ("Enter", "Send or queue the prompt"),
             #[cfg(feature = "speak")]
@@ -110,6 +115,10 @@ pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
             ("Ctrl+Z", "Undo the prompt edit"),
             ("Ctrl+Y / Ctrl+Shift+Z", "Redo the prompt edit"),
             ("↑ / ↓ at the edge, Ctrl+↑/↓", "Browse sent messages"),
+            (
+                "Click the conversation, then ↑ / ↓, PageUp / PageDown, Home / End",
+                "Scroll the conversation",
+            ),
             ("Ctrl+W", "Delete the word before the caret"),
             ("Ctrl+Backspace", "Delete the word before the caret"),
             ("Ctrl+← / Ctrl+→", "Move the caret by word"),
@@ -155,6 +164,7 @@ pub(crate) fn bind(cx: &mut App) {
         SpeakLatest,
         Some("Session"),
     )]);
+    cx.bind_keys([KeyBinding::new("alt-v", ToggleVoiceInput, Some("Session"))]);
     cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextTab, Some("Desktop")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Desktop")),
@@ -189,6 +199,7 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-d", HideAgentPane, Some("Session")),
         KeyBinding::new("ctrl-z", RestoreAgentPane, Some("Session")),
         KeyBinding::new("ctrl-t", ToggleThinking, Some("Session")),
+        KeyBinding::new("ctrl-r", CycleReasoning, Some("Session")),
         KeyBinding::new("ctrl-x", StopAgentPane, Some("Session")),
         KeyBinding::new("ctrl-k", ToggleShortcuts, Some("Desktop")),
         KeyBinding::new("ctrl-k", ToggleShortcuts, Some("ShortcutsDialog")),

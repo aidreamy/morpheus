@@ -11,7 +11,8 @@ use std::{
 
 use gpui::{
     AnyView, App, AppContext as _, Context, Div, Entity, EntityId, EventEmitter, FocusHandle,
-    Render, Subscription, WeakEntity, Window, div, prelude::*, px,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, Render, Subscription, WeakEntity,
+    Window, div, prelude::*, px,
 };
 use gpui_base::ElementExt;
 use morpheus::{
@@ -530,6 +531,9 @@ pub(crate) struct ExternalPane {
     activity: Activity,
     activity_scroll: [transcript::Scroll; 3],
     activity_layout: usize,
+    /// The activity area takes the arrows once the reader clicks it, like the
+    /// main transcript: the prompt keeps them while it has focus.
+    activity_focus: FocusHandle,
     activity_dirty: BTreeSet<usize>,
     stream_redraw: super::StreamRedraw,
     turn: Option<ExternalTurn>,
@@ -637,6 +641,7 @@ impl ExternalPane {
             activity: Activity::default(),
             activity_scroll: std::array::from_fn(|_| transcript::Scroll::new()),
             activity_layout: 0,
+            activity_focus: cx.focus_handle(),
             activity_dirty: BTreeSet::new(),
             stream_redraw: super::StreamRedraw::default(),
             turn: None,
@@ -933,6 +938,24 @@ impl ExternalPane {
             .as_ref()
             .filter(|_| self.can_queue())
             .map(|turn| turn.mode)
+    }
+
+    /// The activity area has focus: the arrows and the paging keys move the
+    /// pane's conversation instead of the draft.
+    fn activity_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers != Modifiers::none() {
+            return;
+        }
+        let Some(step) = transcript::ScrollStep::from_key(&event.keystroke.key) else {
+            return;
+        };
+        self.activity_scroll[self.activity_layout].scroll(step);
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn focus_activity(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.activity_focus.focus(window, cx);
     }
 
     /// Whether the pane can take a message action right now. A live turn (or
@@ -1506,6 +1529,21 @@ impl Render for ExternalPane {
         let body = div()
             .on_key_down(cx.listener(|pane, event: &gpui::KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
+                // The page keys scroll the pane's activity from its composer
+                // too, the same contract the transcript keeps.
+                if modifiers == gpui::Modifiers::none()
+                    && pane.prompt.read(cx).is_focused(window)
+                    && let Some(step) = transcript::ScrollStep::from_key(&event.keystroke.key)
+                    && matches!(
+                        step,
+                        transcript::ScrollStep::PageUp | transcript::ScrollStep::PageDown
+                    )
+                {
+                    pane.activity_scroll[pane.activity_layout].scroll(step);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if event.keystroke.key == "tab"
                     && (modifiers == gpui::Modifiers::none()
                         || modifiers
@@ -1687,6 +1725,16 @@ impl Render for ExternalPane {
                 },
             )
             .contain_text_selection("agent-activity-selection");
+        let activity = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .track_focus(&self.activity_focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::focus_activity))
+            .on_key_down(cx.listener(Self::activity_key))
+            .child(activity);
         if expanded {
             return body.child(activity).child(composer_frame(false, |footer| {
                 footer

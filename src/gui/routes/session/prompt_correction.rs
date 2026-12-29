@@ -8,7 +8,7 @@
 //! answer arrives, and an answer for a draft that moved on is dropped.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::Context;
@@ -27,10 +27,7 @@ impl Chat {
         if self.prompt_correction.is_some() {
             return;
         }
-        let prompt = self
-            .shared_prompt
-            .clone()
-            .unwrap_or_else(|| self.prompt.clone());
+        let prompt = self.composer().clone();
         let original = prompt.read(cx).value().to_string();
         if original.trim().is_empty() {
             self.toast(
@@ -47,10 +44,13 @@ impl Chat {
 
         let corrector = self.prompt_corrector(&Setup::load());
         let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = cancelled.clone();
         let text = original.clone();
         let worker =
             agent_runtime().spawn(async move { corrector.correct_text(&text, &cancelled).await });
 
+        self.prompt_correction_cancel = cancel_flag;
+        prompt.update(cx, |prompt, cx| prompt.set_correcting(true, cx));
         self.prompt_correction = Some(cx.spawn(async move |chat, cx| {
             let result = match worker.await {
                 Ok(result) => result,
@@ -58,6 +58,8 @@ impl Chat {
             };
             let _ = chat.update(cx, |chat, cx| {
                 chat.prompt_correction = None;
+                let prompt = chat.composer().clone();
+                prompt.update(cx, |prompt, cx| prompt.set_correcting(false, cx));
                 match result {
                     Ok(corrected) if corrected.trim().is_empty() => {
                         chat.toast(
@@ -76,7 +78,7 @@ impl Chat {
                         // newer input with an obsolete correction.
                         prompt.update(cx, |prompt, cx| {
                             if prompt.value() == original {
-                                prompt.set_text(corrected.trim().to_owned(), cx);
+                                prompt.apply_correction(corrected.trim().to_owned(), cx);
                             }
                         });
                     }
@@ -94,6 +96,30 @@ impl Chat {
                 }
             });
         }));
+    }
+
+    /// Drop the running correction (Esc). The draft keeps the text it has, so
+    /// a cancelled correction never changes what the user wrote.
+    pub(super) fn cancel_prompt_correction(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(task) = self.prompt_correction.take() else {
+            return false;
+        };
+        // The flag stops the request at the corrector's next check; dropping
+        // the task cancels the wait for its answer.
+        self.prompt_correction_cancel.store(true, Ordering::Relaxed);
+        drop(task);
+        let prompt = self.composer().clone();
+        prompt.update(cx, |prompt, cx| prompt.set_correcting(false, cx));
+        self.toast(
+            Toast::new(
+                "Correction cancelled; the original prompt was kept.",
+                ToastVariant::Info,
+            )
+            .title("Prompt correction")
+            .duration(Duration::from_secs(3)),
+            cx,
+        );
+        true
     }
 
     pub(super) fn prompt_corrector(&self, setup: &Setup) -> Corrector {

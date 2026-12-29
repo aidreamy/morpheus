@@ -8,9 +8,10 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
-    App, AvailableSpace, Div, FollowMode, FontWeight, Image, ImageFormat, ListAlignment, ListState,
-    MouseButton, PathBuilder, Pixels, SharedString, Stateful, WeakEntity, Window, canvas, div,
-    list, point, prelude::*, px, relative, size,
+    App, AvailableSpace, Div, FocusHandle, FollowMode, FontWeight, Image, ImageFormat, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, PathBuilder,
+    Pixels, SharedString, Stateful, WeakEntity, Window, canvas, div, list, point, prelude::*, px,
+    relative, size,
 };
 use gpui_base::ElementExt;
 use morpheus::types::{Message, MessageRole, Part, ToolPart};
@@ -30,11 +31,68 @@ pub(super) const ENTRY_GAP: Pixels = px(20.);
 const SCROLL_PILL_SIZE: Pixels = px(24.);
 const SCROLL_PILL_BOTTOM: Pixels = px(10.);
 
-pub(super) struct View(pub(super) WeakEntity<Chat>);
+pub(super) struct View {
+    pub(super) chat: WeakEntity<Chat>,
+    /// The conversation takes the arrows once the reader clicks it, exactly
+    /// like the TUI blurs the prompt on a click in the chat.
+    focus: FocusHandle,
+}
+
+impl View {
+    pub(super) fn new(chat: WeakEntity<Chat>, cx: &mut gpui::Context<Self>) -> Self {
+        Self {
+            chat,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut gpui::Context<Self>) {
+        if event.keystroke.modifiers != Modifiers::none() {
+            return;
+        }
+        let Some(step) = ScrollStep::from_key(&event.keystroke.key) else {
+            return;
+        };
+        self.chat
+            .update(cx, |chat, _| chat.transcript.borrow().scroll(step))
+            .ok();
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn focus_on_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        self.focus.focus(window, cx);
+    }
+}
+
+/// One keyboard step through a conversation that holds focus.
+#[derive(Clone, Copy)]
+pub(super) enum ScrollStep {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+impl ScrollStep {
+    pub(super) fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "up" => Self::Up,
+            "down" => Self::Down,
+            "pageup" => Self::PageUp,
+            "pagedown" => Self::PageDown,
+            "home" => Self::Top,
+            "end" => Self::Bottom,
+            _ => return None,
+        })
+    }
+}
 
 impl Render for View {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        self.0
+        self.chat
             .read_with(cx, |chat, cx_app| {
                 let theme = *crate::theme::current(cx_app);
                 // The message actions belong to the user's own prompts, on
@@ -43,12 +101,19 @@ impl Render for View {
                 let transcript = chat.transcript.borrow_mut().render(
                     theme,
                     &chat.session.messages,
-                    self.0.clone(),
+                    self.chat.clone(),
                     history_actions,
                 );
-                transcript
+                let transcript = transcript
                     .size_full()
                     .contain_text_selection("transcript-selection")
+                    .into_any_element();
+                div()
+                    .size_full()
+                    .track_focus(&self.focus)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::focus_on_click))
+                    .on_key_down(cx.listener(Self::key_down))
+                    .child(transcript)
                     .into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())
@@ -141,6 +206,10 @@ impl Transcript {
         for list in &self.lists {
             list.scroll_to_bottom();
         }
+    }
+
+    pub(super) fn scroll(&self, step: ScrollStep) {
+        self.lists[usize::from(self.history_actions)].scroll(step);
     }
 
     fn sync(&mut self, messages: &[Message]) {
@@ -282,6 +351,36 @@ impl Scroll {
 
     pub(super) fn scroll_to_bottom(&self) {
         self.state.set_follow_mode(FollowMode::Tail);
+    }
+
+    /// Move through the conversation by one keyboard step.
+    pub(super) fn scroll(&self, step: ScrollStep) {
+        match step {
+            ScrollStep::Top => self.state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            }),
+            ScrollStep::Bottom => self.scroll_to_bottom(),
+            ScrollStep::Up | ScrollStep::Down | ScrollStep::PageUp | ScrollStep::PageDown => {
+                // At the tail there is nothing below: the down keys would only
+                // fight the follow mode.
+                if self.state.is_following_tail()
+                    && matches!(step, ScrollStep::Down | ScrollStep::PageDown)
+                {
+                    return;
+                }
+                let viewport = self.state.viewport_bounds().size.height;
+                let delta = match step {
+                    ScrollStep::Up => -viewport / 5.,
+                    ScrollStep::Down => viewport / 5.,
+                    // Half a viewport per page, like the TUI: the overlap keeps
+                    // the reading anchor visible.
+                    ScrollStep::PageUp => -viewport / 2.,
+                    _ => viewport / 2.,
+                };
+                self.state.scroll_by(delta);
+            }
+        }
     }
 
     pub(super) fn copy_anchor(&self, other: &Self) {

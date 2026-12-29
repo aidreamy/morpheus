@@ -489,7 +489,8 @@ impl App {
                 if self.pane_turn_blocked(pane, "Fork") {
                     return;
                 }
-                let (messages, context) = pane_timeline_prefix(timeline, timeline_index);
+                let (messages, context) =
+                    morpheus::session::rewind::timeline_prefix(timeline, timeline_index);
                 if messages.is_empty() {
                     self.toast_state.show(ToastOptions {
                         title: Some("Fork".into()),
@@ -626,7 +627,7 @@ impl App {
         // (the same bounded summary the worktree handoff uses). Nothing
         // kept = nothing to carry.
         let rewind =
-            (!kept.is_empty()).then(|| crate::app::agents_dispatch::pane_handoff_summary(kept));
+            (!kept.is_empty()).then(|| morpheus::session::rewind::timeline_summary(kept));
         let pane_focused = self
             .agents_split
             .as_ref()
@@ -1056,67 +1057,3 @@ fn resolve_pane_message(
     Some((message.id.clone(), idx))
 }
 
-/// The pane's transcript prefix as a forked morpheus conversation: one message
-/// and one context item per PROSE entry (user prompts, `agents_call`
-/// inputs, agent replies). Thoughts, tool rows and plans are skipped - they
-/// are not model-facing conversation, and keeping the two lists 1:1 is what
-/// lets the store record the boundaries the fork later resolves.
-fn pane_timeline_prefix(
-    timeline: &[crate::routes::session::right_panel::types::SubagentTimelineEntry],
-    through: usize,
-) -> (
-    Vec<crate::types::Message>,
-    morpheus::harness::context::ContextManagerState,
-) {
-    use crate::routes::session::right_panel::types::SubagentTimelineEntry;
-    use crate::types::{Message, MessageRole, Part, TextPart};
-    use morpheus::harness::context::{ContextItem, ContextManagerState};
-
-    let mut messages: Vec<Message> = Vec::new();
-    let mut items: std::collections::VecDeque<ContextItem> = std::collections::VecDeque::new();
-    let mut next_id = 1u64;
-    for entry in timeline.iter().take(through.saturating_add(1)) {
-        let (role, text) = match entry {
-            SubagentTimelineEntry::UserMessage { text }
-            | SubagentTimelineEntry::AgentMessage { text } => (MessageRole::User, text),
-            SubagentTimelineEntry::Message { text }
-            | SubagentTimelineEntry::Report { text, .. } => (MessageRole::Assistant, text),
-            _ => continue,
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        let id = next_id;
-        next_id += 1;
-        items.push_back(match role {
-            MessageRole::User => ContextItem::User {
-                id,
-                original: text.clone(),
-                synthetic: false,
-            },
-            MessageRole::Assistant => ContextItem::Assistant {
-                id,
-                original: text.clone(),
-                closable: false,
-                reasoning: None,
-            },
-        });
-        messages.push(Message {
-            id: format!("msg-{}", messages.len()),
-            role,
-            parts: vec![Part::Text(TextPart {
-                text: text.clone(),
-                synthetic: false,
-            })],
-            created_at: 0,
-            agent: None,
-            model: None,
-        });
-    }
-    let context = ContextManagerState {
-        items,
-        next_id,
-        ..Default::default()
-    };
-    (messages, context)
-}

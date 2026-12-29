@@ -46,6 +46,9 @@ pub(crate) struct Desktop {
     #[cfg(debug_assertions)]
     mock_issues: bool,
     dialog: Option<commands::ActiveDialog>,
+    /// The conversation the open message-actions dialog acts on: the active
+    /// chat, or an agent pane's chat when the action fired inside a pane.
+    message_target: Option<Entity<Chat>>,
     wallpapers: Vec<wallpaper::Wallpaper>,
     wallpaper_editor: Option<wallpaper::Editor>,
     explorer_menu: Option<crate::left_panel::explorer_menu::ExplorerMenu>,
@@ -98,6 +101,7 @@ impl Desktop {
             #[cfg(debug_assertions)]
             mock_issues: false,
             dialog: None,
+            message_target: None,
             wallpapers,
             wallpaper_editor: None,
             explorer_menu: None,

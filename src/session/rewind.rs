@@ -7,7 +7,12 @@
 
 use std::path::Path;
 
-use crate::types::{Message, MessageRole, Part, Session};
+use morpheus_agents::activity::SubagentTimelineEntry;
+
+use crate::{
+    harness::context::{ContextItem, ContextManagerState},
+    types::{Message, MessageRole, Part, Session, TextPart},
+};
 
 use super::execution::{AgentTransport, NativeFork, PrimaryHarness, PrimaryRewind};
 
@@ -112,6 +117,101 @@ fn native_fork_for(parent: &Session, workspace: Option<&Path>) -> Result<NativeF
         workspace: workspace.to_path_buf(),
         kept_prompts,
     })
+}
+
+/// The model-facing role and text of a timeline entry. Thoughts, tool rows
+/// and plans are not conversation.
+fn timeline_prose(entry: &SubagentTimelineEntry) -> Option<(MessageRole, &str)> {
+    match entry {
+        SubagentTimelineEntry::UserMessage { text }
+        | SubagentTimelineEntry::AgentMessage { text } => Some((MessageRole::User, text)),
+        SubagentTimelineEntry::Message { text }
+        | SubagentTimelineEntry::Report { text, .. } => Some((MessageRole::Assistant, text)),
+        _ => None,
+    }
+}
+
+/// A pane timeline through `through` as a forked conversation: one message and
+/// one context item per prose entry, so the store records the boundaries a
+/// fork later resolves. Shared by the TUI and the GUI panes.
+pub fn timeline_prefix(
+    timeline: &[SubagentTimelineEntry],
+    through: usize,
+) -> (Vec<Message>, ContextManagerState) {
+    let mut messages: Vec<Message> = Vec::new();
+    let mut items: std::collections::VecDeque<ContextItem> = std::collections::VecDeque::new();
+    let mut next_id = 1u64;
+    for entry in timeline.iter().take(through.saturating_add(1)) {
+        let Some((role, text)) = timeline_prose(entry) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let id = next_id;
+        next_id += 1;
+        items.push_back(match role {
+            MessageRole::User => ContextItem::User {
+                id,
+                original: text.to_owned(),
+                synthetic: false,
+            },
+            MessageRole::Assistant => ContextItem::Assistant {
+                id,
+                original: text.to_owned(),
+                closable: false,
+                reasoning: None,
+            },
+        });
+        messages.push(Message {
+            id: format!("msg-{}", messages.len()),
+            role,
+            parts: vec![Part::Text(TextPart {
+                text: text.to_owned(),
+                synthetic: false,
+            })],
+            created_at: 0,
+            agent: None,
+            model: None,
+        });
+    }
+    (
+        messages,
+        ContextManagerState {
+            items,
+            next_id,
+            ..Default::default()
+        },
+    )
+}
+
+/// One handoff summary line for a timeline entry. Tool rows count (their
+/// detail is the work); thoughts and plans do not.
+fn timeline_summary_line(entry: &SubagentTimelineEntry) -> Option<String> {
+    let mut line = match entry {
+        SubagentTimelineEntry::UserMessage { text } => format!("user: {}", text.trim()),
+        SubagentTimelineEntry::AgentMessage { text } => format!("agent: {}", text.trim()),
+        SubagentTimelineEntry::Message { text } | SubagentTimelineEntry::Report { text, .. } => {
+            format!("reply: {}", text.trim())
+        }
+        SubagentTimelineEntry::Tool(call) => {
+            let detail = call.detail.as_deref().unwrap_or_default();
+            format!("tool {}: {}", call.title.trim(), detail.trim())
+        }
+        _ => return None,
+    };
+    line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > MAX_LINE {
+        let cut: String = line.chars().take(MAX_LINE).collect();
+        line = format!("{cut}…");
+    }
+    (!line.trim_end().ends_with(':')).then_some(line)
+}
+
+/// The bounded handoff summary of a kept timeline, newest last: what a fresh
+/// session is primed with after a rewind or a workspace move.
+pub fn timeline_summary(timeline: &[SubagentTimelineEntry]) -> String {
+    bounded_summary(timeline.iter().filter_map(timeline_summary_line).collect())
 }
 
 /// The one-shot handoff block prepended to the next external prompt after the

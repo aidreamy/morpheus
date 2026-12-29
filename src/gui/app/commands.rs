@@ -2,19 +2,21 @@ use std::sync::Arc;
 
 use aiface::connector::ToolCallMode;
 use gpui::{
-    AnyView, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    AnyView, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
     NavigationDirection, Subscription, Window, prelude::*,
 };
 use morpheus::{
     ModelEntry, agent_profiles::ConfidenceCommand, assembly::config::AgentConfig,
     commands::Command, config, coordinator::turn::ConfigTarget,
-    session::external::OpenCodeCompaction, setup::Setup, tools_config::save_tool_call_mode,
+    session::{external::OpenCodeCompaction, store::SessionStore},
+    setup::Setup,
+    tools_config::save_tool_call_mode,
 };
 
 use super::{Desktop, navigation::Page};
 use crate::{
     component::toast::{Toast, ToastVariant},
-    keymap::{ChooseModel, MessageHistory, OpenAgentConfig, RunCommand},
+    keymap::{ChooseModel, MessageHistory, OpenAgentConfig, PaneMessageHistory, RunCommand},
     routes::{
         Saved,
         download::Download,
@@ -25,7 +27,7 @@ use crate::{
         session::{Chat, ConfidenceTarget},
         settings::Settings,
     },
-    ui::command_dialog::{CommandDialog, Confirmed},
+    ui::command_dialog::{CommandDialog, Confirmed, PaneAction},
 };
 
 pub(super) struct Route {
@@ -432,17 +434,69 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let chat = &self.chats[self.active];
-        if chat.entity_id() != action.0 {
+        // The action can fire from a tab or from a Morpheus pane inside one.
+        let Some(chat) = self
+            .chats
+            .iter()
+            .find(|chat| chat.entity_id() == action.0)
+            .cloned()
+            .or_else(|| {
+                self.chats
+                    .iter()
+                    .find_map(|owner| owner.read(cx).morpheus_pane(action.0))
+            })
+        else {
             return;
-        }
+        };
         let can_modify = chat.read(cx).has_checkpoint(&action.1);
         let can_diff = chat.read(cx).can_show_native_diff(&action.1);
         if can_modify || can_diff {
             self.show_dialog(window, cx, |cx| {
                 CommandDialog::history_actions(action.1.clone(), can_modify, can_diff, cx)
             });
+            self.message_target = Some(chat);
         }
+    }
+
+    /// Open the message actions for an external agent pane. Its timeline has
+    /// no session message ids, so the row itself identifies the prompt.
+    pub(super) fn open_pane_message_history(
+        &mut self,
+        action: &PaneMessageHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.external_pane(action.0, cx) else {
+            return;
+        };
+        if pane.read(cx).prompt_text(action.1).is_none() {
+            return;
+        }
+        let can_modify = pane.read(cx).can_rewind();
+        let row = action.1;
+        let pane_id = action.0;
+        self.show_dialog(window, cx, |cx| {
+            CommandDialog::pane_history_actions(pane_id, row, can_modify, cx)
+        });
+    }
+
+    /// The conversation the open message-actions dialog acts on. A pane
+    /// action targets the pane's own chat; everything else targets the active
+    /// chat.
+    fn message_chat(&self) -> &Entity<Chat> {
+        self.message_target
+            .as_ref()
+            .unwrap_or(&self.chats[self.active])
+    }
+
+    fn external_pane(
+        &self,
+        id: EntityId,
+        cx: &App,
+    ) -> Option<Entity<crate::routes::session::ExternalPane>> {
+        self.chats
+            .iter()
+            .find_map(|chat| chat.read(cx).external_pane(id))
     }
 
     fn open_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -874,6 +928,9 @@ impl Desktop {
     ) -> Entity<CommandDialog> {
         self.close_wallpaper(window, cx);
         self.explorer_menu = None;
+        // A new dialog starts with no message target; the history dialog sets
+        // its own right after this call.
+        self.message_target = None;
         let view = cx.new(create);
         let confirmed = cx.subscribe_in(&view, window, |desktop, view, event, window, cx| {
             if desktop
@@ -981,6 +1038,7 @@ impl Desktop {
                 });
             }
             Confirmed::RevertMessage(message) => {
+                let chat = self.message_chat().clone();
                 if let Err(error) =
                     chat.update(cx, |chat, cx| chat.revert_message(message, window, cx))
                 {
@@ -988,17 +1046,20 @@ impl Desktop {
                     return;
                 }
             }
-            Confirmed::CopyMessage(message) => match chat.read(cx).message_text(message) {
-                Some(text) if !text.is_empty() => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+            Confirmed::CopyMessage(message) => {
+                match self.message_chat().read(cx).message_text(message) {
+                    Some(text) if !text.is_empty() => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    _ => self.toast_active(
+                        Toast::new("Nothing to copy in this message.", ToastVariant::Info)
+                            .title("Copy"),
+                        cx,
+                    ),
                 }
-                _ => self.toast_active(
-                    Toast::new("Nothing to copy in this message.", ToastVariant::Info)
-                        .title("Copy"),
-                    cx,
-                ),
-            },
+            }
             Confirmed::ViewDiff(message) => {
+                let chat = self.message_chat().clone();
                 let Some(session) = chat.read(cx).native_diff_session(message) else {
                     return;
                 };
@@ -1053,6 +1114,7 @@ impl Desktop {
                 return;
             }
             Confirmed::RestoreSnapshot(message) => {
+                let chat = self.message_chat().clone();
                 let Some(session) = chat.read(cx).native_diff_session(message) else {
                     return;
                 };
@@ -1128,8 +1190,57 @@ impl Desktop {
                     return;
                 }
             }
+            Confirmed::PaneMessage(action, pane_id, row) => {
+                let Some(pane) = self.external_pane(*pane_id, cx) else {
+                    return;
+                };
+                match action {
+                    PaneAction::Copy => match pane.read(cx).prompt_text(*row) {
+                        Some(text) if !text.is_empty() => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                        }
+                        _ => self.toast_active(
+                            Toast::new("Nothing to copy in this message.", ToastVariant::Info)
+                                .title("Copy"),
+                            cx,
+                        ),
+                    },
+                    PaneAction::Revert => {
+                        if let Err(error) = pane.update(cx, |pane, cx| pane.rewind(*row, cx)) {
+                            view.update(cx, |view, cx| view.feedback(error, cx));
+                            return;
+                        }
+                        // The pane dropped its agent session: persist its new
+                        // reference now that it is out of its own update.
+                        let owner = pane.read(cx).owner();
+                        let _ = owner.update(cx, |chat, cx| chat.persist_panes(cx));
+                    }
+                    PaneAction::Fork => {
+                        let Some((messages, context, title)) = pane.read(cx).fork_prefix(*row)
+                        else {
+                            return;
+                        };
+                        let store = SessionStore::new();
+                        let Some((id, created_at)) = store.claim_fresh_session_id() else {
+                            view.update(cx, |view, cx| {
+                                view.feedback("Could not create the branch.", cx)
+                            });
+                            return;
+                        };
+                        let session =
+                            crate::routes::session::forked_session(id, created_at, title, messages);
+                        store.save_session_with_context(&session, &context);
+                        let chat = cx.new(|cx| {
+                            Chat::resume(self.config.clone(), store, session, Some(context), cx)
+                        });
+                        self.add_chat(chat, cx);
+                        self.activate(self.chats.len() - 1, window, cx);
+                        return;
+                    }
+                }
+            }
             Confirmed::ForkMessage(message) => {
-                match chat.read(cx).fork_message(message) {
+                match self.message_chat().read(cx).fork_message(message) {
                     Ok((store, session, context)) => {
                         let chat = cx.new(|cx| {
                             crate::routes::session::Chat::resume(
@@ -1167,6 +1278,7 @@ impl Desktop {
     }
 
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.message_target = None;
         let Some(dialog) = self.dialog.take() else {
             return false;
         };

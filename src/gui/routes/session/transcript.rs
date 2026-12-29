@@ -37,18 +37,14 @@ impl Render for View {
         self.0
             .read_with(cx, |chat, cx_app| {
                 let theme = *crate::theme::current(cx_app);
-                let history_actions =
-                    !chat.is_agent_pane && chat.session_store.is_some() && !chat.is_busy();
-                let native_history = morpheus::session::native_history::Source::from_harness(
-                    &chat.session.execution.primary_harness,
-                )
-                .is_some();
+                // The message actions belong to the user's own prompts, on
+                // the main chat and on the agent panes alike.
+                let history_actions = chat.session_store.is_some() && !chat.is_busy();
                 let transcript = chat.transcript.borrow_mut().render(
                     theme,
                     &chat.session.messages,
                     self.0.clone(),
                     history_actions,
-                    native_history,
                 );
                 transcript
                     .size_full()
@@ -202,7 +198,6 @@ impl Transcript {
         messages: &[Message],
         chat: WeakEntity<Chat>,
         history_actions: bool,
-        native_history: bool,
     ) -> Stateful<Div> {
         self.sync(messages);
         if history_actions != self.history_actions {
@@ -231,7 +226,6 @@ impl Transcript {
                     &mut cache.borrow_mut(),
                     &expanded_tools.borrow(),
                     history_actions,
-                    native_history,
                     waiting,
                     streaming,
                 );
@@ -503,7 +497,6 @@ fn message(
     cache: &mut tool_render::Cache,
     expanded_tools: &HashMap<String, HashSet<usize>>,
     history_actions: bool,
-    native_history: bool,
     waiting: Option<(&ToolPart, &'static str)>,
     streaming: bool,
 ) -> Stateful<Div> {
@@ -664,8 +657,10 @@ fn message(
             text_ends_stream,
         )));
     }
+    // Only the user's own prompts get message actions: Revert, Fork and Copy
+    // act on the input that produced the turn, not on the agent's output.
     body.when(
-        history_actions && (message.role == MessageRole::User || native_history),
+        history_actions && message.role == MessageRole::User,
         |entry| {
             let message = message.id.clone();
             let chat = chat.entity_id();

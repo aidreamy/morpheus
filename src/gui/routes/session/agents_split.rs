@@ -498,8 +498,11 @@ impl ExternalTurn {
     }
 }
 
-pub(super) struct ExternalPane {
+pub(crate) struct ExternalPane {
     agent: String,
+    /// The chat that owns this pane: a revert must persist the pane's new
+    /// (unbound) reference through it.
+    owner: WeakEntity<Chat>,
     pub(super) instance_id: Option<String>,
     pub(super) issue_origin: bool,
     /// The directory the pane ACTUALLY runs in (`workspace` unless a `/cwd`
@@ -521,6 +524,9 @@ pub(super) struct ExternalPane {
     session: Option<Arc<LiveSession>>,
     manager: Option<Arc<morpheus::mcp_server::ManagerEndpoint>>,
     session_id: Option<String>,
+    /// Kept transcript of a reverted pane. The agent session cannot be
+    /// truncated, so the next turn opens a fresh one primed with this.
+    rewind_context: Option<String>,
     activity: Activity,
     activity_scroll: [transcript::Scroll; 3],
     activity_layout: usize,
@@ -567,6 +573,7 @@ impl ExternalPane {
     ) -> Self {
         let workspace = cwd.clone();
         let pane = cx.weak_entity();
+        let owner_field = owner.clone();
         let history_owner = owner.clone();
         let toast_owner = owner.clone();
         let skills_cwd = cwd.to_string_lossy().into_owned();
@@ -609,6 +616,7 @@ impl ExternalPane {
         });
         Self {
             agent,
+            owner: owner_field,
             instance_id: Some(pane_instance_id(cx.entity_id())),
             issue_origin: false,
             cwd,
@@ -625,6 +633,7 @@ impl ExternalPane {
             session: None,
             manager: None,
             session_id: None,
+            rewind_context: None,
             activity: Activity::default(),
             activity_scroll: std::array::from_fn(|_| transcript::Scroll::new()),
             activity_layout: 0,
@@ -926,6 +935,83 @@ impl ExternalPane {
             .map(|turn| turn.mode)
     }
 
+    /// Whether the pane can take a message action right now. A live turn (or
+    /// a restore) owns the transcript, so a rewind has to wait for it.
+    pub(crate) fn can_rewind(&self) -> bool {
+        self.turn.is_none() && !self.restoring && !self.changing_worktree
+    }
+
+    /// The prompt text at `row`, for the pane's message actions.
+    pub(crate) fn prompt_text(&self, row: usize) -> Option<&str> {
+        self.activity.prompt(row)
+    }
+
+    /// The chat that owns this pane. Persisting the panes reads every pane, so
+    /// the caller does it after this pane's own update returns.
+    pub(crate) fn owner(&self) -> WeakEntity<Chat> {
+        self.owner.clone()
+    }
+
+    /// The rows through `row` as a forked conversation, plus the new title.
+    pub(crate) fn fork_prefix(
+        &self,
+        row: usize,
+    ) -> Option<(
+        Vec<morpheus::types::Message>,
+        morpheus::harness::ContextManagerState,
+        String,
+    )> {
+        if !self.can_rewind() {
+            return None;
+        }
+        let (messages, context) = self.activity.prefix(row);
+        (!messages.is_empty()).then(|| (messages, context, format!("{} (fork)", self.agent)))
+    }
+
+    /// Rewind the pane to `row`: drop that prompt and everything after it,
+    /// hand the prompt back for editing, and abandon the agent session. ACP
+    /// has no truncate, so the honest equivalent is a fresh session on the
+    /// next turn, primed with the kept transcript (`rewind_context`).
+    pub(crate) fn rewind(
+        &mut self,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.can_rewind() {
+            return Err("The agent is working - wait for it to finish.");
+        }
+        let text = self
+            .activity
+            .prompt(row)
+            .map(str::to_owned)
+            .ok_or("That row is not one of your prompts.")?;
+        let summary = self.activity.summary(row);
+        let old = self.activity.len();
+        if !self.activity.rewind(row) {
+            return Err("Could not rewind this message.");
+        }
+        for scroll in &self.activity_scroll {
+            scroll.remove_rows(row..old);
+        }
+        self.activity_dirty.retain(|&dirty| dirty < row);
+        self.stream_redraw.schedule(cx);
+        // The agent session cannot be truncated: drop the binding so the next
+        // turn starts a fresh one, and a restore cannot re-bind the one this
+        // rewind abandoned.
+        self.session = None;
+        self.session_id = None;
+        self.rewind_context = (!summary.is_empty()).then_some(summary);
+        self.result = None;
+        let target = self.shared_prompt.as_ref().unwrap_or(&self.prompt).clone();
+        if target.read(cx).value().is_empty() && !target.read(cx).has_images() {
+            target.update(cx, |prompt, cx| {
+                prompt.restore_submission(text, Vec::new(), cx)
+            });
+        }
+        cx.notify();
+        Ok(())
+    }
+
     fn submit(
         &mut self,
         text: &str,
@@ -982,6 +1068,16 @@ impl ExternalPane {
         let input = coworker
             .as_ref()
             .map_or_else(|| text.to_owned(), |turn| turn.peer_context(text));
+        // A reverted pane has no agent session left: the next turn opens a
+        // fresh one primed with the kept transcript, so the rewind keeps its
+        // context instead of dropping it.
+        let input = match self.rewind_context.take() {
+            Some(summary) => {
+                let block = morpheus::session::rewind::rewind_prompt_block(&summary);
+                format!("{block}{input}")
+            }
+            None => input,
+        };
         let agent = self.agent.clone();
         let cwd = self.cwd.clone();
         let resume = self.session_id.clone();
@@ -1514,6 +1610,7 @@ impl Render for ExternalPane {
             scroll.append_to(row_count);
         }
         let pane = cx.weak_entity();
+        let pane_id = pane.entity_id();
         let theme_copy = *theme;
         let scroll = &self.activity_scroll[layout];
         let activity = scroll.render(
@@ -1533,6 +1630,29 @@ impl Render for ExternalPane {
                     let (body, starts_block) = pane
                         .activity
                         .render_row(theme_copy, row, expanded, streaming);
+                    // Only the user's own prompts get the message actions:
+                    // Revert, Fork and Copy act on the input, not the output.
+                    let body = if pane.activity.prompt(row).is_some() {
+                        let actions = button(&theme_copy, ("agent-message-actions", row), "⋯")
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme_copy.muted)
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::keymap::PaneMessageHistory(pane_id, row)),
+                                    cx,
+                                );
+                            });
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(body)
+                            .child(div().flex().justify_end().child(actions))
+                            .into_any_element()
+                    } else {
+                        body.into_any_element()
+                    };
                     let gap = if row == 0 {
                         px(0.)
                     } else if !starts_block {
@@ -1835,6 +1955,15 @@ impl Chat {
         Some(id)
     }
 
+    /// The external pane with `id`. The desktop routes a message action that
+    /// fired inside the pane transcript through it.
+    pub(crate) fn external_pane(&self, id: EntityId) -> Option<Entity<ExternalPane>> {
+        self.agents.panes.iter().find_map(|pane| match pane {
+            AgentPane::External(pane) if pane.entity_id() == id => Some(pane.clone()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn external_model_option(
         &self,
         pane: EntityId,
@@ -2098,7 +2227,7 @@ impl Chat {
         }
     }
 
-    pub(super) fn persist_panes(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn persist_panes(&mut self, cx: &mut Context<Self>) {
         if self.is_agent_pane {
             return;
         }

@@ -59,6 +59,12 @@ pub(crate) struct OpenAgentConfig(pub(crate) ConfigTarget, pub(crate) EntityId);
 #[action(namespace = desktop, no_json)]
 pub(crate) struct MessageHistory(pub(crate) gpui::EntityId, pub(crate) String);
 
+/// A message action fired inside an external agent pane, where the row is a
+/// position in the pane's own timeline instead of a session message id.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct PaneMessageHistory(pub(crate) gpui::EntityId, pub(crate) usize);
+
 #[derive(Clone, Action)]
 #[action(namespace = desktop, no_json)]
 pub(crate) struct ChooseModel(pub(crate) ModelEntry, pub(crate) EntityId);

@@ -54,6 +54,8 @@ use crate::{
 use self::agent_loop::{Turn, TurnInput};
 use self::commands::Compaction;
 use self::queue::QueueOwner;
+pub(crate) use agents_split::ExternalPane;
+pub(crate) use history::forked_session;
 pub(crate) use coworkers::ConfidenceTarget;
 pub(crate) use github::{GitHubDispatch, GitHubTurnTarget};
 pub(crate) use right_panel::View as PanelView;

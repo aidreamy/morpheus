@@ -227,6 +227,11 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, action: &MessageHistory, window, cx| {
                 this.open_message_history(action, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, action: &PaneMessageHistory, window, cx| {
+                    this.open_pane_message_history(action, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, model: &ChooseModel, window, cx| {
                 this.choose_model(model, window, cx);
             }))

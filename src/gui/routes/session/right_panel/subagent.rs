@@ -1,7 +1,10 @@
 use std::{ops::Range, sync::Arc};
 
 use gpui::{Context, Div, FontWeight, Image, Stateful, div, prelude::*, px};
-use morpheus::types::ToolStatus;
+use morpheus::{
+    harness::context::ContextManagerState,
+    types::{Message, ToolStatus},
+};
 use morpheus_agents::{
     SubAgentCallOutput,
     activity::{ActivityChange, SubagentActivity, SubagentTimelineEntry, SubagentToolCall},
@@ -51,6 +54,10 @@ enum Block {
     Prompt {
         text: String,
         images: Vec<Arc<Image>>,
+        /// True for the user's own prompts. Prompts that other agents sent
+        /// through a coworker call are not the user's input, so they never
+        /// offer Revert or Fork.
+        user: bool,
     },
     Reply(SubagentActivity),
 }
@@ -351,7 +358,100 @@ impl Activity {
         text: String,
         images: Vec<Arc<Image>>,
     ) {
-        self.push_block(Block::Prompt { text, images });
+        self.push_block(Block::Prompt {
+            text,
+            images,
+            user: true,
+        });
+    }
+
+    fn push_agent_prompt(&mut self, text: String) {
+        self.push_block(Block::Prompt {
+            text,
+            images: Vec::new(),
+            user: false,
+        });
+    }
+
+    /// The prompt text of `row`, when the row starts one of the user's own
+    /// prompts. Other rows (agent replies, tool calls, prompts from another
+    /// agent) have no message actions.
+    pub(in crate::routes::session) fn prompt(&self, row: usize) -> Option<&str> {
+        match self.block_at(row).map(|block| (block, &block.content)) {
+            Some((block, Block::Prompt { text, user: true, .. })) if block.start == row => {
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// Drop the user prompt at `row` and everything after it from the pane's
+    /// timeline. Returns false when the row is not a user prompt, so a
+    /// refusal never truncates anything.
+    pub(in crate::routes::session) fn rewind(&mut self, row: usize) -> bool {
+        let Some(index) = self.blocks.iter().position(|block| block.start == row) else {
+            return false;
+        };
+        if !matches!(
+            self.blocks[index].content,
+            Block::Prompt { user: true, .. }
+        ) {
+            return false;
+        }
+        self.blocks.truncate(index);
+        true
+    }
+
+    /// The pane's rows through `last_row` as timeline entries: a prompt block
+    /// owns one row, a reply block one per entry.
+    fn timeline(&self, last_row: usize) -> Vec<SubagentTimelineEntry> {
+        let mut entries = Vec::new();
+        for block in &self.blocks {
+            if block.start > last_row {
+                break;
+            }
+            match &block.content {
+                Block::Prompt { text, user, .. } => entries.push(if *user {
+                    SubagentTimelineEntry::UserMessage { text: text.clone() }
+                } else {
+                    SubagentTimelineEntry::AgentMessage { text: text.clone() }
+                }),
+                Block::Reply(reply) => entries.extend(
+                    reply
+                        .timeline
+                        .iter()
+                        .enumerate()
+                        .take_while(|(index, _)| block.start + index <= last_row)
+                        .map(|(_, entry)| entry.clone()),
+                ),
+            }
+        }
+        entries
+    }
+
+    /// The rows before `row` as the handoff summary a fresh agent session is
+    /// primed with after a revert.
+    pub(in crate::routes::session) fn summary(&self, before: usize) -> String {
+        if before == 0 {
+            return String::new();
+        }
+        morpheus::session::rewind::timeline_summary(&self.timeline(before - 1))
+    }
+
+    /// The pane through `row` as a forked conversation (see
+    /// [`morpheus::session::rewind::timeline_prefix`]).
+    pub(in crate::routes::session) fn prefix(
+        &self,
+        through: usize,
+    ) -> (Vec<Message>, ContextManagerState) {
+        let timeline = self.timeline(through);
+        let last = timeline.len().saturating_sub(1);
+        morpheus::session::rewind::timeline_prefix(&timeline, last)
+    }
+
+    fn block_at(&self, row: usize) -> Option<&ActivityBlock> {
+        let index = self.blocks.partition_point(|block| block.start <= row);
+        (index > 0).then(|| &self.blocks[index - 1])
     }
 
     pub(in crate::routes::session) fn push_text(&mut self, text: &str) -> Option<RowsChanged> {
@@ -363,9 +463,8 @@ impl Activity {
         event: SubagentEvent,
     ) -> Option<RowsChanged> {
         match event {
-            SubagentEvent::UserMessage { text } | SubagentEvent::AgentMessage { text } => {
-                self.push_prompt(text, Vec::new());
-            }
+            SubagentEvent::UserMessage { text } => self.push_prompt(text, Vec::new()),
+            SubagentEvent::AgentMessage { text } => self.push_agent_prompt(text),
             SubagentEvent::UserImage { mime_type, data } => {
                 let image = transcript::preview(&mime_type, &data)?;
                 if let Some(ActivityBlock {
@@ -510,10 +609,10 @@ impl ActivityBlock {
         div()
             .id(("agent-activity-row", self.first_row_id + index))
             .child(match &self.content {
-                Block::Prompt { text, images } if expanded => {
+                Block::Prompt { text, images, .. } if expanded => {
                     transcript::sent(&theme, text.clone(), images)
                 }
-                Block::Prompt { text, images } => div()
+                Block::Prompt { text, images, .. } => div()
                     .border_l_1()
                     .border_color(theme.border)
                     .pl(px(8.))
@@ -697,6 +796,43 @@ mod tests {
             matches!(&reply.timeline[0], SubagentTimelineEntry::Tool(call)
             if call.status == ToolCallStatus::Failed)
         );
+    }
+
+    #[test]
+    fn rewind_drops_the_prompt_and_everything_after_it() {
+        let mut activity = Activity::default();
+        activity.push_prompt("first question".into(), Vec::new());
+        activity.push_text("first answer");
+        activity.push_prompt("second question".into(), Vec::new());
+        activity.push_text("second answer");
+
+        assert_eq!(activity.len(), 4);
+        assert_eq!(activity.prompt(2), Some("second question"));
+        assert_eq!(activity.prompt(1), None, "an agent reply has no actions");
+        assert_eq!(
+            activity.summary(2),
+            "user: first question\nreply: first answer"
+        );
+
+        let (messages, context) = activity.prefix(2);
+        let roles = messages
+            .iter()
+            .map(|message| message.role.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roles,
+            [
+                morpheus::types::MessageRole::User,
+                morpheus::types::MessageRole::Assistant,
+                morpheus::types::MessageRole::User
+            ]
+        );
+        assert_eq!(context.items.len(), 3, "one context item per message");
+
+        assert!(!activity.rewind(1), "an agent reply is not a prompt");
+        assert!(activity.rewind(2));
+        assert_eq!(activity.len(), 2);
+        assert!(!activity.rewind(2), "the row is gone");
     }
 
     #[test]

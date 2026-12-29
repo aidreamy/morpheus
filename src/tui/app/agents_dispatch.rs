@@ -1972,7 +1972,9 @@ impl App {
                         // move (the fresh-session fallback of
                         // resume-with-new-cwd is the failure mode it nets).
                         p.worktree_handoff_pending
-                            .then(|| pane_handoff_summary(&p.activity.timeline)),
+                            .then(|| {
+                                morpheus::session::rewind::timeline_summary(&p.activity.timeline)
+                            }),
                         // The REWIND handoff: a pane Revert that had to
                         // abandon the agent session (ACP) leaves the kept
                         // prefix here, so the fresh session starts
@@ -3779,55 +3781,6 @@ impl App {
     }
 }
 
-/// One worktree HANDOFF summary line from a pane timeline entry: the
-/// recent user messages and agent replies that describe what the pane was
-/// doing, so a cwd move never silently orphans its working context. Bounded
-/// (the block rides the NEXT prompt once - a transcript would defeat it);
-/// tool-call entries contribute their `detail` (the path/query/command the
-/// call targeted) rather than their output tails.
-fn pane_handoff_summary_line(entry: &SubagentTimelineEntry) -> Option<String> {
-    const MAX_LINE: usize = 200;
-    let mut line = match entry {
-        SubagentTimelineEntry::UserMessage { text } => {
-            format!("user: {}", text.trim())
-        }
-        SubagentTimelineEntry::AgentMessage { text } => {
-            format!("agent: {}", text.trim())
-        }
-        SubagentTimelineEntry::Message { text } | SubagentTimelineEntry::Report { text, .. } => {
-            format!("reply: {}", text.trim())
-        }
-        SubagentTimelineEntry::Tool(call) => {
-            let detail = call.detail.as_deref().unwrap_or_default();
-            format!("tool {}: {}", call.title.trim(), detail.trim())
-        }
-        // Thoughts and plans are the agent's own scratchpad - the carried
-        // context is the WORK, not the narration.
-        _ => return None,
-    };
-    // Collapse whitespace: timeline text carries hard wraps and stream
-    // chunking; the handoff wants one readable line per entry.
-    line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() > MAX_LINE {
-        let cut: String = line.chars().take(MAX_LINE).collect();
-        line = format!("{cut}…");
-    }
-    (!line.trim_end().ends_with(':')).then_some(line)
-}
-
-/// Build the worktree handoff block from a pane's local timeline: the LAST
-/// few meaningful entries (`pane_handoff_summary_line`), newest last - the
-/// same order the pane renders. An empty or all-noise timeline yields an
-/// empty string: the block still announces the move, just carries nothing.
-pub(in crate::app) fn pane_handoff_summary(timeline: &[SubagentTimelineEntry]) -> String {
-    morpheus::session::rewind::bounded_summary(
-        timeline
-            .iter()
-            .filter_map(pane_handoff_summary_line)
-            .collect(),
-    )
-}
-
 /// A pane's EFFECTIVE working directory - the ONE resolution every
 /// consumer reads: the worktree path when the pane is pinned (`/worktree`),
 /// the session's working directory otherwise. The ACP turn's
@@ -4708,7 +4661,7 @@ mod tests {
             tl_user("fix it"),
             tl_message("Fixed it."),
         ];
-        let summary = pane_handoff_summary(&timeline);
+        let summary = morpheus::session::rewind::timeline_summary(&timeline);
         let lines: Vec<&str> = summary.lines().collect();
         // One collapsed line per carrying entry, chronological order,
         // thoughts dropped.
@@ -4725,7 +4678,7 @@ mod tests {
         let timeline = (0..40)
             .map(|i| tl_message(&format!("chunk-{i} {wrapped}")))
             .collect::<Vec<_>>();
-        let summary = pane_handoff_summary(&timeline);
+        let summary = morpheus::session::rewind::timeline_summary(&timeline);
         // Only the LAST 12 entries survived, each capped at 200 chars.
         assert!(
             summary.lines().count() <= 12,
@@ -4741,7 +4694,7 @@ mod tests {
 
     #[test]
     fn an_empty_timeline_yields_an_empty_handoff_but_the_block_still_announces() {
-        assert_eq!(pane_handoff_summary(&[]), "");
+        assert_eq!(morpheus::session::rewind::timeline_summary(&[]), "");
         let input = assemble_turn_input(
             Some("[workspace moved] …\n\n".into()),
             None,

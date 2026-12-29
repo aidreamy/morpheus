@@ -15,8 +15,16 @@ use crate::{
     theme::{self, Theme},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneAction {
+    Revert,
+    Copy,
+    Fork,
+}
+
 #[derive(Clone)]
 pub(crate) enum Confirmed {
+    PaneMessage(PaneAction, gpui::EntityId, usize),
     Rename(String),
     Theme(String),
     ToolCall(ToolCallMode),
@@ -222,6 +230,37 @@ impl CommandDialog {
                 label: "Restore snapshot".into(),
                 detail: Some("Restore files to before this message"),
                 value: Confirmed::AskRestoreSnapshot(message),
+            });
+        }
+        Self::choices("Message Actions", items, None, cx)
+    }
+
+    /// The message actions of an external agent pane: the row is a position
+    /// in the pane's own timeline, so its prompt has no session message id.
+    pub(crate) fn pane_history_actions(
+        pane: gpui::EntityId,
+        row: usize,
+        can_modify: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut items = Vec::new();
+        if can_modify {
+            items.push(Choice {
+                label: "Revert".into(),
+                detail: Some("Restore prompt, drop later messages"),
+                value: Confirmed::PaneMessage(PaneAction::Revert, pane, row),
+            });
+        }
+        items.push(Choice {
+            label: "Copy".into(),
+            detail: Some("Copy the prompt text to clipboard"),
+            value: Confirmed::PaneMessage(PaneAction::Copy, pane, row),
+        });
+        if can_modify {
+            items.push(Choice {
+                label: "Fork".into(),
+                detail: Some("Branch a new session from here"),
+                value: Confirmed::PaneMessage(PaneAction::Fork, pane, row),
             });
         }
         Self::choices("Message Actions", items, None, cx)

@@ -1,6 +1,6 @@
 # 3. App server and stations
 
-- Status — accepted direction with a read-only STDIO baseline
+- Status — accepted direction with local STDIO and authenticated WSS profiles
 - Date — 2026-12-25
 
 ## Transports
@@ -153,13 +153,17 @@ characters, and are at most 241 UTF-8 bytes. Whole-object, paged, edit,
 and deletion methods share this rule; native projections remain excluded
 from Morpheus history methods.
 
-The WSS listener is a single-workspace, read-only transport. It requires
-TLS and a bearer token during upgrade. It rejects browser-origin upgrades
-and accepts only `/rpc`. It bounds connections, handshake and write
-timeouts, text frames, and reassembled messages. Its protocol allowlist
-contains only paginated history operations.
-Initialization returns persisted installation and workspace IDs and the
-`history.read` capability. [WebSocket security guidance](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
+The WSS listener is a single-workspace, authenticated transport. It
+requires TLS and a bearer token during upgrade. It rejects browser-origin
+upgrades and accepts only `/rpc`. It bounds connections, handshake and
+write timeouts, text frames, and reassembled messages.
+Initialization returns persisted installation and workspace IDs and
+advertises `history.read`, `history.write`, and `session.execute`. The
+dispatcher enforces those capabilities on every remote request: methods
+for history reads, history mutations, and turns are reachable only
+through the advertised set, while native provider history methods remain
+STDIO-only until a remote native capability is added. Unknown methods
+still return `-32601`. [WebSocket security guidance](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
 
 Application errors are `-32001` for an uninitialized connection,
 `-32002` for duplicate initialization, `-32003` for an unsupported
@@ -171,7 +175,8 @@ as `-32006`, a changed transcript as `-32007`, and an individually
 oversized item as `-32008`. Editable profiles add `-32010` for a session
 in use, `-32011` for an edit that was not opened, `-32012` for an edit
 that could not be committed, and `-32013` for the per-connection open
-session limit. Each page contains at most 64 items, with a
+session limit. `-32014` reports a known method outside the connection's
+advertised capabilities. Each page contains at most 64 items, with a
 4 MiB serialized item budget. Paged catalog titles have a 4 KiB UTF-8
 display limit. Transcript cursors identify the session and observed history
 file revision. The server retains one catalog scan per connection until its
@@ -222,6 +227,11 @@ JSONL
   upgrade, authorize access to configured workspaces, and use an
   installation identity. Use session snapshots and event sequences for
   recovery, with operation IDs for safe durable mutation retries.
+- The server owns TUI/GUI history, editing, and primary turns. CLI
+  workflows, MCP coordination, and WhatsApp remain direct callers of the
+  shared domain modules until explicitly migrated as station operations;
+  speech stays device-local. Exposing those operations later reuses the
+  same domain entry points rather than introducing a second model.
 - Keep station configuration in a top-level `stations` section, with a
   dedicated Router Settings area in both clients. `/stations` chooses
   the destination of a draft. A persisted session keeps its original

@@ -22,7 +22,6 @@ use url::{Host, Url};
 use super::client::{CatalogRpc, decode_response, poll_catalog};
 use super::protocol::{JSON_RPC_VERSION, PROTOCOL_VERSION};
 use super::edit::SessionDraft;
-use super::native::{NativeCatalog, NativeEntry, NativeSource};
 use super::turn::{TurnAnswer, TurnEvents, TurnPermission, TurnStartResult};
 use super::{
     CatalogPage, CatalogSnapshot, ClientError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
@@ -32,7 +31,7 @@ use super::{
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CATALOG_BUDGET: usize = 32 * 1024 * 1024;
 
-/// Authenticated read-only history on a pinned installation and workspace.
+/// Authenticated station access on a pinned installation and workspace.
 /// The caller supplies TLS trust roots and the already configured identity.
 pub struct RemoteHistoryClient {
     connection: Option<RemoteConnection>,
@@ -163,27 +162,6 @@ impl RemoteHistoryClient {
             )
             .await;
         self.finish(connection, result)
-    }
-
-    pub async fn native_list(
-        &mut self,
-        source: NativeSource,
-        directory: Option<&str>,
-    ) -> Result<NativeCatalog, ClientError> {
-        self.call(
-            "native/list",
-            json!({ "source": source, "directory": directory }),
-        )
-        .await
-    }
-
-    pub async fn native_open(
-        &mut self,
-        source: NativeSource,
-        entry: NativeEntry,
-    ) -> Result<crate::types::Session, ClientError> {
-        self.call("native/open", json!({ "source": source, "entry": entry }))
-            .await
     }
 
     pub async fn edit_create(&mut self) -> Result<SessionDraft, ClientError> {

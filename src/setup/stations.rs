@@ -45,6 +45,7 @@ impl Stations {
                 ""
             }
         };
+        let remote_capabilities = remote_capability_summary();
         std::iter::once(format!("Local · Execution{}", role(LOCAL_STATION))).chain(
             self.remote.iter().map(move |station| {
                 let endpoint = station
@@ -56,7 +57,10 @@ impl Stations {
                     .chars()
                     .filter(|ch| !ch.is_control())
                     .collect();
-                format!("{label} · History only{} · {endpoint}", role(&station.id))
+                format!(
+                    "{label} · {remote_capabilities}{} · {endpoint}",
+                    role(&station.id)
+                )
             }),
         )
     }
@@ -109,6 +113,23 @@ impl Stations {
             ));
         }
         Ok(())
+    }
+}
+
+fn remote_capability_summary() -> String {
+    let labels: Vec<&str> = crate::server::REMOTE_CAPABILITIES
+        .iter()
+        .map(|capability| match *capability {
+            crate::server::CAPABILITY_HISTORY_READ => "History",
+            crate::server::CAPABILITY_HISTORY_WRITE => "edits",
+            crate::server::CAPABILITY_SESSION_EXECUTE => "turns",
+            _ => "remote operations",
+        })
+        .collect();
+    match labels.as_slice() {
+        [] => "Remote".into(),
+        [only] => (*only).to_owned(),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
     }
 }
 
@@ -167,6 +188,8 @@ mod tests {
         assert!(rows[0].starts_with("Local"));
         assert!(rows[0].contains("Configured default"));
         assert!(rows[1].contains("Team workspace"));
+        assert!(rows[1].contains("History, edits, and turns"));
+        assert!(!rows[1].contains("History only"));
         assert!(rows[1].contains("wss://team.example/rpc"));
         assert!(!rows[1].contains("Configured default"));
         assert!(!rows[1].contains("morpheus-team"));

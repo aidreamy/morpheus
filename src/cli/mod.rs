@@ -73,7 +73,7 @@ pub enum Invocation {
     WhatsApp,
     /// Serve application RPC on standard input and output.
     ServerStdio,
-    /// Serve bounded workspace history over authenticated WSS.
+    /// Serve workspace history, edits, and turns over authenticated WSS.
     ServerWss(morpheus::server::WssOptions),
     /// Operate a durable local workflow.
     Workflow(workflow::Options),

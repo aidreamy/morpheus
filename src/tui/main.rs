@@ -83,8 +83,8 @@ async fn run() {
                 eprintln!("morpheus server: {error}");
                 std::process::exit(1);
             }
-            // This read-only listener has no edit or turn to drain.
-            // A blocked filesystem read should not delay service shutdown.
+            // run_wss drained active connections and turns before returning.
+            // Exit without waiting on any leftover blocking I/O.
             std::process::exit(0);
         }
         cli::Invocation::Workflow(options) => std::process::exit(cli::workflow::run(options)),

@@ -1,23 +1,25 @@
-//! Authenticated, read-only WSS access to one workspace.
+//! Authenticated WSS access to one workspace over the advertised capabilities.
 
 mod auth;
 mod identity;
 
 pub use identity::StationIdentity;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::join_all};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::{
-    accept_hdr_async_with_config,
+    WebSocketStream, accept_hdr_async_with_config,
     tungstenite::{
         Message,
         handshake::server::{Request, Response},
@@ -26,6 +28,7 @@ use tokio_tungstenite::{
 };
 
 use super::protocol::Connection;
+use super::turn::ConnectionLifecycle;
 use super::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 use crate::session::store::{SessionStore, workspace_storage_key};
 use auth::{authorize, token_from_env};
@@ -36,6 +39,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WssOptions {
@@ -44,7 +48,7 @@ pub struct WssOptions {
     pub private_key: PathBuf,
 }
 
-/// Listen for authenticated, read-only connections to the startup workspace.
+/// Listen for authenticated connections to the startup workspace.
 pub async fn run_wss(options: WssOptions) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let token = token_from_env()?;
     let certificates =
@@ -74,27 +78,84 @@ pub async fn run_wss(options: WssOptions) -> Result<(), Box<dyn std::error::Erro
     eprintln!("Workspace ID {}", identity.workspace_id);
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
+    let (stop, _) = watch::channel(false);
+    let mut peers: JoinSet<(u64, PeerResult)> = JoinSet::new();
+    let mut lifecycles: HashMap<u64, Arc<ConnectionLifecycle>> = HashMap::new();
+    let mut next_peer = 0u64;
 
     loop {
-        let (socket, _) = tokio::select! {
-            result = listener.accept() => result?,
+        tokio::select! {
+            result = listener.accept() => {
+                let (socket, _) = result?;
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    continue;
+                };
+                let (tls, token) = (acceptor.clone(), Arc::clone(&token));
+                let connection = Connection::remote_in(
+                    &store,
+                    identity.clone(),
+                    workspace.clone(),
+                );
+                let lifecycle = connection.lifecycle();
+                let peer_id = next_peer;
+                next_peer += 1;
+                lifecycles.insert(peer_id, lifecycle);
+                let stop = stop.subscribe();
+                peers.spawn(async move {
+                    let outcome =
+                        serve_peer(socket, tls, token, connection, Arc::new(permit), stop).await;
+                    (peer_id, outcome)
+                });
+            }
             signal = &mut shutdown => {
                 signal?;
-                return Ok(());
+                break;
             }
-        };
-        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-            continue;
-        };
-        let (tls, token) = (acceptor.clone(), Arc::clone(&token));
-        let connection = Connection::remote_in(&store, identity.clone(), workspace.clone());
-        tokio::spawn(async move {
-            if let Err(error) = serve_peer(socket, tls, token, connection, Arc::new(permit)).await {
+            result = peers.join_next(), if !peers.is_empty() => {
+                reap_peer(result, &mut lifecycles);
+            }
+        }
+    }
+
+    let _ = stop.send(true);
+    drop(stop);
+    for lifecycle in lifecycles.values() {
+        lifecycle.begin_shutdown();
+    }
+    let drain = async {
+        while let Some(result) = peers.join_next().await {
+            reap_peer(Some(result), &mut lifecycles);
+        }
+    };
+    if timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
+        log::warn!("WSS shutdown timed out with peers still active");
+        peers.abort_all();
+        while peers.join_next().await.is_some() {}
+    }
+    let pending: Vec<Arc<ConnectionLifecycle>> = lifecycles.into_values().collect();
+    join_all(pending.iter().map(|lifecycle| lifecycle.shutdown())).await;
+    Ok(())
+}
+
+type PeerResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn reap_peer(
+    result: Option<Result<(u64, PeerResult), tokio::task::JoinError>>,
+    lifecycles: &mut HashMap<u64, Arc<ConnectionLifecycle>>,
+) {
+    match result {
+        Some(Ok((peer_id, outcome))) => {
+            lifecycles.remove(&peer_id);
+            if let Err(error) = outcome {
                 log::debug!("WSS peer ended: {error}");
             }
-        });
+        }
+        Some(Err(error)) => log::debug!("WSS peer task failed: {error}"),
+        None => {}
     }
 }
+
+type PeerSocket = WebSocketStream<TlsStream<TcpStream>>;
 
 // The Tungstenite upgrade callback requires the large HTTP ErrorResponse type.
 #[allow(clippy::result_large_err)]
@@ -102,9 +163,10 @@ async fn serve_peer(
     socket: TcpStream,
     tls: TlsAcceptor,
     token: Arc<str>,
-    mut connection: Connection,
+    connection: Connection,
     permit: Arc<OwnedSemaphorePermit>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    stop: watch::Receiver<bool>,
+) -> PeerResult {
     let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(socket)).await??;
     let config = WebSocketConfig::default()
         .read_buffer_size(8 * 1024)
@@ -126,20 +188,61 @@ async fn serve_peer(
     )
     .await??;
 
-    while let Some(message) = timeout(IDLE_TIMEOUT, socket.next()).await? {
+    let lifecycle = connection.lifecycle();
+    let mut connection = Some(connection);
+    let outcome = peer_messages(&mut socket, &mut connection, permit, stop).await;
+    if let Some(mut connection) = connection {
+        connection.shutdown().await;
+    } else {
+        lifecycle.shutdown().await;
+    }
+    outcome
+}
+
+async fn peer_messages(
+    socket: &mut PeerSocket,
+    connection: &mut Option<Connection>,
+    permit: Arc<OwnedSemaphorePermit>,
+    mut stop: watch::Receiver<bool>,
+) -> PeerResult {
+    loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let message = tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            message = timeout(IDLE_TIMEOUT, socket.next()) => message?,
+        };
+        let Some(message) = message else {
+            return Ok(());
+        };
         match message? {
             Message::Text(frame) => {
+                let mut current = connection
+                    .take()
+                    .ok_or("WSS connection state is unavailable")?;
+                let Some(dispatch_guard) = current.lifecycle().begin_dispatch() else {
+                    *connection = Some(current);
+                    return Ok(());
+                };
                 let dispatch_permit = Arc::clone(&permit);
                 let dispatch = tokio::task::spawn_blocking(move || {
+                    let _dispatch_guard = dispatch_guard;
                     // A timed-out peer retains its slot until filesystem work ends.
                     let _permit = dispatch_permit;
-                    let reply = connection
+                    let reply = current
                         .receive(frame.as_bytes())
                         .map(|value| value.to_string());
-                    (connection, reply)
+                    (current, reply)
                 });
                 let (next, reply) = timeout(PROCESS_TIMEOUT, dispatch).await??;
-                connection = next;
+                *connection = Some(next);
                 if let Some(reply) = reply {
                     if reply.len() as u64 > MAX_RESPONSE_BYTES {
                         return Err("WSS response exceeds the message limit".into());
@@ -156,7 +259,6 @@ async fn serve_peer(
             _ => return Err("WSS application messages must be text frames".into()),
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use std::sync::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::assembly::{self, config::AgentConfig};
 use crate::harness::context::{ContextDisplayInfo, ContextManagerState};
@@ -211,6 +211,136 @@ impl Drop for ActiveTurn {
     }
 }
 
+#[derive(Clone)]
+struct TurnControl {
+    stop: Arc<AtomicBool>,
+    queue: QueuedInput,
+}
+
+#[derive(Default)]
+struct LifecycleState {
+    stopping: bool,
+    dispatches: usize,
+    turns: HashMap<u64, TurnControl>,
+    next_turn: u64,
+}
+
+impl LifecycleState {
+    fn idle(&self) -> bool {
+        self.dispatches == 0 && self.turns.is_empty()
+    }
+}
+
+/// Tracks blocking dispatches and active turns so shutdown waits for final
+/// persistence even when the connection itself is inside a blocking request.
+pub(super) struct ConnectionLifecycle {
+    state: Mutex<LifecycleState>,
+    idle: Notify,
+}
+
+impl ConnectionLifecycle {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LifecycleState::default()),
+            idle: Notify::new(),
+        })
+    }
+
+    pub(super) fn begin_dispatch(self: &Arc<Self>) -> Option<DispatchGuard> {
+        let mut state = self.state.lock().expect("connection lifecycle");
+        if state.stopping {
+            return None;
+        }
+        state.dispatches += 1;
+        drop(state);
+        Some(DispatchGuard {
+            lifecycle: Arc::clone(self),
+        })
+    }
+
+    fn begin_turn(self: &Arc<Self>, control: TurnControl) -> Option<TurnGuard> {
+        let mut state = self.state.lock().expect("connection lifecycle");
+        if state.stopping {
+            control.stop.store(true, Ordering::Relaxed);
+            control.queue.clear();
+            return None;
+        }
+        let id = state.next_turn;
+        state.next_turn += 1;
+        state.turns.insert(id, control);
+        drop(state);
+        Some(TurnGuard {
+            lifecycle: Arc::clone(self),
+            id,
+        })
+    }
+
+    fn release_dispatch(&self) {
+        let mut state = self.state.lock().expect("connection lifecycle");
+        state.dispatches -= 1;
+        let idle = state.idle();
+        drop(state);
+        if idle {
+            self.idle.notify_waiters();
+        }
+    }
+
+    fn release_turn(&self, id: u64) {
+        let mut state = self.state.lock().expect("connection lifecycle");
+        state.turns.remove(&id);
+        let idle = state.idle();
+        drop(state);
+        if idle {
+            self.idle.notify_waiters();
+        }
+    }
+
+    /// Prevent new dispatches and turns and cancel active turns.
+    pub(super) fn begin_shutdown(&self) {
+        let mut state = self.state.lock().expect("connection lifecycle");
+        state.stopping = true;
+        for control in state.turns.values() {
+            control.stop.store(true, Ordering::Relaxed);
+            control.queue.clear();
+        }
+    }
+
+    /// Wait until all in-flight dispatches and turn persist tasks have finished.
+    pub(super) async fn shutdown(&self) {
+        self.begin_shutdown();
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.state.lock().expect("connection lifecycle").idle() {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(super) struct DispatchGuard {
+    lifecycle: Arc<ConnectionLifecycle>,
+}
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        self.lifecycle.release_dispatch();
+    }
+}
+
+struct TurnGuard {
+    lifecycle: Arc<ConnectionLifecycle>,
+    id: u64,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.lifecycle.release_turn(self.id);
+    }
+}
+
 /// Claim target information the editor reports before a turn starts.
 pub(super) struct TurnTarget {
     pub(super) created_at: Option<u64>,
@@ -220,6 +350,7 @@ pub(super) struct TurnTarget {
 pub(super) struct TurnService {
     store: SessionStore,
     workspace: PathBuf,
+    lifecycle: Arc<ConnectionLifecycle>,
     turns: HashMap<String, ActiveTurn>,
     sessions: HashMap<String, String>,
     order: VecDeque<String>,
@@ -227,10 +358,15 @@ pub(super) struct TurnService {
 }
 
 impl TurnService {
-    pub(super) fn new(store: SessionStore, workspace: PathBuf) -> Self {
+    pub(super) fn with_lifecycle(
+        store: SessionStore,
+        workspace: PathBuf,
+        lifecycle: Arc<ConnectionLifecycle>,
+    ) -> Self {
         Self {
             store,
             workspace,
+            lifecycle,
             turns: HashMap::new(),
             sessions: HashMap::new(),
             order: VecDeque::new(),
@@ -238,8 +374,20 @@ impl TurnService {
         }
     }
 
+    pub(super) fn lifecycle(&self) -> Arc<ConnectionLifecycle> {
+        Arc::clone(&self.lifecycle)
+    }
+
     pub(super) fn active_session(&self, session_id: &str) -> bool {
         self.sessions.contains_key(session_id)
+    }
+
+    /// Stop active turns and wait for their final transcript and context saves.
+    pub(super) async fn shutdown(&mut self) {
+        self.lifecycle.shutdown().await;
+        self.turns.clear();
+        self.sessions.clear();
+        self.order.clear();
     }
 
     /// Sessions whose newest turn finished since the last check.
@@ -285,6 +433,15 @@ impl TurnService {
         self.next_turn += 1;
         let stop = Arc::new(AtomicBool::new(false));
         let queue = QueuedInput::default();
+        let Some(turn_guard) = self.lifecycle.begin_turn(TurnControl {
+            stop: Arc::clone(&stop),
+            queue: queue.clone(),
+        }) else {
+            return Err(RpcError::new(
+                TURN_UNAVAILABLE,
+                "The connection is shutting down",
+            ));
+        };
         let (answer, answer_rx) = mpsc::unbounded_channel();
         let (permission, permission_rx) = mpsc::unbounded_channel();
         let log = Arc::new(Mutex::new(TurnLog::new()));
@@ -296,6 +453,7 @@ impl TurnService {
         let task_stop = Arc::clone(&stop);
         let task_queue = queue.clone();
         assembly::agent_runtime().spawn(async move {
+            let _turn_guard = turn_guard;
             run_turn(
                 store,
                 workspace,

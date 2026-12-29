@@ -75,6 +75,8 @@ async fn trusted_tls_upgrade_serves_history_and_remote_turns() {
     };
     let advertised = identity.clone();
     let workspace = directory.path().to_path_buf();
+    let verify_store = store.clone();
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
     let peer = tokio::spawn(async move {
         let tls = TlsAcceptor::from(Arc::new(server));
         for index in 0..3 {
@@ -85,6 +87,7 @@ async fn trusted_tls_upgrade_serves_history_and_remote_turns() {
                 Arc::from("test-token"),
                 Connection::remote_in(&store, advertised.clone(), workspace.clone()),
                 Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
+                stop.clone(),
             )
             .await;
             if index == 0 {
@@ -114,6 +117,7 @@ async fn trusted_tls_upgrade_serves_history_and_remote_turns() {
         ("initialize", json!({"protocol_version": 1})),
         ("session/poll_catalog", json!({})),
         ("session/read_page", json!({"session_id": "one"})),
+        ("native/list", json!({"source": "opencode"})),
         ("session/unknown", json!({})),
     ] {
         let frame =
@@ -143,6 +147,7 @@ async fn trusted_tls_upgrade_serves_history_and_remote_turns() {
             "session/read_page" => {
                 assert!(reply["result"]["messages"].is_array());
             }
+            "native/list" => assert_eq!(reply["error"]["code"], -32014),
             _ => assert_eq!(reply["error"]["code"], -32601),
         }
     }
@@ -206,8 +211,38 @@ async fn trusted_tls_upgrade_serves_history_and_remote_turns() {
     assert!(events
         .iter()
         .any(|event| matches!(event, crate::server::TurnEvent::Done { .. })));
-    drop(remote);
+
+    remote
+        .start_turn(
+            &draft.session_id,
+            "sleep 10",
+            Some(crate::harness::Mode::Command),
+        )
+        .await
+        .unwrap();
+    let stopping = std::time::Instant::now();
+    stop_tx.send(true).unwrap();
     timeout(WRITE_TIMEOUT, peer).await.unwrap().unwrap();
+    assert!(
+        stopping.elapsed() < std::time::Duration::from_secs(4),
+        "WSS shutdown did not interrupt the active turn"
+    );
+    let saved = verify_store
+        .load_session(&draft.session_id)
+        .expect("active turn was not persisted on shutdown");
+    assert!(
+        saved
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .any(|part| matches!(
+                part,
+                crate::types::Part::Tool(tool)
+                    if matches!(tool.status, crate::types::ToolStatus::Failed(_))
+            )),
+        "shutdown returned before the active turn finished"
+    );
+    drop(remote);
 }
 
 #[test]

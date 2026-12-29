@@ -858,6 +858,63 @@ fn turn_requires_an_open_session_and_can_be_cancelled() {
     assert!(events.iter().any(|event| event["type"] == "done"));
 }
 
+#[tokio::test]
+async fn shutdown_waits_for_in_flight_dispatch_and_active_turn_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let verify_store = store.clone();
+    let mut connection = protocol_connection(&store, dir.path().to_path_buf());
+    rpc(&mut connection, "initialize", json!({"protocol_version": 1}));
+    let draft = rpc(&mut connection, "session/edit_create", json!({}));
+    let session_id = draft["result"]["session_id"].as_str().unwrap().to_owned();
+    let started = rpc(
+        &mut connection,
+        "session/turn_start",
+        json!({"session_id": session_id, "prompt": "sleep 10", "mode": "command"}),
+    );
+    assert!(started["result"]["turn_id"].is_string());
+
+    let lifecycle = connection.lifecycle();
+    let dispatch = lifecycle
+        .begin_dispatch()
+        .expect("dispatch before shutdown is admitted");
+    let (release, released) = tokio::sync::oneshot::channel();
+    let dispatch_task = tokio::task::spawn_blocking(move || {
+        let _dispatch = dispatch;
+        released.blocking_recv().unwrap();
+    });
+    let shutdown = tokio::spawn({
+        let lifecycle = std::sync::Arc::clone(&lifecycle);
+        async move { lifecycle.shutdown().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!shutdown.is_finished());
+    release.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        dispatch_task.await.unwrap();
+        shutdown.await.unwrap();
+    })
+    .await
+    .expect("shutdown did not wait for dispatch and turn");
+    assert!(lifecycle.begin_dispatch().is_none());
+
+    let saved = verify_store
+        .load_session(&session_id)
+        .expect("active turn was not persisted on shutdown");
+    assert!(
+        saved
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .any(|part| matches!(
+                part,
+                crate::types::Part::Tool(tool)
+                    if matches!(tool.status, crate::types::ToolStatus::Failed(_))
+            )),
+        "shutdown returned before the active turn finished"
+    );
+}
+
 #[test]
 fn native_history_rpc_keeps_provider_workspaces_inside_the_station() {
     let dir = tempfile::tempdir().unwrap();
@@ -896,4 +953,59 @@ fn native_history_rpc_keeps_provider_workspaces_inside_the_station() {
         }),
     );
     assert_eq!(invalid_open["error"]["code"], -32030);
+}
+
+#[test]
+fn remote_connections_only_reach_advertised_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = SessionStore::with_dir(dir.path().join("sessions"), "test-workspace".into());
+    let mut connection = protocol::Connection::remote_in(
+        &store,
+        StationIdentity {
+            installation_id: "installation".into(),
+            workspace_id: "workspace".into(),
+        },
+        workspace,
+    );
+
+    let initialized = rpc(&mut connection, "initialize", json!({"protocol_version": 1}));
+    assert_eq!(
+        initialized["result"]["capabilities"],
+        json!(["history.read", "history.write", "session.execute"])
+    );
+    assert_eq!(
+        rpc(&mut connection, "session/list", json!({}))["result"],
+        json!([])
+    );
+    let draft = rpc(&mut connection, "session/edit_create", json!({}));
+    assert!(draft["result"]["session_id"].is_string());
+
+    for (method, params) in [
+        ("native/list", json!({"source": "opencode"})),
+        (
+            "native/open",
+            json!({
+                "source": "kilo",
+                "entry": {
+                    "id": "provider-id",
+                    "title": "Native",
+                    "workspace": ".",
+                    "created_at": 1,
+                    "updated_at": 2,
+                }
+            }),
+        ),
+    ] {
+        assert_eq!(
+            rpc(&mut connection, method, params)["error"]["code"],
+            -32014,
+            "{method}"
+        );
+    }
+    assert_eq!(
+        rpc(&mut connection, "session/unknown", json!({}))["error"]["code"],
+        -32601
+    );
 }

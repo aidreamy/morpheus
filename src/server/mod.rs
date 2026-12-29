@@ -21,6 +21,15 @@ pub use turn::{
 
 use std::io::{self, BufRead, Read, Write};
 
+pub const CAPABILITY_HISTORY_READ: &str = "history.read";
+pub const CAPABILITY_HISTORY_WRITE: &str = "history.write";
+pub const CAPABILITY_SESSION_EXECUTE: &str = "session.execute";
+pub const REMOTE_CAPABILITIES: [&str; 3] = [
+    CAPABILITY_HISTORY_READ,
+    CAPABILITY_HISTORY_WRITE,
+    CAPABILITY_SESSION_EXECUTE,
+];
+
 use crate::session::store::SessionStore;
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;

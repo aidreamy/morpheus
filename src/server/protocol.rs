@@ -12,9 +12,13 @@ use morpheus_tools::question::types::AnswerItem;
 
 use super::edit::{self, DELETE_BATCH_SIZE};
 use super::history::{self, SESSION_NOT_FOUND, SESSION_UNREADABLE, TranscriptCursor};
-use super::remote::StationIdentity;
 use super::native::{NativeCatalog, NativeEntry, NativeSource};
-use super::turn::{TurnAnswer, TurnPermission, TurnService};
+use super::remote::StationIdentity;
+use super::turn::{ConnectionLifecycle, TurnAnswer, TurnPermission, TurnService};
+use super::{
+    CAPABILITY_HISTORY_READ as HISTORY_READ, CAPABILITY_HISTORY_WRITE as HISTORY_WRITE,
+    CAPABILITY_SESSION_EXECUTE as SESSION_EXECUTE, REMOTE_CAPABILITIES,
+};
 
 pub(super) const JSON_RPC_VERSION: &str = "2.0";
 pub(super) const PROTOCOL_VERSION: u32 = 1;
@@ -22,6 +26,38 @@ pub(super) const PROTOCOL_VERSION: u32 = 1;
 const NOT_INITIALIZED: i32 = -32001;
 const ALREADY_INITIALIZED: i32 = -32002;
 const UNSUPPORTED_VERSION: i32 = -32003;
+const CAPABILITY_UNAVAILABLE: i32 = -32014;
+
+enum MethodAccess {
+    Capability(&'static str),
+    LocalOnly,
+}
+
+fn method_access(method: &str) -> Option<MethodAccess> {
+    match method {
+        "session/list"
+        | "session/latest"
+        | "session/latest_id"
+        | "session/get"
+        | "session/list_page"
+        | "session/poll_catalog"
+        | "session/read_page" => Some(MethodAccess::Capability(HISTORY_READ)),
+        "session/delete_catalog"
+        | "session/edit_create"
+        | "session/edit_open"
+        | "session/edit_rename"
+        | "session/edit_close"
+        | "session/edit_read_page" => Some(MethodAccess::Capability(HISTORY_WRITE)),
+        "session/turn_start"
+        | "session/turn_input"
+        | "session/turn_cancel"
+        | "session/turn_events"
+        | "session/turn_permission"
+        | "session/turn_answer" => Some(MethodAccess::Capability(SESSION_EXECUTE)),
+        "native/list" | "native/open" => Some(MethodAccess::LocalOnly),
+        _ => None,
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,7 +254,11 @@ impl Connection {
             catalog: None,
             catalog_index: history::CatalogIndex::default(),
             editor: edit::Editor::new(store),
-            turns: TurnService::new(store.clone(), workspace),
+            turns: TurnService::with_lifecycle(
+                store.clone(),
+                workspace,
+                ConnectionLifecycle::new(),
+            ),
             operations: Operations::default(),
         }
     }
@@ -232,6 +272,15 @@ impl Connection {
             remote_identity: Some(identity),
             ..Self::with_workspace(store, workspace)
         }
+    }
+
+    pub(super) fn lifecycle(&self) -> Arc<ConnectionLifecycle> {
+        self.turns.lifecycle()
+    }
+
+    /// Stop accepting work and wait for active turns to persist their final state.
+    pub(super) async fn shutdown(&mut self) {
+        self.turns.shutdown().await;
     }
 
     pub(super) fn receive(&mut self, frame: &[u8]) -> Option<Value> {
@@ -280,6 +329,7 @@ impl Connection {
                 "Initialize the connection first",
             ));
         }
+        self.authorize_method(method)?;
         for session_id in self.turns.poll_completed() {
             self.editor.after_turn(&session_id);
         }
@@ -299,6 +349,32 @@ impl Connection {
             Ok(result)
         } else {
             self.execute(method, params)
+        }
+    }
+
+    /// Reject known methods outside the capabilities of a remote connection.
+    /// Local STDIO keeps the full method surface. Unknown methods fall through
+    /// to the dispatcher's method-not-found error.
+    fn authorize_method(&self, method: &str) -> Result<(), RpcError> {
+        if self.remote_identity.is_none() {
+            return Ok(());
+        }
+        match method_access(method) {
+            Some(MethodAccess::Capability(capability)) => {
+                if REMOTE_CAPABILITIES.contains(&capability) {
+                    Ok(())
+                } else {
+                    Err(RpcError::new(
+                        CAPABILITY_UNAVAILABLE,
+                        format!("Capability {capability} is not available on this connection"),
+                    ))
+                }
+            }
+            Some(MethodAccess::LocalOnly) => Err(RpcError::new(
+                CAPABILITY_UNAVAILABLE,
+                "Method is available on the local STDIO connection only",
+            )),
+            None => Ok(()),
         }
     }
 
@@ -603,7 +679,7 @@ impl Connection {
         if let Some(identity) = &self.remote_identity {
             initialized["installation_id"] = json!(identity.installation_id);
             initialized["workspace_id"] = json!(identity.workspace_id);
-            initialized["capabilities"] = json!(["history.read", "history.write", "session.execute"]);
+            initialized["capabilities"] = json!(REMOTE_CAPABILITIES);
         }
         Ok(initialized)
     }

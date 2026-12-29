@@ -102,7 +102,7 @@ for the initialization request and supported methods.
 
 ### `morpheus server --wss <address:port> --tls-cert <file> --tls-key <file>`
 
-Serves the startup workspace's paginated history over TLS at `/rpc`.
+Serves the startup workspace over TLS at `/rpc`.
 Use a PEM certificate chain and private key. The server prints its
 installation and workspace IDs at startup for client provisioning. Set a random bearer token
 with at least 32 non-space ASCII characters in `MORPHEUS_STATION_TOKEN`
@@ -111,9 +111,13 @@ certificate must be trusted by the connecting client. Use the station
 service's own data directory to scope the stored histories it can expose.
 
 Call `initialize` with protocol revision 1. Its response includes the
-persistent installation and workspace IDs and the `history.read` capability. This remote
-profile serves read-only catalog and transcript operations to a native
-client. The local editing methods run over STDIO.
+persistent installation and workspace IDs and advertises the
+`history.read`, `history.write`, and `session.execute` capabilities. The
+remote profile serves catalog and transcript reads, closed-history
+deletion, connection-owned editing, and primary turns. Known methods
+outside those capabilities fail with `-32014`. Native provider history
+methods remain available on the local STDIO profile only until a remote
+native capability is added.
 
 ### `morpheus help [command]`
 

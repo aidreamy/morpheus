@@ -348,7 +348,7 @@ const SERVER_PAGE: Page = Page {
                     "STDIO exchanges one JSON-RPC 2.0 message per line for the current workspace.",
                 ),
                 Row::Prose(
-                    "WSS serves bounded read-only history at /rpc. Set MORPHEUS_STATION_TOKEN in the server environment and send it as a bearer token on upgrade.",
+                    "WSS serves authenticated history, edits, and turns at /rpc within the advertised capabilities. Set MORPHEUS_STATION_TOKEN in the server environment and send it as a bearer token on upgrade.",
                 ),
             ],
         },

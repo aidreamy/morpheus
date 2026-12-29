@@ -9,16 +9,17 @@ use crate::session::{
 use crate::util::rpc_error::RpcError;
 
 use super::history::{Catalog, SESSION_NOT_FOUND, SESSION_UNREADABLE, TRANSCRIPT_CHANGED};
+use super::turn::TurnTarget;
 
 pub(super) const DELETE_BATCH_SIZE: usize = 64;
 pub(super) const MAX_SESSION_ID_BYTES: usize = 241;
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct DeleteBatch {
-    pub(super) deleted: usize,
-    pub(super) kept: usize,
-    pub(super) indeterminate: usize,
-    pub(super) linked: Vec<String>,
+pub struct DeleteBatch {
+    pub deleted: usize,
+    pub kept: usize,
+    pub indeterminate: usize,
+    pub linked: Vec<String>,
 }
 
 /// Delete IDs from one catalog selection. Linked children can be retried
@@ -76,7 +77,7 @@ pub(super) struct Editor {
 
 #[derive(Clone, Copy)]
 enum OpenRevision {
-    Draft,
+    Draft(u64),
     Known(u64),
     /// A rename committed but its new revision could not be read.
     Stale,
@@ -96,7 +97,8 @@ impl Editor {
             .store
             .claim_fresh_session_id()
             .ok_or_else(|| RpcError::new(EDIT_NOT_COMMITTED, "Could not claim a new session ID"))?;
-        self.open.insert(session_id.clone(), OpenRevision::Draft);
+        self.open
+            .insert(session_id.clone(), OpenRevision::Draft(created_at));
         Ok(SessionDraft {
             session_id,
             created_at,
@@ -159,7 +161,7 @@ impl Editor {
             .copied()
             .ok_or_else(|| RpcError::new(EDIT_NOT_OPEN, "Open the editable session first"))?
         {
-            OpenRevision::Draft => Ok(None),
+            OpenRevision::Draft(_) => Ok(None),
             OpenRevision::Known(revision) => Ok(Some(revision)),
             OpenRevision::Stale => Err(RpcError::new(
                 TRANSCRIPT_CHANGED,
@@ -177,7 +179,7 @@ impl Editor {
                     "Open the editable session first",
                 ));
             }
-            Some(OpenRevision::Draft) => {
+            Some(OpenRevision::Draft(_)) => {
                 return Err(RpcError::new(
                     EDIT_NOT_COMMITTED,
                     "Draft has no durable history yet",
@@ -224,6 +226,66 @@ impl Editor {
                 EDIT_NOT_COMMITTED,
                 "Could not commit session title",
             )),
+        }
+    }
+
+    /// Resolve an editable session as a turn target. A known revision must
+    /// still match the durable history, so a turn never starts over a history
+    /// another writer changed.
+    pub(super) fn turn_target(&self, id: &str) -> Result<TurnTarget, RpcError> {
+        validate_id(id)?;
+        let open = *self
+            .open
+            .get(id)
+            .ok_or_else(|| RpcError::new(EDIT_NOT_OPEN, "Open the editable session first"))?;
+        match open {
+            OpenRevision::Draft(created_at) => Ok(TurnTarget {
+                created_at: Some(created_at),
+            }),
+            OpenRevision::Stale => Err(RpcError::new(
+                TRANSCRIPT_CHANGED,
+                "Editable history changed; close and reopen it",
+            )),
+            OpenRevision::Known(revision) => match self.store.read_branch(id) {
+                Ok(Some((branch, current))) if !is_native_session(&branch.session) => {
+                    if current == revision {
+                        Ok(TurnTarget { created_at: None })
+                    } else {
+                        Err(RpcError::new(
+                            TRANSCRIPT_CHANGED,
+                            "Editable history changed; close and reopen it",
+                        ))
+                    }
+                }
+                Ok(_) => Err(unavailable()),
+                Err(error) => {
+                    log::warn!("app server could not resolve session history: {error}");
+                    Err(RpcError::new(
+                        SESSION_UNREADABLE,
+                        "Could not read session history",
+                    ))
+                }
+            },
+        }
+    }
+
+    /// Refresh the open revision after a server-owned turn persisted history.
+    pub(super) fn after_turn(&mut self, id: &str) {
+        if !self.open.contains_key(id) {
+            return;
+        }
+        match self.store.read_branch(id) {
+            Ok(Some((branch, revision))) if !is_native_session(&branch.session) => {
+                self.open.insert(id.to_owned(), OpenRevision::Known(revision));
+            }
+            Ok(_) => {
+                self.open.remove(id);
+                self.store.release_session_lock(id);
+            }
+            Err(error) => {
+                log::warn!("app server could not refresh session revision: {error}");
+                self.open.insert(id.to_owned(), OpenRevision::Stale);
+            }
         }
     }
 

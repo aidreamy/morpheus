@@ -6,9 +6,15 @@ use std::sync::Arc;
 use crate::session::{native_history::is_native_session, store::SessionStore};
 use crate::util::rpc_error::RpcError;
 
+use crate::harness::Mode;
+use crate::session::store::SessionStore as Store;
+use morpheus_tools::question::types::AnswerItem;
+
 use super::edit::{self, DELETE_BATCH_SIZE};
 use super::history::{self, SESSION_NOT_FOUND, SESSION_UNREADABLE, TranscriptCursor};
 use super::remote::StationIdentity;
+use super::native::{NativeCatalog, NativeEntry, NativeSource};
+use super::turn::{TurnAnswer, TurnPermission, TurnService};
 
 pub(super) const JSON_RPC_VERSION: &str = "2.0";
 pub(super) const PROTOCOL_VERSION: u32 = 1;
@@ -66,6 +72,65 @@ struct RenameParams {
     title: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnStartParams {
+    session_id: String,
+    prompt: String,
+    mode: Option<Mode>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnInputParams {
+    turn_id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnIdParams {
+    turn_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnEventsParams {
+    turn_id: String,
+    after: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnPermissionParams {
+    turn_id: String,
+    action: TurnPermission,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnAnswerParams {
+    turn_id: String,
+    answers: Option<Vec<AnswerItem>>,
+    error: Option<String>,
+}
+
+const SESSION_BUSY: i32 = -32020;
+const NATIVE_UNAVAILABLE: i32 = -32030;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeListParams {
+    source: NativeSource,
+    directory: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeOpenParams {
+    source: NativeSource,
+    entry: NativeEntry,
+}
 /// Methods that change durable state. A caller can repeat one with the same
 /// operation ID and receive the first result instead of a second effect.
 const REPLAYABLE_MUTATIONS: [&str; 2] = ["session/delete_catalog", "session/edit_rename"];
@@ -126,31 +191,46 @@ impl Operations {
 
 pub(super) struct Connection {
     store: SessionStore,
+    workspace: std::path::PathBuf,
     remote_identity: Option<StationIdentity>,
     initialized: bool,
     catalog: Option<(String, Arc<history::Catalog>)>,
     catalog_index: history::CatalogIndex,
     editor: edit::Editor,
+    turns: TurnService,
     operations: Operations,
 }
 
 impl Connection {
     pub(super) fn new(store: &SessionStore) -> Self {
+        Self::with_workspace(
+            store,
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::new()),
+        )
+    }
+
+    pub(super) fn with_workspace(store: &Store, workspace: std::path::PathBuf) -> Self {
         Self {
             store: store.clone(),
+            workspace: workspace.clone(),
             remote_identity: None,
             initialized: false,
             catalog: None,
             catalog_index: history::CatalogIndex::default(),
             editor: edit::Editor::new(store),
+            turns: TurnService::new(store.clone(), workspace),
             operations: Operations::default(),
         }
     }
 
-    pub(super) fn remote(store: &SessionStore, identity: StationIdentity) -> Self {
+    pub(super) fn remote_in(
+        store: &Store,
+        identity: StationIdentity,
+        workspace: std::path::PathBuf,
+    ) -> Self {
         Self {
             remote_identity: Some(identity),
-            ..Self::new(store)
+            ..Self::with_workspace(store, workspace)
         }
     }
 
@@ -200,16 +280,8 @@ impl Connection {
                 "Initialize the connection first",
             ));
         }
-        if self.remote_identity.is_some()
-            && !matches!(
-                method,
-                "session/poll_catalog" | "session/list_page" | "session/read_page"
-            )
-        {
-            return Err(RpcError::new(
-                RpcError::METHOD_NOT_FOUND,
-                "Method not available on this transport",
-            ));
+        for session_id in self.turns.poll_completed() {
+            self.editor.after_turn(&session_id);
         }
         let mut params = params;
         let operation = operation_id(method, &params)?;
@@ -336,13 +408,95 @@ impl Connection {
             }
             "session/edit_rename" => {
                 let RenameParams { session_id, title } = decode(params)?;
+                if self.turns.active_session(&session_id) {
+                    return Err(RpcError::new(
+                        SESSION_BUSY,
+                        "Session has an active turn",
+                    ));
+                }
                 self.editor.rename(&session_id, title)?;
                 Ok(Value::Null)
             }
             "session/edit_close" => {
                 let GetParams { session_id } = decode(params)?;
+                if self.turns.active_session(&session_id) {
+                    return Err(RpcError::new(
+                        SESSION_BUSY,
+                        "Session has an active turn",
+                    ));
+                }
                 self.editor.close(&session_id)?;
                 Ok(Value::Null)
+            }
+            "session/turn_start" => {
+                let TurnStartParams {
+                    session_id,
+                    prompt,
+                    mode,
+                } = decode(params)?;
+                let target = self.editor.turn_target(&session_id)?;
+                encode(self.turns.start(session_id, prompt, mode, target)?)
+            }
+            "session/turn_input" => {
+                let TurnInputParams { turn_id, text } = decode(params)?;
+                self.turns.input(&turn_id, text)?;
+                Ok(Value::Null)
+            }
+            "session/turn_cancel" => {
+                let TurnIdParams { turn_id } = decode(params)?;
+                self.turns.cancel(&turn_id)?;
+                Ok(Value::Null)
+            }
+            "session/turn_events" => {
+                let TurnEventsParams { turn_id, after } = decode(params)?;
+                encode(self.turns.events(&turn_id, after)?)
+            }
+            "session/turn_permission" => {
+                let TurnPermissionParams { turn_id, action } = decode(params)?;
+                self.turns.permission(&turn_id, action)?;
+                Ok(Value::Null)
+            }
+            "session/turn_answer" => {
+                let TurnAnswerParams {
+                    turn_id,
+                    answers,
+                    error,
+                } = decode(params)?;
+                self.turns.answer(&turn_id, TurnAnswer { answers, error })?;
+                Ok(Value::Null)
+            }
+            "native/list" => {
+                let NativeListParams { source, directory } = decode(params)?;
+                let directory = self.native_directory(directory.as_deref())?;
+                let catalog = crate::assembly::agent_runtime()
+                    .block_on(crate::session::native_history::list(
+                        &self.store,
+                        source.source(),
+                        directory,
+                    ))
+                    .map_err(native_error)?;
+                encode(NativeCatalog {
+                    entries: catalog.entries.into_iter().map(NativeEntry::from).collect(),
+                    diagnostics: catalog.diagnostics,
+                })
+            }
+            "native/open" => {
+                let NativeOpenParams { source, entry } = decode(params)?;
+                let mut entry = entry.into_entry();
+                let directory = self
+                    .native_directory(Some(&entry.workspace.to_string_lossy()))?;
+                entry.workspace = directory;
+                let session = crate::assembly::agent_runtime()
+                    .block_on(crate::session::native_history::open(
+                        &self.store,
+                        source.source(),
+                        entry,
+                    ))
+                    .map_err(native_error)?;
+                // The opening RPC reports the projected session; editable
+                // ownership is acquired separately through edit_open.
+                self.store.release_session_lock(&session.id);
+                encode(session)
             }
             "session/edit_read_page" => {
                 let TranscriptParams { session_id, cursor } = decode(params)?;
@@ -376,6 +530,29 @@ impl Connection {
                 "Method not found",
             )),
         }
+    }
+
+    /// Resolve a native directory under the station workspace. The server is
+    /// bound to one workspace, so a request can never escape it.
+    fn native_directory(&self, requested: Option<&str>) -> Result<std::path::PathBuf, RpcError> {
+        let root = self
+            .workspace
+            .canonicalize()
+            .map_err(|_| RpcError::new(NATIVE_UNAVAILABLE, "Workspace is unavailable"))?;
+        let directory = match requested {
+            Some(directory) => std::path::PathBuf::from(directory),
+            None => root.clone(),
+        };
+        let resolved = directory
+            .canonicalize()
+            .map_err(|_| RpcError::new(RpcError::INVALID_PARAMS, "Invalid native workspace"))?;
+        if !resolved.is_dir() || !resolved.starts_with(&root) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "Native workspace is outside this station workspace",
+            ));
+        }
+        Ok(resolved)
     }
 
     fn require_catalog_session(&mut self, session_id: &str) -> Result<(), RpcError> {
@@ -426,7 +603,7 @@ impl Connection {
         if let Some(identity) = &self.remote_identity {
             initialized["installation_id"] = json!(identity.installation_id);
             initialized["workspace_id"] = json!(identity.workspace_id);
-            initialized["capabilities"] = json!(["history.read"]);
+            initialized["capabilities"] = json!(["history.read", "history.write", "session.execute"]);
         }
         Ok(initialized)
     }
@@ -480,6 +657,10 @@ fn encode<T: Serialize>(value: T) -> Result<Value, RpcError> {
         log::error!("Failed to serialize app server response: {error}");
         RpcError::new(RpcError::INTERNAL, "Internal error")
     })
+}
+
+fn native_error(message: String) -> RpcError {
+    RpcError::new(NATIVE_UNAVAILABLE, message)
 }
 
 fn error_response(id: Value, error: RpcError) -> Value {

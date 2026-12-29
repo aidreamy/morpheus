@@ -1,0 +1,824 @@
+//! Server-owned turns: one harness loop per claimed session, with a
+//! sequenced event log a client can poll or replay after reconnecting.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::assembly::{self, config::AgentConfig};
+use crate::harness::context::{ContextDisplayInfo, ContextManagerState};
+use crate::harness::events::ToastVariant;
+use crate::harness::{
+    HarnessEvent, Mode, PermissionAction, queued_input::QueuedInput,
+};
+use crate::session::reply::ReplyAttempt;
+use crate::session::store::{SessionStore, format_session_timestamp};
+use crate::types::{
+    Message, MessageRole, Part, Session, TextPart, ToolPart, ToolStatus,
+};
+use crate::util::rpc_error::RpcError;
+use morpheus_tools::question::types::AnswerItem;
+
+use super::edit::validate_id;
+use super::history::SESSION_NOT_FOUND;
+
+const TURN_BUSY: i32 = -32020;
+const TURN_UNAVAILABLE: i32 = -32021;
+const MAX_RETAINED_TURNS: usize = 64;
+
+/// A wire event of one server-owned turn. The shape is stable across the
+/// STDIO and WSS transports; unknown harness events are omitted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnEvent {
+    Token {
+        text: String,
+    },
+    BeginAssistant,
+    ClearAssistant,
+    ToolCall {
+        tool: String,
+        input: Value,
+        call_ref: Option<String>,
+    },
+    ToolResult {
+        output: String,
+        call_ref: Option<String>,
+    },
+    ToolError {
+        error: String,
+        call_ref: Option<String>,
+    },
+    Reasoning {
+        text: String,
+    },
+    ToolOutput {
+        tool: String,
+        output: String,
+        finished: bool,
+        agent: Option<String>,
+        call_ref: Option<String>,
+    },
+    ContextItemRecorded {
+        item_id: u64,
+        user: bool,
+        call_item_id: Option<u64>,
+        tool_name: Option<String>,
+        compaction: bool,
+    },
+    UserMessageInjected {
+        text: String,
+    },
+    QuestionRequest {
+        questions: Value,
+    },
+    NativeQuestionRequest {
+        questions: Value,
+        allow_custom: Vec<bool>,
+    },
+    NativeQuestionClosed,
+    PermissionRequest {
+        tool: String,
+        description: String,
+        args: String,
+    },
+    ContextInfo {
+        total_tokens: usize,
+        budget_pct: u8,
+        max_tokens: usize,
+    },
+    ContextSnapshot {
+        context: ContextManagerState,
+    },
+    Done {
+        context: ContextManagerState,
+        checkup_verdict: Option<String>,
+    },
+    Stopped {
+        context: ContextManagerState,
+    },
+    Error {
+        message: String,
+        context: Option<ContextManagerState>,
+        checkup_verdict: Option<String>,
+    },
+    Toast {
+        message: String,
+        variant: String,
+    },
+    AwaitingCoworkerReports {
+        awaiting: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequencedTurnEvent {
+    pub seq: u64,
+    pub event: TurnEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnEvents {
+    pub events: Vec<SequencedTurnEvent>,
+    /// The cursor to send as `after` on the next poll.
+    pub next: u64,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnStartResult {
+    pub turn_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnPermission {
+    Allow,
+    Deny,
+    AllowOnce,
+}
+
+impl From<TurnPermission> for PermissionAction {
+    fn from(value: TurnPermission) -> Self {
+        match value {
+            TurnPermission::Allow => Self::Allow,
+            TurnPermission::Deny => Self::Deny,
+            TurnPermission::AllowOnce => Self::AllowOnce,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnAnswer {
+    /// `Some` answers the question; `None` rejects it with `error`.
+    pub answers: Option<Vec<AnswerItem>>,
+    pub error: Option<String>,
+}
+
+impl TurnAnswer {
+    fn into_result(self) -> Result<Vec<AnswerItem>, String> {
+        match (self.answers, self.error) {
+            (Some(answers), None) => Ok(answers),
+            (None, Some(error)) => Err(error),
+            (None, None) => Err("The question was rejected.".into()),
+            (Some(_), Some(_)) => Err("Invalid question answer.".into()),
+        }
+    }
+}
+
+struct TurnLog {
+    events: Vec<SequencedTurnEvent>,
+    next_seq: u64,
+    done: bool,
+}
+
+impl TurnLog {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            next_seq: 1,
+            done: false,
+        }
+    }
+
+    fn push(&mut self, event: TurnEvent) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.events.push(SequencedTurnEvent { seq, event });
+    }
+}
+
+struct ActiveTurn {
+    session_id: String,
+    stop: Arc<AtomicBool>,
+    queue: QueuedInput,
+    answer: mpsc::UnboundedSender<Result<Vec<AnswerItem>, String>>,
+    permission: mpsc::UnboundedSender<PermissionAction>,
+    log: Arc<Mutex<TurnLog>>,
+}
+
+impl Drop for ActiveTurn {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.queue.clear();
+    }
+}
+
+/// Claim target information the editor reports before a turn starts.
+pub(super) struct TurnTarget {
+    pub(super) created_at: Option<u64>,
+}
+
+/// One connection's server-owned turns.
+pub(super) struct TurnService {
+    store: SessionStore,
+    workspace: PathBuf,
+    turns: HashMap<String, ActiveTurn>,
+    sessions: HashMap<String, String>,
+    order: VecDeque<String>,
+    next_turn: u64,
+}
+
+impl TurnService {
+    pub(super) fn new(store: SessionStore, workspace: PathBuf) -> Self {
+        Self {
+            store,
+            workspace,
+            turns: HashMap::new(),
+            sessions: HashMap::new(),
+            order: VecDeque::new(),
+            next_turn: 1,
+        }
+    }
+
+    pub(super) fn active_session(&self, session_id: &str) -> bool {
+        self.sessions.contains_key(session_id)
+    }
+
+    /// Sessions whose newest turn finished since the last check.
+    pub(super) fn poll_completed(&mut self) -> Vec<String> {
+        let completed: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, turn_id)| {
+                self.turns
+                    .get(*turn_id)
+                    .is_some_and(|turn| turn.log.lock().expect("turn log").done)
+            })
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in &completed {
+            self.sessions.remove(session);
+        }
+        completed
+    }
+
+    pub(super) fn start(
+        &mut self,
+        session_id: String,
+        prompt: String,
+        mode: Option<Mode>,
+        target: TurnTarget,
+    ) -> Result<TurnStartResult, RpcError> {
+        validate_id(&session_id)?;
+        if prompt.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "Turn prompt cannot be empty",
+            ));
+        }
+        if self.sessions.contains_key(&session_id) {
+            return Err(RpcError::new(
+                TURN_BUSY,
+                "Session already has an active turn",
+            ));
+        }
+        self.evict_finished();
+        let turn_id = format!("turn-{}-{}", crate::types::now_ms(), self.next_turn);
+        self.next_turn += 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        let queue = QueuedInput::default();
+        let (answer, answer_rx) = mpsc::unbounded_channel();
+        let (permission, permission_rx) = mpsc::unbounded_channel();
+        let log = Arc::new(Mutex::new(TurnLog::new()));
+
+        let store = self.store.clone();
+        let workspace = self.workspace.clone();
+        let task_session = session_id.clone();
+        let task_log = Arc::clone(&log);
+        let task_stop = Arc::clone(&stop);
+        let task_queue = queue.clone();
+        assembly::agent_runtime().spawn(async move {
+            run_turn(
+                store,
+                workspace,
+                task_session,
+                prompt,
+                mode,
+                target.created_at,
+                task_log,
+                task_stop,
+                task_queue,
+                answer_rx,
+                permission_rx,
+            )
+            .await;
+        });
+
+        self.sessions.insert(session_id.clone(), turn_id.clone());
+        self.order.push_back(turn_id.clone());
+        self.turns.insert(
+            turn_id.clone(),
+            ActiveTurn {
+                session_id,
+                stop,
+                queue,
+                answer,
+                permission,
+                log,
+            },
+        );
+        Ok(TurnStartResult { turn_id })
+    }
+
+    fn evict_finished(&mut self) {
+        while self.turns.len() >= MAX_RETAINED_TURNS {
+            let Some(index) = self.order.iter().position(|turn_id| {
+                self.turns.get(turn_id).is_some_and(|turn| {
+                    !self.sessions.contains_key(&turn.session_id)
+                        && turn.log.lock().expect("turn log").done
+                })
+            }) else {
+                return;
+            };
+            if let Some(turn_id) = self.order.remove(index) {
+                self.turns.remove(&turn_id);
+            }
+        }
+    }
+
+    fn turn_mut(&mut self, turn_id: &str) -> Result<&mut ActiveTurn, RpcError> {
+        self.turns
+            .get_mut(turn_id)
+            .ok_or_else(|| RpcError::new(SESSION_NOT_FOUND, "Turn is unavailable"))
+    }
+
+    pub(super) fn input(&mut self, turn_id: &str, text: String) -> Result<(), RpcError> {
+        if text.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "Queued input cannot be empty",
+            ));
+        }
+        let turn = self.turn_mut(turn_id)?;
+        if turn.log.lock().expect("turn log").done {
+            return Err(RpcError::new(
+                TURN_UNAVAILABLE,
+                "The turn already finished",
+            ));
+        }
+        turn.queue.push(text);
+        Ok(())
+    }
+
+    pub(super) fn cancel(&mut self, turn_id: &str) -> Result<(), RpcError> {
+        let turn = self.turn_mut(turn_id)?;
+        turn.stop.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(super) fn permission(
+        &mut self,
+        turn_id: &str,
+        action: TurnPermission,
+    ) -> Result<(), RpcError> {
+        let turn = self.turn_mut(turn_id)?;
+        turn.permission
+            .send(action.into())
+            .map_err(|_| RpcError::new(TURN_UNAVAILABLE, "Turn is no longer waiting for approval"))
+    }
+
+    pub(super) fn answer(&mut self, turn_id: &str, answer: TurnAnswer) -> Result<(), RpcError> {
+        let turn = self.turn_mut(turn_id)?;
+        turn.answer
+            .send(answer.into_result())
+            .map_err(|_| RpcError::new(TURN_UNAVAILABLE, "Turn is no longer waiting for an answer"))
+    }
+
+    pub(super) fn events(
+        &self,
+        turn_id: &str,
+        after: Option<u64>,
+    ) -> Result<TurnEvents, RpcError> {
+        let turn = self
+            .turns
+            .get(turn_id)
+            .ok_or_else(|| RpcError::new(SESSION_NOT_FOUND, "Turn is unavailable"))?;
+        let log = turn.log.lock().expect("turn log");
+        let after = after.unwrap_or(0);
+        let events: Vec<SequencedTurnEvent> = log
+            .events
+            .iter()
+            .filter(|event| event.seq > after)
+            .cloned()
+            .collect();
+        Ok(TurnEvents {
+            events,
+            next: log.next_seq - 1,
+            done: log.done,
+        })
+    }
+}
+
+fn new_session(session_id: &str, created_at: u64) -> Session {
+    serde_json::from_value(json!({
+        "id": session_id,
+        "title": format_session_timestamp(created_at),
+        "created_at": created_at,
+        "title_generated": false,
+        "messages": [],
+    }))
+    .expect("valid session fixture")
+}
+
+fn wire_event(event: &HarnessEvent) -> Option<TurnEvent> {
+    Some(match event {
+        HarnessEvent::Token { text } => TurnEvent::Token { text: text.clone() },
+        HarnessEvent::BeginAssistant => TurnEvent::BeginAssistant,
+        HarnessEvent::ClearAssistant => TurnEvent::ClearAssistant,
+        HarnessEvent::ToolCall {
+            tool,
+            input,
+            call_ref,
+        } => TurnEvent::ToolCall {
+            tool: tool.clone(),
+            input: input.clone(),
+            call_ref: call_ref.clone(),
+        },
+        HarnessEvent::ToolResult { output, call_ref } => TurnEvent::ToolResult {
+            output: output.clone(),
+            call_ref: call_ref.clone(),
+        },
+        HarnessEvent::ToolError { error, call_ref } => TurnEvent::ToolError {
+            error: error.clone(),
+            call_ref: call_ref.clone(),
+        },
+        HarnessEvent::Reasoning { text } => TurnEvent::Reasoning { text: text.clone() },
+        HarnessEvent::ToolOutput {
+            tool,
+            output,
+            finished,
+            agent,
+            call_ref,
+        } => TurnEvent::ToolOutput {
+            tool: tool.clone(),
+            output: output.clone(),
+            finished: *finished,
+            agent: agent.clone(),
+            call_ref: call_ref.clone(),
+        },
+        HarnessEvent::ContextItemRecorded {
+            item_id,
+            user,
+            call_item_id,
+            tool_name,
+            compaction,
+        } => TurnEvent::ContextItemRecorded {
+            item_id: *item_id,
+            user: *user,
+            call_item_id: *call_item_id,
+            tool_name: tool_name.clone(),
+            compaction: *compaction,
+        },
+        HarnessEvent::UserMessageInjected { text } => TurnEvent::UserMessageInjected {
+            text: text.clone(),
+        },
+        HarnessEvent::QuestionRequest { questions } => TurnEvent::QuestionRequest {
+            questions: serde_json::to_value(questions).unwrap_or(Value::Null),
+        },
+        HarnessEvent::NativeQuestionRequest {
+            questions,
+            allow_custom,
+        } => TurnEvent::NativeQuestionRequest {
+            questions: serde_json::to_value(questions).unwrap_or(Value::Null),
+            allow_custom: allow_custom.clone(),
+        },
+        HarnessEvent::NativeQuestionClosed => TurnEvent::NativeQuestionClosed,
+        HarnessEvent::PermissionRequest {
+            tool,
+            description,
+            args,
+        } => TurnEvent::PermissionRequest {
+            tool: tool.clone(),
+            description: description.clone(),
+            args: args.clone(),
+        },
+        HarnessEvent::ContextInfo { info } => context_info(info),
+        HarnessEvent::ContextSnapshot { context } => TurnEvent::ContextSnapshot {
+            context: context.clone(),
+        },
+        HarnessEvent::Done {
+            context,
+            checkup_verdict,
+        } => TurnEvent::Done {
+            context: context.clone(),
+            checkup_verdict: checkup_verdict.clone(),
+        },
+        HarnessEvent::Stopped { context } => TurnEvent::Stopped {
+            context: context.clone(),
+        },
+        HarnessEvent::Error {
+            message,
+            context,
+            checkup_verdict,
+        } => TurnEvent::Error {
+            message: message.clone(),
+            context: context.clone(),
+            checkup_verdict: checkup_verdict.clone(),
+        },
+        HarnessEvent::Toast { message, variant } => TurnEvent::Toast {
+            message: message.clone(),
+            variant: toast_variant(*variant).to_string(),
+        },
+        HarnessEvent::AwaitingCoworkerReports { awaiting } => {
+            TurnEvent::AwaitingCoworkerReports {
+                awaiting: *awaiting,
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn context_info(info: &ContextDisplayInfo) -> TurnEvent {
+    TurnEvent::ContextInfo {
+        total_tokens: info.total_tokens,
+        budget_pct: info.budget_pct,
+        max_tokens: info.max_tokens,
+    }
+}
+
+fn toast_variant(variant: ToastVariant) -> &'static str {
+    match variant {
+        ToastVariant::Info => "info",
+        ToastVariant::Success => "success",
+        ToastVariant::Warning => "warning",
+        ToastVariant::Error => "error",
+    }
+}
+
+/// Persist the display transcript as the turn's events arrive.
+struct Transcript {
+    store: SessionStore,
+    session: Session,
+    reply: ReplyAttempt,
+}
+
+impl Transcript {
+    fn new(store: SessionStore, session_id: &str, created_at: u64, prompt: &str) -> Self {
+        let session = store
+            .load_session(session_id)
+            .filter(|session| !crate::session::native_history::is_native_session(session))
+            .unwrap_or_else(|| new_session(session_id, created_at));
+        let mut transcript = Self {
+            store,
+            session,
+            reply: ReplyAttempt::new(),
+        };
+        transcript.push_user_message(prompt);
+        transcript.store.save_session(&transcript.session);
+        transcript
+    }
+
+    fn push_user_message(&mut self, text: &str) {
+        self.session.messages.push(Message {
+            id: format!("msg-{}", self.session.messages.len()),
+            role: MessageRole::User,
+            parts: vec![Part::Text(TextPart {
+                text: text.to_string(),
+                synthetic: false,
+            })],
+            created_at: 0,
+            agent: None,
+            model: None,
+        });
+    }
+
+    fn absorb(&mut self, event: &TurnEvent) -> Option<Terminal> {
+        match event {
+            TurnEvent::Token { text } => {
+                self.reply.append(text, &mut self.session);
+            }
+            TurnEvent::BeginAssistant => self.reply.begin(&mut self.session),
+            TurnEvent::ClearAssistant => self.reply.retry(),
+            TurnEvent::Reasoning { text } => {
+                self.reply.reasoning(text, &mut self.session);
+            }
+            TurnEvent::ToolCall { tool, input, .. } => {
+                self.reply.tool_call(&mut self.session);
+                let part = Part::Tool(ToolPart {
+                    tool: tool.clone(),
+                    input: input.clone(),
+                    output: None,
+                    status: ToolStatus::Running,
+                    tool_call_id: None,
+                    is_start: true,
+                    is_streaming: false,
+                    cached_line_count: None,
+                    lsp_notes: None,
+                });
+                match self.session.messages.last_mut() {
+                    Some(message) if message.role == MessageRole::Assistant => {
+                        message.parts.push(part);
+                    }
+                    _ => self.session.messages.push(Message {
+                        id: format!("msg-{}", self.session.messages.len()),
+                        role: MessageRole::Assistant,
+                        parts: vec![part],
+                        created_at: 0,
+                        agent: None,
+                        model: None,
+                    }),
+                }
+            }
+            TurnEvent::ToolResult { output, .. } => {
+                if let Some(part) = self.running_tool() {
+                    part.status = ToolStatus::Completed;
+                    part.output = Some(output.clone());
+                }
+            }
+            TurnEvent::ToolError { error, .. } => {
+                if let Some(part) = self.running_tool() {
+                    part.status = ToolStatus::Failed(error.clone());
+                    part.output = Some(error.clone());
+                }
+            }
+            TurnEvent::UserMessageInjected { text } => {
+                self.reply.finish(&mut self.session);
+                self.reply = ReplyAttempt::new();
+                self.push_user_message(text);
+            }
+            TurnEvent::ContextSnapshot { context } => {
+                self.session.ensure_tool_call_ids();
+                self.store.save_session_with_context(&self.session, context);
+            }
+            TurnEvent::Done { context, .. } => {
+                self.reply.finish(&mut self.session);
+                self.session.ensure_tool_call_ids();
+                self.store.save_session_with_context(&self.session, context);
+                return Some(Terminal);
+            }
+            TurnEvent::Stopped { context } => {
+                self.reply.finish(&mut self.session);
+                self.session.ensure_tool_call_ids();
+                self.store.save_session_with_context(&self.session, context);
+                return Some(Terminal);
+            }
+            TurnEvent::Error { message, context, .. } => {
+                self.reply.finish(&mut self.session);
+                if let Some(context) = context {
+                    self.session.ensure_tool_call_ids();
+                    self.store.save_session_with_context(&self.session, context);
+                } else {
+                    let text = format!("Error: {message}");
+                    match self.session.messages.last_mut() {
+                        Some(message) if message.role == MessageRole::Assistant => {
+                            message.parts.push(Part::Text(TextPart {
+                                text,
+                                synthetic: false,
+                            }));
+                        }
+                        _ => self.session.messages.push(Message {
+                            id: format!("msg-{}", self.session.messages.len()),
+                            role: MessageRole::Assistant,
+                            parts: vec![Part::Text(TextPart {
+                                text,
+                                synthetic: false,
+                            })],
+                            created_at: 0,
+                            agent: None,
+                            model: None,
+                        }),
+                    }
+                    self.session.ensure_tool_call_ids();
+                    self.store.save_session(&self.session);
+                }
+                return Some(Terminal);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn running_tool(&mut self) -> Option<&mut ToolPart> {
+        self.session
+            .messages
+            .iter_mut()
+            .rev()
+            .flat_map(|message| message.parts.iter_mut().rev())
+            .find_map(|part| match part {
+                Part::Tool(tool) if tool.status == ToolStatus::Running => Some(tool),
+                _ => None,
+            })
+    }
+}
+
+struct Terminal;
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn(
+    store: SessionStore,
+    workspace: PathBuf,
+    session_id: String,
+    prompt: String,
+    mode: Option<Mode>,
+    created_at: Option<u64>,
+    log: Arc<Mutex<TurnLog>>,
+    stop: Arc<AtomicBool>,
+    queue: QueuedInput,
+    answer_rx: mpsc::UnboundedReceiver<Result<Vec<AnswerItem>, String>>,
+    permission_rx: mpsc::UnboundedReceiver<PermissionAction>,
+) {
+    let created_at = created_at.unwrap_or_else(crate::types::now_ms);
+    let mut transcript = Transcript::new(store.clone(), &session_id, created_at, &prompt);
+    let context = store.load_context(&session_id);
+    let config = AgentConfig::load(&workspace.to_string_lossy());
+    let mode = mode.unwrap_or(config.initial_mode);
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<HarnessEvent>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let loop_events = event_tx.clone();
+    let loop_session = session_id.clone();
+    let loop_stop = Arc::clone(&stop);
+    let mut loop_task = assembly::agent_runtime().spawn(async move {
+        if mode == Mode::Command {
+            crate::harness::command::run(
+                prompt,
+                config.cwd,
+                context,
+                loop_events,
+                loop_stop,
+            )
+            .await;
+        } else {
+            let assembly =
+                config.assembly(mode, context, Some(assembly::session_affinity_id(&loop_session)));
+            match assembly::assemble(assembly, &loop_events).await {
+                Ok(mut harness) => {
+                    assembly::run_assembled_loop(
+                        &mut harness,
+                        &prompt,
+                        loop_events,
+                        answer_rx,
+                        permission_rx,
+                        loop_stop,
+                        Some(queue),
+                    )
+                    .await;
+                }
+                Err(message) => {
+                    let _ = loop_events.send(HarnessEvent::Error {
+                        message,
+                        context: None,
+                        checkup_verdict: None,
+                    });
+                }
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    let mut loop_done = Box::pin(done_rx);
+
+    let mut terminal = false;
+    loop {
+        tokio::select! {
+            biased;
+            event = event_rx.recv() => {
+                let Some(event) = event else { break };
+                if let Some(wire) = wire_event(&event) {
+                    terminal |= transcript.absorb(&wire).is_some();
+                    log.lock().expect("turn log").push(wire);
+                    if terminal {
+                        break;
+                    }
+                }
+            }
+            _ = &mut loop_done => {
+                while let Ok(event) = event_rx.try_recv() {
+                    if let Some(wire) = wire_event(&event) {
+                        terminal |= transcript.absorb(&wire).is_some();
+                        log.lock().expect("turn log").push(wire);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if !terminal {
+        while let Ok(event) = event_rx.try_recv() {
+            if let Some(wire) = wire_event(&event) {
+                terminal |= transcript.absorb(&wire).is_some();
+                log.lock().expect("turn log").push(wire);
+            }
+        }
+    }
+    if !terminal {
+        let context = transcript.store.load_context(&session_id);
+        let message = "The agent ended without completing the turn.".to_string();
+        let wire = TurnEvent::Error {
+            message,
+            context,
+            checkup_verdict: None,
+        };
+        transcript.absorb(&wire);
+        log.lock().expect("turn log").push(wire);
+    }
+    let _ = (&mut loop_task).await;
+    log.lock().expect("turn log").done = true;
+}

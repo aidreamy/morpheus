@@ -18,7 +18,7 @@ pub(super) fn token_from_env() -> Result<String, &'static str> {
         .ok_or("MORPHEUS_STATION_TOKEN must contain 32–512 printable non-space ASCII bytes")
 }
 
-pub(super) fn authorize(request: &Request, token: &str) -> Result<(), ErrorResponse> {
+pub(super) fn authorize(request: &Request, token: &str) -> Result<(), Box<ErrorResponse>> {
     let headers = request.headers();
     if request.uri().path_and_query().map(|path| path.as_str()) != Some("/rpc") {
         return Err(reject(StatusCode::NOT_FOUND));
@@ -38,8 +38,8 @@ pub(super) fn authorize(request: &Request, token: &str) -> Result<(), ErrorRespo
     Ok(())
 }
 
-fn reject(status: StatusCode) -> ErrorResponse {
+fn reject(status: StatusCode) -> Box<ErrorResponse> {
     let mut response = ErrorResponse::new(None);
     *response.status_mut() = status;
-    response
+    Box::new(response)
 }

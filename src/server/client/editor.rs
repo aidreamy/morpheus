@@ -10,6 +10,9 @@ use super::connection::Connection;
 use super::{ClientError, configure};
 use crate::server::edit::SessionDraft;
 use crate::server::history::{TranscriptCursor, TranscriptPage};
+use crate::server::turn::{
+    TurnAnswer, TurnEvents, TurnPermission, TurnStartResult,
+};
 
 /// A dedicated connection for edit claims. A failed or cancelled exchange
 /// drops the child and ends its claims. Opening a new editor is explicit.
@@ -56,6 +59,68 @@ impl LocalEditor {
         self.call(
             "session/edit_read_page",
             json!({ "session_id": id, "cursor": cursor }),
+        )
+        .await
+    }
+
+    pub async fn start_turn(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        mode: Option<crate::harness::Mode>,
+    ) -> Result<TurnStartResult, ClientError> {
+        self.call(
+            "session/turn_start",
+            json!({ "session_id": id, "prompt": prompt, "mode": mode }),
+        )
+        .await
+    }
+
+    pub async fn turn_input(&mut self, turn_id: &str, text: &str) -> Result<(), ClientError> {
+        self.call(
+            "session/turn_input",
+            json!({ "turn_id": turn_id, "text": text }),
+        )
+        .await
+    }
+
+    pub async fn turn_cancel(&mut self, turn_id: &str) -> Result<(), ClientError> {
+        self.call("session/turn_cancel", json!({ "turn_id": turn_id }))
+            .await
+    }
+
+    pub async fn turn_permission(
+        &mut self,
+        turn_id: &str,
+        action: TurnPermission,
+    ) -> Result<(), ClientError> {
+        self.call(
+            "session/turn_permission",
+            json!({ "turn_id": turn_id, "action": action }),
+        )
+        .await
+    }
+
+    pub async fn turn_answer(
+        &mut self,
+        turn_id: &str,
+        answer: TurnAnswer,
+    ) -> Result<(), ClientError> {
+        self.call(
+            "session/turn_answer",
+            json!({ "turn_id": turn_id, "answers": answer.answers, "error": answer.error }),
+        )
+        .await
+    }
+
+    pub async fn turn_events(
+        &mut self,
+        turn_id: &str,
+        after: Option<u64>,
+    ) -> Result<TurnEvents, ClientError> {
+        self.call(
+            "session/turn_events",
+            json!({ "turn_id": turn_id, "after": after }),
         )
         .await
     }

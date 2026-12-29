@@ -21,6 +21,9 @@ use url::{Host, Url};
 
 use super::client::{CatalogRpc, decode_response, poll_catalog};
 use super::protocol::{JSON_RPC_VERSION, PROTOCOL_VERSION};
+use super::edit::SessionDraft;
+use super::native::{NativeCatalog, NativeEntry, NativeSource};
+use super::turn::{TurnAnswer, TurnEvents, TurnPermission, TurnStartResult};
 use super::{
     CatalogPage, CatalogSnapshot, ClientError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
     StationIdentity, TranscriptCursor, TranscriptPage,
@@ -159,6 +162,129 @@ impl RemoteHistoryClient {
                 json!({ "session_id": id, "cursor": cursor }),
             )
             .await;
+        self.finish(connection, result)
+    }
+
+    pub async fn native_list(
+        &mut self,
+        source: NativeSource,
+        directory: Option<&str>,
+    ) -> Result<NativeCatalog, ClientError> {
+        self.call(
+            "native/list",
+            json!({ "source": source, "directory": directory }),
+        )
+        .await
+    }
+
+    pub async fn native_open(
+        &mut self,
+        source: NativeSource,
+        entry: NativeEntry,
+    ) -> Result<crate::types::Session, ClientError> {
+        self.call("native/open", json!({ "source": source, "entry": entry }))
+            .await
+    }
+
+    pub async fn edit_create(&mut self) -> Result<SessionDraft, ClientError> {
+        self.call("session/edit_create", json!({})).await
+    }
+
+    pub async fn edit_open(&mut self, id: &str) -> Result<(), ClientError> {
+        self.call("session/edit_open", json!({ "session_id": id }))
+            .await
+    }
+
+    pub async fn edit_close(&mut self, id: &str) -> Result<(), ClientError> {
+        self.call("session/edit_close", json!({ "session_id": id }))
+            .await
+    }
+
+    pub async fn edit_rename(&mut self, id: &str, title: &str) -> Result<(), ClientError> {
+        self.call(
+            "session/edit_rename",
+            json!({ "session_id": id, "title": title }),
+        )
+        .await
+    }
+
+    pub async fn delete_catalog_sessions(
+        &mut self,
+        ids: Vec<String>,
+    ) -> Result<super::edit::DeleteBatch, ClientError> {
+        self.call("session/delete_catalog", json!({ "session_ids": ids }))
+            .await
+    }
+
+    pub async fn start_turn(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        mode: Option<crate::harness::Mode>,
+    ) -> Result<TurnStartResult, ClientError> {
+        self.call(
+            "session/turn_start",
+            json!({ "session_id": id, "prompt": prompt, "mode": mode }),
+        )
+        .await
+    }
+
+    pub async fn turn_input(&mut self, turn_id: &str, text: &str) -> Result<(), ClientError> {
+        self.call(
+            "session/turn_input",
+            json!({ "turn_id": turn_id, "text": text }),
+        )
+        .await
+    }
+
+    pub async fn turn_cancel(&mut self, turn_id: &str) -> Result<(), ClientError> {
+        self.call("session/turn_cancel", json!({ "turn_id": turn_id }))
+            .await
+    }
+
+    pub async fn turn_permission(
+        &mut self,
+        turn_id: &str,
+        action: TurnPermission,
+    ) -> Result<(), ClientError> {
+        self.call(
+            "session/turn_permission",
+            json!({ "turn_id": turn_id, "action": action }),
+        )
+        .await
+    }
+
+    pub async fn turn_answer(
+        &mut self,
+        turn_id: &str,
+        answer: TurnAnswer,
+    ) -> Result<(), ClientError> {
+        self.call(
+            "session/turn_answer",
+            json!({ "turn_id": turn_id, "answers": answer.answers, "error": answer.error }),
+        )
+        .await
+    }
+
+    pub async fn turn_events(
+        &mut self,
+        turn_id: &str,
+        after: Option<u64>,
+    ) -> Result<TurnEvents, ClientError> {
+        self.call(
+            "session/turn_events",
+            json!({ "turn_id": turn_id, "after": after }),
+        )
+        .await
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, ClientError> {
+        let mut connection = self.connection.take().ok_or(ClientError::Disconnected)?;
+        let result = connection.catalog_call(method, params).await;
         self.finish(connection, result)
     }
 

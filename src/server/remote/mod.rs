@@ -87,7 +87,7 @@ pub async fn run_wss(options: WssOptions) -> Result<(), Box<dyn std::error::Erro
             continue;
         };
         let (tls, token) = (acceptor.clone(), Arc::clone(&token));
-        let connection = Connection::remote(&store, identity.clone());
+        let connection = Connection::remote_in(&store, identity.clone(), workspace.clone());
         tokio::spawn(async move {
             if let Err(error) = serve_peer(socket, tls, token, connection, Arc::new(permit)).await {
                 log::debug!("WSS peer ended: {error}");
@@ -96,6 +96,8 @@ pub async fn run_wss(options: WssOptions) -> Result<(), Box<dyn std::error::Erro
     }
 }
 
+// The Tungstenite upgrade callback requires the large HTTP ErrorResponse type.
+#[allow(clippy::result_large_err)]
 async fn serve_peer(
     socket: TcpStream,
     tls: TlsAcceptor,
@@ -115,7 +117,9 @@ async fn serve_peer(
         accept_hdr_async_with_config(
             stream,
             move |request: &Request, response: Response| {
-                authorize(request, &token).map(|()| response)
+                authorize(request, &token)
+                    .map(|()| response)
+                    .map_err(|error| *error)
             },
             Some(config),
         ),

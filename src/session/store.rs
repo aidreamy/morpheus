@@ -528,7 +528,7 @@ impl SessionStore {
             StoreJob::Save(job) => Some(job.session.id.clone()),
             _ => None,
         };
-        let succeeded = self.run_job_unlocked(job);
+        let succeeded = self.execute_job(job);
         if let Some(session_id) = saved_id {
             self.record_save_outcome(&session_id, succeeded);
         }
@@ -546,7 +546,7 @@ impl SessionStore {
         }
     }
 
-    fn run_job_unlocked(&self, job: StoreJob) -> bool {
+    fn execute_job(&self, job: StoreJob) -> bool {
         // One exclusive kernel lock covers the whole read-diff-append window
         // of every write job. The lock is bound to the open file
         // description: if this process dies, the OS releases it - no orphan

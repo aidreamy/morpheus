@@ -37,7 +37,7 @@ fn upgrade_requires_a_single_token_on_the_native_rpc_route() {
 }
 
 #[tokio::test]
-async fn trusted_tls_upgrade_serves_history_and_rejects_editing() {
+async fn trusted_tls_upgrade_serves_history_and_remote_turns() {
     use serde_json::{Value, json};
     use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
 
@@ -74,6 +74,7 @@ async fn trusted_tls_upgrade_serves_history_and_rejects_editing() {
         workspace_id: "test-workspace".into(),
     };
     let advertised = identity.clone();
+    let workspace = directory.path().to_path_buf();
     let peer = tokio::spawn(async move {
         let tls = TlsAcceptor::from(Arc::new(server));
         for index in 0..3 {
@@ -82,7 +83,7 @@ async fn trusted_tls_upgrade_serves_history_and_rejects_editing() {
                 socket,
                 tls.clone(),
                 Arc::from("test-token"),
-                Connection::remote(&store, advertised.clone()),
+                Connection::remote_in(&store, advertised.clone(), workspace.clone()),
                 Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
             )
             .await;
@@ -112,9 +113,8 @@ async fn trusted_tls_upgrade_serves_history_and_rejects_editing() {
     for (method, params) in [
         ("initialize", json!({"protocol_version": 1})),
         ("session/poll_catalog", json!({})),
-        ("session/edit_open", json!({"session_id": "one"})),
-        ("session/delete_catalog", json!({"session_ids": ["one"]})),
-        ("session/get", json!({"session_id": "one"})),
+        ("session/read_page", json!({"session_id": "one"})),
+        ("session/unknown", json!({})),
     ] {
         let frame =
             json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}).to_string();
@@ -129,13 +129,19 @@ async fn trusted_tls_upgrade_serves_history_and_rejects_editing() {
             "initialize" => {
                 assert_eq!(reply["result"]["installation_id"], "test-installation");
                 assert_eq!(reply["result"]["workspace_id"], "test-workspace");
-                assert_eq!(reply["result"]["capabilities"], json!(["history.read"]));
+                assert_eq!(
+                    reply["result"]["capabilities"],
+                    json!(["history.read", "history.write", "session.execute"])
+                );
             }
             "session/poll_catalog" => {
                 assert_eq!(
                     reply["result"]["first"]["rows"][0]["title"],
                     "Scoped history"
                 );
+            }
+            "session/read_page" => {
+                assert!(reply["result"]["messages"].is_array());
             }
             _ => assert_eq!(reply["error"]["code"], -32601),
         }
@@ -171,6 +177,35 @@ async fn trusted_tls_upgrade_serves_history_and_rejects_editing() {
             .messages
             .is_empty()
     );
+    let draft = remote.edit_create().await.unwrap();
+    let turn = remote
+        .start_turn(
+            &draft.session_id,
+            "printf remote",
+            Some(crate::harness::Mode::Command),
+        )
+        .await
+        .unwrap();
+    let mut after = None;
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let page = remote.turn_events(&turn.turn_id, after).await.unwrap();
+        events.extend(page.events.into_iter().map(|event| event.event));
+        after = Some(page.next);
+        if page.done {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "remote turn timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        crate::server::TurnEvent::ToolResult { output, .. } if output == "remote"
+    )));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, crate::server::TurnEvent::Done { .. })));
     drop(remote);
     timeout(WRITE_TIMEOUT, peer).await.unwrap().unwrap();
 }

@@ -706,3 +706,194 @@ fn an_unkeyed_mutation_runs_each_time() {
     let second = request(&mut connection, "session/edit_create", json!({}));
     assert_ne!(first["result"]["session_id"], second["result"]["session_id"]);
 }
+
+fn protocol_connection(store: &SessionStore, workspace: std::path::PathBuf) -> protocol::Connection {
+    protocol::Connection::with_workspace(store, workspace)
+}
+
+fn rpc(connection: &mut protocol::Connection, method: &str, params: Value) -> Value {
+    let frame = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+    }))
+    .unwrap();
+    connection.receive(&frame).unwrap()
+}
+
+fn collect_turn_events(
+    connection: &mut protocol::Connection,
+    turn_id: &str,
+    deadline: std::time::Duration,
+) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut after = None;
+    let start = std::time::Instant::now();
+    loop {
+        let reply = rpc(
+            connection,
+            "session/turn_events",
+            json!({"turn_id": turn_id, "after": after}),
+        );
+        let result = &reply["result"];
+        for event in result["events"].as_array().unwrap() {
+            events.push(event["event"].clone());
+        }
+        after = result["next"].as_u64();
+        if result["done"].as_bool() == Some(true) {
+            return events;
+        }
+        assert!(start.elapsed() < deadline, "turn did not finish; events: {events:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn command_turn_runs_and_persists_a_claimed_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let mut connection = protocol_connection(&store, dir.path().to_path_buf());
+    let initialized = rpc(&mut connection, "initialize", json!({"protocol_version": 1}));
+    assert_eq!(initialized["result"]["protocol_version"], 1);
+
+    let draft = rpc(&mut connection, "session/edit_create", json!({}));
+    let session_id = draft["result"]["session_id"].as_str().unwrap().to_owned();
+    let started = rpc(
+        &mut connection,
+        "session/turn_start",
+        json!({"session_id": session_id, "prompt": "printf hello", "mode": "command"}),
+    );
+    let turn_id = started["result"]["turn_id"].as_str().unwrap().to_owned();
+
+    // A second turn on the same session is refused while the first is active.
+    let busy = rpc(
+        &mut connection,
+        "session/turn_start",
+        json!({"session_id": session_id, "prompt": "printf again", "mode": "command"}),
+    );
+    assert_eq!(busy["error"]["code"], -32020);
+
+    let events = collect_turn_events(
+        &mut connection,
+        &turn_id,
+        std::time::Duration::from_secs(15),
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "tool_call"
+            && event["tool"] == "bash_run"),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "tool_result"
+            && event["output"] == "hello"),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|event| event["type"] == "done"));
+
+    // The saved session is visible in history and still editable after the turn.
+    let loaded = rpc(
+        &mut connection,
+        "session/get",
+        json!({"session_id": session_id}),
+    );
+    let messages = loaded["result"]["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| message["role"] == "User"));
+    assert!(messages.iter().any(|message| message["role"] == "Assistant"));
+    let renamed = rpc(
+        &mut connection,
+        "session/edit_rename",
+        json!({"session_id": session_id, "title": "After turn"}),
+    );
+    assert_eq!(renamed["result"], Value::Null);
+    let closed = rpc(
+        &mut connection,
+        "session/edit_close",
+        json!({"session_id": session_id}),
+    );
+    assert_eq!(closed["result"], Value::Null);
+}
+
+#[test]
+fn turn_requires_an_open_session_and_can_be_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let mut connection = protocol_connection(&store, dir.path().to_path_buf());
+    rpc(&mut connection, "initialize", json!({"protocol_version": 1}));
+
+    let unopened = rpc(
+        &mut connection,
+        "session/turn_start",
+        json!({"session_id": "missing", "prompt": "x", "mode": "command"}),
+    );
+    assert_eq!(unopened["error"]["code"], -32011);
+
+    let draft = rpc(&mut connection, "session/edit_create", json!({}));
+    let session_id = draft["result"]["session_id"].as_str().unwrap().to_owned();
+    let started = rpc(
+        &mut connection,
+        "session/turn_start",
+        json!({"session_id": session_id, "prompt": "sleep 5", "mode": "command"}),
+    );
+    let turn_id = started["result"]["turn_id"].as_str().unwrap().to_owned();
+    // Closing or renaming during an active turn is refused so the turn keeps ownership.
+    let close = rpc(
+        &mut connection,
+        "session/edit_close",
+        json!({"session_id": session_id}),
+    );
+    assert_eq!(close["error"]["code"], -32020);
+    let cancel = rpc(
+        &mut connection,
+        "session/turn_cancel",
+        json!({"turn_id": turn_id}),
+    );
+    assert_eq!(cancel["result"], Value::Null);
+    let events = collect_turn_events(
+        &mut connection,
+        &turn_id,
+        std::time::Duration::from_secs(10),
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "tool_error"),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|event| event["type"] == "done"));
+}
+
+#[test]
+fn native_history_rpc_keeps_provider_workspaces_inside_the_station() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = SessionStore::with_dir(dir.path().join("sessions"), "test-workspace".into());
+    let mut connection = protocol_connection(&store, workspace.clone());
+    rpc(&mut connection, "initialize", json!({"protocol_version": 1}));
+
+    let invalid_source = rpc(
+        &mut connection,
+        "native/list",
+        json!({"source": "unknown"}),
+    );
+    assert_eq!(invalid_source["error"]["code"], -32602);
+
+    let outside = rpc(
+        &mut connection,
+        "native/list",
+        json!({"source": "opencode", "directory": dir.path().to_string_lossy()}),
+    );
+    assert_eq!(outside["error"]["code"], -32602);
+
+    let invalid_open = rpc(
+        &mut connection,
+        "native/open",
+        json!({
+            "source": "kilo",
+            "entry": {
+                "id": "bad/id",
+                "title": "Bad",
+                "workspace": workspace.to_string_lossy(),
+                "created_at": 1,
+                "updated_at": 2,
+            }
+        }),
+    );
+    assert_eq!(invalid_open["error"]["code"], -32030);
+}

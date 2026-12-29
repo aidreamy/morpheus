@@ -3,15 +3,21 @@
 mod client;
 mod edit;
 mod history;
+mod native;
 mod protocol;
 mod remote;
 mod remote_client;
+mod turn;
 
 pub use client::{ClientError, DeleteSummary, LocalClient, LocalEditor};
-pub use edit::SessionDraft;
+pub use edit::{DeleteBatch, SessionDraft};
+pub use native::{NativeCatalog, NativeEntry, NativeSource};
 pub use history::{CatalogPage, CatalogSnapshot, TranscriptCursor, TranscriptPage};
 pub use remote::{StationIdentity, WssOptions, run_wss};
 pub use remote_client::RemoteHistoryClient;
+pub use turn::{
+    SequencedTurnEvent, TurnAnswer, TurnEvent, TurnEvents, TurnPermission, TurnStartResult,
+};
 
 use std::io::{self, BufRead, Read, Write};
 

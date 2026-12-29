@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 
 use super::edit::{DELETE_BATCH_SIZE, DeleteBatch};
 use super::history::{CatalogPage, CatalogSnapshot, TranscriptCursor, TranscriptPage};
+use super::native::{NativeCatalog, NativeEntry, NativeSource};
 use crate::session::store::SessionSummary;
 
 
@@ -146,6 +147,27 @@ impl LocalClient {
         .await
     }
 
+    pub async fn native_list(
+        &self,
+        source: NativeSource,
+        directory: Option<&str>,
+    ) -> Result<NativeCatalog, ClientError> {
+        self.call(
+            "native/list",
+            json!({ "source": source, "directory": directory }),
+        )
+        .await
+    }
+
+    pub async fn native_open(
+        &self,
+        source: NativeSource,
+        entry: NativeEntry,
+    ) -> Result<crate::types::Session, ClientError> {
+        self.call("native/open", json!({ "source": source, "entry": entry }))
+            .await
+    }
+
     /// Delete closed local histories. Returns confirmed keeps separately from
     /// outcomes the server could not confirm. A transport failure leaves the
     /// current batch's outcome unknown.
@@ -188,8 +210,8 @@ impl LocalClient {
             }
             if deleted == 0 {
                 return Ok(DeleteSummary {
-                    kept,
-                    indeterminate: indeterminate + linked.len(),
+                    kept: kept + linked.len(),
+                    indeterminate,
                 });
             }
             ids = linked;

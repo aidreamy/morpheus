@@ -245,6 +245,50 @@ async fn trusted_tls_upgrade_serves_history_and_remote_turns() {
     drop(remote);
 }
 
+#[tokio::test]
+async fn shutdown_deadline_bounds_peer_and_blocking_dispatch_drain() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+    let connection = Connection::new(&store);
+    let lifecycle = connection.lifecycle();
+    let dispatch = lifecycle
+        .begin_dispatch()
+        .expect("dispatch before shutdown is admitted");
+    let mut peers = JoinSet::new();
+    let peer = peers.spawn(std::future::pending::<PeerResult>());
+    let permits = Arc::new(Semaphore::new(1));
+    let mut lifecycles = HashMap::new();
+    lifecycles.insert(
+        peer.id(),
+        TrackedLifecycle {
+            lifecycle: Arc::clone(&lifecycle),
+            peer_done: false,
+            _permit: Arc::new(Arc::clone(&permits).try_acquire_owned().unwrap()),
+        },
+    );
+
+    let started = Instant::now();
+    shutdown_connections(
+        peers,
+        lifecycles,
+        started + std::time::Duration::from_millis(100),
+    )
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "shutdown did not enforce its deadline"
+    );
+    assert_eq!(permits.available_permits(), 1);
+    assert!(lifecycle.begin_dispatch().is_none());
+
+    drop(dispatch);
+    assert!(
+        lifecycle
+            .shutdown_until(Instant::now() + std::time::Duration::from_secs(1))
+            .await
+    );
+}
+
 #[test]
 fn a_history_bucket_cannot_be_reassigned_to_another_workspace() {
     let directory = tempfile::tempdir().unwrap();

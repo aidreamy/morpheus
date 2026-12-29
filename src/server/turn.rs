@@ -11,6 +11,7 @@ use std::sync::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::{Instant, timeout_at};
 
 use crate::assembly::{self, config::AgentConfig};
 use crate::harness::context::{ContextDisplayInfo, ContextManagerState};
@@ -231,8 +232,8 @@ impl LifecycleState {
     }
 }
 
-/// Tracks blocking dispatches and active turns so shutdown waits for final
-/// persistence even when the connection itself is inside a blocking request.
+/// Tracks blocking dispatches and active turns so bounded shutdown can wait for
+/// final persistence even when the connection is inside a blocking request.
 pub(super) struct ConnectionLifecycle {
     state: Mutex<LifecycleState>,
     idle: Notify,
@@ -305,14 +306,23 @@ impl ConnectionLifecycle {
         }
     }
 
-    /// Wait until all in-flight dispatches and turn persist tasks have finished.
-    pub(super) async fn shutdown(&self) {
+    pub(super) fn is_idle(&self) -> bool {
+        self.state.lock().expect("connection lifecycle").idle()
+    }
+
+    /// Stop accepting work and wait for active dispatches and turns to persist
+    /// until `deadline`. Returns `false` if work remains at the deadline.
+    pub(super) async fn shutdown_until(&self, deadline: Instant) -> bool {
         self.begin_shutdown();
+        timeout_at(deadline, self.wait_idle()).await.is_ok()
+    }
+
+    async fn wait_idle(&self) {
         loop {
             let notified = self.idle.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.state.lock().expect("connection lifecycle").idle() {
+            if self.is_idle() {
                 break;
             }
             notified.await;
@@ -343,12 +353,12 @@ impl Drop for TurnGuard {
 
 /// Claim target information the editor reports before a turn starts.
 pub(super) struct TurnTarget {
+    pub(super) store: SessionStore,
     pub(super) created_at: Option<u64>,
 }
 
 /// One connection's server-owned turns.
 pub(super) struct TurnService {
-    store: SessionStore,
     workspace: PathBuf,
     lifecycle: Arc<ConnectionLifecycle>,
     turns: HashMap<String, ActiveTurn>,
@@ -359,12 +369,10 @@ pub(super) struct TurnService {
 
 impl TurnService {
     pub(super) fn with_lifecycle(
-        store: SessionStore,
         workspace: PathBuf,
         lifecycle: Arc<ConnectionLifecycle>,
     ) -> Self {
         Self {
-            store,
             workspace,
             lifecycle,
             turns: HashMap::new(),
@@ -382,12 +390,14 @@ impl TurnService {
         self.sessions.contains_key(session_id)
     }
 
-    /// Stop active turns and wait for their final transcript and context saves.
-    pub(super) async fn shutdown(&mut self) {
-        self.lifecycle.shutdown().await;
+    /// Stop active turns and wait for their final transcript and context saves
+    /// until `deadline`. Returns `false` if work remains at the deadline.
+    pub(super) async fn shutdown_until(&mut self, deadline: Instant) -> bool {
+        let complete = self.lifecycle.shutdown_until(deadline).await;
         self.turns.clear();
         self.sessions.clear();
         self.order.clear();
+        complete
     }
 
     /// Sessions whose newest turn finished since the last check.
@@ -446,7 +456,8 @@ impl TurnService {
         let (permission, permission_rx) = mpsc::unbounded_channel();
         let log = Arc::new(Mutex::new(TurnLog::new()));
 
-        let store = self.store.clone();
+        // The turn keeps the editor's claim alive if the WSS peer times out.
+        let TurnTarget { store, created_at } = target;
         let workspace = self.workspace.clone();
         let task_session = session_id.clone();
         let task_log = Arc::clone(&log);
@@ -460,7 +471,7 @@ impl TurnService {
                 task_session,
                 prompt,
                 mode,
-                target.created_at,
+                created_at,
                 task_log,
                 task_stop,
                 task_queue,

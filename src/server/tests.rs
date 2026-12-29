@@ -885,17 +885,23 @@ async fn shutdown_waits_for_in_flight_dispatch_and_active_turn_persistence() {
     });
     let shutdown = tokio::spawn({
         let lifecycle = std::sync::Arc::clone(&lifecycle);
-        async move { lifecycle.shutdown().await }
+        async move {
+            lifecycle
+                .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+                .await
+        }
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(!shutdown.is_finished());
     release.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        dispatch_task.await.unwrap();
-        shutdown.await.unwrap();
-    })
-    .await
-    .expect("shutdown did not wait for dispatch and turn");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            dispatch_task.await.unwrap();
+            shutdown.await.unwrap()
+        })
+        .await
+        .expect("shutdown did not wait for dispatch and turn")
+    );
     assert!(lifecycle.begin_dispatch().is_none());
 
     let saved = verify_store
@@ -912,6 +918,54 @@ async fn shutdown_waits_for_in_flight_dispatch_and_active_turn_persistence() {
                     if matches!(tool.status, crate::types::ToolStatus::Failed(_))
             )),
         "shutdown returned before the active turn finished"
+    );
+}
+
+#[test]
+fn turn_target_holds_edit_claim_after_the_peer_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let mut editor = super::edit::Editor::new(&store);
+    let draft = editor.create().unwrap();
+    let target = editor.turn_target(&draft.session_id).unwrap();
+
+    drop(editor);
+    assert!(store.claim_session(&draft.session_id).is_err());
+    drop(target);
+    assert!(store.claim_session(&draft.session_id).is_ok());
+}
+
+#[tokio::test]
+async fn shutdown_deadline_bounds_waits_for_blocked_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_dir(dir.path().to_owned(), "test-workspace".into());
+    let connection = protocol_connection(&store, dir.path().to_path_buf());
+    let lifecycle = connection.lifecycle();
+    let dispatch = lifecycle
+        .begin_dispatch()
+        .expect("dispatch before shutdown is admitted");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+    let completed = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        lifecycle.shutdown_until(deadline),
+    )
+    .await
+    .expect("shutdown did not enforce its deadline");
+    assert!(
+        !completed,
+        "shutdown reported completion while a dispatch was still blocked"
+    );
+    assert!(lifecycle.begin_dispatch().is_none());
+
+    drop(dispatch);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            lifecycle.shutdown_until(deadline),
+        )
+        .await
+        .expect("shutdown did not finish after the dispatch was released")
     );
 }
 

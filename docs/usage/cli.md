@@ -119,6 +119,10 @@ outside those capabilities fail with `-32014`. Native provider history
 methods remain available on the local STDIO profile only until a remote
 native capability is added.
 
+On Ctrl-C, the WSS server allows up to 10 seconds for connections and
+in-flight writes to finish after cancelling active turns. Writes still
+pending at the deadline may be incomplete when the CLI exits.
+
 ### `morpheus help [command]`
 
 Prints the top-level help, or the page of the named command (`update`, `paths`,

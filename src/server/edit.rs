@@ -240,6 +240,7 @@ impl Editor {
             .ok_or_else(|| RpcError::new(EDIT_NOT_OPEN, "Open the editable session first"))?;
         match open {
             OpenRevision::Draft(created_at) => Ok(TurnTarget {
+                store: self.store.clone(),
                 created_at: Some(created_at),
             }),
             OpenRevision::Stale => Err(RpcError::new(
@@ -249,7 +250,10 @@ impl Editor {
             OpenRevision::Known(revision) => match self.store.read_branch(id) {
                 Ok(Some((branch, current))) if !is_native_session(&branch.session) => {
                     if current == revision {
-                        Ok(TurnTarget { created_at: None })
+                        Ok(TurnTarget {
+                            store: self.store.clone(),
+                            created_at: None,
+                        })
                     } else {
                         Err(RpcError::new(
                             TRANSCRIPT_CHANGED,

@@ -15,8 +15,8 @@ use futures_util::{SinkExt, StreamExt, future::join_all};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::task::{Id, JoinSet};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async_with_config,
@@ -79,14 +79,17 @@ pub async fn run_wss(options: WssOptions) -> Result<(), Box<dyn std::error::Erro
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     let (stop, _) = watch::channel(false);
-    let mut peers: JoinSet<(u64, PeerResult)> = JoinSet::new();
-    let mut lifecycles: HashMap<u64, Arc<ConnectionLifecycle>> = HashMap::new();
-    let mut next_peer = 0u64;
+    let mut peers = JoinSet::new();
+    let mut lifecycles: HashMap<Id, TrackedLifecycle> = HashMap::new();
 
-    loop {
+    let outcome = loop {
         tokio::select! {
             result = listener.accept() => {
-                let (socket, _) = result?;
+                let (socket, _) = match result {
+                    Ok(accepted) => accepted,
+                    Err(error) => break Err(error),
+                };
+                lifecycles.retain(|_, tracked| !tracked.pruneable());
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                     continue;
                 };
@@ -97,61 +100,100 @@ pub async fn run_wss(options: WssOptions) -> Result<(), Box<dyn std::error::Erro
                     workspace.clone(),
                 );
                 let lifecycle = connection.lifecycle();
-                let peer_id = next_peer;
-                next_peer += 1;
-                lifecycles.insert(peer_id, lifecycle);
+                let permit = Arc::new(permit);
+                let peer_permit = Arc::clone(&permit);
                 let stop = stop.subscribe();
-                peers.spawn(async move {
-                    let outcome =
-                        serve_peer(socket, tls, token, connection, Arc::new(permit), stop).await;
-                    (peer_id, outcome)
+                let peer = peers.spawn(serve_peer(socket, tls, token, connection, peer_permit, stop));
+                lifecycles.insert(peer.id(), TrackedLifecycle {
+                    lifecycle,
+                    peer_done: false,
+                    _permit: permit,
                 });
             }
-            signal = &mut shutdown => {
-                signal?;
-                break;
-            }
-            result = peers.join_next(), if !peers.is_empty() => {
+            signal = &mut shutdown => break signal,
+            result = peers.join_next_with_id(), if !peers.is_empty() => {
                 reap_peer(result, &mut lifecycles);
             }
         }
-    }
+    };
 
     let _ = stop.send(true);
     drop(stop);
-    for lifecycle in lifecycles.values() {
-        lifecycle.begin_shutdown();
-    }
-    let drain = async {
-        while let Some(result) = peers.join_next().await {
-            reap_peer(Some(result), &mut lifecycles);
-        }
-    };
-    if timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
-        log::warn!("WSS shutdown timed out with peers still active");
-        peers.abort_all();
-        while peers.join_next().await.is_some() {}
-    }
-    let pending: Vec<Arc<ConnectionLifecycle>> = lifecycles.into_values().collect();
-    join_all(pending.iter().map(|lifecycle| lifecycle.shutdown())).await;
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    shutdown_connections(peers, lifecycles, deadline).await;
+    outcome?;
     Ok(())
 }
 
 type PeerResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-fn reap_peer(
-    result: Option<Result<(u64, PeerResult), tokio::task::JoinError>>,
-    lifecycles: &mut HashMap<u64, Arc<ConnectionLifecycle>>,
+struct TrackedLifecycle {
+    lifecycle: Arc<ConnectionLifecycle>,
+    peer_done: bool,
+    // Keep the admission slot while this connection can still be writing.
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl TrackedLifecycle {
+    fn pruneable(&self) -> bool {
+        self.peer_done && self.lifecycle.is_idle()
+    }
+}
+
+async fn shutdown_connections(
+    mut peers: JoinSet<PeerResult>,
+    mut lifecycles: HashMap<Id, TrackedLifecycle>,
+    deadline: Instant,
 ) {
-    match result {
-        Some(Ok((peer_id, outcome))) => {
-            lifecycles.remove(&peer_id);
+    for tracked in lifecycles.values() {
+        tracked.lifecycle.begin_shutdown();
+    }
+    let drain = async {
+        while let Some(result) = peers.join_next_with_id().await {
+            reap_peer(Some(result), &mut lifecycles);
+        }
+    };
+    if timeout_at(deadline, drain).await.is_err() {
+        log::warn!("WSS shutdown deadline elapsed with peers still active");
+    }
+    // Dropping the set aborts remaining peers without another wait.
+    drop(peers);
+    let completed = join_all(
+        lifecycles
+            .values()
+            .map(|tracked| tracked.lifecycle.shutdown_until(deadline)),
+    )
+    .await;
+    let unfinished = completed.iter().filter(|done| !**done).count();
+    if unfinished > 0 {
+        log::warn!("WSS shutdown deadline elapsed with {unfinished} connection(s) still draining");
+    }
+}
+
+fn reap_peer(
+    result: Option<Result<(Id, PeerResult), tokio::task::JoinError>>,
+    lifecycles: &mut HashMap<Id, TrackedLifecycle>,
+) {
+    let peer_id = match result {
+        Some(Ok((id, outcome))) => {
             if let Err(error) = outcome {
                 log::debug!("WSS peer ended: {error}");
             }
+            id
         }
-        Some(Err(error)) => log::debug!("WSS peer task failed: {error}"),
-        None => {}
+        Some(Err(error)) => {
+            log::debug!("WSS peer task failed: {error}");
+            error.id()
+        }
+        None => return,
+    };
+    if let Some(tracked) = lifecycles.get_mut(&peer_id) {
+        // A panicked peer may still have an in-flight dispatch or turn.
+        tracked.lifecycle.begin_shutdown();
+        tracked.peer_done = true;
+        if tracked.pruneable() {
+            lifecycles.remove(&peer_id);
+        }
     }
 }
 
@@ -191,10 +233,14 @@ async fn serve_peer(
     let lifecycle = connection.lifecycle();
     let mut connection = Some(connection);
     let outcome = peer_messages(&mut socket, &mut connection, permit, stop).await;
-    if let Some(mut connection) = connection {
-        connection.shutdown().await;
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    let drained = if let Some(mut connection) = connection {
+        connection.shutdown_until(deadline).await
     } else {
-        lifecycle.shutdown().await;
+        lifecycle.shutdown_until(deadline).await
+    };
+    if !drained {
+        log::warn!("WSS connection shutdown deadline elapsed with in-flight work");
     }
     outcome
 }

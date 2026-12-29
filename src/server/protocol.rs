@@ -254,11 +254,7 @@ impl Connection {
             catalog: None,
             catalog_index: history::CatalogIndex::default(),
             editor: edit::Editor::new(store),
-            turns: TurnService::with_lifecycle(
-                store.clone(),
-                workspace,
-                ConnectionLifecycle::new(),
-            ),
+            turns: TurnService::with_lifecycle(workspace, ConnectionLifecycle::new()),
             operations: Operations::default(),
         }
     }
@@ -278,9 +274,10 @@ impl Connection {
         self.turns.lifecycle()
     }
 
-    /// Stop accepting work and wait for active turns to persist their final state.
-    pub(super) async fn shutdown(&mut self) {
-        self.turns.shutdown().await;
+    /// Stop accepting work and wait for active turns to persist their final state
+    /// until `deadline`. Returns `false` if work remains at the deadline.
+    pub(super) async fn shutdown_until(&mut self, deadline: tokio::time::Instant) -> bool {
+        self.turns.shutdown_until(deadline).await
     }
 
     pub(super) fn receive(&mut self, frame: &[u8]) -> Option<Value> {

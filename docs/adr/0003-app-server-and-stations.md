@@ -165,6 +165,12 @@ through the advertised set, while native provider history methods remain
 STDIO-only until a remote native capability is added. Unknown methods
 still return `-32601`. [WebSocket security guidance](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
 
+On Ctrl-C, the WSS listener stops accepting work and signals active turns
+to cancel. Peer shutdown, in-flight filesystem requests, and final turn
+saves share a 10-second drain window. The listener logs unfinished work
+at the deadline. The CLI then exits, so a save that outlasts this window
+may be incomplete.
+
 Application errors are `-32001` for an uninitialized connection,
 `-32002` for duplicate initialization, `-32003` for an unsupported
 version, and `-32004` for an unavailable session. The last case reflects

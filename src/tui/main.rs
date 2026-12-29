@@ -83,8 +83,8 @@ async fn run() {
                 eprintln!("morpheus server: {error}");
                 std::process::exit(1);
             }
-            // run_wss drained active connections and turns before returning.
-            // Exit without waiting on any leftover blocking I/O.
+            // run_wss gave shutdown a bounded deadline to drain connections and
+            // persist in-flight work. Exit without waiting on any leftover I/O.
             std::process::exit(0);
         }
         cli::Invocation::Workflow(options) => std::process::exit(cli::workflow::run(options)),

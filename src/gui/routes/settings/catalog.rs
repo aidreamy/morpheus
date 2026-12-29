@@ -15,6 +15,7 @@ pub(super) enum Category {
     General,
     Automation,
     Models,
+    Servers,
     Environment,
     Integrations,
     WhatsApp,
@@ -28,6 +29,7 @@ pub(super) const CATEGORIES: &[Category] = &[
     Category::General,
     Category::Automation,
     Category::Models,
+    Category::Servers,
     Category::Environment,
     Category::Integrations,
     Category::WhatsApp,
@@ -64,6 +66,7 @@ impl Category {
             Self::General => "General",
             Self::Automation => "Automation",
             Self::Models => "Models & caching",
+            Self::Servers => "Servers",
             Self::Environment => "Environment",
             Self::Integrations => "Integrations",
             Self::WhatsApp => "WhatsApp",
@@ -79,6 +82,7 @@ impl Category {
             Self::General => "Privacy and data sharing preferences.",
             Self::Automation => "Configure summarization and actions that run around tool calls.",
             Self::Models => "Manage the context window and provider prompt caches.",
+            Self::Servers => "Choose the default station and manage remote stations.",
             Self::Environment => "Configure the editor, skills and language servers.",
             Self::Integrations => {
                 "Connect GitHub, tool servers, agent harnesses and model providers."
@@ -168,6 +172,22 @@ impl Category {
                             "Use the model’s recommended context budget before reaching its full window.",
                             |setup| setup.effective_context,
                             |setup, enabled| setup.effective_context = enabled,
+                        ),
+                    ]
+                }
+            }
+            Self::Servers => {
+                const {
+                    &[
+                        Setting::new(
+                            "Default station",
+                            "Server used when a new session starts.",
+                            Edit(Editor::DefaultStation),
+                        ),
+                        Setting::new(
+                            "Remote stations",
+                            "Remote servers reachable over WSS. Tokens are stored in the OS keyring.",
+                            List(Collection::Stations),
                         ),
                     ]
                 }

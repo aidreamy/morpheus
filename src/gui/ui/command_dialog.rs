@@ -33,6 +33,7 @@ pub(crate) enum Confirmed {
     Model(Option<gpui::EntityId>, ModelEntry, Option<String>),
     ExternalOption(Option<gpui::EntityId>, String, String),
     PrimaryHarness(morpheus::session::execution::PrimaryHarness),
+    Station(String),
     ScopeWorker(gpui::EntityId),
     ScopeApply,
     ManagerScope(gpui::EntityId, Vec<gpui::EntityId>),
@@ -43,7 +44,7 @@ pub(crate) enum Confirmed {
 
 struct Choice {
     label: String,
-    detail: Option<&'static str>,
+    detail: Option<String>,
     value: Confirmed,
 }
 
@@ -180,6 +181,24 @@ impl CommandDialog {
         Self::choices("Themes", items, current, cx).with_search("Search themes", cx)
     }
 
+    pub(crate) fn stations(
+        stations: &morpheus::setup::stations::Stations,
+        current_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let rows: Vec<_> = stations.rows().collect();
+        let current = rows.iter().position(|row| row.id == current_id);
+        let items = rows
+            .into_iter()
+            .map(|row| Choice {
+                label: row.label,
+                detail: Some(row.detail),
+                value: Confirmed::Station(row.id),
+            })
+            .collect();
+        Self::choices("Stations", items, current, cx).with_search("Search stations", cx)
+    }
+
     pub(crate) fn tool_call(mode: ToolCallMode, cx: &mut Context<Self>) -> Self {
         let items = [
             (
@@ -196,7 +215,7 @@ impl CommandDialog {
         .into_iter()
         .map(|(label, detail, mode)| Choice {
             label: label.into(),
-            detail: Some(detail),
+            detail: Some(detail.into()),
             value: Confirmed::ToolCall(mode),
         })
         .collect();
@@ -218,31 +237,31 @@ impl CommandDialog {
         if can_modify {
             items.push(Choice {
                 label: "Revert".into(),
-                detail: Some("Restore prompt, drop later messages"),
+                detail: Some("Restore prompt, drop later messages".into()),
                 value: Confirmed::RevertMessage(message.clone()),
             });
         }
         items.push(Choice {
             label: "Copy".into(),
-            detail: Some("Copy message text to clipboard"),
+            detail: Some("Copy message text to clipboard".into()),
             value: Confirmed::CopyMessage(message.clone()),
         });
         if can_modify {
             items.push(Choice {
                 label: "Fork".into(),
-                detail: Some("Branch a new session from here"),
+                detail: Some("Branch a new session from here".into()),
                 value: Confirmed::ForkMessage(message.clone()),
             });
         }
         if can_diff {
             items.push(Choice {
                 label: "View diff".into(),
-                detail: Some("Show the provider file changes"),
+                detail: Some("Show the provider file changes".into()),
                 value: Confirmed::ViewDiff(message.clone()),
             });
             items.push(Choice {
                 label: "Restore snapshot".into(),
-                detail: Some("Restore files to before this message"),
+                detail: Some("Restore files to before this message".into()),
                 value: Confirmed::AskRestoreSnapshot(message),
             });
         }
@@ -782,7 +801,7 @@ impl Render for CommandDialog {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(item.label.clone()),
                                         )
-                                        .children(item.detail.map(|detail| {
+                                        .children(item.detail.as_deref().map(|detail| {
                                             hint(&theme, detail).line_height(px(17.))
                                         })),
                                 )

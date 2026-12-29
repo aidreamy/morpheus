@@ -6,13 +6,17 @@ mod identity;
 pub use identity::StationIdentity;
 
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt, future::join_all};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{Id, JoinSet};
@@ -44,22 +48,43 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WssOptions {
     pub address: SocketAddr,
+    /// Listener TLS files. `None` serves clear WebSocket on a loopback
+    /// address for a TLS-terminating reverse proxy.
+    pub tls: Option<WssTls>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WssTls {
     pub certificate: PathBuf,
     pub private_key: PathBuf,
 }
 
 /// Listen for authenticated connections to the startup workspace.
 pub async fn run_wss(options: WssOptions) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if options.tls.is_none() && !options.address.ip().is_loopback() {
+        return Err(
+            "cleartext WSS requires a loopback bind address; configure TLS for external listeners"
+                .into(),
+        );
+    }
     let token = token_from_env()?;
-    let certificates =
-        CertificateDer::pem_file_iter(options.certificate)?.collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(options.private_key)?;
-    let tls = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(certificates, key)?;
+    let tls = options
+        .tls
+        .as_ref()
+        .map(
+            |files| -> Result<rustls::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+                let certificates = CertificateDer::pem_file_iter(&files.certificate)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let key = PrivateKeyDer::from_pem_file(&files.private_key)?;
+                Ok(rustls::ServerConfig::builder_with_provider(
+                    rustls::crypto::ring::default_provider().into(),
+                )
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(certificates, key)?)
+            },
+        )
+        .transpose()?;
     let workspace = std::env::current_dir()?.canonicalize()?;
     let data = crate::setup::data_dir_override();
     let key = workspace_storage_key(&workspace);
@@ -69,11 +94,14 @@ pub async fn run_wss(options: WssOptions) -> Result<(), Box<dyn std::error::Erro
         installation_id: persistent_id(&data, "station-id")?,
         workspace_id: persistent_id(store.sessions_dir(), "station-workspace-id")?,
     };
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let acceptor = tls.map(|tls| TlsAcceptor::from(Arc::new(tls)));
     let token = Arc::<str>::from(token);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let listener = TcpListener::bind(options.address).await?;
     eprintln!("Morpheus WSS listening on {}", listener.local_addr()?);
+    if acceptor.is_none() {
+        eprintln!("Cleartext listener; terminate TLS at a loopback reverse proxy.");
+    }
     eprintln!("Installation ID {}", identity.installation_id);
     eprintln!("Workspace ID {}", identity.workspace_id);
     let shutdown = tokio::signal::ctrl_c();
@@ -197,19 +225,69 @@ fn reap_peer(
     }
 }
 
-type PeerSocket = WebSocketStream<TlsStream<TcpStream>>;
+enum Transport {
+    Tls(Box<TlsStream<TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl AsyncRead for Transport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Transport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+type PeerSocket = WebSocketStream<Transport>;
 
 // The Tungstenite upgrade callback requires the large HTTP ErrorResponse type.
 #[allow(clippy::result_large_err)]
 async fn serve_peer(
     socket: TcpStream,
-    tls: TlsAcceptor,
+    tls: Option<TlsAcceptor>,
     token: Arc<str>,
     connection: Connection,
     permit: Arc<OwnedSemaphorePermit>,
     stop: watch::Receiver<bool>,
 ) -> PeerResult {
-    let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(socket)).await??;
+    let stream = match tls {
+        Some(tls) => Transport::Tls(Box::new(
+            timeout(HANDSHAKE_TIMEOUT, tls.accept(socket)).await??,
+        )),
+        None => Transport::Plain(socket),
+    };
     let config = WebSocketConfig::default()
         .read_buffer_size(8 * 1024)
         .write_buffer_size(8 * 1024)

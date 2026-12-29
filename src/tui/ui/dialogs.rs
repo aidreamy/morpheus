@@ -18,6 +18,7 @@ use crate::component::cursor::{Cursor, paint_cursor_cell};
 use crate::component::list_dialog::{self, FilterState, ListRow, MouseHit};
 use crate::component::spinner::SpinnerState;
 use crate::theme::{Theme, rgba_color};
+use crate::ui::station_list;
 use crate::ui::voice_list;
 use crate::util::draw::draw_text_line_compact;
 use crate::util::field_selection::DragSelection;
@@ -545,6 +546,15 @@ impl Allowlist {
     }
 }
 
+/// What a [`DialogType::StationList`] confirm applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StationTarget {
+    /// The current session/draft only (`/stations`).
+    Session,
+    /// The global default for new sessions (Settings → Servers).
+    Default,
+}
+
 #[derive(Clone)]
 pub enum DialogType {
     Alert {
@@ -624,6 +634,16 @@ pub enum DialogType {
         voices: Vec<crate::ui::voice_list::VoiceChoice>,
         /// The configured speaker id (the ● indicator).
         current: i32,
+        filter: FilterState,
+    },
+    /// Station picker (`/stations` or Settings → Default station): the
+    /// local station and every configured remote profile through the same
+    /// shared list component as `/models`. `current` is the session's
+    /// station for `/stations` and the configured default in Settings.
+    StationList {
+        rows: Vec<morpheus::setup::stations::StationRow>,
+        current: String,
+        target: StationTarget,
         filter: FilterState,
     },
     /// Compact three-option picker for the checkup resident model
@@ -788,6 +808,25 @@ pub enum DialogType {
         cursor_pos: usize,
         /// Mouse drag selection on the active field; same kernel as the
         /// other registration forms ([`DragSelection`]).
+        selection: Option<DragSelection<usize>>,
+    },
+    /// Remote station registration form (Settings → Servers): label, ID,
+    /// WSS endpoint, pinned server identity, optional CA bundle and the
+    /// bearer token (masked, stored in the OS keyring - never in setup.json).
+    StationForm {
+        /// Index of the entry being edited, or `None` when creating one.
+        editing: Option<usize>,
+        label: String,
+        id: String,
+        endpoint: String,
+        installation_id: String,
+        workspace_id: String,
+        ca_certificate: String,
+        token: String,
+        /// Active field: 0 label · 1 id · 2 endpoint · 3 installation ·
+        /// 4 workspace · 5 CA certificate · 6 token.
+        field: usize,
+        cursor_pos: usize,
         selection: Option<DragSelection<usize>>,
     },
     /// Rename the current session: a text prompt prefilled with the current
@@ -956,6 +995,18 @@ impl std::fmt::Debug for DialogType {
                 .field("current", current)
                 .field("filter", &filter.filter)
                 .finish(),
+            Self::StationList {
+                rows,
+                current,
+                target,
+                filter,
+            } => f
+                .debug_struct("StationList")
+                .field("rows", rows)
+                .field("current", current)
+                .field("target", target)
+                .field("filter", &filter.filter)
+                .finish(),
             Self::CheckupModelList { current } => f
                 .debug_struct("CheckupModelList")
                 .field("current", current)
@@ -1096,6 +1147,32 @@ impl std::fmt::Debug for DialogType {
                 .field("family", family)
                 .field("model", model)
                 .field("api_key", &secret(api_key))
+                .field("field", field)
+                .field("cursor_pos", cursor_pos)
+                .field("selection", selection)
+                .finish(),
+            Self::StationForm {
+                editing,
+                label,
+                id,
+                endpoint,
+                installation_id,
+                workspace_id,
+                ca_certificate,
+                token,
+                field,
+                cursor_pos,
+                selection,
+            } => f
+                .debug_struct("StationForm")
+                .field("editing", editing)
+                .field("label", label)
+                .field("id", id)
+                .field("endpoint", endpoint)
+                .field("installation_id", installation_id)
+                .field("workspace_id", workspace_id)
+                .field("ca_certificate", ca_certificate)
+                .field("token", &secret(token))
                 .field("field", field)
                 .field("cursor_pos", cursor_pos)
                 .field("selection", selection)
@@ -1780,6 +1857,40 @@ impl DialogState {
                     }
                 }
             }
+            DialogType::StationList { rows, filter, .. } => {
+                let matching = station_list::filtered(rows, &filter.filter);
+                let selection = filter.clamped(matching.len());
+                let layout = filter.layout(
+                    selection,
+                    matching.len(),
+                    usize::MAX,
+                    50,
+                    30,
+                    area,
+                    false,
+                    true,
+                );
+                match filter.mouse_hit(&layout, x, y_click) {
+                    MouseHit::Outside | MouseHit::Dismiss => DialogAction::Dismissed,
+                    MouseHit::Inside => DialogAction::Consumed,
+                    MouseHit::Row(index) => {
+                        if index < matching.len() {
+                            filter.selected = index;
+                            match mouse.event_type {
+                                MouseEventType::Move
+                                | MouseEventType::Drag
+                                | MouseEventType::Down => DialogAction::Consumed,
+                                MouseEventType::Up if mouse.button == MouseButton::Left => {
+                                    DialogAction::Confirmed
+                                }
+                                _ => DialogAction::Consumed,
+                            }
+                        } else {
+                            DialogAction::Consumed
+                        }
+                    }
+                }
+            }
             DialogType::VoiceList {
                 voices,
                 current,
@@ -1973,6 +2084,39 @@ impl DialogState {
                     family.as_str(),
                     model.as_str(),
                     api_key.as_str(),
+                ];
+                focus_form_field(
+                    area,
+                    x,
+                    y_click,
+                    panel_demand,
+                    &values,
+                    field,
+                    cursor_pos,
+                    selection,
+                )
+            }
+            DialogType::StationForm {
+                label,
+                id,
+                endpoint,
+                installation_id,
+                workspace_id,
+                ca_certificate,
+                token,
+                field,
+                cursor_pos,
+                selection,
+                ..
+            } => {
+                let values = [
+                    label.as_str(),
+                    id.as_str(),
+                    endpoint.as_str(),
+                    installation_id.as_str(),
+                    workspace_id.as_str(),
+                    ca_certificate.as_str(),
+                    token.as_str(),
                 ];
                 focus_form_field(
                     area,
@@ -2915,6 +3059,51 @@ impl DialogState {
                     provider_field_hint,
                     provider_field_placeholder,
                     provider_field_mask,
+                    &values,
+                    *field,
+                    *cursor_pos,
+                    *selection,
+                );
+            }
+            DialogType::StationForm {
+                editing,
+                label,
+                id,
+                endpoint,
+                installation_id,
+                workspace_id,
+                ca_certificate,
+                token,
+                field,
+                cursor_pos,
+                selection,
+            } => {
+                let title = if editing.is_some() {
+                    "Edit station"
+                } else {
+                    "Add station"
+                };
+                let values = [
+                    label.as_str(),
+                    id.as_str(),
+                    endpoint.as_str(),
+                    installation_id.as_str(),
+                    workspace_id.as_str(),
+                    ca_certificate.as_str(),
+                    token.as_str(),
+                ];
+                render_form_panel(
+                    buf,
+                    area,
+                    theme,
+                    now,
+                    &instance.cursor,
+                    title,
+                    "Remote WSS station · Enter saves",
+                    station_field_label,
+                    station_field_hint,
+                    station_field_placeholder,
+                    station_field_mask,
                     &values,
                     *field,
                     *cursor_pos,
@@ -4062,6 +4251,42 @@ impl DialogState {
                     list_dialog::render_rows(buf, &layout, theme, &rows, selection);
                 }
             }
+            DialogType::StationList {
+                rows,
+                current,
+                filter,
+                ..
+            } => {
+                let matching = station_list::filtered(rows, &filter.filter);
+                let rows = station_list::rows(&matching, current);
+                let selection = filter.clamped(matching.len());
+                let layout =
+                    filter.layout(selection, rows.len(), usize::MAX, 50, 30, area, false, true);
+                list_dialog::render_chrome_raw(
+                    buf,
+                    &layout,
+                    theme,
+                    now,
+                    &filter.filter,
+                    &filter.cursor,
+                    "Stations",
+                    None,
+                );
+                if matching.is_empty() {
+                    let list_x = layout.x + 1;
+                    let list_w = layout.width.saturating_sub(2);
+                    draw_text_line_compact(
+                        buf,
+                        "No matching stations",
+                        list_x,
+                        layout.list_top(),
+                        list_w,
+                        Style::default().fg(rgba_color(theme.text_muted)),
+                    );
+                } else {
+                    list_dialog::render_rows(buf, &layout, theme, &rows, selection);
+                }
+            }
             DialogType::VoiceList {
                 voices,
                 current,
@@ -4405,6 +4630,47 @@ fn provider_field_mask(field: usize) -> bool {
     field >= 4
 }
 
+/// Per-field secrecy for the station form: only the bearer token is masked.
+fn station_field_mask(field: usize) -> bool {
+    field == 6
+}
+
+fn station_field_label(field: usize) -> &'static str {
+    match field {
+        0 => "Label",
+        1 => "ID",
+        2 => "Endpoint",
+        3 => "Installation",
+        4 => "Workspace",
+        5 => "CA cert",
+        _ => "Token",
+    }
+}
+
+fn station_field_hint(field: usize) -> &'static str {
+    match field {
+        0 => "name shown in the station picker",
+        1 => "lowercase letters, digits, - or _",
+        2 => "e.g. wss://station.example/rpc",
+        3 => "32 hex characters from server startup",
+        4 => "32 hex characters from server startup",
+        5 => "optional PEM file · blank uses system roots",
+        _ => "required for a new station · blank keeps the saved token",
+    }
+}
+
+fn station_field_placeholder(field: usize) -> &'static str {
+    match field {
+        0 => "e.g. Team workspace",
+        1 => "e.g. team",
+        2 => "wss://team.example/rpc",
+        3 => "server installation ID",
+        4 => "server workspace ID",
+        5 => "/path/to/ca.pem",
+        _ => "Optional · paste the station bearer token",
+    }
+}
+
 fn provider_field_label(field: usize) -> &'static str {
     match field {
         0 => "Name",
@@ -4585,6 +4851,14 @@ pub(crate) fn dialog_panel_demand(dialog: Option<&DialogType>) -> usize {
             provider_field_hint,
             provider_field_placeholder,
             5,
+        ),
+        DialogType::StationForm { .. } => panel_static_demand(
+            "Add station",
+            "Remote WSS station · Enter saves",
+            station_field_label,
+            station_field_hint,
+            station_field_placeholder,
+            7,
         ),
         _ => 0,
     }

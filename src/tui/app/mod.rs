@@ -253,6 +253,9 @@ pub struct App {
     pub add_provider_view: AddProviderView,
     pub show_add_provider: bool,
     pub settings_view: SettingsView,
+    /// Station for the current draft/session. `/stations` changes this
+    /// only; the global default for new sessions lives in Settings.
+    pub(in crate::app) current_station: String,
     issues_view: crate::routes::issues::IssuesView,
     issues_handoff: Option<issues::HandoffTarget>,
     background_issue_turn: bool,
@@ -766,6 +769,7 @@ impl App {
 
         let theme_registry = ThemeRegistry::new();
         let setup = morpheus::setup::Setup::load();
+        let current_station = setup.stations.default.clone();
         setup.native_transport.apply();
         // Captured before `setup` moves into the App: voice auto-generation is
         // enabled by config, and the state seeds its toggle from it.
@@ -1017,6 +1021,7 @@ impl App {
                 morpheus_agents::model_picks::ModelPicks::new(&dir)
             },
             setup,
+            current_station,
             telemetry,
             session_telemetry: morpheus::telemetry::session::SessionTelemetry::new(),
             telemetry_last_feature: None,

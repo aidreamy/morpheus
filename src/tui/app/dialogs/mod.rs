@@ -9,6 +9,7 @@ mod model;
 mod provider_key;
 mod queue_actions;
 mod spinner;
+mod station;
 mod text_input;
 mod theme;
 mod tool_call;

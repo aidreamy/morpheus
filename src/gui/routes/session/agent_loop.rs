@@ -24,7 +24,7 @@ use super::{
     AttentionChanged, Chat, ToastRequested, UNAVAILABLE_TOOLS, right_panel::todo, tool_render,
     usage,
 };
-use crate::component::toast::{self, Toast};
+use crate::component::toast::{self, Toast, ToastVariant};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PrimarySnapshotKey {
@@ -247,6 +247,15 @@ impl Chat {
     }
 
     pub(super) fn run_turn(&mut self, mut input: TurnInput, cx: &mut Context<Self>) {
+        if let Some(message) = self.remote_station_message() {
+            self.toast(
+                Toast::new(message, ToastVariant::Warning)
+                    .title("Station")
+                    .duration(std::time::Duration::from_secs(5)),
+                cx,
+            );
+            return;
+        }
         let config = self.config.clone();
         let context = self.context.clone();
         let session_id = self.session.id.clone();

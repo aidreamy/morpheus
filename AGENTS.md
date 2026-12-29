@@ -24,6 +24,19 @@ For a loading state, render a spinner in the component or screen that owns
 the work. In the TUI, use the shared `SpinnerState` component; in the GUI,
 use the shared spinner component (`src/gui/component/spinner.rs`).
 
+# Component semantics
+
+Put a command or feature where its meaning matches the screen it opens. Read
+an existing route before wiring a command to it. The `router` route manages
+model fallback chains only; never put stations, destinations, or other
+selectable lists there. A station list is a picker, not fallback navigation:
+reuse the existing model-picker/list component and show the configured
+stations directly, as `/stations` does. When a plan names an area, verify that
+the area's purpose matches the command; if the code's semantics conflict with
+the named area, follow the semantics and report the mismatch. Never add a
+silent fallback to the local station: an invalid or unavailable station must
+fail explicitly.
+
 # COMMIT INSTRUCTION.
 
 Follow the project's commit conventional: `type(escopo)`

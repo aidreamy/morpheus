@@ -5,6 +5,7 @@ use morpheus::{KEYRING_SERVICE, mcp::auth};
 pub(super) enum Account {
     Mcp(String),
     Provider(String),
+    Station(String),
 }
 
 impl Account {
@@ -12,6 +13,7 @@ impl Account {
         match self {
             Self::Mcp(name) => auth::keyring_entry(name),
             Self::Provider(env) => Entry::new(KEYRING_SERVICE, env),
+            Self::Station(credential_ref) => Entry::new(KEYRING_SERVICE, credential_ref),
         }
     }
 }

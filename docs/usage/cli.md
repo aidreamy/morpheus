@@ -100,15 +100,18 @@ The local protocol supports paginated history, closed-history deletion,
 and connection-owned editing of session titles. See the [app server protocol](../adr/0003-app-server-and-stations.md#implemented-baseline)
 for the initialization request and supported methods.
 
-### `morpheus server --wss <address:port> --tls-cert <file> --tls-key <file>`
+### `morpheus server --wss <address:port> [--tls-cert <file> --tls-key <file>]`
 
-Serves the startup workspace over TLS at `/rpc`.
-Use a PEM certificate chain and private key. The server prints its
-installation and workspace IDs at startup for client provisioning. Set a random bearer token
-with at least 32 non-space ASCII characters in `MORPHEUS_STATION_TOKEN`
-and send it in the HTTP `Authorization` header when upgrading. The
-certificate must be trusted by the connecting client. Use the station
-service's own data directory to scope the stored histories it can expose.
+Serves the startup workspace over WSS at `/rpc`.
+With `--tls-cert` and `--tls-key`, use a PEM certificate chain and private
+key. Without them, the listener accepts only a loopback address and serves
+cleartext for a TLS-terminating reverse proxy; non-loopback addresses
+require both TLS flags. The server prints its installation and workspace
+IDs at startup for client provisioning. Set a random bearer token with at
+least 32 non-space ASCII characters in `MORPHEUS_STATION_TOKEN` and send it
+in the HTTP `Authorization` header when upgrading. The certificate must be
+trusted by the connecting client. Use the station service's own data
+directory to scope the stored histories it can expose.
 
 Call `initialize` with protocol revision 1. Its response includes the
 persistent installation and workspace IDs and advertises the

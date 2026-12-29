@@ -83,7 +83,7 @@ async fn trusted_tls_upgrade_serves_history_and_remote_turns() {
             let (socket, _) = listener.accept().await.unwrap();
             let outcome = serve_peer(
                 socket,
-                tls.clone(),
+                Some(tls.clone()),
                 Arc::from("test-token"),
                 Connection::remote_in(&store, advertised.clone(), workspace.clone()),
                 Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),

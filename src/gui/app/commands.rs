@@ -380,8 +380,13 @@ impl Desktop {
                 }
             }
             (Command::Undo, _) => self.open_undo(window, cx),
-            (Command::Router, _) | (Command::Stations, _) => {
-                self.open_page(Page::Router, window, cx)
+            (Command::Router, _) => self.open_page(Page::Router, window, cx),
+            (Command::Stations, _) => {
+                let current = chat.read(cx).station().to_string();
+                let stations = Setup::load().stations;
+                self.show_dialog(window, cx, |cx| {
+                    CommandDialog::stations(&stations, &current, cx)
+                });
             }
             (Command::Providers, _) => self.open_page(Page::Providers, window, cx),
             (Command::Issues, _) => self.open_page(Page::Issues, window, cx),
@@ -954,6 +959,9 @@ impl Desktop {
                     view.update(cx, |view, cx| view.feedback(&error, cx));
                     return;
                 }
+            }
+            Confirmed::Station(id) => {
+                chat.update(cx, |chat, cx| chat.set_station(id.clone(), cx));
             }
             Confirmed::ManagerScope(pane, workers) => {
                 if let Err(error) =

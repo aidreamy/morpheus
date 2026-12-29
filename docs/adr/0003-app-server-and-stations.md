@@ -48,10 +48,13 @@ deployment policy.
 
 A station is the environment where session effects occur. The client
 reserves `local` for the STDIO child. Remote endpoints have a stable
-configuration ID, editable label, and WSS URL. The remote handshake
-will report a persistent installation identity. The client verifies it
-when reopening a saved binding, including after a URL change. A station
-can host several sessions, and a client can connect to multiple stations.
+configuration ID, editable label, WSS URL, expected installation and
+workspace identity, and an optional CA certificate path for private trust.
+The bearer token is stored in the OS keyring under the station credential
+reference, never in `setup.json`. The remote handshake reports a
+persistent installation identity, and the client verifies it when
+reopening a saved binding, including after a URL change. A station can
+host several sessions, and a client can connect to multiple stations.
 Start the local child on demand.
 
 Client history keeps the station configuration ID, expected server
@@ -154,9 +157,10 @@ and deletion methods share this rule; native projections remain excluded
 from Morpheus history methods.
 
 The WSS listener is a single-workspace, authenticated transport. It
-requires TLS and a bearer token during upgrade. It rejects browser-origin
-upgrades and accepts only `/rpc`. It bounds connections, handshake and
-write timeouts, text frames, and reassembled messages.
+requires a bearer token during upgrade and TLS unless bound to loopback
+for a TLS-terminating reverse proxy. It rejects browser-origin upgrades
+and accepts only `/rpc`. It bounds connections, handshake and write
+timeouts, text frames, and reassembled messages.
 Initialization returns persisted installation and workspace IDs and
 advertises `history.read`, `history.write`, and `session.execute`. The
 dispatcher enforces those capabilities on every remote request: methods
@@ -238,10 +242,13 @@ JSONL
   shared domain modules until explicitly migrated as station operations;
   speech stays device-local. Exposing those operations later reuses the
   same domain entry points rather than introducing a second model.
-- Keep station configuration in a top-level `stations` section, with a
-  dedicated Router Settings area in both clients. `/stations` chooses
-  the destination of a draft. A persisted session keeps its original
-  binding. Choosing a different station then opens a new draft.
+- Keep station configuration in a top-level `stations` section. The Settings
+  route owns the global default station and the advanced server/station
+  profile editor on both clients. `/stations` chooses the destination of the
+  current session or draft only and never changes the global default. The
+  router stays limited to model fallback chains. Both pickers reuse the
+  model-list components. A persisted session keeps its original binding;
+  choosing a different station then opens a new draft.
 - Show pending recovery with the shared spinner. Present persistent
   errors in the chat, include an HTTP upgrade status or RPC code when
   available, and clear the error when chat recovery succeeds.

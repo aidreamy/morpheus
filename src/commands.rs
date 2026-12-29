@@ -85,7 +85,7 @@ impl Command {
             Self::Models => ("models", "Manage models", Agent),
             Self::Agents => ("agents", "Split the chat into agent panes", Global),
             Self::Router => ("router", "Open the fallback router", Global),
-            Self::Stations => ("stations", "Open station settings", Global),
+            Self::Stations => ("stations", "Choose a station", Global),
             Self::Download => ("download", "Download local models", Global),
             Self::Providers => ("providers", "Add an API provider", Global),
             Self::Settings => ("settings", "Open settings", Global),

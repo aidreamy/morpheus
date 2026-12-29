@@ -75,6 +75,8 @@ enum SettingKind {
     /// User-registered custom LLM providers (endpoint URL + API family)
     /// with their Add action.
     ProviderList,
+    /// Configured remote stations with their Add action.
+    StationList,
     /// Boolean switch flipped in place on activation.
     Switch(SwitchAction),
     /// Opens a dialog. Most rows display the current value.
@@ -116,6 +118,8 @@ enum SwitchAction {
 
 #[derive(PartialEq, Eq)]
 enum ChoiceInput {
+    /// Global station used when a new session starts.
+    DefaultStation,
     Issues(morpheus::github::issues::routing::Setting),
     /// Cache-duration input keyed by the Settings-item id
     /// ("anthropic_cache_ttl" / "openai_cache_retention").
@@ -433,6 +437,24 @@ const WHATSAPP: SettingsSection = SettingsSection {
     ],
 };
 
+const SERVERS: SettingsSection = SettingsSection {
+    title: "Servers",
+    items: &[
+        SettingsItem {
+            id: "default_station",
+            label: "Default station",
+            description: "Server used when a new session starts (local or a configured remote station)",
+            kind: SettingKind::Choice(ChoiceInput::DefaultStation),
+        },
+        SettingsItem {
+            id: "remote_stations",
+            label: "Remote stations",
+            description: "Remote servers reachable over WSS; tokens stay in the OS keyring",
+            kind: SettingKind::StationList,
+        },
+    ],
+};
+
 const GENERAL: SettingsSection = SettingsSection {
     title: "General",
     items: &[SettingsItem {
@@ -451,6 +473,7 @@ fn sections() -> &'static [SettingsSection] {
         #[cfg(feature = "listen")]
         STT,
         MODELS_AND_CACHING,
+        SERVERS,
         ENVIRONMENT,
         INTEGRATIONS,
         WHATSAPP,
@@ -496,6 +519,15 @@ fn voice_summary(voice: &morpheus::setup::TtsConfig) -> String {
 fn choice_value(item: &SettingsItem, setup: &Setup) -> Option<String> {
     if let SettingKind::Choice(ChoiceInput::Speech(setting)) = item.kind {
         return Some(truncate(&setting.summary(setup), COMMAND_PREVIEW_LEN));
+    }
+    if matches!(item.kind, SettingKind::Choice(ChoiceInput::DefaultStation)) {
+        return Some(
+            setup
+                .stations
+                .rows()
+                .find(|row| row.id == setup.stations.default)
+                .map_or_else(|| setup.stations.default.clone(), |row| row.label),
+        );
     }
     cache_choice_value(item.id, setup)
 }
@@ -697,6 +729,10 @@ pub enum SettingsRow {
     Provider(usize),
     /// Register a new custom provider.
     AddProvider,
+    /// Remote station profile (index into `setup.stations.remote`).
+    Station(usize),
+    /// Register a new remote station.
+    AddStation,
     /// One entry in a Settings allowlist.
     AllowlistEntry {
         list: Allowlist,
@@ -752,6 +788,10 @@ enum Line {
         index: usize,
     },
     AddProvider,
+    Station {
+        index: usize,
+    },
+    AddStation,
     AllowlistEntry {
         list: Allowlist,
         index: usize,
@@ -779,6 +819,8 @@ impl Line {
             Line::AddAcpAgent => Some(SettingsRow::AddAcpAgent),
             Line::Provider { index } => Some(SettingsRow::Provider(*index)),
             Line::AddProvider => Some(SettingsRow::AddProvider),
+            Line::Station { index } => Some(SettingsRow::Station(*index)),
+            Line::AddStation => Some(SettingsRow::AddStation),
             Line::AllowlistEntry { list, index } => Some(SettingsRow::AllowlistEntry {
                 list: *list,
                 index: *index,
@@ -931,6 +973,20 @@ fn build_layout(setup: &Setup, width: u16) -> Vec<LayoutLine> {
                     });
                     y += 1;
                 }
+                SettingKind::StationList => {
+                    for index in 0..setup.stations.remote.len() {
+                        lines.push(LayoutLine {
+                            y,
+                            line: Line::Station { index },
+                        });
+                        y += 1;
+                    }
+                    lines.push(LayoutLine {
+                        y,
+                        line: Line::AddStation,
+                    });
+                    y += 1;
+                }
                 _ => {}
             }
             let allowlist = match item.kind {
@@ -1002,6 +1058,11 @@ fn provider_preview(entry: &morpheus::setup::CustomProviderEntry) -> String {
     truncate(&entry.base_url, COMMAND_PREVIEW_LEN)
 }
 
+/// One-line endpoint preview for a remote station row.
+fn station_preview(entry: &morpheus::setup::stations::RemoteStation) -> String {
+    truncate(&entry.endpoint, COMMAND_PREVIEW_LEN)
+}
+
 pub(crate) fn selectable_rows(setup: &Setup) -> Vec<SettingsRow> {
     // Width-independent: only non-selectable description rows wrap, so the
     // selectable order (and every saved selection index) never changes with
@@ -1062,6 +1123,13 @@ pub enum SettingsAction {
     /// Open the custom provider registration form: blank when `index` is
     /// `None`, prefilled with the entry for editing when `Some`.
     OpenProviderFormFor {
+        index: Option<usize>,
+    },
+    /// Open the default-station picker (Settings → Servers).
+    OpenDefaultStationPicker,
+    /// Open the remote-station registration form: blank when `index` is
+    /// `None`, prefilled with the entry for editing when `Some`.
+    OpenStationFormFor {
         index: Option<usize>,
     },
     /// Open the cache-duration input box for `setting` (a Settings-item id:
@@ -1239,6 +1307,7 @@ impl SettingsView {
             Some(SettingsRow::McpServer(_))
                 | Some(SettingsRow::AcpAgent(_))
                 | Some(SettingsRow::Provider(_))
+                | Some(SettingsRow::Station(_))
                 | Some(SettingsRow::AllowlistEntry { .. })
         ) {
             let max_row_w = max_row_width(setup, area.width) as u16;
@@ -1318,6 +1387,9 @@ impl SettingsView {
                     // choice, not a hardcoded cycle.
                     SettingKind::Choice(ChoiceInput::Cache(setting)) => {
                         return Some(SettingsAction::OpenCacheInput { setting });
+                    }
+                    SettingKind::Choice(ChoiceInput::DefaultStation) => {
+                        return Some(SettingsAction::OpenDefaultStationPicker);
                     }
                     SettingKind::Choice(ChoiceInput::Editor) => {
                         return Some(SettingsAction::OpenEditorInput);
@@ -1443,6 +1515,9 @@ impl SettingsView {
                     SettingKind::ProviderList => {
                         return Some(SettingsAction::OpenProviderFormFor { index: None });
                     }
+                    SettingKind::StationList => {
+                        return Some(SettingsAction::OpenStationFormFor { index: None });
+                    }
                 }
                 self.selection.clamp(selectable_rows(setup).len());
                 Some(SettingsAction::ToggleSaved)
@@ -1474,6 +1549,10 @@ impl SettingsView {
                 index: Some(*index),
             }),
             SettingsRow::AddProvider => Some(SettingsAction::OpenProviderFormFor { index: None }),
+            SettingsRow::Station(index) => Some(SettingsAction::OpenStationFormFor {
+                index: Some(*index),
+            }),
+            SettingsRow::AddStation => Some(SettingsAction::OpenStationFormFor { index: None }),
             SettingsRow::AddAllowlistEntry { list } => {
                 Some(SettingsAction::OpenAllowlistInput { list: *list })
             }
@@ -1546,6 +1625,27 @@ impl SettingsView {
         let rows = selectable_rows(setup);
         self.selection.clamp(rows.len());
         Some(removed.name)
+    }
+
+    /// Remove the remote station selected in the settings list, if any.
+    /// Returns the removed entry's credential reference so the caller can
+    /// purge its keyring token.
+    pub fn remove_selected_station(&mut self, setup: &mut Setup) -> Option<String> {
+        let rows = selectable_rows(setup);
+        let index = match rows.get(self.selection.selected_index) {
+            Some(SettingsRow::Station(index)) => *index,
+            _ => return None,
+        };
+        if index >= setup.stations.remote.len() {
+            return None;
+        }
+        let removed = setup.stations.remote.remove(index);
+        if setup.stations.default == removed.id {
+            setup.stations.default = morpheus::setup::stations::LOCAL_STATION.into();
+        }
+        let rows = selectable_rows(setup);
+        self.selection.clamp(rows.len());
+        Some(removed.credential_ref)
     }
 
     pub fn remove_selected_allowlist_entry(
@@ -1658,6 +1758,13 @@ impl SettingsView {
             .map(|e| e.name.chars().count())
             .max()
             .unwrap_or(0) as u16;
+        let station_name_w = setup
+            .stations
+            .remote
+            .iter()
+            .map(|e| e.label.chars().count())
+            .max()
+            .unwrap_or(0) as u16;
 
         let mut inside_box = false;
         let box_width = (max_w as u16).min(area.width);
@@ -1760,6 +1867,7 @@ impl SettingsView {
                         SettingKind::ServerList
                             | SettingKind::AcpAgentList
                             | SettingKind::ProviderList
+                            | SettingKind::StationList
                             | SettingKind::Choice(_)
                     ) {
                         draw_text(
@@ -2064,6 +2172,53 @@ impl SettingsView {
                         Style::default().fg(if is_selected { primary } else { muted }),
                     );
                 }
+                Line::Station { index } => {
+                    let idx = rows
+                        .iter()
+                        .position(|r| matches!(r, SettingsRow::Station(i) if i == index));
+                    let is_selected = idx == Some(selected_idx);
+                    if !in_window(idx, visible, self.selection.scroll_offset) {
+                        continue;
+                    }
+                    let Some(entry) = setup.stations.remote.get(*index) else {
+                        continue;
+                    };
+                    let trash_x = trash_x_for_row(box_x, max_w as u16, row_x);
+                    let name_room = station_name_w as usize;
+                    let name = truncate(&entry.label, name_room);
+                    draw_text(
+                        buf,
+                        &name,
+                        row_x + 4,
+                        y,
+                        area,
+                        Style::default().fg(if is_selected { primary } else { fg }),
+                    );
+                    let col_x = (row_x + 4 + station_name_w + 2).min(trash_x.saturating_sub(1));
+                    let preview = truncate(
+                        &station_preview(entry),
+                        (trash_x.saturating_sub(col_x).saturating_sub(1)) as usize,
+                    );
+                    draw_text(buf, &preview, col_x, y, area, Style::default().fg(muted));
+                    draw_trash(buf, trash_x, y, area, muted);
+                }
+                Line::AddStation => {
+                    let idx = rows
+                        .iter()
+                        .position(|r| matches!(r, SettingsRow::AddStation));
+                    let is_selected = idx == Some(selected_idx);
+                    if !in_window(idx, visible, self.selection.scroll_offset) {
+                        continue;
+                    }
+                    draw_text(
+                        buf,
+                        "+ Add station",
+                        row_x + 4,
+                        y,
+                        area,
+                        Style::default().fg(if is_selected { primary } else { muted }),
+                    );
+                }
             }
         }
     }
@@ -2180,6 +2335,25 @@ fn max_row_width(setup: &Setup, width: u16) -> usize {
         width = width.max(len.min(width_cap));
     }
     width = width.max(4 + "+ Add provider".len());
+    // Remote station rows (same indent and shared preview column).
+    let station_name_w = setup
+        .stations
+        .remote
+        .iter()
+        .map(|e| e.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    for entry in &setup.stations.remote {
+        let len = 4
+            + station_name_w
+            + 2
+            + truncate(&station_preview(entry), COMMAND_PREVIEW_LEN)
+                .chars()
+                .count()
+            + TRASH_W as usize;
+        width = width.max(len.min(width_cap));
+    }
+    width = width.max(4 + "+ Add station".len());
     for list in [
         Allowlist::GitHub,
         Allowlist::WhatsAppContacts,
@@ -2527,6 +2701,9 @@ mod tests {
                 cat("anthropic_cache_ttl"),
                 cat("openai_cache_retention"),
                 cat("effective_context"),
+                cat("default_station"),
+                cat("remote_stations"),
+                SettingsRow::AddStation,
                 cat("editor"),
                 cat("skill_dirs"),
                 cat("lsp"),
@@ -2583,6 +2760,9 @@ mod tests {
                 cat("anthropic_cache_ttl"),
                 cat("openai_cache_retention"),
                 cat("effective_context"),
+                cat("default_station"),
+                cat("remote_stations"),
+                SettingsRow::AddStation,
                 cat("editor"),
                 cat("skill_dirs"),
                 cat("lsp"),

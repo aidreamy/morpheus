@@ -6,6 +6,7 @@ use std::time::Duration;
 use gpui::Context;
 
 use super::Chat;
+#[cfg(feature = "listen")]
 use crate::component::toast::{Toast, ToastVariant};
 
 /// How often the active session is polled for worker events.

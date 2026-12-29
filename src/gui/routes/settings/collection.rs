@@ -7,6 +7,7 @@ use morpheus::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Collection {
     Models,
+    Stations,
     Hooks(&'static str),
     Mcp,
     Agents,
@@ -41,6 +42,7 @@ impl Collection {
     pub(super) fn noun(self) -> &'static str {
         match self {
             Self::Models => "model",
+            Self::Stations => "station",
             Self::Hooks(_) => "hook",
             Self::Mcp => "server",
             Self::Agents => "agent",
@@ -54,6 +56,7 @@ impl Collection {
     pub(super) fn empty_text(self) -> Option<&'static str> {
         match self {
             Self::Models => None,
+            Self::Stations => Some("No remote stations configured."),
             Self::Hooks(_) => Some("No hooks configured."),
             Self::Mcp => Some("No servers registered."),
             Self::Agents => Some("No custom agents registered."),
@@ -67,7 +70,7 @@ impl Collection {
     pub(super) fn can_edit(self) -> bool {
         matches!(
             self,
-            Self::Models | Self::Hooks(_) | Self::Agents | Self::Providers
+            Self::Models | Self::Stations | Self::Hooks(_) | Self::Agents | Self::Providers
         )
     }
 
@@ -81,6 +84,12 @@ impl Collection {
                 .map(|(index, entry)| {
                     Entry::new(format!("{}. {}", index + 1, entry.model), &entry.provider)
                 })
+                .collect(),
+            Self::Stations => setup
+                .stations
+                .remote
+                .iter()
+                .map(|entry| Entry::new(&entry.label, format!("{} · {}", entry.id, entry.endpoint)))
                 .collect(),
             Self::Hooks(event) => hook_entries(setup, event)
                 .iter()
@@ -147,6 +156,7 @@ impl Collection {
     fn snapshot(self, setup: &Setup) -> serde_json::Value {
         match self {
             Self::Models => serde_json::to_value(&setup.routing.summarization_models),
+            Self::Stations => serde_json::to_value(&setup.stations.remote),
             Self::Hooks(event) => serde_json::to_value(hook_entries(setup, event)),
             Self::Mcp => serde_json::to_value(&setup.mcp.servers),
             Self::Agents => serde_json::to_value(&setup.acp_agents),
@@ -179,6 +189,13 @@ impl Collection {
             Self::Models => {
                 setup.routing.summarization_models.remove(index);
             }
+            Self::Stations => {
+                let removed = setup.stations.remote.remove(index);
+                if setup.stations.default == removed.id {
+                    setup.stations.default = morpheus::setup::stations::LOCAL_STATION.into();
+                }
+                return Cleanup::Station(removed.credential_ref);
+            }
             Self::Hooks(event) => {
                 setup
                     .hooks
@@ -206,6 +223,7 @@ impl Collection {
 
 pub(super) enum Cleanup {
     None,
+    Station(String),
     Mcp(String),
     Agents,
     Provider(String),
@@ -242,6 +260,10 @@ impl Cleanup {
     pub(super) fn run(self, setup: &Setup) -> Result<(), String> {
         match self {
             Self::None => Ok(()),
+            Self::Station(credential_ref) => {
+                morpheus::setup::stations::forget_credential(&credential_ref)
+                    .map_err(|error| format!("Station removed. {error}"))
+            }
             Self::Mcp(name) => auth::forget_key(&name)
                 .map_err(|err| format!("Server removed. Could not delete its stored key ({err}).")),
             Self::Agents => {

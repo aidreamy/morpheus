@@ -339,14 +339,5 @@ impl Render for Router {
                         )
                     }),
             ))
-            .child(titled_section(
-                "Stations",
-                section().children(
-                    self.setup
-                        .stations
-                        .router_rows()
-                        .map(|station| row(&theme, station)),
-                ),
-            ))
     }
 }

@@ -792,21 +792,28 @@ async fn todo_completion_strike_animation_frames() {
     );
 }
 
-/// `/stations` opens Router Settings on the Stations tab.
+/// `/stations` opens the station picker instead of the fallback router.
 #[tokio::test]
-async fn slash_stations_opens_router_on_the_stations_tab() {
+async fn slash_stations_opens_the_station_picker() {
+    use crate::ui::dialogs::DialogType;
+
     let _guard = HOME_LOCK.lock();
     isolate_home();
     let mut app = App::new("/tmp".to_string());
     app.router_view
         .set_active_tab(crate::routes::router::RouterTab::Auto);
     app.run_slash_command(&slash_cmd("stations"));
-    assert!(app.show_router, "the router view opens");
-    assert_eq!(
-        app.router_view.active_tab(),
-        crate::routes::router::RouterTab::Stations
-    );
+    assert!(!app.show_router, "the fallback router stays closed");
     assert!(!app.slash_menu.visible, "slash menu closes after Enter");
+    let dialog = app.dialog.current().expect("station picker opens");
+    match &dialog.dialog_type {
+        DialogType::StationList { rows, current, .. } => {
+            assert!(!rows.is_empty());
+            assert_eq!(rows[0].id, morpheus::setup::stations::LOCAL_STATION);
+            assert_eq!(current, morpheus::setup::stations::LOCAL_STATION);
+        }
+        other => panic!("expected StationList, got {other:?}"),
+    }
 }
 
 /// Generic slash commands still fill the prompt instead of opening a

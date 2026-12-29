@@ -649,6 +649,11 @@ impl App {
                 return Ok(false);
             }
 
+            // Station picker (`/stations`): shares the model list mechanics.
+            if self.is_station_dialog_visible() && self.handle_station_dialog_key(key.code) {
+                return Ok(false);
+            }
+
             // Check model dialog THIRD, before action lookup
             if self.is_model_dialog_visible() && self.handle_model_dialog_key(key.code) {
                 return Ok(false);
@@ -1235,6 +1240,18 @@ impl App {
                             ) => {
                                 self.open_provider_form(index);
                             }
+                            Some(
+                                crate::routes::settings::SettingsAction::OpenDefaultStationPicker,
+                            ) => {
+                                self.open_default_station_dialog();
+                            }
+                            Some(
+                                crate::routes::settings::SettingsAction::OpenStationFormFor {
+                                    index,
+                                },
+                            ) => {
+                                self.open_station_form(index);
+                            }
                             None => {}
                         }
                         return Ok(false);
@@ -1257,6 +1274,7 @@ impl App {
                                 crate::routes::settings::SettingsRow::McpServer(_)
                                     | crate::routes::settings::SettingsRow::AcpAgent(_)
                                     | crate::routes::settings::SettingsRow::Provider(_)
+                                    | crate::routes::settings::SettingsRow::Station(_)
                                     | crate::routes::settings::SettingsRow::AllowlistEntry {
                                         list: crate::ui::dialogs::Allowlist::WhatsAppContacts
                                             | crate::ui::dialogs::Allowlist::WhatsAppGroups,
@@ -1315,7 +1333,6 @@ impl App {
                 match key.code {
                     KeyCode::Up => {
                         match self.router_view.focus {
-                            FocusTarget::Stations => self.router_view.select_prev_station(),
                             FocusTarget::Fallbacks => self.router_view.select_prev_fallback(),
                             FocusTarget::Models => self.router_view.select_prev(&all_models),
                             FocusTarget::PromptCorrectorModels => {
@@ -1339,7 +1356,6 @@ impl App {
                     }
                     KeyCode::Down => {
                         match self.router_view.focus {
-                            FocusTarget::Stations => self.router_view.select_next_station(),
                             FocusTarget::Fallbacks => self.router_view.select_next_fallback(),
                             FocusTarget::Models => self.router_view.select_next(&all_models),
                             FocusTarget::PromptCorrectorModels => {
@@ -1397,7 +1413,7 @@ impl App {
                                     );
                                 }
                             }
-                            FocusTarget::Stations | FocusTarget::Fallbacks => {}
+                            FocusTarget::Fallbacks => {}
                             FocusTarget::PromptCorrectorFallbacks => {}
                             FocusTarget::IssueFallbacks => {}
                         }

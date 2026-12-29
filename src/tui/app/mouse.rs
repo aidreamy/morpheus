@@ -1290,6 +1290,9 @@ impl App {
                             DialogType::QueueActions { .. } => {
                                 self.handle_queue_actions_dialog_key(KeyCode::Up);
                             }
+                            DialogType::StationList { .. } => {
+                                self.handle_station_dialog_key(KeyCode::Up);
+                            }
                             #[cfg(feature = "speak")]
                             DialogType::VoiceList { .. } => {
                                 self.handle_voice_dialog_key(KeyCode::Up);
@@ -1338,7 +1341,6 @@ impl App {
                         self.internal_tools_view.select_prev();
                     } else if matches!(self.mode(), AppMode::Router) {
                         match self.router_view.focus {
-                            FocusTarget::Stations => self.router_view.select_prev_station(),
                             FocusTarget::Fallbacks => self.router_view.select_prev_fallback(),
                             FocusTarget::Models => {
                                 let all_models = self.collect_cached_models();
@@ -1405,6 +1407,9 @@ impl App {
                             DialogType::QueueActions { .. } => {
                                 self.handle_queue_actions_dialog_key(KeyCode::Down);
                             }
+                            DialogType::StationList { .. } => {
+                                self.handle_station_dialog_key(KeyCode::Down);
+                            }
                             #[cfg(feature = "speak")]
                             DialogType::VoiceList { .. } => {
                                 self.handle_voice_dialog_key(KeyCode::Down);
@@ -1451,7 +1456,6 @@ impl App {
                         self.internal_tools_view.select_next();
                     } else if matches!(self.mode(), AppMode::Router) {
                         match self.router_view.focus {
-                            FocusTarget::Stations => self.router_view.select_next_station(),
                             FocusTarget::Fallbacks => self.router_view.select_next_fallback(),
                             FocusTarget::Models => {
                                 let all_models = self.collect_cached_models();
@@ -1499,7 +1503,9 @@ impl App {
             event_type,
             MouseEventType::Move | MouseEventType::Drag | MouseEventType::Down
         ) && self.dialog.current().is_some_and(|d| match &d.dialog_type {
-            DialogType::ModelList { .. } | DialogType::AgentConfigList { .. } => true,
+            DialogType::ModelList { .. }
+            | DialogType::AgentConfigList { .. }
+            | DialogType::StationList { .. } => true,
             #[cfg(feature = "speak")]
             DialogType::VoiceList { .. } => true,
             _ => false,
@@ -1881,6 +1887,10 @@ impl App {
                                 self.confirm_agent_config_from_mouse();
                                 return Ok(true);
                             }
+                            DialogType::StationList { .. } => {
+                                self.handle_station_dialog_key(KeyCode::Enter);
+                                return Ok(true);
+                            }
                             #[cfg(feature = "speak")]
                             DialogType::VoiceList { .. } => {
                                 self.handle_voice_dialog_key(KeyCode::Enter);
@@ -2222,12 +2232,6 @@ impl App {
                 main_area.width,
                 main_area.height.saturating_sub(3),
             );
-            if event_type == MouseEventType::Up
-                && button == MouseButton::Left
-                && self.router_view.handle_stations_mouse(&mouse, router_area)
-            {
-                return Ok(true);
-            }
             let all_models = self.collect_cached_models();
             if event_type == MouseEventType::Up
                 && button == MouseButton::Left
@@ -2426,6 +2430,12 @@ impl App {
                         index,
                     }) => {
                         self.open_provider_form(index);
+                    }
+                    Some(crate::routes::settings::SettingsAction::OpenDefaultStationPicker) => {
+                        self.open_default_station_dialog();
+                    }
+                    Some(crate::routes::settings::SettingsAction::OpenStationFormFor { index }) => {
+                        self.open_station_form(index);
                     }
                     None => {}
                 }

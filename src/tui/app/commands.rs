@@ -1056,6 +1056,7 @@ impl App {
     /// locked by another process; `true` on a completed switch.
     /// Restore the session already claimed before terminal startup.
     pub(super) fn restore_session_at_startup(&mut self, session: crate::types::Session) {
+        self.current_station = morpheus::setup::stations::LOCAL_STATION.into();
         let id = session.id.clone();
         self.state
             .session_summaries
@@ -1099,6 +1100,7 @@ impl App {
         self.state
             .switch_to_session(session_id.to_owned(), &self.session_store)?;
         if changed {
+            self.current_station = morpheus::setup::stations::LOCAL_STATION.into();
             self.title_generated = self
                 .state
                 .current_session()
@@ -1291,6 +1293,7 @@ impl App {
         self.fail_whole_outgoing_pane_set();
         self.state.add_empty_session(id.clone(), title, now_ms);
         self.state.current_session_id = Some(id);
+        self.current_station = self.setup.stations.default.clone();
         self.show_native_history(None);
         // A fresh session has no answer to speak; the previous session's
         // player must not keep running into the new screen.
@@ -1917,10 +1920,7 @@ impl App {
             }
             self.prompt_view.clear_all();
         } else if cmd.name == "stations" {
-            self.router_view.set_stations(morpheus::setup::Setup::load().stations);
-            self.router_view
-                .set_active_tab(crate::routes::router::RouterTab::Stations);
-            self.show_router = true;
+            self.open_station_dialog();
         } else if cmd.name == "router" {
             // Same refresh the router needs before opening:
             // fallbacks from the prefs cache; models come from the model
@@ -1931,7 +1931,6 @@ impl App {
             self.router_view.set_prompt_corrector_fallbacks(saved);
             let saved = crate::fallback::load_issue_fallbacks(&self.setup);
             self.router_view.set_issue_fallbacks(saved);
-            self.router_view.set_stations(morpheus::setup::Setup::load().stations);
             self.show_router = true;
         } else if cmd.name == "providers" {
             self.show_add_provider = true;

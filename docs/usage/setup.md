@@ -60,6 +60,7 @@ sessions and caches; it does not change the location of `setup.json`.
 | `editor` | `/settings` → Environment | Editor opened by the file explorer |
 | `telemetry` | `/settings` → General | Usage telemetry (one-time consent box on first run) |
 | `whatsapp` | `/settings` → WhatsApp | Who may use the agent over `morpheus whatsapp` |
+| `stations` | `/settings` → Servers; `/stations` | Default station and remote WSS station profiles |
 
 ## `appearance`
 
@@ -583,6 +584,18 @@ entirely.
 
 A message from an origin that is not allowed is logged and never answered:
 the sender gets no reply, and the agent never starts a turn for that chat.
+
+## `stations`
+
+The `stations` section selects the station for new sessions and stores
+remote station profiles. The default is `"local"`. Remote entries carry
+`id`, `label`, `endpoint` (the `wss://` URL), `identity`
+(`installation_id` and `workspace_id`), `credential_ref`, and an optional
+`ca_certificate` PEM path. An empty CA path uses the operating system trust
+store. The auth token is kept in the OS keyring under `credential_ref`
+(`station:<id>`), never in `setup.json`. Configure entries in
+`/settings` → Servers on the TUI or GUI, and pick a station for the current
+session or draft with `/stations`.
 
 ## Environment values that affect setup
 

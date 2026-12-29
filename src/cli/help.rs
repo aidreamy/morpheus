@@ -337,7 +337,10 @@ const SERVER_PAGE: Page = Page {
             rows: &[
                 Row::Prose("morpheus server --stdio"),
                 Row::Prose(
-                    "morpheus server --wss <address:port> --tls-cert <file> --tls-key <file>",
+                    "morpheus server --wss <address:port> [--tls-cert <file> --tls-key <file>]",
+                ),
+                Row::Prose(
+                    "TLS flags are optional only on loopback for a TLS-terminating reverse proxy.",
                 ),
             ],
         },
@@ -348,7 +351,7 @@ const SERVER_PAGE: Page = Page {
                     "STDIO exchanges one JSON-RPC 2.0 message per line for the current workspace.",
                 ),
                 Row::Prose(
-                    "WSS serves authenticated history, edits, and turns at /rpc within the advertised capabilities. Set MORPHEUS_STATION_TOKEN in the server environment and send it as a bearer token on upgrade.",
+                    "WSS serves authenticated history, edits, and turns at /rpc within the advertised capabilities. Set MORPHEUS_STATION_TOKEN in the server environment and send it as a bearer token on upgrade. Without TLS flags the listener accepts only loopback addresses for a TLS-terminating reverse proxy.",
                 ),
             ],
         },

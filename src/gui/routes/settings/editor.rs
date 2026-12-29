@@ -10,6 +10,7 @@ use morpheus::{
         CustomProviderFamily, FallbackEntry, Setup, SkillsConfig, WhatsAppEntry,
         format_cache_duration, parse_cache_duration,
         settings::{hook_entries, validate_acp_agent, validate_custom_provider, validate_hook},
+        stations::{StationFields, StationRow, validate_token},
     },
 };
 
@@ -25,6 +26,7 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub(super) enum Editor {
+    DefaultStation,
     AnthropicCache,
     OpenAiCache,
     EditorCommand,
@@ -72,6 +74,7 @@ impl Field {
 #[derive(Clone)]
 pub(super) enum Choice {
     Model(ModelEntry),
+    Station(StationRow),
     Issues(routing::Choice, String),
     #[cfg(feature = "onnx")]
     Decision(morpheus::setup::DecisionModel),
@@ -83,6 +86,7 @@ impl Choice {
     pub(super) fn label(&self) -> &str {
         match self {
             Self::Model(entry) => &entry.model,
+            Self::Station(row) => &row.label,
             Self::Issues(_, label) => label,
             #[cfg(feature = "onnx")]
             Self::Decision(model) => model.display_name(),
@@ -94,6 +98,7 @@ impl Choice {
     pub(super) fn detail(&self) -> String {
         match self {
             Self::Model(entry) => entry.provider.clone(),
+            Self::Station(row) => format!("{} · {}", row.id, row.detail),
             Self::Issues(choice, _) => choice.description().into(),
             #[cfg(feature = "onnx")]
             Self::Decision(model) => model.kind_name().to_owned(),
@@ -145,6 +150,7 @@ pub(super) struct Effects {
 impl Editor {
     pub(super) fn action_label(self, setup: &Setup, github_account: Option<bool>) -> &'static str {
         match self {
+            Self::DefaultStation => "Change",
             Self::AnthropicCache if setup.cache.anthropic_ttl_min == 0 => "Add",
             Self::OpenAiCache if setup.cache.openai_retention_min == 0 => "Add",
             Self::EditorCommand if setup.editor.is_empty() => "Add",
@@ -162,6 +168,11 @@ impl Editor {
 
     pub(super) fn value(self, setup: &Setup) -> String {
         match self {
+            Self::DefaultStation => setup
+                .stations
+                .rows()
+                .find(|row| row.id == setup.stations.default)
+                .map_or_else(|| setup.stations.default.clone(), |row| row.label),
             Self::AnthropicCache => format_cache_duration(setup.cache.anthropic_ttl_min),
             Self::OpenAiCache => format_cache_duration(setup.cache.openai_retention_min),
             Self::EditorCommand if setup.editor.is_empty() => "Auto".into(),
@@ -192,6 +203,7 @@ impl Editor {
 
     pub(super) fn title(self) -> String {
         match self {
+            Self::DefaultStation => "Default station".into(),
             Self::AnthropicCache => "Anthropic cache TTL".into(),
             Self::OpenAiCache => "OpenAI cache retention".into(),
             Self::EditorCommand => "Editor command".into(),
@@ -221,6 +233,7 @@ impl Editor {
 
     pub(super) fn is_current(self, choice: &Choice, setup: &Setup) -> bool {
         match (self, choice) {
+            (Self::DefaultStation, Choice::Station(row)) => setup.stations.default == row.id,
             (Self::Issues(setting), Choice::Issues(choice, _)) => {
                 setting.current(&setup.github.delegation) == *choice
             }
@@ -248,6 +261,12 @@ impl Editor {
 
     pub(super) fn body(self, setup: &Setup) -> EditBody {
         let fields = match self {
+            Self::DefaultStation => {
+                return EditBody::Picker {
+                    placeholder: "Search stations",
+                    choices: setup.stations.rows().map(Choice::Station).collect(),
+                };
+            }
             Self::AnthropicCache => vec![Field::new(
                 "Duration",
                 "Default, 5m, or 1h",
@@ -371,6 +390,42 @@ impl Editor {
                     ),
                 ]
             }
+            Self::Record(Collection::Stations, index) => {
+                let entry = index.and_then(|index| setup.stations.remote.get(index));
+                vec![
+                    Field::new(
+                        "Label",
+                        "Name shown in the station picker",
+                        entry.map_or("", |entry| &entry.label),
+                    ),
+                    Field::new(
+                        "ID",
+                        "Lowercase letters, digits, - or _",
+                        entry.map_or("", |entry| &entry.id),
+                    ),
+                    Field::new(
+                        "WSS endpoint",
+                        "wss://host/rpc",
+                        entry.map_or("", |entry| &entry.endpoint),
+                    ),
+                    Field::new(
+                        "Installation ID",
+                        "32 hex characters from server startup",
+                        entry.map_or("", |entry| &entry.identity.installation_id),
+                    ),
+                    Field::new(
+                        "Workspace ID",
+                        "32 hex characters from server startup",
+                        entry.map_or("", |entry| &entry.identity.workspace_id),
+                    ),
+                    Field::new(
+                        "CA certificate",
+                        "Optional PEM file; blank uses system roots",
+                        entry.map_or("", |entry| &entry.ca_certificate),
+                    ),
+                    Field::secret("Required for a new station; blank keeps the stored token"),
+                ]
+            }
             Self::Record(Collection::Providers, index) => {
                 let entry = index.and_then(|index| setup.custom_providers.get(index));
                 let model = entry
@@ -405,7 +460,10 @@ impl Editor {
             }
             Self::Remove(collection, index) => {
                 let entry = &collection.entries(setup)[index];
-                let suffix = if matches!(collection, Collection::Providers | Collection::Mcp) {
+                let suffix = if matches!(
+                    collection,
+                    Collection::Providers | Collection::Mcp | Collection::Stations
+                ) {
                     " Its saved API key will also be removed."
                 } else {
                     ""
@@ -429,6 +487,13 @@ impl Editor {
         let mut effects = Effects::default();
         let value = || values[0].trim();
         match self {
+            Self::DefaultStation => {
+                let Some(Choice::Station(row)) = choice else {
+                    return Err("Choose a default station.".into());
+                };
+                setup.stations.default = row.id;
+                setup.stations.validate()?;
+            }
             Self::AnthropicCache => {
                 setup.cache.anthropic_ttl_min = parse_cache_duration(value())?.unwrap_or_default()
             }
@@ -562,6 +627,41 @@ fn save_record(
                     model: entry.model,
                 },
             );
+        }
+        Collection::Stations => {
+            let station = setup.stations.validate_station_fields(
+                StationFields {
+                    label: &values[0],
+                    id: &values[1],
+                    endpoint: &values[2],
+                    installation_id: &values[3],
+                    workspace_id: &values[4],
+                    ca_certificate: &values[5],
+                },
+                index,
+            )?;
+            let token = values[6].trim();
+            if index.is_none() && token.is_empty() {
+                return Err("An auth token is required for a new station.".into());
+            }
+            if !token.is_empty() {
+                validate_token(token)?;
+            }
+            if let Some(index) = index
+                && setup.stations.default == setup.stations.remote[index].id
+            {
+                setup.stations.default = station.id.clone();
+            }
+            let credential_ref = station.credential_ref.clone();
+            upsert(&mut setup.stations.remote, index, station);
+            setup.stations.validate()?;
+            if !token.is_empty() {
+                effects.credential = Some(Update {
+                    account: Account::Station(credential_ref),
+                    secret: Some(token.to_owned()),
+                    previous_account: None,
+                });
+            }
         }
         Collection::Hooks(event) => {
             if !setup.hooks.is_event_enabled(event) {

@@ -198,6 +198,9 @@ pub(crate) struct Chat {
     external_primary_snapshot: Option<agent_loop::PrimaryExternalSnapshot>,
     external_primary_snapshot_loading: Option<agent_loop::PrimarySnapshotKey>,
     queue: queue::Queue,
+    /// Station for this chat's turns (`/stations`). Starts from the global
+    /// default; remote execution is not available yet and fails explicitly.
+    station: String,
     compaction: Option<Compaction>,
     /// Session id of a background Issues turn; its output is appended to the
     /// matching log file when the turn ends.
@@ -384,6 +387,7 @@ impl Chat {
             external_primary_snapshot: None,
             external_primary_snapshot_loading: None,
             queue: queue::Queue::default(),
+            station: morpheus::setup::Setup::load().stations.default,
             compaction: None,
             background_issue_log: None,
             next_approval: 0,
@@ -760,6 +764,72 @@ impl Chat {
         self.submit_turn(text, images, mode, delivery, None, cx);
     }
 
+    pub(crate) fn station(&self) -> &str {
+        &self.station
+    }
+
+    pub(crate) fn set_station(&mut self, id: String, cx: &mut Context<Self>) {
+        if !morpheus::setup::Setup::load()
+            .stations
+            .remote
+            .iter()
+            .any(|station| station.id == id)
+            && id != morpheus::setup::stations::LOCAL_STATION
+        {
+            self.toast(
+                Toast::new(
+                    "The station is no longer configured.",
+                    ToastVariant::Warning,
+                )
+                .title("Station")
+                .duration(std::time::Duration::from_secs(4)),
+                cx,
+            );
+            return;
+        }
+        self.station = id;
+        cx.notify();
+    }
+
+    fn remote_station_message(&self) -> Option<String> {
+        if self.station == morpheus::setup::stations::LOCAL_STATION {
+            return None;
+        }
+        let setup = morpheus::setup::Setup::load();
+        let label = setup
+            .stations
+            .remote
+            .iter()
+            .find(|station| station.id == self.station)
+            .map_or(self.station.as_str(), |station| station.label.as_str());
+        Some(format!(
+            "Remote station “{label}” cannot run turns yet. Pick the local station with /stations."
+        ))
+    }
+
+    fn reject_remote_submission(
+        &mut self,
+        message: String,
+        text: String,
+        images: Vec<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = self
+            .shared_prompt
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| self.prompt.clone());
+        prompt.update(cx, |prompt, cx| {
+            prompt.restore_submission(text, images, cx);
+        });
+        self.toast(
+            Toast::new(message, ToastVariant::Warning)
+                .title("Station")
+                .duration(std::time::Duration::from_secs(5)),
+            cx,
+        );
+    }
+
     fn submit_turn(
         &mut self,
         text: String,
@@ -770,6 +840,10 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         if text.trim().is_empty() && images.is_empty() {
+            return;
+        }
+        if let Some(message) = self.remote_station_message() {
+            self.reject_remote_submission(message, text, images, cx);
             return;
         }
         if self.native_restore_pending && coworker.is_none() {
@@ -807,6 +881,10 @@ impl Chat {
         coworker: Option<coworkers::DelegatedTurn>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(message) = self.remote_station_message() {
+            self.reject_remote_submission(message, text, images, cx);
+            return;
+        }
         if !self.claim_session(cx) {
             if let Some(coworker) = coworker {
                 coworker.complete(coworkers::morpheus_report(

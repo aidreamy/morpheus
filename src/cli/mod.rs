@@ -227,25 +227,43 @@ fn parse_server(rest: &[OsString]) -> Result<Invocation, CliError> {
         [help] if flag(help, "-h") || flag(help, "--help") => {
             Ok(Invocation::Help(Some("server".to_string())))
         }
+        [wss, address] if flag(wss, "--wss") => {
+            let address = parse_wss_address(address)?;
+            if !address.ip().is_loopback() {
+                return Err(CliError::new(
+                    "cleartext WSS requires a loopback bind address; add --tls-cert and --tls-key for external listeners",
+                ));
+            }
+            Ok(Invocation::ServerWss(morpheus::server::WssOptions {
+                address,
+                tls: None,
+            }))
+        }
         [wss, address, cert_flag, cert, key_flag, key]
             if flag(wss, "--wss")
                 && flag(cert_flag, "--tls-cert")
                 && flag(key_flag, "--tls-key") =>
         {
-            let address = address
-                .to_str()
-                .and_then(|address| address.parse().ok())
-                .ok_or_else(|| CliError::new("invalid WSS socket address"))?;
+            let address = parse_wss_address(address)?;
             Ok(Invocation::ServerWss(morpheus::server::WssOptions {
                 address,
-                certificate: PathBuf::from(cert),
-                private_key: PathBuf::from(key),
+                tls: Some(morpheus::server::WssTls {
+                    certificate: PathBuf::from(cert),
+                    private_key: PathBuf::from(key),
+                }),
             }))
         }
         _ => Err(CliError::new(
-            "usage: morpheus server --stdio | --wss <address:port> --tls-cert <file> --tls-key <file>",
+            "usage: morpheus server --stdio | --wss <address:port> [--tls-cert <file> --tls-key <file>]",
         )),
     }
+}
+
+fn parse_wss_address(address: &OsString) -> Result<std::net::SocketAddr, CliError> {
+    address
+        .to_str()
+        .and_then(|address| address.parse().ok())
+        .ok_or_else(|| CliError::new("invalid WSS socket address"))
 }
 
 fn parse_update(rest: &[String]) -> Result<Invocation, CliError> {
@@ -414,11 +432,36 @@ mod tests {
         ];
         match parse(args).unwrap() {
             Invocation::ServerWss(options) => {
-                assert_eq!(options.certificate, PathBuf::from(cert));
-                assert_eq!(options.private_key, PathBuf::from(key));
+                let tls = options.tls.expect("TLS flags produce a TLS listener");
+                assert_eq!(tls.certificate, PathBuf::from(cert));
+                assert_eq!(tls.private_key, PathBuf::from(key));
             }
             other => panic!("expected a WSS server, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn server_allows_cleartext_only_on_loopback() {
+        match parse_args(&["server", "--wss", "127.0.0.1:7443"]).unwrap() {
+            Invocation::ServerWss(options) => {
+                assert!(options.tls.is_none());
+                assert_eq!(options.address.to_string(), "127.0.0.1:7443");
+            }
+            other => panic!("expected a WSS server, got {other:?}"),
+        }
+        assert!(parse_args(&["server", "--wss", "0.0.0.0:7443"]).is_err());
+        assert!(
+            parse_args(&[
+                "server",
+                "--wss",
+                "0.0.0.0:7443",
+                "--tls-cert",
+                "cert.pem",
+                "--tls-key",
+                "key.pem"
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

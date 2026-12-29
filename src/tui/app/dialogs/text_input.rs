@@ -177,6 +177,7 @@ impl App {
                 | Some(DialogType::McpForm { .. })
                 | Some(DialogType::AcpForm { .. })
                 | Some(DialogType::ProviderForm { .. })
+                | Some(DialogType::StationForm { .. })
         )
     }
 
@@ -248,6 +249,33 @@ impl App {
             } => match [name, base_url, family, model, api_key]
                 .into_iter()
                 .nth(*field)
+            {
+                Some(line) => (line, cursor_pos, selection, *field),
+                None => return,
+            },
+            DialogType::StationForm {
+                label,
+                id,
+                endpoint,
+                installation_id,
+                workspace_id,
+                ca_certificate,
+                token,
+                field,
+                cursor_pos,
+                selection,
+                ..
+            } => match [
+                label,
+                id,
+                endpoint,
+                installation_id,
+                workspace_id,
+                ca_certificate,
+                token,
+            ]
+            .into_iter()
+            .nth(*field)
             {
                 Some(line) => (line, cursor_pos, selection, *field),
                 None => return,
@@ -335,6 +363,34 @@ impl App {
                             .and_then(|sel| sel.slice_of(*field, line))
                             .unwrap_or_else(|| line.to_string())
                     }),
+                DialogType::StationForm {
+                    label,
+                    id,
+                    endpoint,
+                    installation_id,
+                    workspace_id,
+                    ca_certificate,
+                    token,
+                    field,
+                    selection,
+                    ..
+                } => [
+                    label,
+                    id,
+                    endpoint,
+                    installation_id,
+                    workspace_id,
+                    ca_certificate,
+                    token,
+                ]
+                .get(*field)
+                .copied()
+                .map(|line| {
+                    selection
+                        .as_ref()
+                        .and_then(|sel| sel.slice_of(*field, line))
+                        .unwrap_or_else(|| line.to_string())
+                }),
                 _ => None,
             },
             None => None,
@@ -359,6 +415,7 @@ impl App {
             DialogType::McpForm { selection, .. } => selection,
             DialogType::AcpForm { selection, .. } => selection,
             DialogType::ProviderForm { selection, .. } => selection,
+            DialogType::StationForm { selection, .. } => selection,
             _ => return false,
         };
         selection.take().is_some()
@@ -433,6 +490,29 @@ impl App {
                     form_panel_hit_field(area, demand, &values, x, y)
                         .and_then(|(f, ci)| ci.map(|c| (f, byte_at_char(values[f], c))))
                 }
+                DialogType::StationForm {
+                    label,
+                    id,
+                    endpoint,
+                    installation_id,
+                    workspace_id,
+                    ca_certificate,
+                    token,
+                    ..
+                } => {
+                    let values = [
+                        label.as_str(),
+                        id.as_str(),
+                        endpoint.as_str(),
+                        installation_id.as_str(),
+                        workspace_id.as_str(),
+                        ca_certificate.as_str(),
+                        token.as_str(),
+                    ];
+                    let demand = dialog_panel_demand(Some(&d.dialog_type));
+                    form_panel_hit_field(area, demand, &values, x, y)
+                        .and_then(|(f, ci)| ci.map(|c| (f, byte_at_char(values[f], c))))
+                }
                 _ => None,
             },
             None => None,
@@ -463,6 +543,12 @@ impl App {
                 ..
             } => Some((active, cursor, sel)),
             DialogType::ProviderForm {
+                field: active,
+                cursor_pos: cursor,
+                selection: sel,
+                ..
+            } => Some((active, cursor, sel)),
+            DialogType::StationForm {
                 field: active,
                 cursor_pos: cursor,
                 selection: sel,
@@ -570,6 +656,33 @@ impl App {
                         )
                     })
                 }
+                DialogType::StationForm {
+                    label,
+                    id,
+                    endpoint,
+                    installation_id,
+                    workspace_id,
+                    ca_certificate,
+                    token,
+                    selection: Some(sel),
+                    ..
+                } => {
+                    let values = [
+                        label.as_str(),
+                        id.as_str(),
+                        endpoint.as_str(),
+                        installation_id.as_str(),
+                        workspace_id.as_str(),
+                        ca_certificate.as_str(),
+                        token.as_str(),
+                    ];
+                    values.get(sel.field()).map(|_| {
+                        (
+                            sel.field(),
+                            form_extend_byte(area, demand, &values, sel.field(), x, y),
+                        )
+                    })
+                }
                 _ => None,
             },
             None => None,
@@ -597,6 +710,11 @@ impl App {
                 ..
             } => Some((cursor, sel)),
             DialogType::ProviderForm {
+                cursor_pos: cursor,
+                selection: sel,
+                ..
+            } => Some((cursor, sel)),
+            DialogType::StationForm {
                 cursor_pos: cursor,
                 selection: sel,
                 ..
@@ -682,6 +800,33 @@ impl App {
                             .as_ref()
                             .and_then(|sel| sel.slice_of(*field, line))
                     }),
+                DialogType::StationForm {
+                    label,
+                    id,
+                    endpoint,
+                    installation_id,
+                    workspace_id,
+                    ca_certificate,
+                    token,
+                    field,
+                    selection,
+                    ..
+                } => [
+                    label,
+                    id,
+                    endpoint,
+                    installation_id,
+                    workspace_id,
+                    ca_certificate,
+                    token,
+                ]
+                .get(*field)
+                .copied()
+                .and_then(|line| {
+                    selection
+                        .as_ref()
+                        .and_then(|sel| sel.slice_of(*field, line))
+                }),
                 _ => None,
             },
             None => None,
@@ -717,6 +862,7 @@ impl App {
                 | Some(DialogType::McpForm { .. })
                 | Some(DialogType::AcpForm { .. })
                 | Some(DialogType::ProviderForm { .. })
+                | Some(DialogType::StationForm { .. })
         );
         if !is_form {
             return false;
@@ -816,6 +962,34 @@ impl App {
                             key,
                             cols,
                         ),
+                        DialogType::StationForm {
+                            label,
+                            id,
+                            endpoint,
+                            installation_id,
+                            workspace_id,
+                            ca_certificate,
+                            token,
+                            field,
+                            cursor_pos,
+                            selection,
+                            ..
+                        } => drive_form_edit(
+                            [
+                                label,
+                                id,
+                                endpoint,
+                                installation_id,
+                                workspace_id,
+                                ca_certificate,
+                                token,
+                            ],
+                            field,
+                            cursor_pos,
+                            selection,
+                            key,
+                            cols,
+                        ),
                         _ => false,
                     }
                 } else {
@@ -837,8 +1011,159 @@ impl App {
             Some(DialogType::McpForm { .. }) => self.save_mcp_form_dialog(),
             Some(DialogType::AcpForm { .. }) => self.save_acp_form_dialog(),
             Some(DialogType::ProviderForm { .. }) => self.save_provider_form_dialog(),
+            Some(DialogType::StationForm { .. }) => self.save_station_form_dialog(),
             _ => false,
         }
+    }
+
+    /// Open the remote station form: blank for a new station, prefilled
+    /// when editing the entry at `index`. The auth token is never loaded
+    /// from the keyring back into the form; blank keeps the stored token.
+    pub(in crate::app) fn open_station_form(&mut self, index: Option<usize>) {
+        let entry = index.and_then(|i| self.setup.stations.remote.get(i));
+        let (editing, label, id, endpoint, installation_id, workspace_id, ca_certificate) = entry
+            .map_or(
+                (
+                    None,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+                |station| {
+                    (
+                        index,
+                        station.label.clone(),
+                        station.id.clone(),
+                        station.endpoint.clone(),
+                        station.identity.installation_id.clone(),
+                        station.identity.workspace_id.clone(),
+                        station.ca_certificate.clone(),
+                    )
+                },
+            );
+        self.dialog.show(DialogType::StationForm {
+            editing,
+            label,
+            id,
+            endpoint,
+            installation_id,
+            workspace_id,
+            ca_certificate,
+            token: String::new(),
+            field: 0,
+            cursor_pos: 0,
+            selection: None,
+        });
+    }
+
+    /// Validate and persist the remote station form. The auth token goes to
+    /// the OS keyring under the station credential reference, never to
+    /// setup.json. A new station requires a token; blank on edit keeps the
+    /// stored token. Invalid input keeps the form open with an error toast.
+    pub(in crate::app) fn save_station_form_dialog(&mut self) -> bool {
+        use morpheus::setup::stations::{
+            StationFields, forget_credential, store_credential, validate_token,
+        };
+        let Some(d) = self.dialog.current() else {
+            return false;
+        };
+        let DialogType::StationForm {
+            editing,
+            label,
+            id,
+            endpoint,
+            installation_id,
+            workspace_id,
+            ca_certificate,
+            token,
+            ..
+        } = &d.dialog_type
+        else {
+            return false;
+        };
+        let token = token.trim().to_string();
+        let entry = match self.setup.stations.validate_station_fields(
+            StationFields {
+                label,
+                id,
+                endpoint,
+                installation_id,
+                workspace_id,
+                ca_certificate,
+            },
+            *editing,
+        ) {
+            Ok(entry) => entry,
+            Err(message) => {
+                self.toast_form_error("Station not saved", message);
+                return false;
+            }
+        };
+        if editing.is_none() && token.is_empty() {
+            self.toast_form_error(
+                "Station not saved",
+                "An auth token is required for a new station.".to_string(),
+            );
+            return false;
+        }
+        if !token.is_empty()
+            && let Err(message) = validate_token(&token)
+        {
+            self.toast_form_error("Station not saved", message);
+            return false;
+        }
+        let mut prospective = self.setup.stations.clone();
+        match *editing {
+            Some(index) if index < prospective.remote.len() => {
+                let old_id = prospective.remote[index].id.clone();
+                if prospective.default == old_id {
+                    prospective.default.clone_from(&entry.id);
+                }
+                prospective.remote[index] = entry.clone();
+            }
+            Some(_) => {
+                self.toast_form_error(
+                    "Station not saved",
+                    "The station is no longer available. Try again.".to_string(),
+                );
+                return false;
+            }
+            None => prospective.remote.push(entry.clone()),
+        }
+        if let Err(message) = prospective.validate() {
+            self.toast_form_error("Station not saved", message);
+            return false;
+        }
+        let stored_ref = if token.is_empty() {
+            None
+        } else {
+            if let Err(message) = store_credential(&entry.credential_ref, &token) {
+                self.toast_form_error("Station not saved", message);
+                return false;
+            }
+            Some(entry.credential_ref.clone())
+        };
+        let previous = self.setup.stations.clone();
+        self.setup.stations = prospective;
+        if !self.setup.save() {
+            self.setup.stations = previous;
+            if let Some(credential_ref) = stored_ref.as_deref() {
+                let _ = forget_credential(credential_ref);
+            }
+            self.toast_form_error(
+                "Station not saved",
+                "Could not write settings. Try again.".to_string(),
+            );
+            return false;
+        }
+        self.toast_form_success(
+            "Station saved",
+            format!("“{}” is available in the station picker.", entry.label),
+        );
+        true
     }
 
     /// Validate and persist the custom provider registration box. Invalid
@@ -1454,6 +1779,7 @@ impl App {
             DialogType::McpForm { .. } => self.save_mcp_form_dialog(),
             DialogType::AcpForm { .. } => self.save_acp_form_dialog(),
             DialogType::ProviderForm { .. } => self.save_provider_form_dialog(),
+            DialogType::StationForm { .. } => self.save_station_form_dialog(),
             _ => false,
         }
     }
@@ -1600,6 +1926,23 @@ impl App {
             ) {
                 log::warn!("re-publishing user-registered providers: {err}");
             }
+            return true;
+        }
+        if let Some(credential_ref) = self.settings_view.remove_selected_station(&mut self.setup) {
+            if let Err(err) = morpheus::setup::stations::forget_credential(&credential_ref) {
+                log::warn!("keyring cleanup for removed station failed: {}", err);
+            }
+            if self.current_station != self.setup.stations.default
+                && !self
+                    .setup
+                    .stations
+                    .remote
+                    .iter()
+                    .any(|station| station.id == self.current_station)
+            {
+                self.current_station = morpheus::setup::stations::LOCAL_STATION.into();
+            }
+            self.setup.save();
             return true;
         }
         let area = self.settings_route_area(self.terminal_size());

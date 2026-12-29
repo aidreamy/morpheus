@@ -7210,6 +7210,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rmcp",
  "rustls",
+ "rustls-native-certs",
  "sabiyomi",
  "serde",
  "serde_json",

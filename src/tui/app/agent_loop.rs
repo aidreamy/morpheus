@@ -797,6 +797,20 @@ impl App {
     ) -> Result<(), String> {
         use morpheus::github::issues;
 
+        if self.current_station != morpheus::setup::stations::LOCAL_STATION {
+            let label = self
+                .setup
+                .stations
+                .remote
+                .iter()
+                .find(|station| station.id == self.current_station)
+                .map_or(self.current_station.as_str(), |station| {
+                    station.label.as_str()
+                });
+            return Err(format!(
+                "Remote station “{label}” cannot run turns yet. Pick the local station with /stations."
+            ));
+        }
         if background.is_none() && self.native_history.restore_pending() {
             return Err("Wait for the snapshot restore to finish.".into());
         }

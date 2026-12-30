@@ -615,16 +615,24 @@ impl App {
         if let Some(queue) = self.state.pending_queues.get_mut(id) {
             queue.resume_when_idle = false;
         }
-        if let Some(next) = self
+        let Some(next) = self
             .state
             .pending_queues
             .get_mut(id)
             .and_then(|q| q.next_loop.pop_front())
-        {
-            self.start_agent_loop(next);
-            return true;
+        else {
+            return false;
+        };
+        match self.start_turn(next.clone(), None, None, None) {
+            Ok(()) => true,
+            Err(error) => {
+                if let Some(queue) = self.state.pending_queues.get_mut(id) {
+                    queue.next_loop.push_front(next);
+                }
+                self.primary_harness_notice(&error);
+                false
+            }
         }
-        false
     }
 
     /// Mirror the TUI-side HARD holds (open Queue Actions box, grace window)
@@ -711,6 +719,24 @@ impl App {
         }
     }
 
+    pub(super) fn remote_station_message(&self) -> Option<String> {
+        if self.current_station == morpheus::setup::stations::LOCAL_STATION {
+            return None;
+        }
+        let label = self
+            .setup
+            .stations
+            .remote
+            .iter()
+            .find(|station| station.id == self.current_station)
+            .map_or(self.current_station.as_str(), |station| {
+                station.label.as_str()
+            });
+        Some(format!(
+            "Remote station “{label}” cannot run turns yet. Pick the local station with /stations."
+        ))
+    }
+
     /// Start a full agent loop for `msg` (a user message that was just sent
     /// or dequeued from the pending "next agent loop" queue). Creates the
     /// session + history entry, spins the working state, and spawns the
@@ -738,6 +764,9 @@ impl App {
         cwd: PathBuf,
         harness: PrimaryHarness,
     ) -> Result<(), String> {
+        if let Some(message) = self.remote_station_message() {
+            return Err(message);
+        }
         if self.state.status == SessionStatus::Working || self.manual_compaction_active {
             return Err("A primary session turn is active.".into());
         }
@@ -797,19 +826,8 @@ impl App {
     ) -> Result<(), String> {
         use morpheus::github::issues;
 
-        if self.current_station != morpheus::setup::stations::LOCAL_STATION {
-            let label = self
-                .setup
-                .stations
-                .remote
-                .iter()
-                .find(|station| station.id == self.current_station)
-                .map_or(self.current_station.as_str(), |station| {
-                    station.label.as_str()
-                });
-            return Err(format!(
-                "Remote station “{label}” cannot run turns yet. Pick the local station with /stations."
-            ));
+        if let Some(message) = self.remote_station_message() {
+            return Err(message);
         }
         if background.is_none() && self.native_history.restore_pending() {
             return Err("Wait for the snapshot restore to finish.".into());

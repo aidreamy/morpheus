@@ -15,7 +15,7 @@ use crate::server::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 use crate::util::rpc_error::RpcError;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(crate) struct Connection {
     child: Child,

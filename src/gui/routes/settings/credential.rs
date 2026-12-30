@@ -9,11 +9,16 @@ pub(super) enum Account {
 }
 
 impl Account {
-    fn entry(&self) -> Result<Entry, Error> {
+    fn entry(&self) -> Result<Entry, String> {
         match self {
-            Self::Mcp(name) => auth::keyring_entry(name),
-            Self::Provider(env) => Entry::new(KEYRING_SERVICE, env),
-            Self::Station(credential_ref) => Entry::new(KEYRING_SERVICE, credential_ref),
+            Self::Mcp(name) => auth::keyring_entry(name).map_err(|error| error.to_string()),
+            Self::Provider(env) => {
+                Entry::new(KEYRING_SERVICE, env).map_err(|error| error.to_string())
+            }
+            Self::Station(credential_ref) => {
+                morpheus::setup::stations::validate_credential_ref(credential_ref)?;
+                Entry::new(KEYRING_SERVICE, credential_ref).map_err(|error| error.to_string())
+            }
         }
     }
 }
@@ -32,17 +37,24 @@ pub(super) struct Pending {
 
 impl Update {
     pub(super) fn begin(self) -> Result<Pending, String> {
-        let apply = || -> Result<_, Error> {
+        let apply = || -> Result<_, String> {
             let secret = match (&self.secret, &self.previous_account) {
                 (Some(secret), _) => Some(secret.clone()),
-                (None, Some(env)) => stored_password(&Entry::new(KEYRING_SERVICE, env)?)?,
+                (None, Some(env)) => {
+                    let entry =
+                        Entry::new(KEYRING_SERVICE, env).map_err(|error| error.to_string())?;
+                    stored_password(&entry).map_err(|error| error.to_string())?
+                }
                 (None, None) => None,
             };
             let mut previous_password = None;
             if let Some(secret) = secret {
                 let entry = self.account.entry()?;
-                previous_password = Some(stored_password(&entry)?);
-                entry.set_password(&secret)?;
+                previous_password =
+                    Some(stored_password(&entry).map_err(|error| error.to_string())?);
+                entry
+                    .set_password(&secret)
+                    .map_err(|error| error.to_string())?;
             }
             Ok(previous_password)
         };
@@ -58,11 +70,13 @@ impl Update {
 }
 
 impl Pending {
-    pub(super) fn rollback(self) -> Result<(), Error> {
+    pub(super) fn rollback(self) -> Result<(), String> {
         let result = match self.previous_password {
             Some(previous) => self.account.entry().and_then(|entry| match previous {
-                Some(secret) => entry.set_password(&secret),
-                None => delete(&entry),
+                Some(secret) => entry
+                    .set_password(&secret)
+                    .map_err(|error| error.to_string()),
+                None => delete(&entry).map_err(|error| error.to_string()),
             }),
             None => Ok(()),
         };

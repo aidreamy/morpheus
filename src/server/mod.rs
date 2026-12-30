@@ -20,6 +20,7 @@ pub use turn::{
 };
 
 use std::io::{self, BufRead, Read, Write};
+use std::time::Duration;
 
 pub const CAPABILITY_HISTORY_READ: &str = "history.read";
 pub const CAPABILITY_HISTORY_WRITE: &str = "history.write";
@@ -35,6 +36,7 @@ use crate::session::store::SessionStore;
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 // Allow space for the envelope, request ID, and catalog cursor.
 const MAX_RESPONSE_BYTES: u64 = (2 * history::PAGE_BYTES) as u64 + MAX_REQUEST_BYTES + 1024;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Handle the exact child-process command before starting either frontend.
 pub fn run_stdio_subcommand() -> bool {
@@ -72,6 +74,12 @@ fn serve(mut input: impl BufRead, mut output: impl Write, store: &SessionStore) 
             .take(MAX_REQUEST_BYTES + 1)
             .read_until(b'\n', &mut frame)?;
         if read == 0 {
+            let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+            let drained =
+                crate::assembly::agent_runtime().block_on(connection.shutdown_until(deadline));
+            if !drained {
+                log::warn!("STDIO connection shutdown deadline elapsed with in-flight work");
+            }
             return Ok(());
         }
         if read as u64 > MAX_REQUEST_BYTES {

@@ -132,6 +132,11 @@ impl App {
     pub(super) fn issues_handoff_target(&self) -> Result<HandoffTarget, &'static str> {
         use super::agents_dispatch::either_split;
 
+        if self.remote_station_message().is_some() {
+            return Err(
+                "The selected station cannot run turns yet. Pick the local station with /stations.",
+            );
+        }
         let settings = &self.setup.github;
         let routing = &settings.delegation;
         let source = self.state.main_agent_cwd();

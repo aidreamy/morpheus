@@ -1018,3 +1018,126 @@ async fn tts_runtime_settings_validate_and_persist() {
     );
     assert_eq!(persisted.tts.idle_timeout_secs, None);
 }
+
+#[tokio::test]
+async fn remote_station_enter_keeps_the_draft_and_starts_no_turn() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.prompt_view.focus();
+    app.prompt_view.input = "keep this draft".into();
+    app.current_station = "team".into();
+    let sessions = app.state.session_summaries.len();
+    app.process_key_event(key(KeyCode::Enter)).unwrap();
+    assert_eq!(app.prompt_view.input, "keep this draft");
+    assert_eq!(app.state.session_summaries.len(), sessions);
+    assert!(app.primary_turn_slot_idle());
+}
+
+fn test_remote_station() -> morpheus::setup::stations::RemoteStation {
+    morpheus::setup::stations::RemoteStation {
+        id: "team".into(),
+        label: "Team".into(),
+        endpoint: "wss://team.example/rpc".into(),
+        identity: morpheus::server::StationIdentity {
+            installation_id: "0".repeat(32),
+            workspace_id: "1".repeat(32),
+        },
+        credential_ref: "station:team".into(),
+        ca_certificate: String::new(),
+    }
+}
+
+fn set_station_form_id(app: &mut App, id: &str) {
+    let d = app.dialog.current_mut().expect("station form is open");
+    let DialogType::StationForm { id: field, .. } = &mut d.dialog_type else {
+        panic!("expected station form");
+    };
+    *field = id.into();
+}
+
+#[tokio::test]
+async fn renaming_the_current_station_keeps_it_selected() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.setup.stations.remote.push(test_remote_station());
+    app.current_station = "team".into();
+    app.open_station_form(Some(0));
+    set_station_form_id(&mut app, "renamed");
+    assert!(app.save_station_form_dialog());
+    assert_eq!(app.current_station, "renamed");
+    assert_eq!(app.setup.stations.remote[0].id, "renamed");
+    assert_eq!(
+        app.setup.stations.remote[0].credential_ref, "station:team",
+        "renaming keeps the existing keyring account"
+    );
+}
+
+fn block_setup_saves() {
+    let config = std::path::PathBuf::from(
+        std::env::var("MORPHEUS_CONFIG_DIR").expect("isolated config directory"),
+    );
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::write(&config, "not a directory").unwrap();
+}
+
+#[tokio::test]
+async fn station_form_rolls_back_when_settings_cannot_be_written() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.setup.stations.remote.push(test_remote_station());
+    app.current_station = "team".into();
+    app.open_station_form(Some(0));
+    set_station_form_id(&mut app, "renamed");
+    block_setup_saves();
+    assert!(!app.save_station_form_dialog());
+    assert_eq!(app.setup.stations.remote[0].id, "team");
+    assert_eq!(app.current_station, "team");
+    assert!(app.dialog.visible());
+}
+
+#[tokio::test]
+async fn removing_the_current_station_switches_to_local() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    let mut station = test_remote_station();
+    station.credential_ref = "invalid-so-keyring-is-never-opened".into();
+    app.setup.stations.remote.push(station);
+    app.current_station = "team".into();
+    app.show_settings = true;
+    let row = crate::routes::settings::SettingsRow::Station(0);
+    app.settings_view.selection.selected_index =
+        crate::routes::settings::selectable_rows(&app.setup)
+            .iter()
+            .position(|candidate| *candidate == row)
+            .expect("station row is present");
+    assert!(app.remove_selected_settings_entry());
+    assert!(app.setup.stations.remote.is_empty());
+    assert_eq!(
+        app.current_station,
+        morpheus::setup::stations::LOCAL_STATION
+    );
+}
+
+#[tokio::test]
+async fn station_removal_rolls_back_when_settings_cannot_be_written() {
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".into());
+    app.setup.stations.remote.push(test_remote_station());
+    app.current_station = "team".into();
+    app.show_settings = true;
+    let row = crate::routes::settings::SettingsRow::Station(0);
+    app.settings_view.selection.selected_index =
+        crate::routes::settings::selectable_rows(&app.setup)
+            .iter()
+            .position(|candidate| *candidate == row)
+            .expect("station row is present");
+    block_setup_saves();
+    assert!(app.remove_selected_settings_entry());
+    assert_eq!(app.setup.stations.remote.len(), 1);
+    assert_eq!(app.current_station, "team");
+}

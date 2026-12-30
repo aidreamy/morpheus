@@ -687,6 +687,12 @@ fn a_repeated_operation_id_returns_the_first_result_without_a_second_effect() {
         json!({"session_ids": ["two"], "operation_id": "two words"}),
     );
     assert_eq!(invalid["error"]["code"], -32602);
+    let unknown = request(
+        &mut connection,
+        "session/unknown",
+        json!({"operation_id": "unknown-1"}),
+    );
+    assert_eq!(unknown["error"]["code"], -32601);
 }
 
 #[test]

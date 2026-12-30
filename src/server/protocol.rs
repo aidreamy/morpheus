@@ -140,6 +140,7 @@ struct TurnEventsParams {
 #[serde(deny_unknown_fields)]
 struct TurnPermissionParams {
     turn_id: String,
+    request_id: u64,
     action: TurnPermission,
 }
 
@@ -147,6 +148,7 @@ struct TurnPermissionParams {
 #[serde(deny_unknown_fields)]
 struct TurnAnswerParams {
     turn_id: String,
+    request_id: u64,
     answers: Option<Vec<AnswerItem>>,
     error: Option<String>,
 }
@@ -327,6 +329,12 @@ impl Connection {
             ));
         }
         self.authorize_method(method)?;
+        if method_access(method).is_none() {
+            return Err(RpcError::new(
+                RpcError::METHOD_NOT_FOUND,
+                "Method not found",
+            ));
+        }
         for session_id in self.turns.poll_completed() {
             self.editor.after_turn(&session_id);
         }
@@ -525,17 +533,23 @@ impl Connection {
                 encode(self.turns.events(&turn_id, after)?)
             }
             "session/turn_permission" => {
-                let TurnPermissionParams { turn_id, action } = decode(params)?;
-                self.turns.permission(&turn_id, action)?;
+                let TurnPermissionParams {
+                    turn_id,
+                    request_id,
+                    action,
+                } = decode(params)?;
+                self.turns.permission(&turn_id, request_id, action)?;
                 Ok(Value::Null)
             }
             "session/turn_answer" => {
                 let TurnAnswerParams {
                     turn_id,
+                    request_id,
                     answers,
                     error,
                 } = decode(params)?;
-                self.turns.answer(&turn_id, TurnAnswer { answers, error })?;
+                self.turns
+                    .answer(&turn_id, request_id, TurnAnswer { answers, error })?;
                 Ok(Value::Null)
             }
             "native/list" => {

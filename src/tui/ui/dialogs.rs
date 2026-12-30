@@ -4925,6 +4925,74 @@ pub(crate) fn form_panel_metrics(
     (x, y, w, h, x + 2, cols)
 }
 
+/// Shared visible layout for a registration panel. The panel is clamped to
+/// the terminal and its body scrolls just enough to keep `active_field`
+/// visible. Rendering, hit-testing and mouse geometry all consume this same
+/// layout so the painted row and the clicked row cannot drift apart.
+pub(crate) struct FormPanelViewport {
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+    pub(crate) w: u16,
+    pub(crate) h: u16,
+    pub(crate) content_x: u16,
+    pub(crate) cols: usize,
+    pub(crate) body_y: u16,
+    pub(crate) body_rows: usize,
+    pub(crate) scroll: usize,
+    pub(crate) geoms: Vec<FormFieldGeometry>,
+}
+
+pub(crate) fn form_panel_viewport(
+    area: Rect,
+    demand: usize,
+    fields: &[&str],
+    active_field: usize,
+) -> FormPanelViewport {
+    let (x, _, w, full_h, content_x, cols) = form_panel_metrics(area, demand, fields);
+    let h = full_h.min(area.height);
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let mut geoms = form_field_geometries(0, fields, cols);
+    for geom in &mut geoms {
+        geom.label_y = geom.label_y.saturating_sub(4);
+        geom.value_y = geom.value_y.saturating_sub(4);
+    }
+    let body_rows = geoms
+        .last()
+        .map_or(0, |geom| geom.label_y as usize + 3 + geom.rows);
+    let visible_rows = h.saturating_sub(5) as usize;
+    let max_scroll = body_rows.saturating_sub(visible_rows);
+    let scroll = if visible_rows == 0 || body_rows <= visible_rows {
+        0
+    } else if let Some(active) = geoms.get(active_field) {
+        let top = active.label_y as usize;
+        let field_rows = 2 + active.rows;
+        if field_rows <= visible_rows {
+            (top + field_rows)
+                .saturating_sub(visible_rows)
+                .min(max_scroll)
+        } else if active.rows <= visible_rows {
+            let value_end = active.value_y as usize + active.rows;
+            value_end.saturating_sub(visible_rows).min(max_scroll)
+        } else {
+            (active.value_y as usize).min(max_scroll)
+        }
+    } else {
+        0
+    };
+    FormPanelViewport {
+        x,
+        y,
+        w,
+        h,
+        content_x,
+        cols,
+        body_y: y + 4,
+        body_rows,
+        scroll,
+        geoms,
+    }
+}
+
 /// WCAG relative luminance - decides which text family stays readable.
 fn relative_luminance(c: RGBA) -> f32 {
     let channel = |v: u8| {
@@ -4962,24 +5030,37 @@ pub(crate) fn form_panel_hit_field(
     x: u16,
     y: u16,
 ) -> Option<(usize, Option<usize>)> {
-    let (dialog_x, dialog_y, dialog_w, dialog_h, content_x, cols) =
-        form_panel_metrics(area, demand, fields);
+    form_panel_hit_field_at(area, demand, fields, 0, x, y)
+}
+
+pub(crate) fn form_panel_hit_field_at(
+    area: Rect,
+    demand: usize,
+    fields: &[&str],
+    active_field: usize,
+    x: u16,
+    y: u16,
+) -> Option<(usize, Option<usize>)> {
+    let layout = form_panel_viewport(area, demand, fields, active_field);
     let inside_panel =
-        x >= dialog_x && x < dialog_x + dialog_w && y >= dialog_y && y < dialog_y + dialog_h;
-    if !inside_panel {
+        x >= layout.x && x < layout.x + layout.w && y >= layout.y && y < layout.y + layout.h;
+    if !inside_panel || y < layout.body_y {
         return None;
     }
-    for (field, g) in form_field_geometries(dialog_y, fields, cols)
-        .into_iter()
-        .enumerate()
-    {
-        if y == g.label_y {
+    let rel = (y - layout.body_y) as usize + layout.scroll;
+    if rel >= layout.body_rows {
+        return None;
+    }
+    for (field, g) in layout.geoms.iter().enumerate() {
+        let label_y = g.label_y as usize;
+        let value_y = g.value_y as usize;
+        if rel == label_y {
             return Some((field, None));
         }
-        if y >= g.value_y && y < g.value_y + g.rows as u16 {
-            let line = (y - g.value_y) as usize;
-            let col = (x.saturating_sub(content_x)) as usize;
-            let char_idx = (line * cols + col).min(fields[field].chars().count());
+        if rel >= value_y && rel < value_y + g.rows {
+            let line = rel - value_y;
+            let col = x.saturating_sub(layout.content_x) as usize;
+            let char_idx = (line * layout.cols + col).min(fields[field].chars().count());
             return Some((field, Some(char_idx)));
         }
     }
@@ -5011,17 +5092,18 @@ fn focus_form_field(
     cursor_pos: &mut usize,
     selection: &mut Option<DragSelection<usize>>,
 ) -> DialogAction {
-    let (dialog_x, dialog_y, dialog_w, dialog_h, ..) = form_panel_metrics(area, demand, values);
-    let inside = x >= dialog_x
-        && x < dialog_x + dialog_w
-        && y_click >= dialog_y
-        && y_click < dialog_y + dialog_h;
+    let layout = form_panel_viewport(area, demand, values, *field);
+    let inside = x >= layout.x
+        && x < layout.x + layout.w
+        && y_click >= layout.y
+        && y_click < layout.y + layout.h;
     if !inside {
         // Click outside the registration panel → dismiss (same
         // rule as the other text-input dialogs).
         return DialogAction::Dismissed;
     }
-    if let Some((clicked_field, char_idx)) = form_panel_hit_field(area, demand, values, x, y_click)
+    if let Some((clicked_field, char_idx)) =
+        form_panel_hit_field_at(area, demand, values, *field, x, y_click)
     {
         *field = clicked_field;
         *cursor_pos = match char_idx {
@@ -5063,10 +5145,21 @@ fn render_form_panel(
     selection: Option<DragSelection<usize>>,
 ) {
     let demand = panel_static_demand(title, subtitle, label, hint, placeholder, fields.len());
-    let (dialog_x, dialog_y, dialog_w, dialog_h, content_x, cols) =
-        form_panel_metrics(area, demand, fields);
+    let layout = form_panel_viewport(area, demand, fields, active_field);
+    let FormPanelViewport {
+        x: dialog_x,
+        y: dialog_y,
+        w: dialog_w,
+        h: dialog_h,
+        content_x,
+        cols,
+        body_y,
+        scroll,
+        geoms,
+        ..
+    } = layout;
     let content_w = cols as u16;
-    let geoms = form_field_geometries(dialog_y, fields, cols);
+    let body_end = body_y + dialog_h.saturating_sub(5);
 
     // Solid background panel - same color as the history sidebar, a bare
     // floating surface with no border characters (rename-prompt style).
@@ -5116,6 +5209,10 @@ fn render_form_panel(
         let g = &geoms[field];
         let focused = field == active_field;
         let field_label = label(field);
+        let label_row = g.label_y as usize;
+        let label_y = body_y.saturating_add((label_row.saturating_sub(scroll)) as u16);
+        let label_visible = label_row >= scroll
+            && label_row < scroll.saturating_add(body_end.saturating_sub(body_y) as usize);
 
         // Marker-highlighted label: " Name " drawn on the theme's primary -
         // focused fields go bold so the active one stands out.
@@ -5124,31 +5221,35 @@ fn render_form_panel(
         if focused {
             mark_style = mark_style.add_modifier(Modifier::BOLD);
         }
-        for (i, ch) in marked.chars().enumerate() {
-            let cx = content_x + i as u16;
-            if cx >= content_x + content_w {
-                break;
+        if label_visible {
+            for (i, ch) in marked.chars().enumerate() {
+                let cx = content_x + i as u16;
+                if cx >= content_x + content_w {
+                    break;
+                }
+                if let Some(cell) = buf.cell_mut((cx, label_y)) {
+                    cell.set_char(ch);
+                    cell.set_style(mark_style);
+                }
             }
-            if let Some(cell) = buf.cell_mut((cx, g.label_y)) {
-                cell.set_char(ch);
-                cell.set_style(mark_style);
-            }
+            let hint_x = content_x + marked.chars().count() as u16 + 1;
+            draw_text_line_compact(
+                buf,
+                hint(field),
+                hint_x,
+                label_y,
+                content_w.saturating_sub(marked.chars().count() as u16 + 1),
+                Style::default().fg(rgba_color(theme.text_muted)),
+            );
         }
-        let hint_x = content_x + marked.chars().count() as u16 + 1;
-        draw_text_line_compact(
-            buf,
-            hint(field),
-            hint_x,
-            g.label_y,
-            content_w.saturating_sub(marked.chars().count() as u16 + 1),
-            Style::default().fg(rgba_color(theme.text_muted)),
-        );
 
         // Wrapped value rows with the blinking block cursor on the line that
         // holds the insertion point. Empty fields show their placeholder in
         // the muted tone instead; geometry and hit-testing keep using the
         // real (empty) value, so the panel never shifts while typing.
-        let char_before = value[..cursor_pos.min(value.len())].chars().count();
+        let cursor_at = cursor_pos.min(value.len());
+        let cursor_at = value.floor_char_boundary(cursor_at);
+        let char_before = value[..cursor_at].chars().count();
         // Secret fields render one `•` per character instead of the value,
         // so a typed API key never reaches the screen (and never lands in
         // terminal scrollback or tmux captures). The masked string has the
@@ -5172,7 +5273,11 @@ fn render_form_panel(
         for r in 0..g.rows {
             let start_char = r * cols;
             let end_char = ((r + 1) * cols).min(total_chars);
-            let row_y = g.value_y + r as u16;
+            let rel_row = g.value_y as usize + r;
+            let row_y = body_y.saturating_add(rel_row.saturating_sub(scroll) as u16);
+            if rel_row < scroll || row_y >= body_end {
+                continue;
+            }
             let line: String = shown
                 .chars()
                 .skip(start_char)
@@ -5222,7 +5327,12 @@ fn render_form_panel(
                 if r >= g.rows {
                     break;
                 }
-                if let Some(cell) = buf.cell_mut((content_x + c as u16, g.value_y + r as u16)) {
+                let rel_row = g.value_y as usize + r;
+                let row_y = body_y.saturating_add(rel_row.saturating_sub(scroll) as u16);
+                if rel_row < scroll || row_y >= body_end {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut((content_x + c as u16, row_y)) {
                     cell.set_fg(bg_color);
                     cell.set_bg(shown_fg);
                 }
@@ -5458,6 +5568,58 @@ mod hook_panel_tests {
             state.handle_mouse(&outside, area, &theme),
             DialogAction::Dismissed
         );
+    }
+
+    #[test]
+    fn short_viewport_scrolls_to_the_active_field_and_keeps_hit_testing_aligned() {
+        let area = Rect::new(0, 0, 60, 7);
+        let values = ["first", "second", "third", "fourth"];
+        let demand = dialog_panel_demand(None);
+        let layout = form_panel_viewport(area, demand, &values, 3);
+        assert!(layout.h <= area.height);
+        assert!(layout.scroll > 0, "the last field must scroll into view");
+        let field = &layout.geoms[3];
+        let value_row = field.value_y as usize;
+        assert!(value_row >= layout.scroll);
+        let value_y = layout.body_y + (value_row - layout.scroll) as u16;
+        assert!(value_y < layout.body_y + layout.h.saturating_sub(5));
+        assert_eq!(
+            form_panel_hit_field_at(area, demand, &values, 3, layout.content_x + 1, value_y),
+            Some((3, Some(1)))
+        );
+    }
+
+    #[test]
+    fn short_viewport_renders_utf8_without_splitting_the_caret() {
+        use std::time::SystemTime;
+        let theme = ThemeRegistry::new().default_theme().clone();
+        let area = Rect::new(0, 0, 60, 7);
+        let cursor = Cursor::new();
+        let now = SystemTime::now();
+        let values = ["", "", "", "olá 🌍"];
+        let mut buf = Buffer::empty(area);
+        render_form_panel(
+            &mut buf,
+            area,
+            &theme,
+            now,
+            &cursor,
+            "Add Hook",
+            "PreToolUse · runs before each tool call",
+            hook_field_label,
+            hook_field_hint,
+            hook_field_placeholder,
+            hook_field_mask,
+            &values,
+            3,
+            "olá ".len() + 1,
+            None,
+        );
+        let text: String = (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf.cell((x, y)).unwrap().symbol().to_string())
+            .collect();
+        assert!(text.contains('🌍'), "{text:?}");
     }
 
     #[test]

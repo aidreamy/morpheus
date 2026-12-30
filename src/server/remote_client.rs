@@ -223,11 +223,12 @@ impl RemoteHistoryClient {
     pub async fn turn_permission(
         &mut self,
         turn_id: &str,
+        request_id: u64,
         action: TurnPermission,
     ) -> Result<(), ClientError> {
         self.call(
             "session/turn_permission",
-            json!({ "turn_id": turn_id, "action": action }),
+            json!({ "turn_id": turn_id, "request_id": request_id, "action": action }),
         )
         .await
     }
@@ -235,11 +236,17 @@ impl RemoteHistoryClient {
     pub async fn turn_answer(
         &mut self,
         turn_id: &str,
+        request_id: u64,
         answer: TurnAnswer,
     ) -> Result<(), ClientError> {
         self.call(
             "session/turn_answer",
-            json!({ "turn_id": turn_id, "answers": answer.answers, "error": answer.error }),
+            json!({
+                "turn_id": turn_id,
+                "request_id": request_id,
+                "answers": answer.answers,
+                "error": answer.error
+            }),
         )
         .await
     }

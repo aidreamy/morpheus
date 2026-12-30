@@ -788,11 +788,16 @@ impl Chat {
             return;
         }
         self.station = id;
+        self.pump_queue(cx);
         cx.notify();
     }
 
-    fn remote_station_message(&self) -> Option<String> {
-        if self.station == morpheus::setup::stations::LOCAL_STATION {
+    pub(crate) fn remote_station_message(&self) -> Option<String> {
+        Self::remote_station_message_for_station(&self.station)
+    }
+
+    pub(crate) fn remote_station_message_for_station(station: &str) -> Option<String> {
+        if station == morpheus::setup::stations::LOCAL_STATION {
             return None;
         }
         let setup = morpheus::setup::Setup::load();
@@ -800,8 +805,8 @@ impl Chat {
             .stations
             .remote
             .iter()
-            .find(|station| station.id == self.station)
-            .map_or(self.station.as_str(), |station| station.label.as_str());
+            .find(|candidate| candidate.id == station)
+            .map_or(station, |candidate| candidate.label.as_str());
         Some(format!(
             "Remote station “{label}” cannot run turns yet. Pick the local station with /stations."
         ))
@@ -819,9 +824,20 @@ impl Chat {
             .as_ref()
             .cloned()
             .unwrap_or_else(|| self.prompt.clone());
-        prompt.update(cx, |prompt, cx| {
-            prompt.restore_submission(text, images, cx);
-        });
+        let occupied = {
+            let prompt = prompt.read(cx);
+            !prompt.value().is_empty() || prompt.has_images()
+        };
+        let message = if occupied {
+            format!(
+                "{message} The rejected message was not restored because the composer already has a draft."
+            )
+        } else {
+            prompt.update(cx, |prompt, cx| {
+                prompt.restore_submission(text, images, cx);
+            });
+            message
+        };
         self.toast(
             Toast::new(message, ToastVariant::Warning)
                 .title("Station")
@@ -843,7 +859,15 @@ impl Chat {
             return;
         }
         if let Some(message) = self.remote_station_message() {
-            self.reject_remote_submission(message, text, images, cx);
+            if let Some(coworker) = coworker {
+                coworker.complete(coworkers::morpheus_report(
+                    None,
+                    Some(message.as_str()),
+                    false,
+                ));
+            } else {
+                self.reject_remote_submission(message, text, images, cx);
+            }
             return;
         }
         if self.native_restore_pending && coworker.is_none() {
@@ -882,7 +906,15 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         if let Some(message) = self.remote_station_message() {
-            self.reject_remote_submission(message, text, images, cx);
+            if let Some(coworker) = coworker {
+                coworker.complete(coworkers::morpheus_report(
+                    None,
+                    Some(message.as_str()),
+                    false,
+                ));
+            } else {
+                self.reject_remote_submission(message, text, images, cx);
+            }
             return;
         }
         if !self.claim_session(cx) {

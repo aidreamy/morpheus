@@ -33,7 +33,7 @@ use tokio_tungstenite::{
 
 use super::protocol::Connection;
 use super::turn::ConnectionLifecycle;
-use super::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
+use super::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, SHUTDOWN_TIMEOUT};
 use crate::session::store::{SessionStore, workspace_storage_key};
 use auth::{authorize, token_from_env};
 use identity::{bind_workspace, persistent_id};
@@ -43,7 +43,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WssOptions {

@@ -382,10 +382,21 @@ impl Desktop {
             (Command::Undo, _) => self.open_undo(window, cx),
             (Command::Router, _) => self.open_page(Page::Router, window, cx),
             (Command::Stations, _) => {
-                let current = chat.read(cx).station().to_string();
+                let Some(target) = self.morpheus_target(pane, cx) else {
+                    self.toast_active(
+                        Toast::new(
+                            "Stations apply to Morpheus chats, not external agent panes.",
+                            ToastVariant::Warning,
+                        )
+                        .title("Station"),
+                        cx,
+                    );
+                    return;
+                };
+                let current = target.read(cx).station().to_string();
                 let stations = Setup::load().stations;
                 self.show_dialog(window, cx, |cx| {
-                    CommandDialog::stations(&stations, &current, cx)
+                    CommandDialog::stations(pane, &stations, &current, cx)
                 });
             }
             (Command::Providers, _) => self.open_page(Page::Providers, window, cx),
@@ -960,8 +971,14 @@ impl Desktop {
                     return;
                 }
             }
-            Confirmed::Station(id) => {
-                chat.update(cx, |chat, cx| chat.set_station(id.clone(), cx));
+            Confirmed::Station(pane, id) => {
+                let Some(target) = self.morpheus_target(*pane, cx) else {
+                    view.update(cx, |view, cx| {
+                        view.feedback("The target chat is no longer available.", cx)
+                    });
+                    return;
+                };
+                target.update(cx, |chat, cx| chat.set_station(id.clone(), cx));
             }
             Confirmed::ManagerScope(pane, workers) => {
                 if let Err(error) =

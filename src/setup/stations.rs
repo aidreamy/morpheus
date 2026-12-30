@@ -125,11 +125,21 @@ impl Stations {
             ca_certificate: fields.ca_certificate.trim().to_string(),
         };
         station.validate_fields()?;
-        if self.remote.iter().enumerate().any(|(index, other)| {
-            Some(index) != editing
-                && (other.id == station.id || other.credential_ref == station.credential_ref)
-        }) {
+        if self
+            .remote
+            .iter()
+            .enumerate()
+            .any(|(index, other)| Some(index) != editing && other.id == station.id)
+        {
             return Err(format!("Invalid or duplicate station ID '{}'.", station.id));
+        }
+        if self.remote.iter().enumerate().any(|(index, other)| {
+            Some(index) != editing && other.credential_ref == station.credential_ref
+        }) {
+            return Err(format!(
+                "Station '{}' reuses a credential reference.",
+                station.id
+            ));
         }
         Ok(station)
     }
@@ -185,14 +195,8 @@ impl RemoteStation {
                 ));
             }
         }
-        if self.credential_ref.trim().is_empty()
-            || self.credential_ref.chars().any(char::is_control)
-        {
-            return Err(format!(
-                "Station '{}' needs a credential reference.",
-                self.id
-            ));
-        }
+        validate_credential_ref(&self.credential_ref)
+            .map_err(|_| format!("Station '{}' needs a credential reference.", self.id))?;
         if self.ca_certificate.chars().any(char::is_control) {
             return Err(format!(
                 "Station '{}' has an invalid CA certificate path.",
@@ -309,9 +313,22 @@ pub fn validate_token(token: &str) -> Result<(), String> {
     }
 }
 
+/// Validate that a keyring account belongs to the station namespace and
+/// cannot address a provider or MCP credential that shares the same service.
+pub fn validate_credential_ref(credential_ref: &str) -> Result<(), String> {
+    let name = credential_ref.strip_prefix("station:").ok_or_else(|| {
+        "Station credential references must use the station: namespace.".to_string()
+    })?;
+    if name.is_empty() || credential_ref.chars().any(char::is_control) {
+        return Err("Station credential references must use the station: namespace.".to_string());
+    }
+    Ok(())
+}
+
 /// Store a station token in the OS keyring. The token never goes to
 /// `setup.json`.
 pub fn store_credential(credential_ref: &str, token: &str) -> Result<(), String> {
+    validate_credential_ref(credential_ref)?;
     validate_token(token)?;
     let entry = keyring::Entry::new(crate::KEYRING_SERVICE, credential_ref)
         .map_err(|error| format!("Could not open the station credential: {error}"))?;
@@ -324,6 +341,7 @@ pub fn store_credential(credential_ref: &str, token: &str) -> Result<(), String>
 /// was stored yet.
 #[allow(dead_code)]
 pub fn load_credential(credential_ref: &str) -> Result<Option<String>, String> {
+    validate_credential_ref(credential_ref)?;
     let entry = keyring::Entry::new(crate::KEYRING_SERVICE, credential_ref)
         .map_err(|error| format!("Could not open the station credential: {error}"))?;
     match entry.get_password() {
@@ -336,6 +354,7 @@ pub fn load_credential(credential_ref: &str) -> Result<Option<String>, String> {
 /// Remove a station token from the OS keyring (idempotent).
 #[allow(dead_code)]
 pub fn forget_credential(credential_ref: &str) -> Result<(), String> {
+    validate_credential_ref(credential_ref)?;
     let entry = keyring::Entry::new(crate::KEYRING_SERVICE, credential_ref)
         .map_err(|error| format!("Could not open the station credential: {error}"))?;
     match entry.delete_credential() {
@@ -447,6 +466,54 @@ mod tests {
         assert!(stations.validate().is_err());
         stations.remote[1].credential_ref = "station:other".into();
         stations.validate().unwrap();
+    }
+
+    #[test]
+    fn station_credentials_stay_in_the_station_namespace() {
+        assert!(validate_credential_ref("station:team").is_ok());
+        for invalid in [
+            "team",
+            "station:",
+            "ANTHROPIC_API_KEY",
+            "station:team\n",
+            "station:team\0",
+        ] {
+            assert!(
+                validate_credential_ref(invalid).is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn station_form_distinguishes_duplicate_ids_from_shared_credentials() {
+        let mut stations = Stations::default();
+        stations.remote.push(team_station());
+        let installation_id = "0".repeat(32);
+        let workspace_id = "1".repeat(32);
+        let duplicate_id = stations.validate_station_fields(
+            StationFields {
+                label: "Duplicate",
+                id: "team",
+                endpoint: "wss://other.example/rpc",
+                installation_id: &installation_id,
+                workspace_id: &workspace_id,
+                ca_certificate: "",
+            },
+            None,
+        );
+        assert!(duplicate_id.unwrap_err().contains("duplicate station ID"));
+
+        let mut shared = team_station();
+        shared.id = "other".into();
+        shared.label = "Other".into();
+        assert!(
+            validate_credential_ref(&shared.credential_ref).is_ok(),
+            "the shared credential itself is valid; uniqueness is station-level"
+        );
+        stations.remote.push(shared);
+        let error = stations.validate().unwrap_err();
+        assert!(error.contains("reuses a credential reference"), "{error}");
     }
 
     #[test]

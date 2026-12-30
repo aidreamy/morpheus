@@ -1765,6 +1765,15 @@ impl App {
             self.submit_prompt_message(msg);
             return;
         };
+        if let Some(message) = self.remote_station_message() {
+            self.toast_state.show(ToastOptions {
+                title: Some("Station".into()),
+                message,
+                variant: ToastVariant::Warning,
+                duration_ms: 5000,
+            });
+            return;
+        }
         // The pictures ride THIS pane's turn; drop the main loop's copy up
         // front so a refused submission cannot leak them onto a later turn.
         self.pending_user_images.clear();

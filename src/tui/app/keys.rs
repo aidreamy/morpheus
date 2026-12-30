@@ -1843,6 +1843,16 @@ impl App {
                     // Working branch below keeps its queue-choice dialog -
                     // the message targets the main loop, which is exactly
                     // what the queue serves.
+                    if let Some(message) = self.remote_station_message() {
+                        use crate::ui::toast::{ToastOptions, ToastVariant};
+                        self.toast_state.show(ToastOptions {
+                            title: Some("Station".into()),
+                            message,
+                            variant: ToastVariant::Warning,
+                            duration_ms: 5000,
+                        });
+                        return Ok(false);
+                    }
                     let split_pane_focused = self
                         .agents_split
                         .as_ref()

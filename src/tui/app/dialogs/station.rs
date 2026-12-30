@@ -93,7 +93,28 @@ impl App {
                 });
                 if let Some((target, id)) = picked {
                     match target {
-                        StationTarget::Session => self.current_station = id,
+                        StationTarget::Session => {
+                            self.current_station = id;
+                            if self.current_station == morpheus::setup::stations::LOCAL_STATION
+                                && self.primary_turn_slot_idle()
+                                && self.edit_hold_queue.is_none()
+                                && let Some(session) = self.state.current_session_id.clone()
+                                && self
+                                    .state
+                                    .pending_queues
+                                    .get(&session)
+                                    .is_some_and(|queue| !queue.is_empty())
+                            {
+                                if self.queue_actions_hold_active() {
+                                    if let Some(queue) = self.state.pending_queues.get_mut(&session)
+                                    {
+                                        queue.resume_when_idle = true;
+                                    }
+                                } else {
+                                    self.resume_pending_chain(&session);
+                                }
+                            }
+                        }
                         StationTarget::Default => self.save_default_station(id),
                     }
                 }

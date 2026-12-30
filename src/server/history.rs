@@ -19,7 +19,7 @@ pub(super) const SESSION_NOT_FOUND: i32 = -32004;
 pub(super) const SESSION_UNREADABLE: i32 = -32005;
 const CATALOG_UNAVAILABLE: i32 = -32006;
 pub(super) const TRANSCRIPT_CHANGED: i32 = -32007;
-const ITEM_TOO_LARGE: i32 = -32008;
+pub(super) const ITEM_TOO_LARGE: i32 = -32008;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CatalogPage {

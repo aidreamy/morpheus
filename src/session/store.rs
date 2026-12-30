@@ -376,7 +376,7 @@ impl SessionStore {
 
     /// Synchronize a display projection through the FIFO append writer and
     /// wait for its deltas to land. Context state is left untouched.
-    pub fn save_session(&self, session: &Session) {
+    pub fn save_session(&self, session: &Session) -> bool {
         self.enqueue_job(
             StoreJob::Save(Box::new(SaveJob {
                 session: Box::new(session.clone()),
@@ -384,13 +384,17 @@ impl SessionStore {
                 preserve_named_title: false,
             })),
             true,
-        );
+        )
     }
 
     /// Synchronize display and context projections through the FIFO append
     /// writer and wait. The writer replays the current branch, computes typed
     /// differences, and appends them; it never serializes a replacement file.
-    pub fn save_session_with_context(&self, session: &Session, context: &ContextManagerState) {
+    pub fn save_session_with_context(
+        &self,
+        session: &Session,
+        context: &ContextManagerState,
+    ) -> bool {
         let mut session = session.clone();
         Self::update_ctx_ids(&mut session, context);
         self.enqueue_job(
@@ -400,7 +404,7 @@ impl SessionStore {
                 preserve_named_title: false,
             })),
             true,
-        );
+        )
     }
 
     /// Synchronize display state without blocking the UI thread. See

@@ -33,7 +33,7 @@ pub(crate) enum Confirmed {
     Model(Option<gpui::EntityId>, ModelEntry, Option<String>),
     ExternalOption(Option<gpui::EntityId>, String, String),
     PrimaryHarness(morpheus::session::execution::PrimaryHarness),
-    Station(String),
+    Station(Option<gpui::EntityId>, String),
     ScopeWorker(gpui::EntityId),
     ScopeApply,
     ManagerScope(gpui::EntityId, Vec<gpui::EntityId>),
@@ -182,6 +182,7 @@ impl CommandDialog {
     }
 
     pub(crate) fn stations(
+        pane: Option<gpui::EntityId>,
         stations: &morpheus::setup::stations::Stations,
         current_id: &str,
         cx: &mut Context<Self>,
@@ -193,7 +194,7 @@ impl CommandDialog {
             .map(|row| Choice {
                 label: row.label,
                 detail: Some(row.detail),
-                value: Confirmed::Station(row.id),
+                value: Confirmed::Station(pane, row.id),
             })
             .collect();
         Self::choices("Stations", items, current, cx).with_search("Search stations", cx)

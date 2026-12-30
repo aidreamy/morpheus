@@ -210,6 +210,7 @@ impl Chat {
             return;
         }
         if !self.is_busy()
+            && self.remote_station_message().is_none()
             && let Some(entry) = self.queue.pop_deferred()
         {
             self.start_submission(entry.text, entry.images, entry.mode, None, cx);

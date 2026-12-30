@@ -111,6 +111,19 @@ impl Chat {
         if !self.matches_github_target(&target, routing) {
             return Err("The destination changed during review. Review the report again.".into());
         }
+        let uses_morpheus_turn = match target.kind {
+            TargetKind::Background | TargetKind::Visible => true,
+            TargetKind::NewPane => {
+                routing::pane_agent(&target.harness)? == super::agents_split::MORPHEUS
+            }
+            TargetKind::BackgroundAgent => false,
+        };
+        if uses_morpheus_turn {
+            let destination_station = morpheus::setup::Setup::load().stations.default;
+            if let Some(message) = Chat::remote_station_message_for_station(&destination_station) {
+                return Err(message);
+            }
+        }
         match target.kind {
             TargetKind::Background | TargetKind::Visible => {
                 let mut config = self.config.clone();
@@ -201,6 +214,18 @@ impl Chat {
         report: VerifiedReport,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        if let Some(message) = self.remote_station_message() {
+            self.toast(
+                crate::component::toast::Toast::new(
+                    message,
+                    crate::component::toast::ToastVariant::Warning,
+                )
+                .title("Station")
+                .duration(std::time::Duration::from_secs(5)),
+                cx,
+            );
+            return Err("The selected station cannot run turns yet.");
+        }
         if self.is_busy() || !self.claim_session(cx) || cwd != std::path::Path::new(self.cwd()) {
             return Err(
                 "Could not start the report in this chat. Check the destination and try again.",

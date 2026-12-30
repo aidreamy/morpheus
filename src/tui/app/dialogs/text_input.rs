@@ -427,7 +427,7 @@ impl App {
     /// and outside clicks return false so the existing click dispatch
     /// (focus/dismiss) runs untouched.
     pub(in crate::app) fn start_form_selection_at(&mut self, x: u16, y: u16) -> bool {
-        use crate::ui::dialogs::{byte_at_char, dialog_panel_demand, form_panel_hit_field};
+        use crate::ui::dialogs::{byte_at_char, dialog_panel_demand, form_panel_hit_field_at};
         let area = self.terminal_size();
         let hit: Option<(usize, usize)> = match self.dialog.current() {
             Some(d) => match &d.dialog_type {
@@ -436,6 +436,7 @@ impl App {
                     matcher,
                     command,
                     timeout,
+                    field,
                     ..
                 } => {
                     let values = [
@@ -445,7 +446,7 @@ impl App {
                         timeout.as_str(),
                     ];
                     let demand = dialog_panel_demand(Some(&d.dialog_type));
-                    form_panel_hit_field(area, demand, &values, x, y)
+                    form_panel_hit_field_at(area, demand, &values, *field, x, y)
                         .and_then(|(f, ci)| ci.map(|c| (f, byte_at_char(values[f], c))))
                 }
                 DialogType::McpForm {
@@ -453,6 +454,7 @@ impl App {
                     endpoint,
                     timeout,
                     api_key,
+                    field,
                     ..
                 } => {
                     let values = [
@@ -462,13 +464,18 @@ impl App {
                         api_key.as_str(),
                     ];
                     let demand = dialog_panel_demand(Some(&d.dialog_type));
-                    form_panel_hit_field(area, demand, &values, x, y)
+                    form_panel_hit_field_at(area, demand, &values, *field, x, y)
                         .and_then(|(f, ci)| ci.map(|c| (f, byte_at_char(values[f], c))))
                 }
-                DialogType::AcpForm { name, command, .. } => {
+                DialogType::AcpForm {
+                    name,
+                    command,
+                    field,
+                    ..
+                } => {
                     let values = [name.as_str(), command.as_str()];
                     let demand = dialog_panel_demand(Some(&d.dialog_type));
-                    form_panel_hit_field(area, demand, &values, x, y)
+                    form_panel_hit_field_at(area, demand, &values, *field, x, y)
                         .and_then(|(f, ci)| ci.map(|c| (f, byte_at_char(values[f], c))))
                 }
                 DialogType::ProviderForm {
@@ -477,6 +484,7 @@ impl App {
                     family,
                     model,
                     api_key,
+                    field,
                     ..
                 } => {
                     let values = [
@@ -487,7 +495,7 @@ impl App {
                         api_key.as_str(),
                     ];
                     let demand = dialog_panel_demand(Some(&d.dialog_type));
-                    form_panel_hit_field(area, demand, &values, x, y)
+                    form_panel_hit_field_at(area, demand, &values, *field, x, y)
                         .and_then(|(f, ci)| ci.map(|c| (f, byte_at_char(values[f], c))))
                 }
                 DialogType::StationForm {
@@ -498,6 +506,7 @@ impl App {
                     workspace_id,
                     ca_certificate,
                     token,
+                    field,
                     ..
                 } => {
                     let values = [
@@ -510,7 +519,7 @@ impl App {
                         token.as_str(),
                     ];
                     let demand = dialog_panel_demand(Some(&d.dialog_type));
-                    form_panel_hit_field(area, demand, &values, x, y)
+                    form_panel_hit_field_at(area, demand, &values, *field, x, y)
                         .and_then(|(f, ci)| ci.map(|c| (f, byte_at_char(values[f], c))))
                 }
                 _ => None,
@@ -1065,7 +1074,7 @@ impl App {
     /// stored token. Invalid input keeps the form open with an error toast.
     pub(in crate::app) fn save_station_form_dialog(&mut self) -> bool {
         use morpheus::setup::stations::{
-            StationFields, forget_credential, store_credential, validate_token,
+            StationFields, forget_credential, load_credential, store_credential, validate_token,
         };
         let Some(d) = self.dialog.current() else {
             return false;
@@ -1116,9 +1125,13 @@ impl App {
             return false;
         }
         let mut prospective = self.setup.stations.clone();
+        let mut renamed_current = None;
         match *editing {
             Some(index) if index < prospective.remote.len() => {
                 let old_id = prospective.remote[index].id.clone();
+                if self.current_station == old_id {
+                    renamed_current = Some(entry.id.clone());
+                }
                 if prospective.default == old_id {
                     prospective.default.clone_from(&entry.id);
                 }
@@ -1137,6 +1150,17 @@ impl App {
             self.toast_form_error("Station not saved", message);
             return false;
         }
+        let previous_token = if token.is_empty() {
+            None
+        } else {
+            match load_credential(&entry.credential_ref) {
+                Ok(previous) => previous,
+                Err(message) => {
+                    self.toast_form_error("Station not saved", message);
+                    return false;
+                }
+            }
+        };
         let stored_ref = if token.is_empty() {
             None
         } else {
@@ -1151,13 +1175,20 @@ impl App {
         if !self.setup.save() {
             self.setup.stations = previous;
             if let Some(credential_ref) = stored_ref.as_deref() {
-                let _ = forget_credential(credential_ref);
+                if let Some(previous) = previous_token.as_deref() {
+                    let _ = store_credential(credential_ref, previous);
+                } else {
+                    let _ = forget_credential(credential_ref);
+                }
             }
             self.toast_form_error(
                 "Station not saved",
                 "Could not write settings. Try again.".to_string(),
             );
             return false;
+        }
+        if let Some(id) = renamed_current {
+            self.current_station = id;
         }
         self.toast_form_success(
             "Station saved",
@@ -1797,18 +1828,19 @@ fn form_extend_byte(
     x: u16,
     y: u16,
 ) -> usize {
-    use crate::ui::dialogs::{byte_at_char, form_field_geometries, form_panel_metrics};
-    let (_, dialog_y, _, _, content_x, cols) = form_panel_metrics(area, demand, values);
-    let g = &form_field_geometries(dialog_y, values, cols)[field];
+    use crate::ui::dialogs::{byte_at_char, form_panel_viewport};
+    let layout = form_panel_viewport(area, demand, values, field);
+    let g = &layout.geoms[field];
     let value = values[field];
-    if y < g.value_y {
+    let rel_y = (y.saturating_sub(layout.body_y) as usize + layout.scroll) as u16;
+    if rel_y < g.value_y {
         0
-    } else if y >= g.value_y + g.rows as u16 {
+    } else if rel_y >= g.value_y + g.rows as u16 {
         value.len()
     } else {
-        let line = (y - g.value_y) as usize;
-        let col = x.saturating_sub(content_x) as usize;
-        let ci = (line * cols + col).min(value.chars().count());
+        let line = (rel_y - g.value_y) as usize;
+        let col = x.saturating_sub(layout.content_x) as usize;
+        let ci = (line * layout.cols + col).min(value.chars().count());
         byte_at_char(value, ci)
     }
 }
@@ -1928,22 +1960,46 @@ impl App {
             }
             return true;
         }
-        if let Some(credential_ref) = self.settings_view.remove_selected_station(&mut self.setup) {
-            if let Err(err) = morpheus::setup::stations::forget_credential(&credential_ref) {
-                log::warn!("keyring cleanup for removed station failed: {}", err);
-            }
-            if self.current_station != self.setup.stations.default
-                && !self
-                    .setup
-                    .stations
-                    .remote
-                    .iter()
-                    .any(|station| station.id == self.current_station)
+        {
+            let previous_stations = self.setup.stations.clone();
+            let previous_current = self.current_station.clone();
+            if let Some(credential_ref) =
+                self.settings_view.remove_selected_station(&mut self.setup)
             {
-                self.current_station = morpheus::setup::stations::LOCAL_STATION.into();
+                let current_removed = self.current_station != self.setup.stations.default
+                    && !self
+                        .setup
+                        .stations
+                        .remote
+                        .iter()
+                        .any(|station| station.id == self.current_station);
+                if current_removed {
+                    self.current_station = morpheus::setup::stations::LOCAL_STATION.into();
+                }
+                if !self.setup.save() {
+                    self.setup.stations = previous_stations;
+                    self.current_station = previous_current;
+                    self.toast_state.show(crate::ui::toast::ToastOptions {
+                        title: Some("Station not removed".into()),
+                        message: "Could not write settings. Try again.".into(),
+                        variant: crate::ui::toast::ToastVariant::Error,
+                        duration_ms: 4000,
+                    });
+                    return true;
+                }
+                if current_removed {
+                    self.toast_state.show(crate::ui::toast::ToastOptions {
+                        title: Some("Station".into()),
+                        message: "The current station was removed. Switched to local.".into(),
+                        variant: crate::ui::toast::ToastVariant::Warning,
+                        duration_ms: 5000,
+                    });
+                }
+                if let Err(err) = morpheus::setup::stations::forget_credential(&credential_ref) {
+                    log::warn!("keyring cleanup for removed station failed: {}", err);
+                }
+                return true;
             }
-            self.setup.save();
-            return true;
         }
         let area = self.settings_route_area(self.terminal_size());
         let previous_github = self.setup.github.clone();
@@ -2143,9 +2199,7 @@ fn drive_form_edit<const N: usize>(
             if key.modifiers.contains(KeyModifiers::CONTROL) && word_ops {
                 *cursor_pos = crate::util::word_ops::find_word_end(target, *cursor_pos);
             } else if *cursor_pos < target.len() {
-                let next = target
-                    .floor_char_boundary(*cursor_pos + 1)
-                    .min(target.len());
+                let next = target.ceil_char_boundary(*cursor_pos + 1).min(target.len());
                 *cursor_pos = next;
             }
             *selection = None;
@@ -2167,9 +2221,7 @@ fn drive_form_edit<const N: usize>(
                 target.drain(s..e);
                 *cursor_pos = s;
             } else if *cursor_pos < target.len() {
-                let next = target
-                    .floor_char_boundary(*cursor_pos + 1)
-                    .min(target.len());
+                let next = target.ceil_char_boundary(*cursor_pos + 1).min(target.len());
                 target.drain(*cursor_pos..next);
             }
             true

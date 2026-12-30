@@ -369,3 +369,45 @@ async fn esc_on_the_pane_queue_dialog_keeps_the_draft() {
     let (next_request, next_loop) = queued(&app, 0);
     assert!(next_request.is_empty() && next_loop.is_empty());
 }
+
+/// A remote station keeps queued user messages pending instead of starting
+/// a pane turn or feeding the running loop.
+#[tokio::test]
+async fn remote_station_keeps_queued_pane_messages_pending() {
+    let _home = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = app_with_panes(&["morpheus"]);
+    app.current_station = "team".into();
+    let steer = morpheus::harness::queued_input::QueuedInput::default();
+    {
+        let split = app.agents_split.as_mut().unwrap();
+        split.set_running(0, true);
+        split.set_steer(0, Some(steer.clone()));
+        split.panes[0]
+            .queued
+            .next_request
+            .push_back("steer later".into());
+    }
+
+    app.pump_agents_pane_queued_requests();
+    assert!(
+        steer.is_empty(),
+        "a remote station must not feed a queued request into the live loop"
+    );
+    let (next_request, _) = queued(&app, 0);
+    assert_eq!(next_request, vec!["steer later".to_string()]);
+
+    app.agents_split.as_mut().unwrap().set_running(0, false);
+    app.agents_split.as_mut().unwrap().set_steer(0, None);
+    app.agents_split.as_mut().unwrap().panes[0]
+        .queued
+        .next_loop
+        .push_back("loop later".into());
+    assert!(!app.serve_agents_pane_user_queues());
+    let pane = &app.agents_split.as_ref().unwrap().panes[0];
+    assert!(!pane.running, "no pane turn starts on a remote station");
+    assert!(
+        pane.queued.next_loop.iter().any(|text| text == "loop later"),
+        "the queued user message must stay pending"
+    );
+}

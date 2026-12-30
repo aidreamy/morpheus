@@ -816,6 +816,37 @@ async fn slash_stations_opens_the_station_picker() {
     }
 }
 
+/// A remote station blocks turn-producing slash commands without consuming
+/// the draft, while local commands such as `/stations` stay available.
+#[tokio::test]
+async fn slash_remote_station_keeps_draft_but_allows_local_stations() {
+    use crate::ui::dialogs::DialogType;
+
+    let _guard = HOME_LOCK.lock();
+    isolate_home();
+    let mut app = App::new("/tmp".to_string());
+    app.current_station = "team".into();
+
+    for name in ["skill:demo", "external-command"] {
+        app.prompt_view.input = format!("/{name} arg");
+        app.run_slash_command(&crate::ui::slash_menu::SlashCommand {
+            name: name.into(),
+            desc: String::new(),
+        });
+        assert_eq!(
+            app.prompt_view.input,
+            format!("/{name} arg"),
+            "a blocked turn command must keep the composer draft"
+        );
+    }
+
+    app.run_slash_command(&slash_cmd("stations"));
+    assert!(matches!(
+        app.dialog.current().map(|d| &d.dialog_type),
+        Some(DialogType::StationList { .. })
+    ));
+}
+
 /// Generic slash commands still fill the prompt instead of opening a
 /// dialog (the fallback branch of `run_slash_command`).
 #[tokio::test]

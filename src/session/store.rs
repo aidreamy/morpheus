@@ -2447,13 +2447,68 @@ impl std::fmt::Display for AppendFailure {
     }
 }
 
+/// Paths whose last append wrote bytes but failed to confirm durability.
+/// A retry must sync the existing file even when replay finds no new delta.
+static UNCERTAIN_APPENDS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+fn mark_uncertain_append(path: &std::path::Path) {
+    let mut guard = UNCERTAIN_APPENDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .get_or_insert_with(HashSet::new)
+        .insert(path.to_path_buf());
+}
+
+fn is_uncertain_append(path: &std::path::Path) -> bool {
+    UNCERTAIN_APPENDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|paths| paths.contains(path))
+}
+
+fn clear_uncertain_append(path: &std::path::Path) {
+    let mut guard = UNCERTAIN_APPENDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(paths) = guard.as_mut() {
+        paths.remove(path);
+    }
+}
+
+fn checkpoint_after_durable_append(path: &std::path::Path) {
+    // Snapshots are a rebuildable acceleration structure. Once the event
+    // append is durable, a failed snapshot must not report a failed action
+    // (retrying a successful revert would produce a second undo record).
+    if let Err(error) = crate::session::snapshots::checkpoint(path) {
+        log::warn!("session snapshot deferred for {}: {error}", path.display());
+    }
+}
+
 fn append_events(
     path: &std::path::Path,
     previous_contents: &str,
     events: &[HistoryEvent],
 ) -> Result<(), AppendFailure> {
     if events.is_empty() {
-        return Ok(());
+        if !is_uncertain_append(path) {
+            return Ok(());
+        }
+        // The earlier write may already be in this file but was never
+        // confirmed durable. Sync it before reporting success on the retry.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(AppendFailure::NotWritten)?;
+        match file.sync_data() {
+            Ok(()) => {
+                clear_uncertain_append(path);
+                checkpoint_after_durable_append(path);
+                return Ok(());
+            }
+            Err(error) => return Err(AppendFailure::Uncertain(error)),
+        }
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(AppendFailure::NotWritten)?;
@@ -2472,19 +2527,20 @@ fn append_events(
         .append(true)
         .open(path)
         .map_err(AppendFailure::NotWritten)?;
-    file.write_all(&bytes)
-        .map_err(AppendFailure::Uncertain)?;
+    if let Err(error) = file.write_all(&bytes) {
+        mark_uncertain_append(path);
+        return Err(AppendFailure::Uncertain(error));
+    }
     // Durability against an OS crash, not just a process crash: the kernel
     // keeps appended data across a process death, but only an explicit sync
     // orders it onto the storage device. fdatasync flushes the new bytes and
     // the file size they depend on.
-    file.sync_data().map_err(AppendFailure::Uncertain)?;
-    // Snapshots are a rebuildable acceleration structure. Once the event
-    // append is durable, a failed snapshot must not report a failed action
-    // (retrying a successful revert would produce a second undo record).
-    if let Err(error) = crate::session::snapshots::checkpoint(path) {
-        log::warn!("session snapshot deferred for {}: {error}", path.display());
+    if let Err(error) = file.sync_data() {
+        mark_uncertain_append(path);
+        return Err(AppendFailure::Uncertain(error));
     }
+    clear_uncertain_append(path);
+    checkpoint_after_durable_append(path);
     Ok(())
 }
 
@@ -3760,6 +3816,21 @@ mod tests {
         assert!(
             store.load_session("7301").unwrap().title == "Renamed",
             "the appended delta must update the projection"
+        );
+    }
+
+    #[test]
+    fn retry_with_no_new_deltas_syncs_and_clears_uncertain_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session-uncertain.jsonl");
+        std::fs::write(&path, "{\"event_id\":1}\n").unwrap();
+        mark_uncertain_append(&path);
+        assert!(is_uncertain_append(&path));
+
+        assert!(append_events(&path, "", &[]).is_ok());
+        assert!(
+            !is_uncertain_append(&path),
+            "a successful sync retry must clear the uncertain state"
         );
     }
 

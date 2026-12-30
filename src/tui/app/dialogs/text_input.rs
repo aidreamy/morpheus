@@ -406,7 +406,7 @@ impl App {
 
     /// Clear the registration form's drag selection, if any. Reports
     /// whether one was active (first-Esc semantics).
-    fn clear_form_selection(&mut self) -> bool {
+    pub(in crate::app) fn clear_form_selection(&mut self) -> bool {
         let Some(d) = self.dialog.current_mut() else {
             return false;
         };
@@ -1150,6 +1150,13 @@ impl App {
             self.toast_form_error("Station not saved", message);
             return false;
         }
+        let Some(lock) = self.setup.acquire_lock() else {
+            self.toast_form_error(
+                "Station not saved",
+                "Could not write settings. Try again.".to_string(),
+            );
+            return false;
+        };
         let previous_token = if token.is_empty() {
             None
         } else {
@@ -1172,7 +1179,7 @@ impl App {
         };
         let previous = self.setup.stations.clone();
         self.setup.stations = prospective;
-        if !self.setup.save() {
+        if !self.setup.save_locked(&lock) {
             self.setup.stations = previous;
             if let Some(credential_ref) = stored_ref.as_deref() {
                 if let Some(previous) = previous_token.as_deref() {
@@ -1832,13 +1839,16 @@ fn form_extend_byte(
     let layout = form_panel_viewport(area, demand, values, field);
     let g = &layout.geoms[field];
     let value = values[field];
-    let rel_y = (y.saturating_sub(layout.body_y) as usize + layout.scroll) as u16;
-    if rel_y < g.value_y {
+    if y < layout.body_y {
+        return 0;
+    }
+    let rel_y = (y - layout.body_y) as usize + layout.scroll;
+    if rel_y < g.value_y as usize {
         0
-    } else if rel_y >= g.value_y + g.rows as u16 {
+    } else if rel_y >= g.value_y as usize + g.rows {
         value.len()
     } else {
-        let line = (rel_y - g.value_y) as usize;
+        let line = rel_y - g.value_y as usize;
         let col = x.saturating_sub(layout.content_x) as usize;
         let ci = (line * layout.cols + col).min(value.chars().count());
         byte_at_char(value, ci)
@@ -1966,6 +1976,17 @@ impl App {
             if let Some(credential_ref) =
                 self.settings_view.remove_selected_station(&mut self.setup)
             {
+                let Some(lock) = self.setup.acquire_lock() else {
+                    self.setup.stations = previous_stations;
+                    self.current_station = previous_current;
+                    self.toast_state.show(crate::ui::toast::ToastOptions {
+                        title: Some("Station not removed".into()),
+                        message: "Could not write settings. Try again.".into(),
+                        variant: crate::ui::toast::ToastVariant::Error,
+                        duration_ms: 4000,
+                    });
+                    return true;
+                };
                 let current_removed = self.current_station != self.setup.stations.default
                     && !self
                         .setup
@@ -1976,7 +1997,7 @@ impl App {
                 if current_removed {
                     self.current_station = morpheus::setup::stations::LOCAL_STATION.into();
                 }
-                if !self.setup.save() {
+                if !self.setup.save_locked(&lock) {
                     self.setup.stations = previous_stations;
                     self.current_station = previous_current;
                     self.toast_state.show(crate::ui::toast::ToastOptions {
@@ -2280,5 +2301,28 @@ fn drive_form_edit<const N: usize>(
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::form_extend_byte;
+    use crate::ui::dialogs::{dialog_panel_demand, form_panel_viewport};
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn extending_above_a_scrolled_body_clamps_to_start() {
+        let area = Rect::new(0, 0, 60, 7);
+        let long = "a".repeat(220);
+        let values = [long.as_str(), "second", "third", "fourth"];
+        let demand = dialog_panel_demand(None);
+        let layout = form_panel_viewport(area, demand, &values, 0);
+        assert!(layout.scroll > 0, "the long first field must scroll");
+        assert!(layout.scroll >= layout.geoms[0].value_y as usize);
+        assert_eq!(
+            form_extend_byte(area, demand, &values, 0, layout.content_x + 1, area.y),
+            0,
+            "a pointer above the visible body must stay at the field start"
+        );
     }
 }

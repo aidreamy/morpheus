@@ -817,6 +817,7 @@ impl Chat {
         message: String,
         text: String,
         images: Vec<Vec<u8>>,
+        mode: Mode,
         cx: &mut Context<Self>,
     ) {
         let prompt = self
@@ -826,7 +827,11 @@ impl Chat {
             .unwrap_or_else(|| self.prompt.clone());
         let occupied = {
             let prompt = prompt.read(cx);
-            !prompt.value().is_empty() || prompt.has_images()
+            // Command turns never consume attachments, so images still in
+            // the composer belong to the retained draft and must not block
+            // restoring the rejected command text beside them.
+            !prompt.value().is_empty()
+                || (mode != Mode::Command && prompt.has_images())
         };
         let message = if occupied {
             format!(
@@ -866,7 +871,7 @@ impl Chat {
                     false,
                 ));
             } else {
-                self.reject_remote_submission(message, text, images, cx);
+                self.reject_remote_submission(message, text, images, mode, cx);
             }
             return;
         }
@@ -913,7 +918,7 @@ impl Chat {
                     false,
                 ));
             } else {
-                self.reject_remote_submission(message, text, images, cx);
+                self.reject_remote_submission(message, text, images, mode, cx);
             }
             return;
         }

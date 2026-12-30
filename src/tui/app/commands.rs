@@ -1691,6 +1691,22 @@ impl App {
     /// says which list the user was LOOKING at, while the scope says who the
     /// command belongs to.
     pub(super) fn run_slash_command(&mut self, cmd: &crate::ui::slash_menu::SlashCommand) {
+        use morpheus::commands::Command;
+        let builtin = Command::from_name(&cmd.name.to_ascii_lowercase());
+        let turn_producing =
+            morpheus::skill_command::name_from_command(&cmd.name).is_some() || builtin.is_none();
+        if turn_producing
+            && let Some(message) = self.remote_station_message()
+        {
+            use crate::ui::toast::{ToastOptions, ToastVariant};
+            self.toast_state.show(ToastOptions {
+                title: Some("Station".into()),
+                message,
+                variant: ToastVariant::Warning,
+                duration_ms: 5000,
+            });
+            return;
+        }
         if let Some(name) = morpheus::skill_command::name_from_command(&cmd.name) {
             self.run_skill_command(name);
             return;
@@ -1704,9 +1720,7 @@ impl App {
             return;
         }
         use crate::routes::session::agent_command_map::{ExternalAction, resolve_external};
-        use morpheus::commands::Command;
 
-        let builtin = Command::from_name(&cmd.name.to_ascii_lowercase());
         if builtin == Some(Command::Sessions) {
             self.show_session_history();
             self.slash_menu.visible = false;

@@ -160,7 +160,17 @@ impl App {
             });
             return;
         }
-        if !self.setup.save() {
+        let Some(lock) = self.setup.acquire_lock() else {
+            self.setup.stations.default = previous;
+            self.toast_state.show(ToastOptions {
+                title: Some("Default station".into()),
+                message: "Could not save settings. Try again.".into(),
+                variant: ToastVariant::Error,
+                duration_ms: 4000,
+            });
+            return;
+        };
+        if !self.setup.save_locked(&lock) {
             self.setup.stations.default = previous;
             self.toast_state.show(ToastOptions {
                 title: Some("Default station".into()),

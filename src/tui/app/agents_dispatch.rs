@@ -1927,6 +1927,23 @@ impl App {
         images: Vec<Vec<u8>>,
         report: Option<morpheus::github::issues::VerifiedReport>,
     ) {
+        if let Some(message) = self.remote_station_message() {
+            if from_agent {
+                let id = either_split(&self.agents_split, &self.parked_agents_split)
+                    .and_then(|split| split.pane_registry_id(pane));
+                if let Some(id) = id {
+                    morpheus::harness::agent_coworkers::fail_serving(&id, message.clone());
+                    self.wake_main_agent_with_reports(None);
+                }
+            }
+            self.toast_state.show(ToastOptions {
+                title: Some("Station".into()),
+                message,
+                variant: ToastVariant::Warning,
+                duration_ms: 5000,
+            });
+            return;
+        }
         // Snapshot everything the spawned turn needs BEFORE any effect
         // below: the agent name, resume id and the Morpheus pane's connector
         // config (only when the focused pane IS the Morpheus pane - the connector
@@ -2884,6 +2901,11 @@ impl App {
     /// ONE message per pane per frame keeps the FIFO observable between
     /// frames and mirrors the main pump's one-in-flight discipline.
     pub(super) fn pump_agents_pane_queued_requests(&mut self) {
+        if self.remote_station_message().is_some() {
+            // Keep queued user messages pending while a remote station is
+            // selected; the queue resumes on the local station.
+            return;
+        }
         let Some(split) = either_split_mut(&mut self.agents_split, &mut self.parked_agents_split)
         else {
             return;
@@ -2948,6 +2970,11 @@ impl App {
                     }
                 }
             }
+        }
+        if self.remote_station_message().is_some() {
+            // Keep queued user messages pending while a remote station is
+            // selected; the queue resumes on the local station.
+            return false;
         }
         // One turn per pane per pass: dispatching marks the pane running, so
         // the rest of its queue waits for the next free moment.
@@ -3056,6 +3083,22 @@ impl App {
                 })
                 .collect()
         };
+        if let Some(message) = self.remote_station_message() {
+            // A queued agents_call cannot start a pane turn on a remote
+            // station. Fail it explicitly before dequeuing instead of
+            // stranding the requester behind a queue nothing will serve.
+            let mut failed = false;
+            for (_, id) in targets {
+                if morpheus::harness::agent_coworkers::has_queued_request(&id) {
+                    morpheus::harness::agent_coworkers::fail_queued_requests(&id, &message);
+                    failed = true;
+                }
+            }
+            if failed {
+                self.wake_main_agent_with_reports(None);
+            }
+            return;
+        }
         for (pane, id) in targets {
             let Some(request) = morpheus::harness::agent_coworkers::pop_next_request(&id) else {
                 continue;

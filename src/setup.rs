@@ -1389,7 +1389,26 @@ fn section_differs<T: Serialize>(current: &T, baseline: &T) -> bool {
     a != b
 }
 
+/// Held exclusive lock over `setup.json` and its credential transactions.
+///
+/// Acquire with [`Setup::acquire_lock`] and pass it to
+/// [`Setup::save_locked`]; the lock is released on drop.
+pub struct SetupLock {
+    _file: std::fs::File,
+}
+
 impl Setup {
+    /// Acquire the same cross-process lock [`Setup::save`] takes, for a
+    /// transaction that must also update keyring credentials before commit.
+    #[must_use]
+    pub fn acquire_lock(&self) -> Option<SetupLock> {
+        let path = setup_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        acquire_config_lock(&path, self.lock_wait).map(|file| SetupLock { _file: file })
+    }
+
     /// Load from disk. Returns defaults when the file is missing.
     ///
     /// Resilient to corruption: an unparsable file is NOT reset silently -
@@ -1480,6 +1499,21 @@ impl Setup {
             );
             return false;
         };
+        self.save_held(&path)
+    }
+
+    /// Persist using a lock already acquired by [`Setup::acquire_lock`]. The
+    /// caller must hold the lock across any credential update that accompanies
+    /// this save.
+    pub fn save_locked(&mut self, _lock: &SetupLock) -> bool {
+        let path = setup_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        self.save_held(&path)
+    }
+
+    fn save_held(&mut self, path: &Path) -> bool {
         // Baseline: the content this process last loaded or wrote. Sections
         // equal to it are "untouched by us" and follow the disk; sections
         // that differ carry this process's change.

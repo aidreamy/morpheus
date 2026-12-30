@@ -5042,9 +5042,10 @@ pub(crate) fn form_panel_hit_field_at(
     y: u16,
 ) -> Option<(usize, Option<usize>)> {
     let layout = form_panel_viewport(area, demand, fields, active_field);
+    let body_end = layout.body_y + layout.h.saturating_sub(5);
     let inside_panel =
         x >= layout.x && x < layout.x + layout.w && y >= layout.y && y < layout.y + layout.h;
-    if !inside_panel || y < layout.body_y {
+    if !inside_panel || y < layout.body_y || y >= body_end {
         return None;
     }
     let rel = (y - layout.body_y) as usize + layout.scroll;
@@ -5586,6 +5587,13 @@ mod hook_panel_tests {
         assert_eq!(
             form_panel_hit_field_at(area, demand, &values, 3, layout.content_x + 1, value_y),
             Some((3, Some(1)))
+        );
+        let body_end = layout.body_y + layout.h.saturating_sub(5);
+        assert!(body_end >= layout.body_y && body_end < layout.y + layout.h);
+        assert_eq!(
+            form_panel_hit_field_at(area, demand, &values, 3, layout.content_x + 1, body_end),
+            None,
+            "the bottom padding row is outside the rendered body"
         );
     }
 

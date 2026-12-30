@@ -374,6 +374,10 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> bool {
         let mut next = Setup::load();
+        let Some(lock) = next.acquire_lock() else {
+            self.report_error("Could not write settings. Try again.".to_owned(), cx);
+            return false;
+        };
         let previous = next.clone();
         let effects = match change(&mut next) {
             Ok(effects) => effects,
@@ -385,7 +389,7 @@ impl Settings {
         };
         let credential = match effects
             .credential
-            .map(credential::Update::begin)
+            .map(|update| update.begin(&lock))
             .transpose()
         {
             Ok(credential) => credential,
@@ -395,7 +399,7 @@ impl Settings {
                 return false;
             }
         };
-        if !next.save() {
+        if !next.save_locked(&lock) {
             Self::restore_registry(effects.registry, &previous);
             let mut message = "Could not write settings. Try again.".to_owned();
             if let Some(credential) = credential
@@ -415,6 +419,7 @@ impl Settings {
         {
             self.feedback = Some(error);
         }
+        drop(lock);
         #[cfg(feature = "speak")]
         if effects.restart_tts {
             morpheus::daemon::tts::TtsClient::settings_changed();

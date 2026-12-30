@@ -652,6 +652,10 @@ pub struct App {
     /// A left press that began on the prompt's microphone button: the matching
     /// release is swallowed (the toggle already fired on the press).
     voice_button_pressed: bool,
+    /// A left press that resolved a registration-panel field click: the
+    /// matching release is swallowed so it cannot hit-test against the
+    /// viewport that the press itself changed.
+    form_field_pressed: bool,
     /// Visual highlight: anchor (sx,sy) and focus (x,y) - stored without normalisation
     /// so the renderer can apply flow-based selection highlighting (top line from `start_x`
     /// to end, bottom line from start to `end_x`, middle lines fully highlighted).
@@ -1095,6 +1099,7 @@ impl App {
             scroll_pill_pressed: false,
             control_band_pressed: false,
             voice_button_pressed: false,
+            form_field_pressed: false,
             drag_selection: None,
             live_requested: false,
             last_frame_time: std::time::Instant::now(),

@@ -594,6 +594,7 @@ impl App {
                 self.scroll_pill_pressed = false;
                 self.control_band_pressed = false;
                 self.voice_button_pressed = false;
+                self.form_field_pressed = false;
                 // Scroll-to-bottom pill: a press on the `↓` button jumps back
                 // to the latest content and re-engages the sticky auto-follow.
                 // Checked before any selection/prompt bookkeeping - the pill
@@ -758,6 +759,7 @@ impl App {
                 // create-db fields. Labels, padding and outside clicks
                 // fall through to the dialog click dispatch on release.
                 if self.is_registration_form_open() && self.start_form_selection_at(x, y) {
+                    self.form_field_pressed = true;
                     return Ok(true);
                 }
 
@@ -973,6 +975,8 @@ impl App {
                 // meaningful only between Down and Up.
                 let started_in_prompt = self.press_started_in_prompt;
                 self.press_started_in_prompt = false;
+                let started_in_form = self.form_field_pressed;
+                self.form_field_pressed = false;
                 // Release of a control-band press: the action already ran on
                 // the press, so the release is swallowed here - it is not a
                 // click on the prompt row behind the band, and it must not
@@ -1206,6 +1210,13 @@ impl App {
                 // section leaves a stale single-cell selection highlighted;
                 // clear it (drag-copy paths already returned above).
                 self.state.right_panel.cancel_selection();
+                // The press already resolved the registration-panel field
+                // click against its viewport; never re-hit the release
+                // against a viewport that may have scrolled since.
+                if started_in_form {
+                    self.clear_form_selection();
+                    return Ok(true);
+                }
             }
             (MouseEventType::Up, MouseButton::Right) if self.prompt_view.correction_selection => {
                 // The model sees a correction request only after the entire

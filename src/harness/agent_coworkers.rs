@@ -1963,6 +1963,19 @@ pub fn fail_serving(coworker: &str, error: String) {
     }
 }
 
+/// Fail every QUEUED (not yet dispatched) request parked on `coworker` -
+/// used when the selected station cannot run pane turns, so a requester is
+/// told explicitly instead of hanging behind a queue nothing will serve.
+pub fn fail_queued_requests(coworker: &str, error: &str) {
+    let registry = registry();
+    let mut state = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(queue) = state.queues.remove(coworker) {
+        for request in queue {
+            fail_request(&mut state, coworker, request, error.to_string());
+        }
+    }
+}
+
 /// A user-stop interrupt (Ctrl+X) fails the coworker's IN-FLIGHT request as a
 /// CANCELLED turn - the one path where `cancelled` is literal. Every other
 /// teardown ([`fail_serving`], [`fail_coworker`], [`set_coworkers`]) stays `Error`.

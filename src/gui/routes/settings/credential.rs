@@ -1,6 +1,6 @@
 use aiface::connector::invalidate_api_key;
 use keyring::{Entry, Error};
-use morpheus::{KEYRING_SERVICE, mcp::auth};
+use morpheus::{KEYRING_SERVICE, mcp::auth, setup::SetupLock};
 
 pub(super) enum Account {
     Mcp(String),
@@ -36,7 +36,7 @@ pub(super) struct Pending {
 }
 
 impl Update {
-    pub(super) fn begin(self) -> Result<Pending, String> {
+    pub(super) fn begin(self, _lock: &SetupLock) -> Result<Pending, String> {
         let apply = || -> Result<_, String> {
             let secret = match (&self.secret, &self.previous_account) {
                 (Some(secret), _) => Some(secret.clone()),

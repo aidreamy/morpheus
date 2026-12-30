@@ -183,6 +183,7 @@ impl TurnAnswer {
 struct TurnLog {
     events: Vec<SequencedTurnEvent>,
     next_seq: u64,
+    finished: bool,
     done: bool,
     pending_answer: Option<u64>,
     pending_permission: Option<u64>,
@@ -193,6 +194,7 @@ impl TurnLog {
         Self {
             events: Vec::new(),
             next_seq: 1,
+            finished: false,
             done: false,
             pending_answer: None,
             pending_permission: None,
@@ -222,6 +224,13 @@ impl TurnLog {
         self.events.push(SequencedTurnEvent { seq, event });
     }
 
+    fn finish(&mut self, persisted: bool) {
+        self.finished = true;
+        if persisted {
+            self.done = true;
+        }
+    }
+
     fn take_answer(&mut self, request_id: u64) -> bool {
         if self.pending_answer != Some(request_id) {
             return false;
@@ -242,6 +251,7 @@ impl TurnLog {
 struct ActiveTurn {
     session_id: String,
     stop: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     queue: QueuedInput,
     answer: mpsc::UnboundedSender<Result<Vec<AnswerItem>, String>>,
     permission: mpsc::UnboundedSender<PermissionAction>,
@@ -251,6 +261,7 @@ struct ActiveTurn {
 impl Drop for ActiveTurn {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.shutdown.store(true, Ordering::Relaxed);
         self.queue.clear();
     }
 }
@@ -258,6 +269,7 @@ impl Drop for ActiveTurn {
 #[derive(Clone)]
 struct TurnControl {
     stop: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     queue: QueuedInput,
 }
 
@@ -306,6 +318,7 @@ impl ConnectionLifecycle {
         let mut state = self.state.lock().expect("connection lifecycle");
         if state.stopping {
             control.stop.store(true, Ordering::Relaxed);
+            control.shutdown.store(true, Ordering::Relaxed);
             control.queue.clear();
             return None;
         }
@@ -345,6 +358,7 @@ impl ConnectionLifecycle {
         state.stopping = true;
         for control in state.turns.values() {
             control.stop.store(true, Ordering::Relaxed);
+            control.shutdown.store(true, Ordering::Relaxed);
             control.queue.clear();
         }
     }
@@ -451,7 +465,7 @@ impl TurnService {
             .filter(|(_, turn_id)| {
                 self.turns
                     .get(*turn_id)
-                    .is_some_and(|turn| turn.log.lock().expect("turn log").done)
+                    .is_some_and(|turn| turn.log.lock().expect("turn log").finished)
             })
             .map(|(session, _)| session.clone())
             .collect();
@@ -485,9 +499,11 @@ impl TurnService {
         let turn_id = format!("turn-{}-{}", crate::types::now_ms(), self.next_turn);
         self.next_turn += 1;
         let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let queue = QueuedInput::default();
         let Some(turn_guard) = self.lifecycle.begin_turn(TurnControl {
             stop: Arc::clone(&stop),
+            shutdown: Arc::clone(&shutdown),
             queue: queue.clone(),
         }) else {
             return Err(RpcError::new(
@@ -505,6 +521,7 @@ impl TurnService {
         let task_session = session_id.clone();
         let task_log = Arc::clone(&log);
         let task_stop = Arc::clone(&stop);
+        let task_shutdown = Arc::clone(&shutdown);
         let task_queue = queue.clone();
         assembly::agent_runtime().spawn(async move {
             let _turn_guard = turn_guard;
@@ -517,6 +534,7 @@ impl TurnService {
                 created_at,
                 task_log,
                 task_stop,
+                task_shutdown,
                 task_queue,
                 answer_rx,
                 permission_rx,
@@ -531,6 +549,7 @@ impl TurnService {
             ActiveTurn {
                 session_id,
                 stop,
+                shutdown,
                 queue,
                 answer,
                 permission,
@@ -545,7 +564,7 @@ impl TurnService {
             let Some(index) = self.order.iter().position(|turn_id| {
                 self.turns.get(turn_id).is_some_and(|turn| {
                     !self.sessions.contains_key(&turn.session_id)
-                        && turn.log.lock().expect("turn log").done
+                        && turn.log.lock().expect("turn log").finished
                 })
             }) else {
                 return;
@@ -1085,7 +1104,7 @@ enum Flow {
 async fn persist_terminal_with_retry(
     transcript: &Transcript,
     log: &Arc<Mutex<TurnLog>>,
-    stop: &AtomicBool,
+    shutdown: &AtomicBool,
 ) -> bool {
     let mut reported = false;
     loop {
@@ -1100,7 +1119,7 @@ async fn persist_terminal_with_retry(
             });
             reported = true;
         }
-        if stop.load(Ordering::Relaxed) {
+        if shutdown.load(Ordering::Relaxed) {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1111,7 +1130,7 @@ async fn record_event(
     event: TurnEvent,
     transcript: &mut Transcript,
     log: &Arc<Mutex<TurnLog>>,
-    stop: &AtomicBool,
+    shutdown: &AtomicBool,
 ) -> Flow {
     match transcript.absorb(&event) {
         Absorbed::Continue => {
@@ -1128,7 +1147,7 @@ async fn record_event(
             Flow::Continue
         }
         Absorbed::Terminal => {
-            if !persist_terminal_with_retry(transcript, log, stop).await {
+            if !persist_terminal_with_retry(transcript, log, shutdown).await {
                 return Flow::Failed;
             }
             log.lock().expect("turn log").push(event);
@@ -1147,6 +1166,7 @@ async fn run_turn(
     created_at: Option<u64>,
     log: Arc<Mutex<TurnLog>>,
     stop: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     queue: QueuedInput,
     answer_rx: mpsc::UnboundedReceiver<Result<Vec<AnswerItem>, String>>,
     permission_rx: mpsc::UnboundedReceiver<PermissionAction>,
@@ -1216,7 +1236,7 @@ async fn run_turn(
             event = event_rx.recv() => {
                 let Some(event) = event else { break };
                 if let Some(wire) = wire_event(&event) {
-                    match record_event(wire, &mut transcript, &log, &stop).await {
+                    match record_event(wire, &mut transcript, &log, &shutdown).await {
                         Flow::Continue => {}
                         Flow::Terminal => {
                             terminal = true;
@@ -1237,7 +1257,7 @@ async fn run_turn(
     if !terminal && !failed {
         while let Ok(event) = event_rx.try_recv() {
             if let Some(wire) = wire_event(&event) {
-                match record_event(wire, &mut transcript, &log, &stop).await {
+                match record_event(wire, &mut transcript, &log, &shutdown).await {
                     Flow::Continue => {}
                     Flow::Terminal => {
                         terminal = true;
@@ -1259,16 +1279,16 @@ async fn run_turn(
             context,
             checkup_verdict: None,
         };
-        match record_event(wire, &mut transcript, &log, &stop).await {
+        match record_event(wire, &mut transcript, &log, &shutdown).await {
             Flow::Continue => {}
             Flow::Terminal => terminal = true,
             Flow::Failed => failed = true,
         }
     }
     let _ = (&mut loop_task).await;
-    if terminal && !failed {
-        log.lock().expect("turn log").done = true;
-    }
+    log.lock()
+        .expect("turn log")
+        .finish(terminal && !failed);
 }
 
 #[cfg(test)]
@@ -1386,5 +1406,100 @@ mod tests {
         log.push(toast("too large"));
         let error = page_turn_events(&log, 0, 1).unwrap_err();
         assert_eq!(error.code, ITEM_TOO_LARGE);
+    }
+
+    #[test]
+    fn poll_completed_tracks_task_termination_separately_from_durable_completion() {
+        let mut service =
+            TurnService::with_lifecycle(PathBuf::new(), ConnectionLifecycle::new());
+        let (answer, _answer_rx) = mpsc::unbounded_channel();
+        let (permission, _permission_rx) = mpsc::unbounded_channel();
+        let log = Arc::new(Mutex::new(TurnLog::new()));
+        log.lock().expect("turn log").finish(false);
+        service
+            .sessions
+            .insert("session-1".into(), "turn-1".into());
+        service.turns.insert(
+            "turn-1".into(),
+            ActiveTurn {
+                session_id: "session-1".into(),
+                stop: Arc::new(AtomicBool::new(false)),
+                shutdown: Arc::new(AtomicBool::new(false)),
+                queue: QueuedInput::default(),
+                answer,
+                permission,
+                log: Arc::clone(&log),
+            },
+        );
+
+        assert_eq!(service.poll_completed(), vec!["session-1".to_string()]);
+        assert!(!log.lock().expect("turn log").done);
+    }
+
+    fn blocked_terminal_transcript() -> (tempfile::TempDir, PathBuf, Transcript) {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::write(&sessions, "blocked").unwrap();
+        let store = SessionStore::with_dir(sessions.clone(), "test-workspace".into());
+        let (mut transcript, initial_saved) =
+            Transcript::new(store, "turn-save-test", 1, "hello");
+        assert!(!initial_saved);
+        assert!(matches!(
+            transcript.absorb(&TurnEvent::Done {
+                context: ContextManagerState::default(),
+                checkup_verdict: None,
+            }),
+            Absorbed::Terminal
+        ));
+        (dir, sessions, transcript)
+    }
+
+    #[tokio::test]
+    async fn terminal_save_retries_after_user_cancellation_until_shutdown() {
+        let (_dir, sessions, transcript) = blocked_terminal_transcript();
+        let log = Arc::new(Mutex::new(TurnLog::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = {
+            let log = Arc::clone(&log);
+            let shutdown = Arc::clone(&shutdown);
+            tokio::spawn(async move {
+                persist_terminal_with_retry(&transcript, &log, &shutdown).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !task.is_finished(),
+            "user cancellation must not stop terminal save retries"
+        );
+
+        std::fs::remove_file(&sessions).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let saved = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("terminal save retry did not finish")
+            .unwrap();
+        assert!(saved);
+    }
+
+    #[tokio::test]
+    async fn connection_shutdown_stops_terminal_save_retries() {
+        let (_dir, _sessions, transcript) = blocked_terminal_transcript();
+        let log = Arc::new(Mutex::new(TurnLog::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = {
+            let log = Arc::clone(&log);
+            let shutdown = Arc::clone(&shutdown);
+            tokio::spawn(async move {
+                persist_terminal_with_retry(&transcript, &log, &shutdown).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown.store(true, Ordering::Relaxed);
+        let saved = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("shutdown did not stop terminal save retries")
+            .unwrap();
+        assert!(!saved);
+        assert!(!log.lock().expect("turn log").done);
     }
 }

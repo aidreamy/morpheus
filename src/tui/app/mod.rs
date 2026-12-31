@@ -653,6 +653,10 @@ pub struct App {
     drag_selection: Option<(u16, u16, u16, u16)>,
 
     // Auto-scroll on selection drag
+    /// Direction of the Shortcuts dialog's drag auto-scroll (-1 up, 0 off,
+    /// +1 down) and its per-frame row accumulator.
+    shortcuts_auto_scroll_dir: i32,
+    shortcuts_auto_scroll_accumulator: f64,
     /// When true, the render loop keeps running even without input events.
     live_requested: bool,
     /// Timestamp of the previous frame (for delta_time calculation).
@@ -1075,6 +1079,8 @@ impl App {
             control_band_pressed: false,
             voice_button_pressed: false,
             drag_selection: None,
+            shortcuts_auto_scroll_dir: 0,
+            shortcuts_auto_scroll_accumulator: 0.0,
             live_requested: false,
             last_frame_time: std::time::Instant::now(),
             animation_tick_remainder: 0.0,

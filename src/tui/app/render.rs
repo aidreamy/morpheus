@@ -33,6 +33,10 @@ impl App {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, delta_time: f64) {
         self.prompt_eye_area = None;
         self.sync_agent_spinner();
+        if !self.is_shortcuts_dialog_visible() {
+            self.shortcuts_auto_scroll_dir = 0;
+            self.shortcuts_auto_scroll_accumulator = 0.0;
+        }
         self.telemetry_view();
         // Background model installs finish here even when their router is
         // closed, so a completion toast and the mirror pin never wait for the
@@ -78,6 +82,7 @@ impl App {
             .is_some_and(|split| split.tool_spinners.values().any(|s| !s.is_idle()));
         let mut live = self.session_view.is_auto_scrolling
             || self.state.right_panel.is_auto_scrolling
+            || self.shortcuts_auto_scroll_dir != 0
             || (self.state.status == crate::types::SessionStatus::Working
                 && self.session_view.is_sticky_bottom);
         // Keep the one-off correction spinner animated whenever the agent
@@ -123,6 +128,17 @@ impl App {
         live = live || self.voice.is_busy();
         self.live_requested = live;
         let area = frame.area();
+
+        if self.is_shortcuts_dialog_visible() && self.shortcuts_auto_scroll_dir != 0 {
+            self.dialog.shortcuts_auto_scroll_step(
+                area,
+                self.last_mouse_x,
+                self.last_mouse_y,
+                self.shortcuts_auto_scroll_dir,
+                delta_time,
+                &mut self.shortcuts_auto_scroll_accumulator,
+            );
+        }
 
         {
             let buf = frame.buffer_mut();

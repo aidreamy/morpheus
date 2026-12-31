@@ -19,7 +19,15 @@ mod turn_activity;
 mod usage;
 mod voice;
 
-use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::AtomicBool,
+    },
+};
 
 use aiface::connector::{ImageBlock, ToolCallMode};
 use gpui::{
@@ -44,8 +52,8 @@ use crate::{
     },
     component::toast::{Toast, ToastVariant},
     keymap::{
-        Cancel, CycleSubagentQueue, HideAgentPane, RestoreAgentPane, ShowSubagentList, StepPanel,
-        StopAgentPane, TogglePaneZoom, ToggleThinking,
+        Cancel, CycleReasoning, CycleSubagentQueue, HideAgentPane, RestoreAgentPane,
+        ShowSubagentList, StepPanel, StopAgentPane, TogglePaneZoom, ToggleThinking,
     },
     theme,
     ui::button,
@@ -54,6 +62,8 @@ use crate::{
 use self::agent_loop::{Turn, TurnInput};
 use self::commands::Compaction;
 use self::queue::QueueOwner;
+pub(crate) use agents_split::ExternalPane;
+pub(crate) use history::forked_session;
 pub(crate) use coworkers::ConfidenceTarget;
 pub(crate) use github::{GitHubDispatch, GitHubTurnTarget};
 pub(crate) use right_panel::View as PanelView;
@@ -160,6 +170,9 @@ pub(crate) struct Chat {
     /// The in-flight one-shot correction of the composer's draft, if any.
     /// Held here so it means "running", and so dropping the chat drops it.
     prompt_correction: Option<gpui::Task<()>>,
+    /// The flag the in-flight correction polls, so Esc can drop the request
+    /// without waiting for the model answer.
+    prompt_correction_cancel: Arc<AtomicBool>,
     shared_prompt: Option<Entity<Prompt>>,
     /// The folder picker opened by the pane footer's `/cwd` button.
     cwd_explorer: Option<(Entity<MiniExplorer>, Subscription)>,
@@ -240,7 +253,7 @@ impl Chat {
         let owner = cx.entity();
         let transcript_view = cx.new(|cx| {
             cx.observe(&owner, |_, _, cx| cx.notify()).detach();
-            transcript::View(owner.downgrade())
+            transcript::View::new(owner.downgrade(), cx)
         });
         let chat = cx.weak_entity();
         let status_owner = chat.clone();
@@ -356,6 +369,7 @@ impl Chat {
             _prompt_voice: prompt_voice,
             _prompt_stop: prompt_stop,
             prompt_correction: None,
+            prompt_correction_cancel: Arc::new(AtomicBool::new(false)),
             shared_prompt: None,
             cwd_explorer: None,
             workspace_cwd: std::path::PathBuf::from(&config.cwd),
@@ -404,6 +418,48 @@ impl Chat {
         self.wallpaper_layer
             .as_ref()
             .map(|layer| layer.read(cx).viewport())
+    }
+
+    /// The composer that owns typing in this chat: the shared band in split
+    /// mode, the chat's own prompt otherwise.
+    pub(super) fn composer(&self) -> &Entity<Prompt> {
+        self.shared_prompt.as_ref().unwrap_or(&self.prompt)
+    }
+
+    /// PageUp/PageDown scroll the conversation from the composer too: the TUI
+    /// keeps them out of the prompt's editing keys, so they never reach the
+    /// transcript's own focus there.
+    fn page_conversation(
+        &self,
+        event: &gpui::KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.keystroke.modifiers != gpui::Modifiers::none() {
+            return false;
+        }
+        let step = match event.keystroke.key.as_str() {
+            "pageup" => transcript::ScrollStep::PageUp,
+            "pagedown" => transcript::ScrollStep::PageDown,
+            _ => return false,
+        };
+        if !self.composer().read(cx).is_focused(window) {
+            return false;
+        }
+        self.transcript.borrow().scroll(step);
+        cx.notify();
+        true
+    }
+
+    /// Whether a composer owns the keyboard: the chat's own, or one of its
+    /// panes'. Chat-wide chords stand back while it does.
+    pub(super) fn composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer().read(cx).is_focused(window)
+            || self
+                .agents
+                .panes
+                .iter()
+                .any(|pane| pane.prompt(cx).read(cx).is_focused(window))
     }
 
     pub(crate) fn prompt_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -1221,6 +1277,36 @@ impl Chat {
         self.config.reasoning.as_deref()
     }
 
+    /// Cycle the active model's reasoning effort (Ctrl+R), the same walk the
+    /// reasoning dialog of `/models` offers, and say where it landed - the GUI
+    /// shows no reasoning indicator of its own.
+    pub(crate) fn cycle_reasoning(&mut self, cx: &mut Context<Self>) {
+        let model = self.config.model.clone().unwrap_or_default();
+        let levels = if model == "auto" {
+            morpheus::config::auto_reasoning_levels()
+        } else if morpheus::config::model_supports_reasoning(&model) {
+            morpheus::config::model_reasoning_levels(&model)
+        } else {
+            return;
+        };
+        if levels.len() <= 1 {
+            return;
+        }
+        let current = self.reasoning().unwrap_or("default").to_owned();
+        let start = levels.iter().position(|level| *level == current).unwrap_or(0);
+        let next = levels[(start + 1) % levels.len()].clone();
+        let entry = ModelEntry {
+            provider: self.config.provider.clone(),
+            model,
+        };
+        let reasoning = (next != "default").then(|| next.clone());
+        self.apply_model(&entry, reasoning, cx);
+        self.toast(
+            Toast::new(format!("Reasoning effort: {next}"), ToastVariant::Info).title("Models"),
+            cx,
+        );
+    }
+
     pub(crate) fn apply_model(
         &mut self,
         model: &ModelEntry,
@@ -1681,7 +1767,7 @@ impl Render for Chat {
         let theme = *theme::current(cx);
         let attached = self.shared_prompt.is_some();
         let compact = self.is_agent_pane && !attached && !self.prompt.read(cx).agent_expanded();
-        let active_prompt = self.shared_prompt.as_ref().unwrap_or(&self.prompt).read(cx);
+        let active_prompt = self.composer().read(cx);
         let main_mode = active_prompt.main_mode();
         let owner = attached.then(|| cx.entity_id());
         let focus_prompt = !self.agents.zoomed
@@ -1852,6 +1938,10 @@ impl Render for Chat {
             .min_w_0()
             .min_h_0()
             .on_key_down(cx.listener(|chat, event: &gpui::KeyDownEvent, window, cx| {
+                if chat.page_conversation(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let modifiers = event.keystroke.modifiers;
                 if event.keystroke.key != "tab"
                     || (modifiers != gpui::Modifiers::none()
@@ -1930,12 +2020,26 @@ impl Render for Chat {
                         }
                     }))
                     .on_action(cx.listener(|this, _: &RestoreAgentPane, window, cx| {
-                        if !this.restore_last_hidden_agent(window, cx) {
+                        // Ctrl+Z undoes the draft while a composer has the
+                        // keyboard; restoring a hidden pane is the same chord
+                        // OUTSIDE it, as in the TUI.
+                        if this.composer_focused(window, cx)
+                            || !this.restore_last_hidden_agent(window, cx)
+                        {
                             cx.propagate();
                         }
                     }))
                     .on_action(cx.listener(|this, _: &ToggleThinking, window, cx| {
                         this.toggle_thinking(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &CycleReasoning, _: &mut Window, cx| {
+                        if let Some(agents_split::AgentPane::Morpheus(pane)) =
+                            this.focused_chat_agent(cx)
+                        {
+                            pane.update(cx, |pane, cx| pane.cycle_reasoning(cx));
+                        } else {
+                            this.cycle_reasoning(cx);
+                        }
                     }))
                     .on_action(cx.listener(|this, _: &StopAgentPane, window, cx| {
                         if !this.interrupt_focused_agent(false, window, cx) {
@@ -1943,10 +2047,26 @@ impl Render for Chat {
                         }
                     }))
                     .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                        if this.cancel_prompt_correction(cx) {
+                            return;
+                        }
                         if !this.panel_escape(window, cx) {
                             cx.propagate();
                         }
                     }))
+            })
+            .when(!self.is_agent_pane, |chat| {
+                chat.on_action(
+                    cx.listener(|this, _: &crate::keymap::ToggleVoiceInput, _: &mut Window, cx| {
+                        if let Some(agents_split::AgentPane::Morpheus(pane)) =
+                            this.focused_chat_agent(cx)
+                        {
+                            pane.update(cx, |pane, cx| pane.toggle_voice(cx));
+                        } else {
+                            this.toggle_voice(cx);
+                        }
+                    }),
+                )
             })
             .when(!self.is_agent_pane && cfg!(feature = "speak"), |chat| {
                 #[cfg(feature = "speak")]

@@ -442,6 +442,16 @@ impl App {
                 && key.modifiers.contains(KeyModifiers::CONTROL)
                 && !key.modifiers.contains(KeyModifiers::ALT)
             {
+                // A drag selection in the Shortcuts overlay copies instead of
+                // asking to quit, like every other dialog's copy selection.
+                if self.is_shortcuts_dialog_visible() && self.dialog.shortcuts_has_selection() {
+                    let text = self.dialog.shortcuts_selected_text();
+                    selection::copy_selection(&text, &mut self.toast_state);
+                    self.dialog.shortcuts_clear_selection();
+                    self.shortcuts_auto_scroll_dir = 0;
+                    self.shortcuts_auto_scroll_accumulator = 0.0;
+                    return Ok(false);
+                }
                 // If there is a drag selection in a create-db field, copy it.
                 #[cfg(feature = "embed")]
                 if matches!(self.mode(), AppMode::Rag) && self.rag_view.has_field_selection() {
@@ -777,7 +787,7 @@ impl App {
                 match key.code {
                     KeyCode::Up => {
                         if let Some(d) = self.dialog.current_mut()
-                            && let DialogType::Shortcuts { scroll } = &mut d.dialog_type
+                            && let DialogType::Shortcuts { scroll, .. } = &mut d.dialog_type
                         {
                             // Clamp to the top: an unbounded decrement is
                             // harmless visually, but the DOWN arm below
@@ -795,7 +805,7 @@ impl App {
                         let max_scroll =
                             crate::ui::dialogs::shortcuts_max_scroll(self.terminal_size());
                         if let Some(d) = self.dialog.current_mut()
-                            && let DialogType::Shortcuts { scroll } = &mut d.dialog_type
+                            && let DialogType::Shortcuts { scroll, .. } = &mut d.dialog_type
                         {
                             *scroll = (*scroll + 1).min(max_scroll);
                         }
@@ -805,7 +815,7 @@ impl App {
                         // Only handle 'k' for scrolling if not Ctrl+K (which toggles the dialog)
                         if !key.modifiers.contains(KeyModifiers::CONTROL)
                             && let Some(d) = self.dialog.current_mut()
-                            && let DialogType::Shortcuts { scroll } = &mut d.dialog_type
+                            && let DialogType::Shortcuts { scroll, .. } = &mut d.dialog_type
                         {
                             *scroll = scroll.saturating_sub(1);
                         }
@@ -818,14 +828,18 @@ impl App {
                         let max_scroll =
                             crate::ui::dialogs::shortcuts_max_scroll(self.terminal_size());
                         if let Some(d) = self.dialog.current_mut()
-                            && let DialogType::Shortcuts { scroll } = &mut d.dialog_type
+                            && let DialogType::Shortcuts { scroll, .. } = &mut d.dialog_type
                         {
                             *scroll = (*scroll + 1).min(max_scroll);
                         }
                         return Ok(false);
                     }
                     KeyCode::Esc => {
-                        // Don't close shortcuts dialog with Esc - use Ctrl+K to toggle
+                        // Esc drops a live copy selection; the dialog itself
+                        // stays open - Ctrl+K toggles it closed.
+                        self.dialog.shortcuts_clear_selection();
+                        self.shortcuts_auto_scroll_dir = 0;
+                        self.shortcuts_auto_scroll_accumulator = 0.0;
                         return Ok(false);
                     }
                     _ => {}
@@ -1762,7 +1776,11 @@ impl App {
                     {
                         self.dialog.clear();
                     } else {
-                        self.dialog.show(DialogType::Shortcuts { scroll: 0 });
+                        self.dialog.show(DialogType::Shortcuts {
+                            scroll: 0,
+                            selection: None,
+                            sel_width: 0,
+                        });
                     }
                 }
                 Some(crate::keymap::Action::SendMessage | crate::keymap::Action::Confirm) => {

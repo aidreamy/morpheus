@@ -18,9 +18,26 @@ use crate::component::toast::{Toast, ToastVariant};
 
 pub(super) fn empty_session(entity_id: EntityId) -> Session {
     let created_at = now_ms();
+    new_session(format!("gui-{created_at}-{entity_id}"), created_at, String::new())
+}
+
+/// A fork of an agent pane: the pane's timeline prefix as messages, in a
+/// fresh session that the main view can open.
+pub(crate) fn forked_session(
+    id: String,
+    created_at: u64,
+    title: String,
+    messages: Vec<Message>,
+) -> Session {
+    let mut session = new_session(id, created_at, title);
+    session.messages = messages;
+    session
+}
+
+fn new_session(id: String, created_at: u64, title: String) -> Session {
     Session {
-        id: format!("gui-{created_at}-{entity_id}"),
-        title: String::new(),
+        id,
+        title,
         messages: Vec::new(),
         created_at,
         title_generated: false,
@@ -300,7 +317,7 @@ impl Chat {
         })
     }
 
-    /// Text of any message, used by Copy for native assistant messages.
+    /// The text of any message, used by the Copy message action.
     pub(crate) fn message_text(&self, message: &str) -> Option<String> {
         let entry = &self.session.messages[self.message_index(message)?];
         Some(

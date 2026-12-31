@@ -82,6 +82,9 @@ pub(crate) struct Prompt {
     selecting: bool,
     busy: bool,
     queueable: bool,
+    /// Whether the chat is running the one-shot correction of this draft.
+    /// The band shows a spinner while it is, and Esc drops the request.
+    correcting: bool,
     request_mode: Option<Mode>,
     menu: Menu,
     model_picker: ModelPicker,
@@ -176,6 +179,7 @@ impl Prompt {
             selecting: false,
             busy: false,
             queueable: false,
+            correcting: false,
             request_mode: None,
             menu: Menu::default(),
             model_picker: ModelPicker::default(),
@@ -498,6 +502,28 @@ impl Prompt {
         self.history_index = None;
         self.reset_editing();
         cx.notify();
+    }
+
+    /// Replace the draft with the corrector's answer. The answer is one
+    /// undoable step marked as a correction, so a single Ctrl+Z brings back
+    /// the text the corrector replaced.
+    pub(crate) fn apply_correction(&mut self, text: String, cx: &mut Context<Self>) {
+        self.text = text;
+        self.caret = self.text.len();
+        self.anchor = self.caret;
+        self.marked = None;
+        self.layout = None;
+        self.history_index = None;
+        self.menu.input_changed();
+        self.history.record_correction(self.text.clone(), self.caret);
+        cx.notify();
+    }
+
+    pub(crate) fn set_correcting(&mut self, correcting: bool, cx: &mut Context<Self>) {
+        if self.correcting != correcting {
+            self.correcting = correcting;
+            cx.notify();
+        }
     }
 
     /// Step back one edit-history entry (Ctrl+Z). Consecutive typing coalesces
@@ -1218,12 +1244,21 @@ impl Prompt {
                     prompt.dispatch_command(Command::Models, String::new(), window, cx);
                 },
             )))
-            .child(control("band-correct", "correct").on_click(cx.listener(
-                |prompt, _, window, cx| {
-                    prompt.focus(window, cx);
-                    cx.emit(CorrectRequested);
-                },
-            )))
+            .child(if self.correcting {
+                div()
+                    .id("band-correct-running")
+                    .px(px(8.))
+                    .py(px(2.))
+                    .child(crate::component::spinner::spinner(theme.muted, 12.))
+                    .into_any_element()
+            } else {
+                control("band-correct", "correct")
+                    .on_click(cx.listener(|prompt, _, window, cx| {
+                        prompt.focus(window, cx);
+                        cx.emit(CorrectRequested);
+                    }))
+                    .into_any_element()
+            })
             .child(control("band-shortcuts", "shortcuts").on_click(cx.listener(
                 |_, _, window, cx| {
                     window.dispatch_action(Box::new(crate::keymap::ToggleShortcuts), cx);

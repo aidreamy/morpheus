@@ -238,6 +238,94 @@ fn shortcuts_max_visible(area: Rect) -> usize {
 pub fn shortcuts_max_scroll(area: Rect) -> usize {
     SHORTCUTS.len().saturating_sub(shortcuts_max_visible(area))
 }
+
+/// The copy document of the Shortcuts overlay: every row as the renderer
+/// draws it, clipped to `width` chars. The key column is padded to
+/// `key_col` and followed by one gap column, so a document column maps to
+/// the same screen column (`dialog_x + 2 + column`) on headers and key rows
+/// alike. Gaps stay empty rows to preserve line boundaries.
+fn shortcuts_copy_rows(key_col: u16, width: u16) -> Vec<String> {
+    let width = width as usize;
+    SHORTCUTS
+        .iter()
+        .map(|line| match line {
+            ShortcutLine::Gap => String::new(),
+            ShortcutLine::Header(title) => title.chars().take(width).collect(),
+            ShortcutLine::Key(key, desc) => {
+                let mut row = String::new();
+                let key_len = key.chars().count();
+                row.extend(key.chars().take(key_col as usize));
+                row.extend(std::iter::repeat_n(
+                    ' ',
+                    (key_col as usize).saturating_sub(key_len),
+                ));
+                row.push(' ');
+                row.extend(desc.chars());
+                row.chars().take(width).collect()
+            }
+        })
+        .collect()
+}
+
+/// Resolve the copy-document char offset for a pointer cell. `clamp_y`
+/// clamps rows outside the visible list to its first/last row - the drag
+/// auto-scroll retargets the focus to whatever row is revealed at the edge.
+fn shortcuts_doc_offset_at(
+    layout: &ShortcutsLayout,
+    rows: &[String],
+    scroll: usize,
+    x: u16,
+    y: u16,
+    width: u16,
+    clamp_y: bool,
+) -> Option<usize> {
+    let list_top = layout.dialog_y + 3;
+    let visible = layout.max_visible.min(rows.len().saturating_sub(scroll));
+    if visible == 0 {
+        return None;
+    }
+    let row_index = if y < list_top {
+        if !clamp_y {
+            return None;
+        }
+        scroll
+    } else if y >= list_top.saturating_add(visible as u16) {
+        if !clamp_y {
+            return None;
+        }
+        scroll + visible - 1
+    } else {
+        scroll + (y - list_top) as usize
+    };
+    let row = rows.get(row_index)?;
+    let len = row.chars().count();
+    let content_x = layout.dialog_x + 2;
+    let col = (x as i32 - i32::from(content_x))
+        .clamp(0, i32::from(width))
+        .min(len as i32) as usize;
+    let before: usize = rows
+        .iter()
+        .take(row_index)
+        .map(|r| r.chars().count())
+        .sum();
+    Some(before + col)
+}
+
+/// Drag auto-scroll direction for a pointer row: above the visible list
+/// scrolls up, below it scrolls down, inside it stays still.
+pub fn shortcuts_auto_scroll_direction(area: Rect, y: u16) -> i32 {
+    let layout = shortcuts_layout(area);
+    let list_top = layout.dialog_y + 3;
+    let list_bottom = list_top.saturating_add(layout.max_visible as u16);
+    if y < list_top {
+        -1
+    } else if y >= list_bottom {
+        1
+    } else {
+        0
+    }
+}
+
 const KEY_CHOICE_GAP: u16 = 4;
 
 fn provider_key_choice_layout(area: Rect, provider: &str) -> (Rect, String, [&'static str; 2]) {
@@ -909,6 +997,12 @@ pub enum DialogType {
     },
     Shortcuts {
         scroll: usize,
+        /// Mouse drag selection over the shortcut copy document (CHAR
+        /// offsets, same kernel as the other dialogs).
+        selection: Option<DragSelection<()>>,
+        /// Content width frozen at anchor time so hit-test, highlight and
+        /// copy keep the same document across a mid-drag resize.
+        sel_width: u16,
     },
 }
 
@@ -1252,9 +1346,15 @@ impl std::fmt::Debug for DialogType {
                 .field("index", index)
                 .field("preview", preview)
                 .finish(),
-            Self::Shortcuts { scroll } => {
-                f.debug_struct("Shortcuts").field("scroll", scroll).finish()
-            }
+            Self::Shortcuts {
+                scroll,
+                selection,
+                ..
+            } => f
+                .debug_struct("Shortcuts")
+                .field("scroll", scroll)
+                .field("selection", selection)
+                .finish(),
         }
     }
 }
@@ -1371,6 +1471,210 @@ impl DialogState {
 
     pub fn current_mut(&mut self) -> Option<&mut DialogInstance> {
         self.stack.last_mut()
+    }
+
+    // ── Shortcuts copy selection ────────────────────────────────────────────
+
+    /// Anchor a copy selection when the press lands on a visible shortcut
+    /// row. Returns `true` when an anchor was created (the App consumes the
+    /// press); a press elsewhere clears any stale selection and falls
+    /// through to the dialog's ordinary click handling.
+    pub fn shortcuts_begin_selection(&mut self, x: u16, y: u16, area: Rect) -> bool {
+        let layout = shortcuts_layout(area);
+        let width = layout.dialog_w.saturating_sub(4);
+        let rows = shortcuts_copy_rows(layout.key_col, width);
+        let Some(instance) = self.stack.last_mut() else {
+            return false;
+        };
+        let DialogType::Shortcuts {
+            scroll,
+            selection,
+            sel_width,
+        } = &mut instance.dialog_type
+        else {
+            return false;
+        };
+        let max_scroll = SHORTCUTS.len().saturating_sub(layout.max_visible);
+        *scroll = (*scroll).min(max_scroll);
+        *selection = None;
+        if x < layout.dialog_x || x >= layout.dialog_x.saturating_add(layout.dialog_w) {
+            return false;
+        }
+        let Some(offset) = shortcuts_doc_offset_at(&layout, &rows, *scroll, x, y, width, false)
+        else {
+            return false;
+        };
+        *selection = Some(DragSelection::anchor((), offset));
+        *sel_width = width;
+        true
+    }
+
+    /// Extend the anchored shortcuts selection to the pointer cell. Rows
+    /// outside the visible list clamp to its first/last row, so an edge drag
+    /// can keep extending while auto-scroll reveals new rows.
+    pub fn shortcuts_extend_selection(&mut self, x: u16, y: u16, area: Rect) -> bool {
+        let Some(instance) = self.stack.last_mut() else {
+            return false;
+        };
+        let DialogType::Shortcuts {
+            scroll,
+            selection: Some(selection),
+            sel_width,
+            ..
+        } = &mut instance.dialog_type
+        else {
+            return false;
+        };
+        let layout = shortcuts_layout(area);
+        let max_scroll = SHORTCUTS.len().saturating_sub(layout.max_visible);
+        *scroll = (*scroll).min(max_scroll);
+        let width = *sel_width;
+        let rows = shortcuts_copy_rows(layout.key_col, width);
+        if let Some(offset) =
+            shortcuts_doc_offset_at(&layout, &rows, *scroll, x, y, width, true)
+        {
+            selection.extend(offset);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a press anchored a shortcuts selection (active or empty).
+    pub fn shortcuts_has_selection_anchor(&self) -> bool {
+        self.current().is_some_and(|instance| {
+            matches!(
+                &instance.dialog_type,
+                DialogType::Shortcuts {
+                    selection: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Whether the shortcuts selection covers a non-empty range.
+    pub fn shortcuts_has_selection(&self) -> bool {
+        self.current().is_some_and(|instance| {
+            matches!(
+                &instance.dialog_type,
+                DialogType::Shortcuts {
+                    selection: Some(selection),
+                    ..
+                } if selection.is_active()
+            )
+        })
+    }
+
+    pub fn shortcuts_clear_selection(&mut self) {
+        if let Some(instance) = self.stack.last_mut()
+            && let DialogType::Shortcuts {
+                selection,
+                sel_width,
+                ..
+            } = &mut instance.dialog_type
+        {
+            *selection = None;
+            *sel_width = 0;
+        }
+    }
+
+    /// Selected shortcuts text, sliced from the copy document and joined
+    /// with newlines between contributing rows. Empty when nothing is
+    /// selected.
+    pub fn shortcuts_selected_text(&self) -> String {
+        let Some(instance) = self.current() else {
+            return String::new();
+        };
+        let DialogType::Shortcuts {
+            selection: Some(selection),
+            sel_width,
+            ..
+        } = &instance.dialog_type
+        else {
+            return String::new();
+        };
+        let key_col = shortcuts_layout(Rect::default()).key_col;
+        let rows = shortcuts_copy_rows(key_col, *sel_width);
+        let total: usize = rows.iter().map(|r| r.chars().count()).sum();
+        let Some((s, e)) = selection.range_for((), total) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        let mut consumed = 0usize;
+        for row in &rows {
+            let len = row.chars().count();
+            let row_end = consumed + len;
+            if len > 0 && row_end > s && consumed < e {
+                let a = s.saturating_sub(consumed).min(len);
+                let b = e.saturating_sub(consumed).min(len);
+                if b > a {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&row.chars().skip(a).take(b - a).collect::<String>());
+                }
+            }
+            consumed = row_end;
+        }
+        out
+    }
+
+    /// Advance drag auto-scroll for the shortcuts list: scrolls by the timer
+    /// accumulator and retargets the selection focus to the row now under
+    /// the pointer. Returns whether anything changed.
+    pub fn shortcuts_auto_scroll_step(
+        &mut self,
+        area: Rect,
+        mouse_x: u16,
+        mouse_y: u16,
+        dir: i32,
+        delta_time: f64,
+        accumulator: &mut f64,
+    ) -> bool {
+        const ROWS_PER_SECOND: f64 = 10.0;
+        let Some(instance) = self.stack.last_mut() else {
+            return false;
+        };
+        let DialogType::Shortcuts {
+            scroll,
+            selection: Some(selection),
+            sel_width,
+            ..
+        } = &mut instance.dialog_type
+        else {
+            return false;
+        };
+        if dir == 0 {
+            return false;
+        }
+        let layout = shortcuts_layout(area);
+        let max_scroll = SHORTCUTS.len().saturating_sub(layout.max_visible);
+        *scroll = (*scroll).min(max_scroll);
+        *accumulator += ROWS_PER_SECOND * delta_time.max(0.0);
+        let steps = accumulator.trunc() as usize;
+        if steps == 0 {
+            return false;
+        }
+        *accumulator -= steps as f64;
+        let next = if dir < 0 {
+            (*scroll).saturating_sub(steps)
+        } else {
+            (*scroll).saturating_add(steps).min(max_scroll)
+        };
+        if next == *scroll {
+            *accumulator = 0.0;
+            return false;
+        }
+        *scroll = next;
+        let width = *sel_width;
+        let rows = shortcuts_copy_rows(layout.key_col, width);
+        if let Some(offset) =
+            shortcuts_doc_offset_at(&layout, &rows, *scroll, mouse_x, mouse_y, width, true)
+        {
+            selection.extend(offset);
+        }
+        true
     }
 
     #[allow(clippy::too_many_lines, clippy::similar_names)]
@@ -2146,7 +2450,7 @@ impl DialogState {
                 }
                 DialogAction::Consumed
             }
-            DialogType::Shortcuts { scroll } => {
+            DialogType::Shortcuts { scroll, .. } => {
                 let layout = shortcuts_layout(area);
                 let ShortcutsLayout {
                     dialog_x,
@@ -2577,7 +2881,11 @@ impl DialogState {
                 // Lines after list: paddingBottom=1 (already filled with background)
                 // NO footer, NO separator - matching original DialogSelect
             }
-            DialogType::Shortcuts { scroll } => {
+            DialogType::Shortcuts {
+                scroll,
+                selection,
+                sel_width,
+            } => {
                 // Shortcuts overlay - scrollable list of keyboard shortcuts (no border)
                 let layout = shortcuts_layout(area);
                 let ShortcutsLayout {
@@ -2588,6 +2896,22 @@ impl DialogState {
                     max_visible,
                     key_col,
                 } = layout;
+                let inner_w = dialog_w.saturating_sub(4);
+                let doc_w = if selection.is_some() {
+                    *sel_width
+                } else {
+                    inner_w
+                };
+                let doc_rows = shortcuts_copy_rows(key_col, doc_w);
+                let mut row_offsets = Vec::with_capacity(doc_rows.len());
+                let mut doc_total = 0usize;
+                for row in &doc_rows {
+                    row_offsets.push(doc_total);
+                    doc_total += row.chars().count();
+                }
+                let sel_span = selection
+                    .as_ref()
+                    .and_then(|sel| sel.range_for((), doc_total));
 
                 // Fill background with the same panel color as the left
                 // sidebar, so the dialog matches the app's left panel.
@@ -2670,6 +2994,29 @@ impl DialogState {
                                 desc_w,
                                 Style::default().fg(text_color),
                             );
+                        }
+                    }
+                    if let Some((s, e)) = sel_span
+                        && let Some(row) = doc_rows.get(i)
+                    {
+                        let len = row.chars().count();
+                        let start = row_offsets[i];
+                        let end = start + len;
+                        if len > 0 && end > s && start < e {
+                            let a = s.max(start) - start;
+                            let b = e.min(end) - start;
+                            for c in a..b {
+                                if c as u16 >= inner_w {
+                                    break;
+                                }
+                                let cx = dialog_x + 2 + c as u16;
+                                if let Some(cell) = buf.cell_mut((cx, ry)) {
+                                    let fg = cell.fg;
+                                    let bg = cell.bg;
+                                    cell.set_fg(bg);
+                                    cell.set_bg(fg);
+                                }
+                            }
                         }
                     }
                 }

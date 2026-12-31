@@ -79,7 +79,14 @@ impl Chat {
             .detach();
         }
         #[cfg(not(feature = "listen"))]
-        let _ = cx;
+        self.toast(
+            Toast::new(
+                "Live voice input requires a build with voice support.",
+                ToastVariant::Warning,
+            )
+            .title("Voice"),
+            cx,
+        );
     }
 
     fn stop_voice(&mut self, cx: &mut Context<Self>) {

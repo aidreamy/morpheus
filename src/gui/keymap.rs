@@ -20,7 +20,9 @@ actions!(
         RestoreAgentPane,
         StopAgentPane,
         RevealAttention,
-        Cancel
+        Cancel,
+        CycleReasoning,
+        ToggleVoiceInput
     ]
 );
 
@@ -59,6 +61,12 @@ pub(crate) struct OpenAgentConfig(pub(crate) ConfigTarget, pub(crate) EntityId);
 #[action(namespace = desktop, no_json)]
 pub(crate) struct MessageHistory(pub(crate) gpui::EntityId, pub(crate) String);
 
+/// A message action fired inside an external agent pane, where the row is a
+/// position in the pane's own timeline instead of a session message id.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct PaneMessageHistory(pub(crate) gpui::EntityId, pub(crate) usize);
+
 #[derive(Clone, Action)]
 #[action(namespace = desktop, no_json)]
 pub(crate) struct ChooseModel(pub(crate) ModelEntry, pub(crate) EntityId);
@@ -74,43 +82,43 @@ pub(crate) struct ShortcutGroup {
     pub(crate) entries: &'static [(&'static str, &'static str)],
 }
 
+/// Only non-obvious shortcuts, like the TUI dialog: basic navigation, enter,
+/// esc and the platform edit chords are left out.
 pub(crate) const SHORTCUTS: &[ShortcutGroup] = &[
     ShortcutGroup {
         title: "General",
         entries: &[
-            ("Ctrl+K", "Toggle keyboard shortcuts"),
-            ("Ctrl+Shift+P", "Toggle slash commands"),
+            ("Ctrl+K", "Show/hide keyboard shortcuts"),
+            ("Ctrl+Shift+P", "Show/hide slash commands"),
             ("F10", "Toggle the application menu"),
-            ("Ctrl+Tab", "Go to the next tab"),
-            ("Ctrl+Shift+Tab", "Go to the previous tab"),
+            ("Ctrl+Tab", "Next tab"),
+            ("Ctrl+Shift+Tab", "Previous tab"),
         ],
     },
     ShortcutGroup {
         title: "Chat and agents",
         entries: &[
-            ("Esc / Ctrl+X", "Interrupt the focused agent"),
+            ("Ctrl+Shift+A", "Jump to a pending question or approval"),
             ("Alt+0", "Focus the main agent"),
             ("Alt+1–9", "Focus an agent by its roster number"),
-            ("Ctrl+O", "Expand or restore the agent in the sidebar"),
+            ("Ctrl+O", "Zoom the focused agent pane (repeat restores)"),
             ("Ctrl+D", "Hide the focused agent pane"),
-            ("Ctrl+Z outside the prompt", "Restore the last hidden agent pane"),
-            ("Ctrl+Shift+A", "Jump to a pending question or approval"),
-            ("Ctrl+T", "Expand or collapse reasoning blocks"),
-            ("Tab", "Cycle the composer mode"),
-            ("Enter", "Send or queue the prompt"),
+            ("Ctrl+Z", "Outside the prompt, restore the last hidden pane"),
+            ("Ctrl+X", "Interrupt the focused agent pane"),
+            ("Ctrl+T", "Show/hide reasoning"),
+            ("Ctrl+R", "Cycle reasoning effort"),
+            ("Alt+V", "Toggle live voice input"),
             #[cfg(feature = "speak")]
             ("Ctrl+Shift+Y", "Speak the latest answer"),
-            ("Shift+Enter / Ctrl+J", "Insert a new line"),
-            ("Ctrl+Z", "Undo the prompt edit"),
-            ("Ctrl+Y / Ctrl+Shift+Z", "Redo the prompt edit"),
-            ("↑ / ↓ at the edge, Ctrl+↑/↓", "Browse sent messages"),
+            ("Tab", "Cycle mode"),
+            ("Ctrl+↑/↓", "Prompt history"),
+            ("Ctrl+J", "Insert a newline in the prompt"),
+            ("Ctrl+Z", "Undo prompt edit / revert correction"),
+            ("Ctrl+Y", "Redo prompt edit / reapply correction"),
             ("Ctrl+W", "Delete the word before the caret"),
-            ("Ctrl+Backspace", "Delete the word before the caret"),
-            ("Ctrl+← / Ctrl+→", "Move the caret by word"),
-            ("Ctrl+C", "Copy the selection or clear the prompt"),
             (
-                "Ctrl+V",
-                "Paste text, or attach a copied image or image path",
+                "Click the conversation",
+                "Focus it, then scroll with ↑/↓, PageUp/PageDown, Home/End",
             ),
         ],
     },
@@ -149,6 +157,7 @@ pub(crate) fn bind(cx: &mut App) {
         SpeakLatest,
         Some("Session"),
     )]);
+    cx.bind_keys([KeyBinding::new("alt-v", ToggleVoiceInput, Some("Session"))]);
     cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextTab, Some("Desktop")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Desktop")),
@@ -183,6 +192,7 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-d", HideAgentPane, Some("Session")),
         KeyBinding::new("ctrl-z", RestoreAgentPane, Some("Session")),
         KeyBinding::new("ctrl-t", ToggleThinking, Some("Session")),
+        KeyBinding::new("ctrl-r", CycleReasoning, Some("Session")),
         KeyBinding::new("ctrl-x", StopAgentPane, Some("Session")),
         KeyBinding::new("ctrl-k", ToggleShortcuts, Some("Desktop")),
         KeyBinding::new("ctrl-k", ToggleShortcuts, Some("ShortcutsDialog")),

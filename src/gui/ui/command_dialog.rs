@@ -5,6 +5,7 @@ use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, FontWeight, Modifiers, ScrollHandle, Window,
     div, prelude::*, px,
 };
+use gpui_base::ElementExt;
 use morpheus::{ModelEntry, agent_profiles::Confidence};
 
 use super::button;
@@ -13,10 +14,22 @@ use crate::{
     keymap::SHORTCUTS,
     routes::session::ConfidenceTarget,
     theme::{self, Theme},
+    util::selectable::Text,
 };
+
+/// Key column of the shortcuts dialog, wide enough for the longest key chip.
+const SHORTCUT_KEY_COL: gpui::Pixels = px(170.);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneAction {
+    Revert,
+    Copy,
+    Fork,
+}
 
 #[derive(Clone)]
 pub(crate) enum Confirmed {
+    PaneMessage(PaneAction, gpui::EntityId, usize),
     Rename(String),
     RenameHistory(String, String),
     Theme(String),
@@ -264,6 +277,37 @@ impl CommandDialog {
                 label: "Restore snapshot".into(),
                 detail: Some("Restore files to before this message".into()),
                 value: Confirmed::AskRestoreSnapshot(message),
+            });
+        }
+        Self::choices("Message Actions", items, None, cx)
+    }
+
+    /// The message actions of an external agent pane: the row is a position
+    /// in the pane's own timeline, so its prompt has no session message id.
+    pub(crate) fn pane_history_actions(
+        pane: gpui::EntityId,
+        row: usize,
+        can_modify: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut items = Vec::new();
+        if can_modify {
+            items.push(Choice {
+                label: "Revert".into(),
+                detail: Some("Restore prompt, drop later messages"),
+                value: Confirmed::PaneMessage(PaneAction::Revert, pane, row),
+            });
+        }
+        items.push(Choice {
+            label: "Copy".into(),
+            detail: Some("Copy the prompt text to clipboard"),
+            value: Confirmed::PaneMessage(PaneAction::Copy, pane, row),
+        });
+        if can_modify {
+            items.push(Choice {
+                label: "Fork".into(),
+                detail: Some("Branch a new session from here"),
+                value: Confirmed::PaneMessage(PaneAction::Fork, pane, row),
             });
         }
         Self::choices("Message Actions", items, None, cx)
@@ -700,7 +744,7 @@ impl Render for CommandDialog {
                 .flex_col()
                 .gap(px(14.))
                 .pr(px(8.))
-                .children(SHORTCUTS.iter().map(|group| {
+                .children(SHORTCUTS.iter().enumerate().map(|(group_index, group)| {
                     div()
                         .flex()
                         .flex_col()
@@ -711,28 +755,50 @@ impl Render for CommandDialog {
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.muted)
-                                .child(group.title),
+                                .child(Text::new(
+                                    &theme,
+                                    ("shortcut-group", group_index),
+                                    group.title,
+                                )),
                         )
-                        .children(group.entries.iter().map(|&(key, description)| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .py(px(2.))
-                                .child(
-                                    div().w(px(130.)).flex().flex_shrink_0().child(
+                        .children(group.entries.iter().enumerate().map(
+                            |(entry_index, &(key, description))| {
+                                let row = group_index * 100 + entry_index;
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .py(px(2.))
+                                    .child(
+                                        div().w(SHORTCUT_KEY_COL).flex().flex_shrink_0().child(
+                                            div()
+                                                .max_w(SHORTCUT_KEY_COL)
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .bg(theme.surface)
+                                                .text_size(px(12.))
+                                                .child(Text::new(
+                                                    &theme,
+                                                    ("shortcut-key", row),
+                                                    key,
+                                                )),
+                                        ),
+                                    )
+                                    .child(
                                         div()
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .rounded(px(4.))
-                                            .bg(theme.surface)
-                                            .text_size(px(12.))
-                                            .child(key),
-                                    ),
-                                )
-                                .child(div().min_w_0().text_size(px(13.)).child(description))
-                        }))
+                                            .min_w_0()
+                                            .text_size(px(13.))
+                                            .child(Text::new(
+                                                &theme,
+                                                ("shortcut-desc", row),
+                                                description,
+                                            )),
+                                    )
+                            },
+                        ))
                 }))
+                .contain_text_selection("shortcuts-selection")
                 .into_any_element(),
             Body::Rename { field, .. } => field.clone().into_any_element(),
             Body::Diff(text) => scrollable
@@ -931,7 +997,7 @@ impl Render for CommandDialog {
                     .rounded(px(16.))
                     .shadow_lg()
             })
-            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(Confirmed::Close)))
             // The search field consumes Up/Down for its caret, so the dialog
             // intercepts them first and moves the picker selection instead.
             .capture_key_down(cx.listener(|dialog, event: &gpui::KeyDownEvent, _, cx| {

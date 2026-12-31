@@ -227,6 +227,11 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, action: &MessageHistory, window, cx| {
                 this.open_message_history(action, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, action: &PaneMessageHistory, window, cx| {
+                    this.open_pane_message_history(action, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, model: &ChooseModel, window, cx| {
                 this.choose_model(model, window, cx);
             }))
@@ -275,9 +280,6 @@ impl Render for Desktop {
                         .justify_center()
                         .p(px(16.))
                         .bg(theme.scrim)
-                        .on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                            this.close_dialog(window, cx);
-                        }))
                         .child(dialog.view.clone()),
                 )
             }))

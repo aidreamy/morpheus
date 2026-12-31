@@ -85,6 +85,49 @@ impl App {
             || self.queue_choice_dialog.visible
             || self.free_gateway_dialog.visible;
 
+        // The Shortcuts overlay supports drag-to-copy like the question and
+        // gateway dialogs: press anchors on a shortcut row, drag extends (and
+        // auto-scrolls at the list edges), release copies and clears. A plain
+        // click clears the anchor and falls through to the dialog's click
+        // scroll handling below.
+        if self.is_shortcuts_dialog_visible() {
+            let area = self.terminal_size();
+            match (event_type, button) {
+                (MouseEventType::Down, MouseButton::Left) => {
+                    self.shortcuts_auto_scroll_dir = 0;
+                    self.shortcuts_auto_scroll_accumulator = 0.0;
+                    if self.dialog.shortcuts_begin_selection(x, y, area) {
+                        return Ok(true);
+                    }
+                }
+                (MouseEventType::Drag, MouseButton::Left) => {
+                    if self.dialog.shortcuts_has_selection_anchor() {
+                        self.dialog.shortcuts_extend_selection(x, y, area);
+                        let dir = crate::ui::dialogs::shortcuts_auto_scroll_direction(area, y);
+                        if dir != self.shortcuts_auto_scroll_dir {
+                            self.shortcuts_auto_scroll_accumulator = 0.0;
+                        }
+                        self.shortcuts_auto_scroll_dir = dir;
+                        return Ok(true);
+                    }
+                }
+                (MouseEventType::Up, MouseButton::Left) => {
+                    self.shortcuts_auto_scroll_dir = 0;
+                    self.shortcuts_auto_scroll_accumulator = 0.0;
+                    if self.dialog.shortcuts_has_selection_anchor() {
+                        if self.dialog.shortcuts_has_selection() {
+                            let text = self.dialog.shortcuts_selected_text();
+                            selection::copy_selection(&text, &mut self.toast_state);
+                            self.dialog.shortcuts_clear_selection();
+                            return Ok(true);
+                        }
+                        self.dialog.shortcuts_clear_selection();
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if matches!(self.mode(), AppMode::Issues) && !self.dialog.visible() {
             let terminal = self.terminal_size();
             if self.permission_dialog.visible {
@@ -578,7 +621,11 @@ impl App {
                 }
                 ControlBandButton::Shortcuts => {
                     // The same shortcuts panel the Ctrl+K toggle opens.
-                    self.dialog.show(DialogType::Shortcuts { scroll: 0 });
+                    self.dialog.show(DialogType::Shortcuts {
+                        scroll: 0,
+                        selection: None,
+                        sel_width: 0,
+                    });
                 }
             }
             return Ok(true);

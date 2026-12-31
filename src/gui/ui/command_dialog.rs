@@ -294,19 +294,19 @@ impl CommandDialog {
         if can_modify {
             items.push(Choice {
                 label: "Revert".into(),
-                detail: Some("Restore prompt, drop later messages"),
+                detail: Some("Restore prompt, drop later messages".into()),
                 value: Confirmed::PaneMessage(PaneAction::Revert, pane, row),
             });
         }
         items.push(Choice {
             label: "Copy".into(),
-            detail: Some("Copy the prompt text to clipboard"),
+            detail: Some("Copy the prompt text to clipboard".into()),
             value: Confirmed::PaneMessage(PaneAction::Copy, pane, row),
         });
         if can_modify {
             items.push(Choice {
                 label: "Fork".into(),
-                detail: Some("Branch a new session from here"),
+                detail: Some("Branch a new session from here".into()),
                 value: Confirmed::PaneMessage(PaneAction::Fork, pane, row),
             });
         }

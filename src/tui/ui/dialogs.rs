@@ -37,6 +37,11 @@ fn clear_dialog_surface(buf: &mut Buffer, area: Rect, bg: Color) {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 cell.set_char(' ');
                 cell.set_style(Style::default().bg(bg).remove_modifier(Modifier::all()));
+                // `set_style` only merges colors, so the previous frame's
+                // foreground survives a clear. Reset it explicitly: the
+                // shortcuts selection inverts fg/bg and would otherwise turn
+                // the stale foreground into a visible background block.
+                cell.set_fg(Color::Reset);
                 cell.set_diff_option(CellDiffOption::None);
             }
         }
@@ -3011,8 +3016,19 @@ impl DialogState {
                                 }
                                 let cx = dialog_x + 2 + c as u16;
                                 if let Some(cell) = buf.cell_mut((cx, ry)) {
-                                    let fg = cell.fg;
-                                    let bg = cell.bg;
+                                    // Resolve transparent colors to the dialog's
+                                    // own ink/panel before swapping, so spaces
+                                    // keep an explicit selection background.
+                                    let fg = if cell.fg == Color::Reset {
+                                        text_color
+                                    } else {
+                                        cell.fg
+                                    };
+                                    let bg = if cell.bg == Color::Reset {
+                                        bg_color
+                                    } else {
+                                        cell.bg
+                                    };
                                     cell.set_fg(bg);
                                     cell.set_bg(fg);
                                 }
@@ -6203,6 +6219,64 @@ mod shortcuts_tests {
     /// switches the corner hints advertise: F1 Subagent, F2 Bash, F3
     /// TODO, F4 mixed - in that order, so the help teaches the same
     /// mapping the hint labels show.
+    /// A selection must never expose colors from the screen behind the
+    /// dialog: clearing resets the foreground, and the highlight resolves
+    /// transparent cells to the dialog's own ink and panel.
+    #[test]
+    fn selection_does_not_leak_background_colors_through_cleared_cells() {
+        use super::{DialogState, DialogType, shortcuts_copy_rows, shortcuts_layout};
+        use crate::theme::{ThemeRegistry, rgba_color};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Color;
+        use std::time::SystemTime;
+
+        let registry = ThemeRegistry::new();
+        let theme = registry.default_theme().clone();
+        let area = Rect::new(0, 0, 100, 30);
+        let warning = rgba_color(theme.warning);
+        let panel = rgba_color(theme.background_panel);
+        let text = rgba_color(theme.text);
+        let mut buf = Buffer::empty(area);
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_char('x');
+                    cell.set_fg(warning);
+                    cell.set_bg(Color::Rgb(0x33, 0x33, 0x33));
+                }
+            }
+        }
+        let mut state = DialogState::new();
+        state.show(DialogType::Shortcuts {
+            scroll: 0,
+            selection: None,
+            sel_width: 0,
+        });
+        let layout = shortcuts_layout(area);
+        let row_y = layout.dialog_y + 3;
+        let row_x = layout.dialog_x + 2;
+        let inner_w = layout.dialog_w - 4;
+        let row_len = shortcuts_copy_rows(layout.key_col, inner_w)[0]
+            .chars()
+            .count() as u16;
+        assert!(state.shortcuts_begin_selection(row_x, row_y, area));
+        assert!(state.shortcuts_extend_selection(row_x + row_len - 1, row_y, area));
+        state.render(&mut buf, area, &theme, SystemTime::now());
+
+        for y in layout.dialog_y..layout.dialog_y + layout.dialog_h {
+            for x in layout.dialog_x..layout.dialog_x + layout.dialog_w {
+                let cell = &buf[(x, y)];
+                assert_ne!(cell.fg, warning, "stale fg leaked at ({x},{y})");
+                assert_ne!(cell.bg, warning, "stale fg leaked into bg at ({x},{y})");
+            }
+        }
+        let gap = &buf[(row_x + 6, row_y)];
+        assert_eq!(gap.bg, text, "selected gap keeps the highlight background");
+        assert_eq!(gap.fg, panel, "selected gap keeps the dialog ink");
+        assert!(gap.bg != Color::Reset && gap.fg != Color::Reset);
+    }
+
     #[test]
     fn right_panel_section_documents_the_function_key_owner_switches() {
         let rows = section_keys("Right panel");

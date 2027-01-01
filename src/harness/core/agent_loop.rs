@@ -825,14 +825,9 @@ impl Harness {
                          waiting {delay:?}",
                         super::limits::LOOP_RETRY_BUDGET
                     );
-                    let _ = tx.send(HarnessEvent::Toast {
-                        message: format!(
-                            "{err} - retrying in {:.1}s ({attempt_no}/{}).",
-                            delay.as_secs_f64(),
-                            super::limits::LOOP_RETRY_BUDGET
-                        ),
-                        variant: ToastVariant::Info,
-                    });
+                    // No toast for a provider error still in retry: if the
+                    // budget runs out, the terminal error is rendered inline
+                    // in the chat like every other provider failure.
                     // A stop request during the wait ends the turn instead of
                     // sleeping through it.
                     if check_stop!() {

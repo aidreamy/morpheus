@@ -3108,13 +3108,11 @@ async fn transient_retries_are_bounded() {
             .any(|e| matches!(e, HarnessEvent::Error { .. })),
         "the exhausted retry budget must end the turn visibly, events={events:?}"
     );
-    let toasts = events
-        .iter()
-        .filter(|e| matches!(e, HarnessEvent::Toast { .. }))
-        .count();
-    assert_eq!(
-        toasts, budget as usize,
-        "one informational toast per retry, events={events:?}"
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, HarnessEvent::Toast { .. })),
+        "provider errors stay in the chat, never in toasts, events={events:?}"
     );
 }
 

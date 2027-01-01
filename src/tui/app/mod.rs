@@ -23,7 +23,7 @@ use crate::keymap::KeyMap;
 use crate::left_panel::explorer_status::{GitWatcher, StatusIndex};
 use crate::left_panel::file_explorer::FileExplorerView;
 use crate::left_panel::sessions::SessionsView;
-use crate::left_panel::{LEFT_PANEL_WIDTH, MIN_WIDTH_FOR_LEFT_PANEL, Mode};
+use crate::left_panel::Mode;
 use crate::routes::add_provider::AddProviderView;
 use crate::routes::download::DownloadView;
 use crate::routes::router::RouterView;
@@ -66,6 +66,7 @@ mod prompt_correction;
 mod providers;
 mod rag;
 pub(crate) mod render;
+mod session_geometry;
 mod terminal;
 mod voice;
 
@@ -1431,29 +1432,12 @@ impl App {
     /// rendered at - a wider mouse area would re-wrap every message, shifting
     /// `prefix_y` and making tool-box clicks land on the wrong row.
     fn session_main_area(&self, area: Rect) -> SessionArea {
-        let sidebar_w = if self.sidebar.open && area.width >= MIN_WIDTH_FOR_LEFT_PANEL {
-            self.left_panel_width()
-        } else {
-            0
-        };
-        let right_panel_w =
-            if matches!(self.mode(), AppMode::Session) && self.right_panel_visible(area.width) {
-                self.right_panel_width()
-                    .min(area.width.saturating_sub(40))
-                    .max(20)
-            } else {
-                0
-            };
-        SessionArea {
-            main: Rect::new(
-                area.x + sidebar_w,
-                area.y,
-                area.width.saturating_sub(sidebar_w + right_panel_w),
-                area.height,
-            ),
-            sidebar_w,
-            right_panel_w,
-        }
+        session_geometry::main_areas(
+            area,
+            self.sidebar.open,
+            matches!(self.mode(), AppMode::Session) && self.right_panel_visible(area.width),
+            self.right_panel_width(),
+        )
     }
 
     /// The main content area for mouse/keyboard hit-testing on every
@@ -1462,11 +1446,7 @@ impl App {
     /// Mirrors the `main` rect of [`Self::session_main_area`] without the
     /// right-panel subtraction.
     fn main_content_area(&self, area: Rect) -> Rect {
-        let sidebar_w = if self.sidebar.open && area.width >= MIN_WIDTH_FOR_LEFT_PANEL {
-            self.left_panel_width()
-        } else {
-            0
-        };
+        let sidebar_w = session_geometry::sidebar_width(area, self.sidebar.open);
         Rect::new(
             area.x + sidebar_w,
             area.y,
@@ -1483,14 +1463,6 @@ impl App {
             main.width,
             main.height.saturating_sub(4),
         )
-    }
-
-    /// Width of the left panel. The usage dashboard and the file explorer
-    /// share the sessions list's width, so geometry is consistent regardless
-    /// of view. Shared by render and mouse dispatch for exact click
-    /// hit-testing.
-    fn left_panel_width(&self) -> u16 {
-        LEFT_PANEL_WIDTH
     }
 
     /// Assemble the snapshot the usage dashboard renders. The session block
@@ -1989,87 +1961,26 @@ impl App {
         }
     }
 
-    /// Whether the cursor rests on the prompt's control band - its only
-    /// focus, and what lifts it to its full height. The band's footprint
-    /// comes from the prompt module so the layout reserved here and the
-    /// chrome painted there can never disagree.
+    /// Whether the last known pointer cell rests on the prompt's control
+    /// band (the band lifted this frame). Read through the session geometry.
     pub(super) fn prompt_band_hovered(&self) -> bool {
-        self.compute_prompt_area().is_some_and(|area| {
-            crate::component::prompt::control_band_contains(
-                area,
-                self.last_mouse_x,
-                self.last_mouse_y,
-            )
-        })
+        self.session_geometry().band_hovered
     }
 
     /// Height of the prompt's control band (`0` while the prompt is
     /// hidden): short at rest, full height while the cursor is on it. The
-    /// band is chrome of the prompt, so every geometry helper that anchors
-    /// rows ABOVE the prompt (transcript end, spinner, pending strip, pill)
-    /// must step over it; the prompt box itself never moves.
+    /// band is chrome of the prompt, so every layer that anchors rows ABOVE
+    /// the prompt (transcript end, spinner, pending strip, pill) steps over
+    /// it; the prompt box itself never moves.
     pub(super) fn prompt_band_h(&self) -> u16 {
-        let hidden = self.question_dialog.visible
-            || self.permission_dialog.visible
-            || self.queue_choice_dialog.visible
-            || self.free_gateway_dialog.visible;
-        if matches!(self.mode(), AppMode::Session) && !hidden {
-            crate::component::prompt::control_band_height(self.prompt_band_hovered())
-        } else {
-            0
-        }
+        self.session_geometry().prompt_band_h
     }
 
-    /// The session transcript viewport (shared by render and the mouse
-    /// dispatch): the main area minus header, prompt, spinner and question
-    /// rows. Used for click hit-testing AND hover tracking so both map
-    /// cursor positions with the exact geometry the view rendered at.
+    /// The session transcript viewport, shared by render and the mouse
+    /// dispatch so click hit-testing uses the exact geometry the view
+    /// rendered at.
     fn session_viewport_area(&self) -> Rect {
-        let area = self.terminal_size();
-        let SessionArea {
-            main: main_area, ..
-        } = self.session_main_area(area);
-        let footer_y = main_area.bottom().saturating_sub(1);
-        let prompt_budget = footer_y
-            .saturating_sub(area.y + 1)
-            .saturating_sub(MIN_PROMPT_RESERVE_ROWS);
-        let (_, prompt_width, _) = self.prompt_horizontal_layout(main_area, false);
-        let prompt_h = self
-            .prompt_view
-            .required_height(prompt_width, prompt_budget);
-        let question_h = if self.question_dialog.visible {
-            self.question_dialog
-                .required_height(main_area.width.saturating_sub(4))
-        } else {
-            0
-        };
-        // Same predicate the renderer uses for the visible spinner row: the
-        // /agents split keeps the spinner alive while ANY pane streams, and
-        // the mouse geometry must match what was drawn (a 1-row drift here
-        // skews every hit-test below the panes). A rehydrating pane counts
-        // too - its replay streams through the same layout contract.
-        let agent_spinner_active = self.agent_spinner_active();
-        let voice_spinner_active = self.voice.is_active() && !agent_spinner_active;
-        let correction_spinner_active =
-            self.prompt_correction_active && !agent_spinner_active && !voice_spinner_active;
-        let spinner_h = u16::from(
-            (agent_spinner_active || voice_spinner_active || correction_spinner_active)
-                && !self.question_dialog.visible,
-        );
-        let prompt_area_y = footer_y.saturating_sub(prompt_h);
-        // The spinner and the question dialog ride above the control band,
-        // never on it - its rows belong to the prompt.
-        let prompt_top_y = prompt_area_y.saturating_sub(self.prompt_band_h());
-        let spinner_area_y = prompt_top_y.saturating_sub(spinner_h);
-        let question_h = question_h.min(spinner_area_y.saturating_sub(area.y + 1));
-        let question_area_y = spinner_area_y.saturating_sub(question_h);
-        let session_bottom = question_area_y;
-        Rect::new(
-            main_area.x,
-            area.y + 1,
-            main_area.width,
-            session_bottom.saturating_sub(area.y + 1),
-        )
+        self.session_geometry().session
     }
     /// Whether the right panel occupies the screen right now.
     ///
@@ -2137,199 +2048,25 @@ impl App {
     /// bottom-anchored above the footer. Shared by the renderer (`render.rs`)
     /// and the mouse hit-testing helpers below so clicks always land on the
     /// row that was actually drawn.
-    fn prompt_vertical_layout(
-        top_y: u16,
-        footer_y: u16,
-        prompt_h: u16,
-        is_empty_session: bool,
-    ) -> u16 {
-        let header_y = top_y + 1;
-        let available = footer_y.saturating_sub(header_y);
-        if is_empty_session && prompt_h > 0 && prompt_h <= available {
-            header_y + (available - prompt_h) / 2
-        } else {
-            footer_y.saturating_sub(prompt_h)
-        }
-    }
-
-    fn prompt_horizontal_layout(&self, main_area: Rect, raised: bool) -> (u16, u16, u16) {
-        let full_width = main_area.width.saturating_sub(4);
-        if raised {
-            let width = EMPTY_SESSION_PROMPT_MIN_WIDTH
-                .max((main_area.width as f64 * EMPTY_SESSION_PROMPT_RATIO) as u16)
-                .min(full_width);
-            return (main_area.x + (main_area.width - width) / 2, width, 0);
-        }
-
-        let avatar_space = if full_width >= 46
-            && main_area.height >= 10
-            && self
-                .state
-                .current_session()
-                .is_some_and(|session| !session.messages.is_empty())
-        {
-            prompt_avatar::WIDTH + 2
-        } else {
-            0
-        };
-        (
-            main_area.x + 2 + avatar_space,
-            full_width - avatar_space,
-            avatar_space,
-        )
-    }
-
+    /// The prompt box, or `None` when another route is open or an inline
+    /// dialog hides the prompt (its phantom rect would steal presses meant
+    /// for the dialog's copyable regions).
     fn compute_prompt_area(&self) -> Option<Rect> {
         if !matches!(self.mode(), AppMode::Session) {
             return None;
         }
-        // When an inline dialog is visible the prompt is hidden (like
-        // OpenCode). Without the free-gateway/queue-choice gates the
-        // layout helper still returns the PHANTOM prompt rect it would
-        // have had - bottom-anchored over the dialog's code/URL rows -
-        // and the mouse prompt-click branch steals presses meant for the
-        // dialog's copyable regions.
-        if self.question_dialog.visible
-            || self.permission_dialog.visible
-            || self.queue_choice_dialog.visible
-            || self.free_gateway_dialog.visible
-        {
-            return None;
-        }
-        let area = self.terminal_size();
-        let sidebar_w = if self.sidebar.open && area.width >= MIN_WIDTH_FOR_LEFT_PANEL {
-            self.left_panel_width()
-        } else {
-            0
-        };
-
-        let right_panel_w =
-            if matches!(self.mode(), AppMode::Session) && self.right_panel_visible(area.width) {
-                self.right_panel_width()
-                    .min(area.width.saturating_sub(40))
-                    .max(20)
-            } else {
-                0
-            };
-
-        let main_area = Rect::new(
-            area.x + sidebar_w,
-            area.y,
-            area.width.saturating_sub(sidebar_w + right_panel_w),
-            area.height,
-        );
-        let footer_y = main_area.bottom().saturating_sub(1);
-
-        // Same predicate the renderer uses: the /agents split suppresses the
-        // landing treatment (full-width prompt, no centered logo), so the
-        // mouse geometry must see the split too - a click on the rendered
-        // full-width prompt would otherwise land outside the phantom
-        // narrow rect and never focus the prompt.
-        let is_empty_session = self.agents_split.is_none()
-            && self
-                .state
-                .current_session()
-                .is_none_or(|s| s.messages.is_empty());
-
-        let (prompt_area_x, prompt_area_w, _) =
-            self.prompt_horizontal_layout(main_area, is_empty_session);
-
-        // Same responsive budget as `render()` so mouse mapping matches the
-        // actually-rendered prompt height on every screen size.
-        let prompt_budget = footer_y
-            .saturating_sub(area.y + 1)
-            .saturating_sub(MIN_PROMPT_RESERVE_ROWS);
-        let prompt_h = self
-            .prompt_view
-            .required_height(prompt_area_w, prompt_budget);
-
-        // Shared with `render()` so mouse mapping matches the drawn layout,
-        // including the empty-session centered prompt.
-        let prompt_area_y =
-            Self::prompt_vertical_layout(area.y, footer_y, prompt_h, is_empty_session);
-
-        Some(Rect::new(
-            prompt_area_x,
-            prompt_area_y,
-            prompt_area_w,
-            prompt_h,
-        ))
+        let geometry = self.session_geometry();
+        (!geometry.prompt_hidden).then_some(geometry.prompt)
     }
 
-    /// Compute the pending-queued-messages strip rectangle (same calculation
-    /// as in `render()`): the rows above the prompt, growing upward from it.
-    /// Shared by hover tracking and click hit-testing so both map cursor
-    /// positions onto the exact rows that were drawn.
+    /// The pending-queued-messages strip rectangle: the rows above the
+    /// prompt, growing upward from it. `None` when hidden, not in a session
+    /// or empty. Shared by hover tracking and click hit-testing.
     pub(super) fn compute_pending_queues_area(&self) -> Option<Rect> {
         if !matches!(self.mode(), AppMode::Session) {
             return None;
         }
-        // When an inline dialog covers the prompt region, the pending rows
-        // are not rendered (matches the `hide_prompt_and_spinner` logic in
-        // `render()`, which also hides the strip behind the recommendation
-        // dialog).
-        if self.question_dialog.visible
-            || self.permission_dialog.visible
-            || self.queue_choice_dialog.visible
-            || self.free_gateway_dialog.visible
-        {
-            return None;
-        }
-        let area = self.terminal_size();
-        let SessionArea {
-            main: main_area, ..
-        } = self.session_main_area(area);
-        // Rows are word-wrapped, so a single queued message may occupy
-        // several visual lines - count the same rows the renderer draws.
-        // The layout already carries each message's own internal padding
-        // (one pad row above and below its text), so the strip height is
-        // simply the number of layout rows. Empty queues still reserve
-        // nothing.
-        let pending_w = main_area.width.saturating_sub(4);
-        let pending_h = self
-            .state
-            .current_pending_queues()
-            .map_or(0, |q| App::pending_queue_layout(q, pending_w).len() as u16);
-        if pending_h == 0 {
-            return None;
-        }
-        let footer_y = main_area.bottom().saturating_sub(1);
-
-        // Same predicate the renderer uses (see compute_prompt_area): the
-        // split suppresses the landing treatment, so the strip must anchor
-        // to the full-width prompt the split actually renders.
-        let is_empty_session = self.agents_split.is_none()
-            && self
-                .state
-                .current_session()
-                .is_none_or(|s| s.messages.is_empty());
-        let (_, prompt_area_w, _) = self.prompt_horizontal_layout(main_area, is_empty_session);
-
-        // Same responsive budget as `render()` so mouse mapping matches the
-        // actually-rendered prompt height on every screen size.
-        let prompt_budget = footer_y
-            .saturating_sub(area.y + 1)
-            .saturating_sub(MIN_PROMPT_RESERVE_ROWS);
-        let prompt_h = self
-            .prompt_view
-            .required_height(prompt_area_w, prompt_budget);
-
-        // Shared with `render()` so the strip grows upward from the exact row
-        // the prompt is drawn at, including the empty-session centered prompt.
-        let prompt_area_y =
-            Self::prompt_vertical_layout(area.y, footer_y, prompt_h, is_empty_session);
-
-        // Same clamp as `render()`: the wrapped strip never covers the header
-        // and never sits on the prompt's control band.
-        let prompt_top_y = prompt_area_y.saturating_sub(self.prompt_band_h());
-        let pending_h = pending_h.min(prompt_top_y.saturating_sub(area.y + 1));
-        let pending_area_y = prompt_top_y.saturating_sub(pending_h);
-        Some(Rect::new(
-            main_area.x + 2,
-            pending_area_y,
-            main_area.width.saturating_sub(4),
-            pending_h,
-        ))
+        self.session_geometry().pending
     }
 
     fn terminal_size(&self) -> Rect {

@@ -9,7 +9,7 @@ use morpheus_tui::core::types::MouseEvent;
 use morpheus_tui::core::types::{MouseButton, MouseEventType, MouseModifiers};
 use ratatui::layout::Rect;
 
-use super::{App, AppMode, MIN_PROMPT_RESERVE_ROWS, PendingSessionDelete};
+use super::{App, AppMode, PendingSessionDelete};
 use crate::component::prompt::ControlBandButton;
 use crate::fallback;
 use crate::left_panel::sessions::SessionsAction;
@@ -2114,20 +2114,7 @@ impl App {
 
         // 4b. Queue-choice dialog (inline, shown while the agent loop runs)
         if self.queue_choice_dialog.visible && matches!(self.mode(), AppMode::Session) {
-            let area = self.terminal_size();
-            let main_area = self.main_content_area(area);
-            let footer_y = main_area.bottom().saturating_sub(1);
-            let queue_choice_h = self
-                .queue_choice_dialog
-                .required_height(main_area.width.saturating_sub(4));
-            let queue_choice_h = queue_choice_h.min(footer_y.saturating_sub(area.y + 1));
-            let queue_choice_area_y = footer_y.saturating_sub(queue_choice_h);
-            let queue_choice_area = Rect::new(
-                main_area.x + 2,
-                queue_choice_area_y,
-                main_area.width.saturating_sub(4),
-                queue_choice_h,
-            );
+            let queue_choice_area = self.queue_choice_dialog_area();
             if !self.mouse_drag_active && self.drag_selection.is_none() {
                 let consumed = self
                     .queue_choice_dialog
@@ -2586,40 +2573,17 @@ impl App {
         )
     }
 
-    /// Geometry of the inline question dialog - the single source of truth
-    /// shared by the wheel arms, the click path and `render.rs`, so region
-    /// routing always agrees with what is drawn. Only meaningful while
-    /// `question_dialog.visible`: render then hides the prompt, pending
-    /// queues and spinner, which is exactly the layout assumed here.
+    /// Geometry of the inline question dialog, read from the session
+    /// geometry (the same computation render draws with). Only meaningful
+    /// while `question_dialog.visible`.
     pub(crate) fn question_dialog_area(&self) -> Rect {
-        let area = self.terminal_size();
-        // The same content area render uses (open left panel AND right panel
-        // subtracted) so the rect always matches the drawn geometry - a
-        // left panel-only main area would draw and hit-test over the panel.
-        let main_area = self.session_main_area(area).main;
-        // When question dialog is visible, prompt is hidden (like OpenCode)
-        let footer_y = main_area.bottom().saturating_sub(1);
-        let prompt_h = if self.question_dialog.visible {
-            0
-        } else {
-            let prompt_budget = footer_y
-                .saturating_sub(area.y + 1)
-                .saturating_sub(MIN_PROMPT_RESERVE_ROWS);
-            self.prompt_view
-                .required_height(main_area.width.saturating_sub(4), prompt_budget)
-        };
-        let question_h = self
-            .question_dialog
-            .required_height(main_area.width.saturating_sub(4));
-        let prompt_area_y = footer_y.saturating_sub(prompt_h);
-        let question_h = question_h.min(prompt_area_y.saturating_sub(area.y + 1));
-        let question_area_y = prompt_area_y.saturating_sub(question_h);
-        Rect::new(
-            main_area.x + 2,
-            question_area_y,
-            main_area.width.saturating_sub(4),
-            question_h,
-        )
+        self.session_geometry().question
+    }
+
+    /// Geometry of the inline queue-choice dialog, read from the session
+    /// geometry.
+    pub(crate) fn queue_choice_dialog_area(&self) -> Rect {
+        self.session_geometry().queue_choice
     }
 
     /// Whether the point lies inside the free-gateway dialog's DRAWN rect
@@ -2655,26 +2619,10 @@ impl App {
             && self.free_gateway_dialog.has_selection_anchor()
     }
 
-    /// Rect of the free-gateway recommendation dialog, using the SAME
-    /// geometry the renderer draws with (shared content area, prompt hidden
-    /// while the box is up). Selection hit-tests read this, so clicks always
-    /// land on the rows that were actually drawn.
+    /// Rect of the free-gateway recommendation dialog, read from the session
+    /// geometry the renderer draws with.
     pub(crate) fn free_gateway_dialog_area(&self) -> Rect {
-        let area = self.terminal_size();
-        let main_area = self.session_main_area(area).main;
-        let footer_y = main_area.bottom().saturating_sub(1);
-        // Prompt is hidden while the dialog is visible (like OpenCode).
-        let rec_h = self
-            .free_gateway_dialog
-            .required_height(main_area.width.saturating_sub(4));
-        let rec_h = rec_h.min(footer_y.saturating_sub(area.y + 1));
-        let rec_area_y = footer_y.saturating_sub(rec_h);
-        Rect::new(
-            main_area.x + 2,
-            rec_area_y,
-            main_area.width.saturating_sub(4),
-            rec_h,
-        )
+        self.session_geometry().gateway
     }
 
     /// Cursor-follow for whichever list is active in the open left panel:

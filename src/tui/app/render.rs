@@ -6,7 +6,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Clear, Widget};
 
-use super::{App, AppMode, BACK_LINK_TEXT, MIN_PROMPT_RESERVE_ROWS, SessionArea};
+use super::session_geometry::SpinnerKind;
+use super::{App, AppMode, BACK_LINK_TEXT, SessionArea};
 use crate::component::budget::{budget_bar_style, budget_block, budget_pct_style};
 use crate::component::prompt::PanePromptInfo;
 use crate::component::prompt_avatar;
@@ -574,185 +575,37 @@ impl App {
             }
 
             let footer_y = main_area.bottom().saturating_sub(1);
-            let is_session = matches!(self.mode(), AppMode::Session);
+            // One geometry computation for the whole frame: the same rects
+            // the mouse and keyboard hit-testing read.
+            let geometry = self.session_geometry_for(area);
+            let hide_prompt_and_spinner = geometry.prompt_hidden;
+            let avatar_space = geometry.avatar_space;
+            let prompt_area = geometry.prompt;
+            let question_area = geometry.question;
+            let permission_area = geometry.permission;
+            let queue_choice_area = geometry.queue_choice;
+            let recommendation_area = geometry.gateway;
+            let spinner_area = geometry.spinner;
+            let session_area = geometry.session;
 
-            // When question, permission, queue-choice, or gateway recommendation
-            // dialog is visible, hide prompt and spinner (like OpenCode).
-            let hide_prompt_and_spinner = is_session
-                && (self.question_dialog.visible
-                    || self.permission_dialog.visible
-                    || self.queue_choice_dialog.visible
-                    || self.free_gateway_dialog.visible);
-
-            // Detect empty session - no messages yet (like OpenCode initial state).
-            // The /agents split suppresses the landing treatment: the logo
-            // band above the prompt would paint straight over the panes.
-            let is_empty_session = is_session
-                && !hide_prompt_and_spinner
-                && self.agents_split.is_none()
-                && self
-                    .state
-                    .current_session()
-                    .is_none_or(|s| s.messages.is_empty());
-
-            let (prompt_area_x, prompt_area_w, avatar_space) =
-                self.prompt_horizontal_layout(main_area, is_empty_session);
-
-            let prompt_h = if is_session && !hide_prompt_and_spinner {
-                // Responsive vertical budget: everything between the header and
-                // the footer, minus the rows always reserved for the session.
-                let prompt_budget = footer_y
-                    .saturating_sub(area.y + 1)
-                    .saturating_sub(MIN_PROMPT_RESERVE_ROWS);
-                self.prompt_view
-                    .required_height(prompt_area_w, prompt_budget)
-            } else {
-                0
-            };
-
-            // Permission dialog (same position as question, mutually exclusive)
-            let permission_h = if is_session && self.permission_dialog.visible {
-                self.permission_dialog
-                    .required_height(main_area.width.saturating_sub(4))
-            } else {
-                0
-            };
-            // Pending queued-message region (color-coded rows above the prompt).
-            // Each queued message is ONE visual line, visually truncated to
-            // the band's width (never word-wrapped). The layout runs ONCE per
-            // frame here: renderer, height and mouse hit-testing share the
-            // same rows.
-            let pending_rows = if is_session && !hide_prompt_and_spinner {
-                let pending_w = main_area.width.saturating_sub(4);
-                self.state
-                    .current_pending_queues()
-                    .map(|q| Self::pending_queue_layout(q, pending_w))
-            } else {
-                None
-            };
-            // The layout already carries each message's own internal padding
-            // (one pad row above and below its text, painted as part of the
-            // band), so the strip height is simply the number of layout rows.
-            // An empty strip reserves nothing, as before.
-            let pending_h = pending_rows.as_ref().map_or(0, Vec::len) as u16;
-            // Queue-choice dialog (same position as question/permission).
-            let queue_choice_h = if is_session && self.queue_choice_dialog.visible {
-                self.queue_choice_dialog
-                    .required_height(main_area.width.saturating_sub(4))
-            } else {
-                0
-            };
-            // Free-gateway recommendation dialog (same position, Session
-            // only - every trigger lives in a session).
-            let recommendation_h =
-                if self.gateway_dialog_route() && self.free_gateway_dialog.visible {
-                    self.free_gateway_dialog
-                        .required_height(main_area.width.saturating_sub(4))
+            // Pending queued-message rows: the layout runs ONCE per frame here;
+            // painting reuses these exact rows.
+            let pending_rows =
+                if geometry.in_session && !hide_prompt_and_spinner {
+                    let pending_w = main_area.width.saturating_sub(4);
+                    self.state
+                        .current_pending_queues()
+                        .map(|q| Self::pending_queue_layout(q, pending_w))
                 } else {
-                    0
+                    None
                 };
 
-            // Shared with the mouse hit-testing helpers (`App::prompt_vertical_layout`)
-            // so clicks always land on the row that was actually drawn. An
-            // empty session centers the prompt between the header and the
-            // footer; a populated one stays bottom-anchored.
-            let prompt_area_y =
-                Self::prompt_vertical_layout(area.y, footer_y, prompt_h, is_empty_session);
-            // The prompt's control band owns the rows directly above the box:
-            // everything that grows upward from the prompt anchors to the
-            // band's top, so no layer paints over it. The box keeps its own
-            // geometry - the band never enters `required_height`.
-            let prompt_band_h = self.prompt_band_h();
-            let prompt_top_y = prompt_area_y.saturating_sub(prompt_band_h);
-
             // Both spinners share the row above the prompt. The correction
-            // indicator yields to the agent loop rather than replacing it.
-            let agent_spinner_active = self.agent_spinner_active();
-            let voice_spinner_active = self.voice.is_active() && !agent_spinner_active;
-            let correction_spinner_active = self.prompt_correction_active
-                && !agent_spinner_active
-                && !voice_spinner_active;
-            let spinner_h = u16::from(
-                is_session
-                    && !hide_prompt_and_spinner
-                    && (agent_spinner_active || voice_spinner_active || correction_spinner_active),
-            );
-
-            // Long queued messages wrap into several rows; clamp the strip so
-            // it never covers the header row (area.y + 1) or runs off-screen.
-            let pending_h = pending_h.min(prompt_top_y.saturating_sub(area.y + 1));
-            let pending_area_y = prompt_top_y.saturating_sub(pending_h);
-            // The spinner sits ABOVE the pending queues when they are shown;
-            // with no queues (pending_h = 0) it stays in exactly the same spot
-            // (directly above the prompt).
-            let spinner_area_y = pending_area_y.saturating_sub(spinner_h);
-            let max_dialog_h = pending_area_y.saturating_sub(area.y + 1);
-            let permission_h = permission_h.min(max_dialog_h);
-            let queue_choice_h = queue_choice_h.min(max_dialog_h);
-            let recommendation_h = recommendation_h.min(max_dialog_h);
-            // Question dialog: shared geometry with the mouse router
-            // (`App::question_dialog_area`) so clicks and the wheel always
-            // agree with what is drawn. With the dialog visible the prompt,
-            // pending queues and spinner are all hidden (pending_area_y ==
-            // footer_y), which is exactly the layout that helper assumes.
-            let question_area = if is_session && self.question_dialog.visible {
-                self.question_dialog_area()
-            } else {
-                Rect::new(
-                    main_area.x + 2,
-                    pending_area_y,
-                    main_area.width.saturating_sub(4),
-                    0,
-                )
-            };
-            let question_area_y = question_area.y;
-            let permission_area_y = pending_area_y.saturating_sub(permission_h);
-            let queue_choice_area_y = pending_area_y.saturating_sub(queue_choice_h);
-            let recommendation_area_y = pending_area_y.saturating_sub(recommendation_h);
-            let pending_area = Rect::new(
-                main_area.x + 2,
-                pending_area_y,
-                main_area.width.saturating_sub(4),
-                pending_h,
-            );
-            let queue_choice_area = Rect::new(
-                main_area.x + 2,
-                queue_choice_area_y,
-                main_area.width.saturating_sub(4),
-                queue_choice_h,
-            );
-            let prompt_padding: u16 = 1;
-            // Session bottom is below whichever dialog is visible (mutually
-            // exclusive, never both), below the pending region and below the
-            // spinner (which sits above the queues when they are shown).
-            let session_bottom = question_area_y
-                .min(permission_area_y)
-                .min(queue_choice_area_y)
-                .min(recommendation_area_y)
-                .min(pending_area_y)
-                .min(spinner_area_y)
-                .saturating_sub(prompt_padding);
-
-            let prompt_area = Rect::new(prompt_area_x, prompt_area_y, prompt_area_w, prompt_h);
-            let spinner_area = Rect::new(prompt_area_x, spinner_area_y, prompt_area_w, spinner_h);
-            let permission_area = Rect::new(
-                main_area.x + 2,
-                permission_area_y,
-                main_area.width.saturating_sub(4),
-                permission_h,
-            );
-            let recommendation_area = Rect::new(
-                main_area.x + 2,
-                recommendation_area_y,
-                main_area.width.saturating_sub(4),
-                recommendation_h,
-            );
-            let session_area = Rect::new(
-                main_area.x,
-                area.y + 1,
-                main_area.width,
-                session_bottom.saturating_sub(area.y + 1),
-            );
+            // indicator yields to the agent loop rather than replacing it;
+            // the selection comes from the geometry.
+            let agent_spinner_active = geometry.spinner_kind == SpinnerKind::Agent;
+            let voice_spinner_active = geometry.spinner_kind == SpinnerKind::Voice;
+            let correction_spinner_active = geometry.spinner_kind == SpinnerKind::Correction;
 
             // The pill only ever animates inside the session view. Leaving
             // for settings, router etc. mid-animation would freeze
@@ -988,10 +841,7 @@ impl App {
                     // prompt (never rendered while a dialog covers that spot).
                     // The rows were wrapped once at the top of this frame;
                     // painting reuses them (no second word-wrap per frame).
-                    if let Some(rows) = &pending_rows
-                        && !hide_prompt_and_spinner
-                        && !rows.is_empty()
-                    {
+                    if let (Some(rows), Some(pending_area)) = (&pending_rows, geometry.pending) {
                         // The mode color was already resolved above with the
                         // same `agent_colors`/`unique_agents` the session view
                         // uses - no per-frame duplicate scan.
@@ -1023,7 +873,7 @@ impl App {
                     } else {
                         self.session_view.render_pill_overlay(
                             buf,
-                            pending_area.y.saturating_sub(1),
+                            geometry.pending_y.saturating_sub(1),
                             session_area,
                             &self.theme,
                             delta_time,

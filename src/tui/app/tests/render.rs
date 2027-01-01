@@ -195,8 +195,8 @@ async fn prompt_avatar_only_reserves_space_after_the_first_message() {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let raised = app.compute_prompt_area().unwrap();
     assert_eq!(
-        app.prompt_horizontal_layout(Rect::new(0, 0, 120, 30), true)
-            .2,
+        app.session_geometry_for(Rect::new(0, 0, 120, 30))
+            .avatar_space,
         0
     );
 
@@ -217,7 +217,9 @@ async fn prompt_avatar_only_reserves_space_after_the_first_message() {
         });
     let lowered = app.compute_prompt_area().unwrap();
     assert!(lowered.y > raised.y);
-    let (_, _, space) = app.prompt_horizontal_layout(Rect::new(0, 0, 120, 30), false);
+    let space = app
+        .session_geometry_for(Rect::new(0, 0, 120, 30))
+        .avatar_space;
     assert_eq!(space, prompt_avatar::WIDTH + 2);
     let mut looks = std::collections::HashSet::new();
     for mode in [
@@ -687,12 +689,13 @@ async fn scroll_to_bottom_pill_jumps_back_and_rehides() {
         .area
         .expect("pill rect must be set after scrolling away from the bottom");
     assert!(screen_has_glyph(&terminal), "pill glyph must be painted");
-    // The prompt starts at the session viewport's bottom row: the pill must
-    // sit exactly one row above it - the spinner's line - not on top of the
+    // The pill must sit exactly one row above the prompt's control band - the
+    // spinner's line, the gap row under the transcript - not on top of the
     // prompt input.
+    let prompt_area = app.compute_prompt_area().unwrap();
     assert_eq!(
         pill.y,
-        app.session_viewport_area().bottom() - 1,
+        prompt_area.y - app.prompt_band_h() - 1,
         "pill must sit on the row directly above the prompt"
     );
 

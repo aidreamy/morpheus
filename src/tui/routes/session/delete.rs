@@ -380,65 +380,66 @@ mod tests {
 
     // ── /agents pane linkage: a pane session is not deletable on its own ──
 
-    fn app_with_pane_linkage(parent_id: &str, pane_id: &str) -> App {
-        let mut app = App::new("/tmp".to_string());
-        let mut parent = crate::types::Session {
-            id: parent_id.to_string(),
-            title: "host".into(),
+    fn valid_session(id: &str, title: impl Into<String>) -> crate::types::Session {
+        crate::types::Session {
+            id: id.to_string(),
+            title: title.into(),
             created_at: 0,
-            messages: Vec::new(),
+            messages: vec![
+                crate::types::Message {
+                    id: "msg-0".to_string(),
+                    role: crate::types::MessageRole::User,
+                    parts: vec![crate::types::Part::Text(crate::types::TextPart {
+                        text: "hello".to_string(),
+                        synthetic: false,
+                    })],
+                    created_at: 1000,
+                    agent: None,
+                    model: None,
+                },
+                crate::types::Message {
+                    id: "msg-1".to_string(),
+                    role: crate::types::MessageRole::Assistant,
+                    parts: vec![crate::types::Part::Text(crate::types::TextPart {
+                        text: "hi".to_string(),
+                        synthetic: false,
+                    })],
+                    created_at: 2000,
+                    agent: None,
+                    model: None,
+                },
+            ],
             title_generated: false,
             provider: None,
             model: None,
             reasoning: None,
-            agents_panes: Some(vec![crate::types::AgentPaneRef::Bound {
-                agent: "morpheus".into(),
-                session_id: pane_id.to_string(),
-                worktree: None,
-            }]),
+            agents_panes: None,
             agents_mode_open: false,
             agents_hidden: Vec::new(),
             input_history: Vec::new(),
             ctx_ids: std::collections::HashMap::new(),
             main_agent_worktree: None,
             execution: Default::default(),
-        };
-        let pane = crate::types::Session {
-            id: pane_id.to_string(),
-            title: "agents manager".into(),
-            ..crate::types::Session {
-                id: String::new(),
-                title: String::new(),
-                created_at: 0,
-                messages: Vec::new(),
-                title_generated: false,
-                provider: None,
-                model: None,
-                reasoning: None,
-                agents_panes: None,
-                agents_mode_open: false,
-                agents_hidden: Vec::new(),
-                input_history: Vec::new(),
-                ctx_ids: std::collections::HashMap::new(),
-                main_agent_worktree: None,
-                execution: Default::default(),
-            }
-        };
-        parent.messages = Vec::new();
+        }
+    }
+
+    fn app_with_pane_linkage(parent_id: &str, pane_id: &str) -> App {
+        let mut app = App::new("/tmp".to_string());
+        let mut parent = valid_session(parent_id, "host");
+        parent.agents_panes = Some(vec![crate::types::AgentPaneRef::Bound {
+            agent: "morpheus".into(),
+            session_id: pane_id.to_string(),
+            worktree: None,
+        }]);
+        let pane = valid_session(pane_id, "agents manager");
         app.session_store = crate::session::store::SessionStore::with_dir(
             std::env::temp_dir().join(format!("morpheus-delete-test-{parent_id}")),
             "testhash".into(),
         );
         app.session_store.save_session(&parent);
         app.session_store.save_session(&pane);
-        app.state
-            .add_empty_session(parent_id.to_string(), "host".into(), 0);
-        app.state
-            .add_empty_session(pane_id.to_string(), "agents manager".into(), 0);
-        // `add_empty_session` seeds only the cache; the sidebar summaries
-        // are filled from it explicitly (mirrors the real switch paths).
-        app.state.ensure_session_summary(parent_id);
-        app.state.ensure_session_summary(pane_id);
+        app.state.add_session(parent);
+        app.state.add_session(pane);
         app
     }
 
@@ -451,9 +452,8 @@ mod tests {
         app.session_store = SessionStore::with_dir(directory.path().to_owned(), "test".into());
         let foreign = SessionStore::with_dir(directory.path().to_owned(), "test".into());
         let id = "owned-elsewhere";
-        app.state
-            .add_empty_session(id.into(), "Saved session".into(), 0);
-        app.state.ensure_session_summary(id);
+        let session = valid_session(id, "Saved session");
+        app.state.add_session(session);
         app.session_store
             .save_session(app.state.session_cache.peek(id).unwrap());
         assert!(foreign.try_lock_session(id));

@@ -243,7 +243,13 @@ impl AppState {
         {
             return;
         }
-        if let Some(session) = self.session_cache.peek(session_id) {
+        // Only a session with a real dialog (at least one user message and
+        // one non-error assistant response - `is_valid_session`) may enter
+        // the sidebar: a freshly created (empty) or errored session is not
+        // persisted and must not be listed.
+        if let Some(session) = self.session_cache.peek(session_id)
+            && crate::session::store::is_valid_session(session)
+        {
             let summary = SessionSummary {
                 session_id: session.id.clone(),
                 title: session.title.clone(),
@@ -454,5 +460,16 @@ mod tests {
         assert!(!foreign.try_lock_session(&draft));
         assert!(foreign.try_lock_session(&saved));
         assert!(!foreign.has_session(&saved));
+    }
+
+    #[test]
+    fn ensure_session_summary_skips_empty_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_dir(directory.path().to_owned(), "test-workspace".into());
+        let mut state = AppState::new();
+        let (id, created_at) = store.claim_fresh_session_id().unwrap();
+        state.add_empty_session(id.clone(), "Draft".into(), created_at);
+        state.ensure_session_summary(&id);
+        assert!(state.session_summaries.is_empty());
     }
 }
